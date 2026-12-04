@@ -1,0 +1,15 @@
+{
+  "INVALID_INPUT": "The submitted input is invalid.",
+  "FORBIDDEN": "You do not have permission to perform this action.",
+  "NOT_FOUND": "The requested resource could not be found.",
+  "STALE_VERSION": "World version changed (expected {{expectedVersion}}, current {{currentVersion}}). Reload and try again.",
+  "INSUFFICIENT_CASH": "Insufficient cash available (required {{requiredAmount}}, available {{availableAmount}}).",
+  "RANGE_EXCEEDED": "Aircraft range is insufficient for the selected route.",
+  "SLOT_LIMIT": "Airport slot capacity limit reached at {{airportCode}}.",
+  "AIRCRAFT_BUSY": "Aircraft {{aircraftId}} has committed operations or is unavailable.",
+  "WORLD_BUSY": "World {{worldId}} already has an active simulation job.",
+  "MAINTENANCE_WINDOW": "Schedule lacks a contiguous 420-minute maintenance window at base.",
+  "SCHEDULE_TRANSITION": "Schedule revision conflicts with frozen commitments or transition continuity.",
+  "PARTNER_LIMIT": "Partnership limit ({{maxPartners}}) reached.",
+  "INTERNAL_ERROR": "An unexpected server error occurred."
+}

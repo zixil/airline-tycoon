@@ -1,0 +1,17 @@
+{
+  "terms": {
+    "loadFactor": "客座率",
+    "rpk": "收费客公里（RPK）",
+    "ask": "可用座公里（ASK）",
+    "yield": "客公里收益（Yield）",
+    "rask": "单位可用座公里收入（RASK）",
+    "cask": "单位可用座公里成本（CASK）",
+    "blockTime": "轮挡时间",
+    "turnaround": "过站时间",
+    "maintenanceWindow": "基地连续维护窗口",
+    "slot60": "60 分钟滚动时刻容量",
+    "slot15": "15 分钟滚动时刻容量",
+    "throughFlight": "同机经停联程航班",
+    "fixedStandardTime": "固定标准时间"
+  }
+}

@@ -1,0 +1,127 @@
+// @vitest-environment jsdom
+import { fireEvent, render, screen } from '@testing-library/react';
+import { I18nextProvider } from 'react-i18next';
+import { describe, expect, it } from 'vitest';
+import {
+  ErrorCodeSchema,
+  asMoneyCents,
+  asSimMinute,
+  asUtcOffsetMinutes,
+  createSeededRng,
+} from '@airline-tycoon/shared';
+import { App } from '../App.js';
+import { formatAirportLocalTime, formatFixedUtcOffset, formatUsdCents, translateApiError } from './format.js';
+import {
+  I18N_NAMESPACES,
+  createWebI18n,
+  detectInitialLocale,
+  resources,
+} from './index.js';
+
+function flattenKeysAndPlaceholders(
+  obj: Record<string, unknown>,
+  prefix = '',
+): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+  for (const [key, value] of Object.entries(obj)) {
+    const fullKey = prefix ? `${prefix}.${key}` : key;
+    if (typeof value === 'string') {
+      const matches = [...value.matchAll(/\{\{([A-Za-z0-9_]+)\}\}/g)].map((m) => m[1] ?? '');
+      matches.sort();
+      result.set(fullKey, matches);
+    } else if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      const nested = flattenKeysAndPlaceholders(value as Record<string, unknown>, fullKey);
+      for (const [nk, nv] of nested.entries()) {
+        result.set(nk, nv);
+      }
+    }
+  }
+  return result;
+}
+
+describe('apps/web i18n resource parity and formatting', () => {
+  it('has exact key and interpolation placeholder parity between en and zh-CN across all namespaces', () => {
+    for (const ns of I18N_NAMESPACES) {
+      const enMap = flattenKeysAndPlaceholders(resources.en[ns]);
+      const zhMap = flattenKeysAndPlaceholders(resources['zh-CN'][ns]);
+
+      const enKeys = [...enMap.keys()].sort();
+      const zhKeys = [...zhMap.keys()].sort();
+      expect(zhKeys, `Namespace "${ns}" key mismatch`).toEqual(enKeys);
+
+      for (const key of enKeys) {
+        expect(zhMap.get(key), `Placeholder mismatch for "${ns}:${key}"`).toEqual(enMap.get(key));
+      }
+    }
+  });
+
+  it('covers every shared ErrorCode in both en and zh-CN error resources', () => {
+    for (const code of ErrorCodeSchema.options) {
+      expect(resources.en.errors[code]).toBeTypeOf('string');
+      expect(resources['zh-CN'].errors[code]).toBeTypeOf('string');
+    }
+  });
+
+  it('detects browser locale with English fallback and translates API error codes', async () => {
+    expect(detectInitialLocale(null, ['fr-FR', 'de-DE'])).toBe('en');
+    expect(detectInitialLocale(null, ['zh-Hans-CN'])).toBe('zh-CN');
+    expect(detectInitialLocale('en', ['zh-CN'])).toBe('en');
+
+    const i18n = await createWebI18n('zh-CN');
+    const translated = translateApiError(i18n.t.bind(i18n), {
+      code: 'STALE_VERSION',
+      message: 'diagnostic fallback',
+      params: { expectedVersion: 2, currentVersion: 3 },
+    });
+    expect(translated).toContain('2');
+    expect(translated).toContain('3');
+    expect(translated !== 'diagnostic fallback').toBe(true);
+
+    // Missing key falls back to English
+    expect(i18n.t('common:nonexistent_fallback_test', { defaultValue: 'fallback' })).toBe('fallback');
+  });
+
+  it('formats USD without currency conversion and formats fixed UTC offsets independent of host TZ', () => {
+    const enUsd = formatUsdCents(asMoneyCents(123_456), 'en');
+    const zhUsd = formatUsdCents(asMoneyCents(123_456), 'zh-CN');
+    expect(enUsd).toContain('$');
+    expect(enUsd).toContain('1,234.56');
+    expect(zhUsd).toContain('$');
+    expect(zhUsd).toContain('1,234.56');
+    expect(zhUsd.includes('¥')).toBe(false);
+
+    // BigInt beyond MAX_SAFE_INTEGER keeps exact cents
+    const hugeUsd = formatUsdCents(9_007_199_254_740_993_12n, 'en');
+    expect(hugeUsd.endsWith('.12')).toBe(true);
+
+    expect(formatFixedUtcOffset(asUtcOffsetMinutes(-480))).toBe('-08:00');
+    expect(formatFixedUtcOffset(asUtcOffsetMinutes(330))).toBe('+05:30');
+
+    const localEn = formatAirportLocalTime(asSimMinute(1380), asUtcOffsetMinutes(540), 'en');
+    const localZh = formatAirportLocalTime(asSimMinute(1380), asUtcOffsetMinutes(540), 'zh-CN');
+    expect(localEn.timeText).toBe('08:00');
+    expect(localZh.timeText).toBe('08:00');
+    expect(localEn.dayRollover).toBe(1);
+    expect(localZh.dayRollover).toBe(1);
+    expect(localEn.offsetText).toBe('UTC+09:00');
+    expect(localZh.offsetText).toBe('UTC+09:00');
+  });
+
+  it('keeps domain values and seeded RNG identical when switching UI locale', async () => {
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const rngBefore = createSeededRng('locale-invariance-seed').nextUint32();
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <App />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByRole('heading', { name: 'Airline Tycoon' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Display language'), { target: { value: 'zh-CN' } });
+    expect(await screen.findByRole('heading', { name: '航空大亨' })).toBeTruthy();
+
+    const rngAfter = createSeededRng('locale-invariance-seed').nextUint32();
+    expect(rngAfter).toBe(rngBefore);
+  });
+});

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: airline
+          POSTGRES_PASSWORD: airline_ci_password
+          POSTGRES_DB: airline_tycoon_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U airline -d airline_tycoon_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      CI: 'true'
+      DATABASE_URL: postgres://airline:airline_ci_password@127.0.0.1:5432/airline_tycoon_ci
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 26.14.0
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.14.0'
+
+      - name: Setup pnpm 12.26.0
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.26.0
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint and enforce import boundaries
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run tests (unit, PGlite + PostgreSQL parity, i18n, server)
+        run: pnpm test
+
+      - name: Build all packages and apps
+        run: pnpm build

@@ -1,0 +1,34 @@
+{
+  "appTitle": "Airline Tycoon",
+  "subtitle": "Milestone 0 Bilingual & Formatting Foundation",
+  "languageSelectorLabel": "Display language",
+  "languages": {
+    "en": "English",
+    "zh-CN": "简体中文"
+  },
+  "states": {
+    "loading": "Loading data…",
+    "empty": "No records available.",
+    "error": "Unable to complete request.",
+    "staleData": "Data reflects version {{version}} and may be out of date."
+  },
+  "worldStatus": {
+    "READY": "Ready",
+    "RUNNING": "Advancing",
+    "FAILED": "Failed"
+  },
+  "time": {
+    "fixedStandardTimeBadge": "Fixed standard time (no DST)",
+    "utcOffsetLabel": "UTC{{offset}}",
+    "dayRolloverPositive": "+{{days}}d",
+    "dayRolloverNegative": "-{{days}}d",
+    "localClockSample": "Airport local time ({{iata}}): {{formatted}}"
+  },
+  "finance": {
+    "currencyNotice": "All monetary values are displayed in USD.",
+    "cashSample": "Starting capital: {{amount}}"
+  },
+  "forecast": {
+    "estimateDisclaimer": "Forecasts are estimates based on current assumptions, not guaranteed results."
+  }
+}

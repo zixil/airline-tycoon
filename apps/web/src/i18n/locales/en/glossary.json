@@ -1,0 +1,17 @@
+{
+  "terms": {
+    "loadFactor": "Load Factor",
+    "rpk": "RPK (Revenue Passenger Kilometers)",
+    "ask": "ASK (Available Seat Kilometers)",
+    "yield": "Yield",
+    "rask": "RASK (Revenue per ASK)",
+    "cask": "CASK (Cost per ASK)",
+    "blockTime": "Block Time",
+    "turnaround": "Turnaround Time",
+    "maintenanceWindow": "Base Maintenance Window",
+    "slot60": "60-Minute Rolling Slot",
+    "slot15": "15-Minute Rolling Slot",
+    "throughFlight": "Same-Aircraft Through Flight",
+    "fixedStandardTime": "Fixed Standard Time"
+  }
+}

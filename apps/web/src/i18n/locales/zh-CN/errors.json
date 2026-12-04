@@ -1,0 +1,15 @@
+{
+  "INVALID_INPUT": "提交的输入参数无效。",
+  "FORBIDDEN": "您没有权限执行此操作。",
+  "NOT_FOUND": "未找到请求的资源。",
+  "STALE_VERSION": "世界版本已变更（预期 {{expectedVersion}}，当前 {{currentVersion}}），请刷新后重试。",
+  "INSUFFICIENT_CASH": "可用现金不足（需要 {{requiredAmount}}，当前可用 {{availableAmount}}）。",
+  "RANGE_EXCEEDED": "机型航程不足以执飞所选航线。",
+  "SLOT_LIMIT": "机场 {{airportCode}} 的时刻容量已达上限。",
+  "AIRCRAFT_BUSY": "飞机 {{aircraftId}} 存在已锁定航班或当前不可用。",
+  "WORLD_BUSY": "世界 {{worldId}} 已有正在执行的模拟任务。",
+  "MAINTENANCE_WINDOW": "时刻表在维修基地缺少连续 420 分钟的维护窗口。",
+  "SCHEDULE_TRANSITION": "时刻表修订与已冻结航班或衔接连续性冲突。",
+  "PARTNER_LIMIT": "合作伙伴数量已达上限（{{maxPartners}}）。",
+  "INTERNAL_ERROR": "服务器发生未预期的错误。"
+}
