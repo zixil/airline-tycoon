@@ -263,11 +263,13 @@ export interface WorldRepository {
   listAircraftTypes(catalogId: CatalogId): Promise<AircraftTypeFixture[]>;
   createWorld(input: CreateWorldInput): Promise<WorldRecord>;
   getWorld(worldId: WorldId): Promise<WorldRecord | null>;
+  listWorlds(ownerId: string): Promise<WorldRecord[]>;
   loadCheckpoint(worldId: WorldId): Promise<CheckpointRecord>;
   loadReplayLog(worldId: WorldId, fromVersionExclusive: number): Promise<ReplayLog>;
   materializeSnapshot(input: MaterializeSnapshotInput): Promise<void>;
   enqueueCommandBatch(batch: CommandBatch): Promise<PersistedBatchRecord>;
   getCommandBatch(worldId: WorldId, batchId: BatchId): Promise<PersistedBatchRecord | null>;
+  listCommandBatches(worldId: WorldId, limit?: number): Promise<PersistedBatchRecord[]>;
   listPendingCommandBatches(worldId: WorldId, expectedVersion?: number): Promise<CommandBatch[]>;
   listLedgerEntries(worldId: WorldId, airlineId?: string): Promise<PersistedLedgerEntryRecord[]>;
   listWeeklyReports(worldId: WorldId, airlineId?: string): Promise<PersistedWeeklyReportRecord[]>;

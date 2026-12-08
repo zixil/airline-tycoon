@@ -1,0 +1,1170 @@
+import { randomUUID } from 'node:crypto';
+import {
+  MINUTES_PER_WEEK,
+  asAirlineId,
+  asSimMinute,
+  asWorldId,
+  compareCodepoint,
+  createSeededRng,
+  type AdvanceWorldRequest,
+  type AdvanceWorldResponse,
+  type AirlineId,
+  type CatalogBundle,
+  type CatalogId,
+  type CommandBatch,
+  type CreateWorldRequest,
+  type ErrorCode,
+  type FleetQuery,
+  type ForecastResponse,
+  type GetFleetResponse,
+  type GetJobResponse,
+  type GetReportsResponse,
+  type JobId,
+  type ListAirportsQuery,
+  type ListAirportsResponse,
+  type ListRoutesQuery,
+  type ListRoutesResponse,
+  type ListWorldsResponse,
+  type PublicRivalSummary,
+  type PublicRivalWeeklySummary,
+  type PublicScheduledLegView,
+  type ReportsQuery,
+  type RouteServiceView,
+  type RouteThroughServiceView,
+  type SubmitCommandBatchResponse,
+  type WorldId,
+  type WorldSummaryResponse,
+} from '@airline-tycoon/shared';
+import {
+  PersistenceConflictError,
+  PersistenceNotFoundError,
+  loadCatalogFixture,
+  resolveMvp100CatalogFixturePath,
+  type Persistence,
+} from '@airline-tycoon/database';
+import {
+  DEFAULT_STARTING_CASH_CENTS,
+  applyCommandBatch,
+  computeEarliestUnfrozenTransitionMinute,
+  computeTotalEquityCents,
+  createCatalogIndex,
+  forecastCommandBatch,
+  materializeAircraftOccurrences,
+  normalizeDomainErrorDetails,
+  type AirlineState,
+  type CatalogIndex,
+  type WorldState,
+} from '@airline-tycoon/simulation';
+import {
+  SaveImportValidationError,
+  createPersistedWorld,
+  exportWorld,
+  importWorld,
+  recoverAuthoritativeWorldState,
+  type WorldSaveBundle,
+} from '../persistence/index.js';
+import { FencedWorldAdvanceCoordinator } from '../workers/index.js';
+
+export const DEFAULT_LOCAL_ACTOR_ID = 'local-player';
+export const PLAYER_AIRLINE_ID: AirlineId = asAirlineId('AIRLINE_PLAYER');
+
+const RIVAL_AI_SEEDS: readonly { readonly id: AirlineId; readonly name: string }[] = [
+  { id: asAirlineId('AIRLINE_AI_1'), name: 'Meridian Aero' },
+  { id: asAirlineId('AIRLINE_AI_2'), name: 'Solaris Jet' },
+  { id: asAirlineId('AIRLINE_AI_3'), name: 'Borealis Air' },
+  { id: asAirlineId('AIRLINE_AI_4'), name: 'Pacifica Express' },
+  { id: asAirlineId('AIRLINE_AI_5'), name: 'Continental Sky' },
+] as const;
+
+export class ApiHttpError extends Error {
+  public readonly statusCode: number;
+  public readonly code: ErrorCode;
+  public readonly details?: Record<string, unknown>;
+  public readonly params?: Record<string, string | number | boolean>;
+
+  public constructor(params: {
+    readonly statusCode: number;
+    readonly code: ErrorCode;
+    readonly message: string;
+    readonly details?: Record<string, unknown>;
+    readonly params?: Record<string, string | number | boolean>;
+  }) {
+    super(params.message);
+    this.name = 'ApiHttpError';
+    this.statusCode = params.statusCode;
+    this.code = params.code;
+    if (params.details !== undefined) {
+      this.details = params.details;
+    }
+    if (params.params !== undefined) {
+      this.params = params.params;
+    }
+  }
+}
+
+export interface WorldServiceOptions {
+  readonly persistence: Persistence;
+  readonly localActorId?: string;
+  readonly defaultCatalog?: { readonly bundle: CatalogBundle; readonly contentHash: string };
+  readonly coordinator?: FencedWorldAdvanceCoordinator;
+}
+
+export class WorldService {
+  private readonly persistence: Persistence;
+  private readonly localActorId: string;
+  private readonly coordinator: FencedWorldAdvanceCoordinator;
+  private readonly inFlightJobs = new Set<Promise<void>>();
+  private defaultCatalogCache: { readonly bundle: CatalogBundle; readonly contentHash: string } | null;
+
+  public constructor(options: WorldServiceOptions) {
+    this.persistence = options.persistence;
+    this.localActorId = options.localActorId ?? DEFAULT_LOCAL_ACTOR_ID;
+    this.defaultCatalogCache = options.defaultCatalog ?? null;
+    this.coordinator =
+      options.coordinator ??
+      new FencedWorldAdvanceCoordinator({
+        repo: options.persistence.worlds,
+        ...(options.defaultCatalog ? { catalogBundles: [options.defaultCatalog.bundle] } : {}),
+      });
+  }
+
+  private getDefaultCatalog(): { readonly bundle: CatalogBundle; readonly contentHash: string } {
+    if (!this.defaultCatalogCache) {
+      this.defaultCatalogCache = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      this.coordinator.registerCatalogBundle(this.defaultCatalogCache.bundle);
+    }
+    return this.defaultCatalogCache;
+  }
+
+  private async ensureCatalogAvailable(
+    requestedCatalogId?: CatalogId,
+  ): Promise<{ readonly bundle: CatalogBundle; readonly catalogIndex: CatalogIndex }> {
+    if (requestedCatalogId) {
+      const existing = await this.persistence.worlds.getCatalogBundle(requestedCatalogId);
+      if (existing) {
+        this.coordinator.registerCatalogBundle(existing.bundle);
+        return { bundle: existing.bundle, catalogIndex: createCatalogIndex(existing.bundle) };
+      }
+      const def = this.getDefaultCatalog();
+      if (def.bundle.catalogId === requestedCatalogId) {
+        await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
+        return { bundle: def.bundle, catalogIndex: createCatalogIndex(def.bundle) };
+      }
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Catalog "${requestedCatalogId}" not found`,
+        details: { catalogId: requestedCatalogId },
+      });
+    }
+
+    const def = this.getDefaultCatalog();
+    const existing = await this.persistence.worlds.getCatalogBundle(def.bundle.catalogId);
+    if (!existing) {
+      await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
+    }
+    this.coordinator.registerCatalogBundle(def.bundle);
+    return { bundle: def.bundle, catalogIndex: createCatalogIndex(def.bundle) };
+  }
+
+  private findPlayerAirline(state: WorldState): AirlineState {
+    const human = Object.values(state.airlines).find((a) => a.isHuman);
+    if (!human) {
+      throw new ApiHttpError({
+        statusCode: 500,
+        code: 'INTERNAL_ERROR',
+        message: `World "${state.worldId}" has no human player airline`,
+      });
+    }
+    return human;
+  }
+
+  private async loadOwnedWorld(worldId: WorldId) {
+    const world = await this.persistence.worlds.getWorld(worldId);
+    if (!world) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `World "${worldId}" not found`,
+        details: { worldId },
+      });
+    }
+    if (world.ownerId !== this.localActorId) {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: `Actor "${this.localActorId}" does not own world "${worldId}"`,
+        details: { worldId },
+      });
+    }
+    const recovered = await recoverAuthoritativeWorldState({
+      repo: this.persistence.worlds,
+      worldId,
+    });
+    const playerAirline = this.findPlayerAirline(recovered.state);
+    return {
+      world: recovered.world,
+      state: recovered.state,
+      catalog: recovered.catalog,
+      playerAirline,
+    };
+  }
+
+  private async buildWorldSummaryResponse(
+    worldId: WorldId,
+    state: WorldState,
+    worldRecord: {
+      readonly currentVersion: number;
+      readonly simMinute: number;
+      readonly eventCursor: string;
+      readonly status: WorldState['status'];
+    },
+  ): Promise<WorldSummaryResponse> {
+    const playerAirline = this.findPlayerAirline(state);
+
+    const fleetCountByAirline = new Map<string, number>();
+    for (const ac of Object.values(state.fleet)) {
+      if (ac.lifecycle === 'sold') continue;
+      fleetCountByAirline.set(
+        ac.ownerAirlineId,
+        (fleetCountByAirline.get(ac.ownerAirlineId) ?? 0) + 1,
+      );
+    }
+
+    const activeServiceCountByAirline = new Map<string, number>();
+    for (const svc of Object.values(state.services)) {
+      if (svc.lifecycle === 'discontinued') continue;
+      activeServiceCountByAirline.set(
+        svc.airlineId,
+        (activeServiceCountByAirline.get(svc.airlineId) ?? 0) + 1,
+      );
+    }
+
+    const activeThroughCountByAirline = new Map<string, number>();
+    for (const ts of Object.values(state.throughServices)) {
+      if (ts.lifecycle === 'discontinued') continue;
+      activeThroughCountByAirline.set(
+        ts.airlineId,
+        (activeThroughCountByAirline.get(ts.airlineId) ?? 0) + 1,
+      );
+    }
+
+    const rivals: PublicRivalSummary[] = Object.values(state.airlines)
+      .filter((a) => !a.isHuman)
+      .sort((a, b) => compareCodepoint(a.id, b.id))
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        homeAirportId: r.homeAirportId,
+        status: r.status,
+        fleetCount: fleetCountByAirline.get(r.id) ?? 0,
+        activeServiceCount: activeServiceCountByAirline.get(r.id) ?? 0,
+      }));
+
+    const persistedBatches = await this.persistence.worlds.listCommandBatches(worldId, 25);
+
+    return {
+      worldId: state.worldId,
+      ownerId: state.ownerId,
+      name: state.name,
+      seed: state.seed,
+      catalogId: state.catalogId,
+      catalogVersion: state.catalogVersion,
+      rulesVersion: state.rulesVersion,
+      stateVersion: worldRecord.currentVersion,
+      simMinute: worldRecord.simMinute,
+      eventCursor: worldRecord.eventCursor,
+      status: worldRecord.status,
+      pausedForBankruptcy: Boolean(state.pausedForBankruptcy),
+      settings: {
+        maxPartnersPerAirline: state.settings.maxPartnersPerAirline,
+      },
+      playerAirlineId: playerAirline.id,
+      player: {
+        id: playerAirline.id,
+        name: playerAirline.name,
+        homeAirportId: playerAirline.homeAirportId,
+        status: playerAirline.status,
+        cashCents: playerAirline.ledger.cash.toString(10),
+        equityCents: computeTotalEquityCents(playerAirline.ledger).toString(10),
+        fleetCount: fleetCountByAirline.get(playerAirline.id) ?? 0,
+        activeServiceCount: activeServiceCountByAirline.get(playerAirline.id) ?? 0,
+        activeThroughServiceCount: activeThroughCountByAirline.get(playerAirline.id) ?? 0,
+      },
+      rivals,
+      recentBatches: persistedBatches
+        .filter((b) => b.airlineId === playerAirline.id)
+        .map((b) => ({
+          batchId: b.batchId,
+          airlineId: asAirlineId(b.airlineId),
+          expectedVersion: b.expectedVersion,
+          status: b.status,
+          appliedVersion: b.appliedVersion,
+          outcome: b.outcomeJson,
+        })),
+    };
+  }
+
+  public async createWorld(request: CreateWorldRequest): Promise<WorldSummaryResponse> {
+    const { bundle, catalogIndex } = await this.ensureCatalogAvailable(request.catalogId);
+    const homeAirport = catalogIndex.airports.get(request.homeAirportId);
+    if (!homeAirport) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Unknown homeAirportId "${request.homeAirportId}" in catalog "${bundle.catalogId}"`,
+        details: { reason: 'UNKNOWN_AIRPORT', airportId: request.homeAirportId },
+      });
+    }
+    if (homeAirport.runwayCount <= 0 || homeAirport.movementsPerHour <= 0) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'SLOT_LIMIT',
+        message: `Home airport "${homeAirport.iataCode}" has zero operational runway capacity`,
+        details: {
+          reason: 'ZERO_AIRPORT_CAPACITY',
+          airportId: homeAirport.id,
+          airportCode: homeAirport.iataCode,
+        },
+        params: { airportCode: homeAirport.iataCode },
+      });
+    }
+
+    const startingCashCents =
+      request.startingCashCents !== undefined
+        ? BigInt(request.startingCashCents)
+        : DEFAULT_STARTING_CASH_CENTS;
+    if (startingCashCents <= 0n) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: 'startingCashCents must be positive',
+        details: { reason: 'INVALID_STARTING_CASH', startingCashCents: startingCashCents.toString(10) },
+      });
+    }
+
+    // Deterministically select 5 distinct operational rival hub airports (no AI routes until M3).
+    const hubCandidates = catalogIndex.sortedAirports.filter(
+      (a) =>
+        a.id !== homeAirport.id &&
+        a.runwayCount > 0 &&
+        a.movementsPerHour > 0 &&
+        a.longestRunwayMeters >= 2_800 &&
+        a.populationCatchment > 0,
+    );
+    const fallbackCandidates = catalogIndex.sortedAirports.filter(
+      (a) => a.id !== homeAirport.id && a.runwayCount > 0 && a.movementsPerHour > 0,
+    );
+    const pool = hubCandidates.length >= RIVAL_AI_SEEDS.length ? hubCandidates : fallbackCandidates;
+    if (pool.length < RIVAL_AI_SEEDS.length) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Catalog "${bundle.catalogId}" has fewer than ${String(RIVAL_AI_SEEDS.length + 1)} operational airports`,
+        details: { catalogId: bundle.catalogId },
+      });
+    }
+
+    const rng = createSeededRng(`${request.seed}:rival-homes`);
+    const shuffledHomes = rng.shuffle(pool);
+    const worldId = asWorldId(`w-${randomUUID().slice(0, 12)}`);
+
+    const airlines = [
+      {
+        id: PLAYER_AIRLINE_ID,
+        name: request.airlineName ?? `${request.name} Airways`,
+        isHuman: true,
+        homeAirportId: homeAirport.id,
+        startingCashCents,
+      },
+      ...RIVAL_AI_SEEDS.map((rival, idx) => ({
+        id: rival.id,
+        name: rival.name,
+        isHuman: false,
+        homeAirportId: (shuffledHomes[idx] ?? homeAirport).id,
+        startingCashCents,
+      })),
+    ];
+
+    const created = await createPersistedWorld({
+      repo: this.persistence.worlds,
+      input: {
+        worldId,
+        ownerId: this.localActorId,
+        name: request.name,
+        seed: request.seed,
+        catalogId: bundle.catalogId,
+        catalogVersion: bundle.version,
+        maxPartnersPerAirline: request.maxPartnersPerAirline,
+        airlines,
+      },
+    });
+
+    return this.buildWorldSummaryResponse(worldId, created.state, created.world);
+  }
+
+  public async listWorlds(): Promise<ListWorldsResponse> {
+    const records = await this.persistence.worlds.listWorlds(this.localActorId);
+    return {
+      worlds: records.map((w) => ({
+        worldId: w.id,
+        name: w.name,
+        seed: w.seed,
+        catalogId: w.catalogId,
+        catalogVersion: w.catalogVersion,
+        rulesVersion: w.rulesVersion,
+        stateVersion: w.currentVersion,
+        simMinute: Number(w.simMinute),
+        eventCursor: w.eventCursor,
+        status: w.status,
+      })),
+    };
+  }
+
+  public async getWorldSummary(worldId: WorldId): Promise<WorldSummaryResponse> {
+    const { world, state } = await this.loadOwnedWorld(worldId);
+    return this.buildWorldSummaryResponse(worldId, state, world);
+  }
+
+  public async listAirports(
+    worldId: WorldId,
+    query: ListAirportsQuery,
+  ): Promise<ListAirportsResponse> {
+    const { world, catalog } = await this.loadOwnedWorld(worldId);
+    let filtered = [...catalog.sortedAirports];
+
+    if (query.region) {
+      const regionUpper = query.region.toUpperCase();
+      filtered = filtered.filter((a) => a.region.toUpperCase() === regionUpper);
+    }
+
+    if (query.search) {
+      const q = query.search.toLowerCase();
+      filtered = filtered.filter(
+        (a) =>
+          a.iataCode.toLowerCase().includes(q) ||
+          a.icaoCode.toLowerCase().includes(q) ||
+          a.name.toLowerCase().includes(q) ||
+          a.city.toLowerCase().includes(q) ||
+          a.country.toLowerCase().includes(q),
+      );
+    }
+
+    const total = filtered.length;
+    const start = (query.page - 1) * query.pageSize;
+    const paged = filtered.slice(start, start + query.pageSize);
+
+    return {
+      stateVersion: world.currentVersion,
+      catalogId: catalog.catalogId,
+      catalogVersion: catalog.version,
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+      airports: paged,
+    };
+  }
+
+  public async listRoutes(worldId: WorldId, query: ListRoutesQuery): Promise<ListRoutesResponse> {
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+
+    if (query.scope === 'own' && query.airlineId && query.airlineId !== playerAirline.id) {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: `Cannot query private route details for rival airline "${query.airlineId}"`,
+        details: { airlineId: query.airlineId },
+      });
+    }
+
+    const targetAirlineId = query.scope === 'own' ? playerAirline.id : query.airlineId;
+
+    const allServices = Object.values(state.services)
+      .filter((svc) => {
+        if (targetAirlineId && svc.airlineId !== targetAirlineId) return false;
+        if (query.originId && svc.originId !== query.originId) return false;
+        if (query.destinationId && svc.destinationId !== query.destinationId) return false;
+        // Hide discontinued rival services in public view unless still discontinuing/active.
+        if (svc.airlineId !== playerAirline.id && svc.lifecycle === 'discontinued') return false;
+        return true;
+      })
+      .sort((a, b) => compareCodepoint(a.id, b.id));
+
+    const total = allServices.length;
+    const start = (query.page - 1) * query.pageSize;
+    const pagedServices = allServices.slice(start, start + query.pageSize);
+    const pagedServiceIds = new Set(pagedServices.map((s) => s.id));
+
+    const servicesView: RouteServiceView[] = pagedServices.map((svc) => {
+      const isOwn = svc.airlineId === playerAirline.id;
+      return {
+        id: svc.id,
+        airlineId: svc.airlineId,
+        originId: svc.originId,
+        destinationId: svc.destinationId,
+        fareCents: svc.fareCents.toString(10),
+        lifecycle: svc.lifecycle,
+        discontinueEffectiveMinute:
+          svc.discontinueEffectiveMinute !== null ? Number(svc.discontinueEffectiveMinute) : null,
+        ...(isOwn
+          ? {
+              fareHistory: svc.fareHistory.map((snap) => ({
+                fareCents: snap.fareCents.toString(10),
+                effectiveAtMinute: Number(snap.effectiveAtMinute),
+              })),
+            }
+          : {}),
+      };
+    });
+
+    const throughServicesView: RouteThroughServiceView[] = Object.values(state.throughServices)
+      .filter((ts) => {
+        if (targetAirlineId && ts.airlineId !== targetAirlineId) return false;
+        if (ts.airlineId !== playerAirline.id && ts.lifecycle === 'discontinued') return false;
+        return ts.legServiceIds.some((legId) => pagedServiceIds.has(legId));
+      })
+      .sort((a, b) => compareCodepoint(a.id, b.id))
+      .map((ts) => ({
+        id: ts.id,
+        airlineId: ts.airlineId,
+        legServiceIds: [...ts.legServiceIds],
+        fareCents: ts.fareCents.toString(10),
+        lifecycle: ts.lifecycle,
+        discontinueEffectiveMinute:
+          ts.discontinueEffectiveMinute !== null ? Number(ts.discontinueEffectiveMinute) : null,
+      }));
+
+    // Materialize public/own occurrences for the upcoming week; strictly redact rival unactivated future revisions and rival private loads!
+    const fromMin = Number(state.clock.simMinute);
+    const toMin = fromMin + MINUTES_PER_WEEK;
+    const occurrencesView: PublicScheduledLegView[] = [];
+
+    for (const ac of Object.values(state.fleet)) {
+      if (ac.lifecycle === 'sold') continue;
+      if (targetAirlineId && ac.ownerAirlineId !== targetAirlineId) continue;
+
+      const isOwn = ac.ownerAirlineId === playerAirline.id;
+      const sched = state.schedules[ac.id];
+      if (!sched) continue;
+
+      // For rival aircraft, strip unactivated pending revisions (effectiveFromMinute > clock.simMinute)
+      // so rival future plans are never leaked!
+      const stateForMat: WorldState = isOwn
+        ? state
+        : {
+            ...state,
+            schedules: {
+              ...state.schedules,
+              [ac.id]: {
+                ...sched,
+                pendingRevisions: sched.pendingRevisions.filter(
+                  (r) => r.effectiveFromMinute <= state.clock.simMinute,
+                ),
+              },
+            },
+          };
+
+      const legs = materializeAircraftOccurrences({
+        state: stateForMat,
+        aircraftId: ac.id,
+        catalog,
+        fromMinute: fromMin,
+        toMinute: toMin,
+        includeCarryIn: false,
+        committedBeforeMinute: fromMin,
+      });
+
+      for (const leg of legs) {
+        if (!pagedServiceIds.has(leg.serviceId)) continue;
+        occurrencesView.push({
+          id: leg.id,
+          rotationId: leg.rotationId,
+          serviceId: leg.serviceId,
+          operatingAirlineId: leg.operatingAirlineId,
+          originId: leg.originId,
+          destinationId: leg.destinationId,
+          departureMinute: Number(leg.departureMinute),
+          arrivalMinute: Number(leg.arrivalMinute),
+          capacity: leg.capacity,
+          ...(isOwn
+            ? {
+                reservedSeats: leg.reservedSeats,
+                aircraftId: leg.aircraftId,
+                frozen: leg.frozen,
+              }
+            : {}),
+        });
+      }
+    }
+
+    occurrencesView.sort((a, b) =>
+      a.departureMinute !== b.departureMinute
+        ? a.departureMinute - b.departureMinute
+        : compareCodepoint(a.id, b.id),
+    );
+
+    return {
+      stateVersion: world.currentVersion,
+      scope: query.scope,
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+      services: servicesView,
+      throughServices: throughServicesView,
+      occurrences: occurrencesView,
+    };
+  }
+
+  public async getFleet(worldId: WorldId, query: FleetQuery): Promise<GetFleetResponse> {
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+
+    if (query.airlineId && query.airlineId !== playerAirline.id) {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: `Cannot inspect private fleet details for rival airline "${query.airlineId}"`,
+        details: { airlineId: query.airlineId },
+      });
+    }
+
+    const nextBoundaryMinute = asSimMinute(
+      Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
+    );
+
+    const ownAircraft = Object.values(state.fleet)
+      .filter((ac) => ac.ownerAirlineId === playerAirline.id)
+      .sort((a, b) => compareCodepoint(a.id, b.id));
+
+    const fromMin = Number(state.clock.simMinute);
+    const toMin = fromMin + MINUTES_PER_WEEK;
+
+    const fleetViews = ownAircraft.map((ac) => {
+      const sched = state.schedules[ac.id];
+      const earliest =
+        ac.lifecycle === 'sold'
+          ? null
+          : Number(
+              computeEarliestUnfrozenTransitionMinute({
+                state,
+                aircraftId: ac.id,
+                nextBoundaryMinute,
+                catalog,
+              }).earliestEffectiveMinute,
+            );
+
+      const nextLegs =
+        ac.lifecycle === 'sold'
+          ? []
+          : materializeAircraftOccurrences({
+              state,
+              aircraftId: ac.id,
+              catalog,
+              fromMinute: fromMin,
+              toMinute: toMin,
+              includeCarryIn: false,
+              committedBeforeMinute: fromMin,
+            }).map((leg) => ({
+              id: leg.id,
+              rotationId: leg.rotationId,
+              serviceId: leg.serviceId,
+              operatingAirlineId: leg.operatingAirlineId,
+              originId: leg.originId,
+              destinationId: leg.destinationId,
+              departureMinute: Number(leg.departureMinute),
+              arrivalMinute: Number(leg.arrivalMinute),
+              capacity: leg.capacity,
+              reservedSeats: leg.reservedSeats,
+              aircraftId: leg.aircraftId,
+              frozen: leg.frozen,
+            }));
+
+      return {
+        id: ac.id,
+        ownerAirlineId: ac.ownerAirlineId,
+        typeId: ac.typeId,
+        maintenanceBaseId: ac.maintenanceBaseId,
+        currentAirportId: ac.currentAirportId,
+        lifecycle: ac.lifecycle,
+        purchasePriceCents: ac.purchasePriceCents.toString(10),
+        accumulatedDepreciationCents: ac.accumulatedDepreciationCents.toString(10),
+        purchasedAtMinute: Number(ac.purchasedAtMinute),
+        groundOccupancyUntilMinute: Number(ac.groundOccupancyUntilMinute),
+        retirementEffectiveMinute:
+          ac.retirementEffectiveMinute !== null ? Number(ac.retirementEffectiveMinute) : null,
+        ageWeeks: ac.ageWeeks ?? 0,
+        inFlightOccurrenceId: ac.inFlightOccurrenceId ?? null,
+        activeRevision: sched?.activeRevision ?? null,
+        pendingRevisions: sched ? [...sched.pendingRevisions] : [],
+        earliestUnfrozenTransitionMinute: earliest,
+        nextOccurrences: nextLegs,
+      };
+    });
+
+    const aircraftTypes = [...catalog.aircraftTypes.values()].sort((a, b) =>
+      compareCodepoint(a.id, b.id),
+    );
+
+    return {
+      stateVersion: world.currentVersion,
+      airlineId: playerAirline.id,
+      nextBoundaryMinute: Number(nextBoundaryMinute),
+      aircraftTypes,
+      fleet: fleetViews,
+    };
+  }
+
+  private assertBatchBelongsToActor(
+    batch: CommandBatch,
+    worldId: WorldId,
+    playerAirlineId: AirlineId,
+  ): void {
+    for (const env of batch.commands) {
+      if (env.worldId !== worldId) {
+        throw new ApiHttpError({
+          statusCode: 400,
+          code: 'INVALID_INPUT',
+          message: `Command "${env.id}" targets world "${env.worldId}", expected "${worldId}"`,
+          details: { commandId: env.id, expectedWorldId: worldId, actualWorldId: env.worldId },
+        });
+      }
+      if (env.airlineId !== playerAirlineId) {
+        throw new ApiHttpError({
+          statusCode: 403,
+          code: 'FORBIDDEN',
+          message: `Command "${env.id}" cannot act as rival airline "${env.airlineId}"`,
+          details: { commandId: env.id, airlineId: env.airlineId },
+        });
+      }
+    }
+  }
+
+  public async forecastBatch(worldId: WorldId, batch: CommandBatch): Promise<ForecastResponse> {
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+    this.assertBatchBelongsToActor(batch, worldId, playerAirline.id);
+
+    const nextBoundaryMinute = asSimMinute(
+      Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
+    );
+
+    const ownPending = (
+      await this.persistence.worlds.listPendingCommandBatches(worldId, world.currentVersion)
+    ).filter((b) => b.commands[0]?.airlineId === playerAirline.id);
+
+    return forecastCommandBatch({
+      state,
+      catalog,
+      airlineId: playerAirline.id,
+      batch,
+      nextBoundaryMinute,
+      ownPendingBatches: ownPending,
+    });
+  }
+
+  public async submitCommandBatch(
+    worldId: WorldId,
+    batch: CommandBatch,
+  ): Promise<SubmitCommandBatchResponse> {
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+    this.assertBatchBelongsToActor(batch, worldId, playerAirline.id);
+
+    // Idempotency check by (worldId, batchId): return existing receipt safely before version check.
+    const existingBatch = await this.persistence.worlds.getCommandBatch(worldId, batch.id);
+    if (existingBatch) {
+      return {
+        stateVersion: world.currentVersion,
+        batchId: existingBatch.batchId,
+        status: existingBatch.status,
+        expectedVersion: existingBatch.expectedVersion,
+        deduplicated: true,
+      };
+    }
+
+    if (world.status !== 'READY') {
+      throw new ApiHttpError({
+        statusCode: 409,
+        code: 'WORLD_BUSY',
+        message: `World "${worldId}" is currently ${world.status} and cannot accept new commands`,
+        details: { worldId, status: world.status },
+        params: { worldId },
+      });
+    }
+
+    const first = batch.commands[0];
+    if (!first) {
+      throw new ApiHttpError({
+        statusCode: 400,
+        code: 'INVALID_INPUT',
+        message: 'CommandBatch must contain at least one command',
+      });
+    }
+    for (const env of batch.commands) {
+      if (env.expectedVersion !== world.currentVersion) {
+        throw new ApiHttpError({
+          statusCode: 409,
+          code: 'STALE_VERSION',
+          message: `Command "${env.id}" expectedVersion ${String(env.expectedVersion)} does not match current world version ${String(world.currentVersion)}`,
+          details: {
+            commandId: env.id,
+            expectedVersion: env.expectedVersion,
+            currentVersion: world.currentVersion,
+          },
+          params: {
+            expectedVersion: env.expectedVersion,
+            currentVersion: world.currentVersion,
+          },
+        });
+      }
+    }
+
+    // Domain feasibility pre-validation against current committed state + own already-queued pending batches.
+    const nextBoundaryMinute = asSimMinute(
+      Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
+    );
+    let workingState = state;
+    const alreadyPending = await this.persistence.worlds.listPendingCommandBatches(
+      worldId,
+      world.currentVersion,
+    );
+    for (const pending of alreadyPending) {
+      const applied = applyCommandBatch({
+        state: workingState,
+        batch: pending,
+        catalog,
+        nextBoundaryMinute,
+        materializeOccurrences: true,
+      });
+      if (applied.ok) {
+        workingState = applied.state;
+      }
+    }
+
+    const check = applyCommandBatch({
+      state: workingState,
+      batch,
+      catalog,
+      nextBoundaryMinute,
+      materializeOccurrences: true,
+    });
+    if (!check.ok) {
+      const extra: Record<string, unknown> = {};
+      if (check.failedCommandId !== undefined) {
+        extra.failedCommandId = check.failedCommandId;
+      }
+      const errAcId =
+        typeof check.error.details?.aircraftId === 'string'
+          ? check.error.details.aircraftId
+          : undefined;
+      const errAc = errAcId ? workingState.fleet[errAcId] : undefined;
+      if (errAc && errAc.lifecycle !== 'sold') {
+        const info = computeEarliestUnfrozenTransitionMinute({
+          state: workingState,
+          aircraftId: errAc.id,
+          nextBoundaryMinute,
+          catalog,
+        });
+        extra.earliestSafeMinute = Number(info.earliestEffectiveMinute);
+      }
+
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: check.error.code,
+        message: check.error.message,
+        details: normalizeDomainErrorDetails(check.error, extra),
+        ...(check.error.params !== undefined ? { params: { ...check.error.params } } : {}),
+      });
+    }
+
+    const persisted = await this.persistence.worlds.enqueueCommandBatch(batch);
+    return {
+      stateVersion: world.currentVersion,
+      batchId: persisted.batchId,
+      status: persisted.status,
+      expectedVersion: persisted.expectedVersion,
+      deduplicated: false,
+    };
+  }
+
+  public async advanceWorld(
+    worldId: WorldId,
+    request: AdvanceWorldRequest,
+  ): Promise<AdvanceWorldResponse> {
+    const { world, state } = await this.loadOwnedWorld(worldId);
+
+    if (state.pausedForBankruptcy) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `World "${worldId}" is paused due to airline bankruptcy; restart or load a save`,
+        details: { reason: 'BANKRUPTCY_PAUSED', worldId },
+      });
+    }
+
+    let submitted: Awaited<ReturnType<FencedWorldAdvanceCoordinator['submitAdvanceJob']>>;
+    try {
+      submitted = await this.coordinator.submitAdvanceJob({
+        worldId,
+        expectedVersion: request.expectedVersion,
+        requestIdempotencyKey: request.idempotencyKey,
+      });
+    } catch (err) {
+      if (err instanceof PersistenceConflictError) {
+        if (err.code === 'STALE_VERSION') {
+          throw new ApiHttpError({
+            statusCode: 409,
+            code: 'STALE_VERSION',
+            message: err.message,
+            details: {
+              expectedVersion: request.expectedVersion,
+              currentVersion: world.currentVersion,
+            },
+            params: {
+              expectedVersion: request.expectedVersion,
+              currentVersion: world.currentVersion,
+            },
+          });
+        }
+        if (err.code === 'WORLD_BUSY') {
+          throw new ApiHttpError({
+            statusCode: 409,
+            code: 'WORLD_BUSY',
+            message: err.message,
+            details: { worldId },
+            params: { worldId },
+          });
+        }
+      }
+      throw err;
+    }
+
+    if (!submitted.deduplicated) {
+      const targetMinute =
+        request.targetMinute !== undefined ? asSimMinute(request.targetMinute) : undefined;
+      const runPromise = this.coordinator
+        .executeAdvanceJob({
+          worldId,
+          jobId: submitted.job.id,
+          ...(targetMinute !== undefined ? { targetMinute } : {}),
+        })
+        .then(() => undefined)
+        .catch(async (err: unknown) => {
+          try {
+            const currentJob = await this.persistence.worlds.getJob(worldId, submitted.job.id);
+            if (currentJob && (currentJob.status === 'PENDING' || currentJob.status === 'RUNNING')) {
+              await this.persistence.worlds.failAdvanceJob({
+                worldId,
+                jobId: submitted.job.id,
+                claimToken: currentJob.fencingToken,
+                error: {
+                  code: 'INTERNAL_ERROR',
+                  message: err instanceof Error ? err.message : String(err),
+                },
+                markWorldFailed: false,
+              });
+            }
+          } catch {
+            // Ignore secondary error if lease was already reclaimed or closed.
+          }
+        })
+        .finally(() => {
+          this.inFlightJobs.delete(runPromise);
+        });
+
+      this.inFlightJobs.add(runPromise);
+    }
+
+    return {
+      jobId: submitted.job.id,
+      worldId: submitted.job.worldId,
+      status: submitted.job.status,
+      stage: submitted.job.stage,
+      inputVersion: submitted.job.inputVersion,
+      committedVersion: submitted.job.committedVersion,
+      deduplicated: submitted.deduplicated,
+    };
+  }
+
+  public async getJob(worldId: WorldId, jobId: JobId): Promise<GetJobResponse> {
+    await this.loadOwnedWorld(worldId);
+    const job = await this.persistence.worlds.getJob(worldId, jobId);
+    if (!job) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Job "${jobId}" not found on world "${worldId}"`,
+        details: { worldId, jobId },
+      });
+    }
+    return {
+      jobId: job.id,
+      worldId: job.worldId,
+      status: job.status,
+      stage: job.stage,
+      inputVersion: job.inputVersion,
+      committedVersion: job.committedVersion,
+      error: job.error,
+    };
+  }
+
+  public async getReports(
+    worldId: WorldId,
+    query: ReportsQuery,
+  ): Promise<GetReportsResponse> {
+    const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
+
+    const ownLedgerEntries = await this.persistence.worlds.listLedgerEntries(
+      worldId,
+      playerAirline.id,
+    );
+    const allWeeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+
+    const inWeekRange = (week: number) =>
+      (query.fromWeek === undefined || week >= query.fromWeek) &&
+      (query.toWeek === undefined || week <= query.toWeek);
+
+    const ownReports = allWeeklyReports
+      .filter((r) => r.airlineId === playerAirline.id && inWeekRange(r.week))
+      .map((r) => ({
+        week: r.week,
+        airlineId: asAirlineId(r.airlineId),
+        metrics:
+          typeof r.metricsJson === 'object' && r.metricsJson !== null && !Array.isArray(r.metricsJson)
+            ? (r.metricsJson as Record<string, unknown>)
+            : {},
+      }));
+
+    // Strict rival private-finance redaction: expose ONLY public market share / completed trips / fleet & flight counts.
+    const rivalPublicReports: PublicRivalWeeklySummary[] = [];
+    for (const r of allWeeklyReports) {
+      if (r.airlineId === playerAirline.id || !inWeekRange(r.week)) continue;
+      const rivalAirline = state.airlines[r.airlineId];
+      if (!rivalAirline) continue;
+      const m =
+        typeof r.metricsJson === 'object' && r.metricsJson !== null && !Array.isArray(r.metricsJson)
+          ? (r.metricsJson as Record<string, unknown>)
+          : {};
+
+      const marketShareByOdRaw =
+        typeof m.marketShareByOdBps === 'object' &&
+        m.marketShareByOdBps !== null &&
+        !Array.isArray(m.marketShareByOdBps)
+          ? (m.marketShareByOdBps as Record<string, number>)
+          : {};
+
+      rivalPublicReports.push({
+        weekIndex: r.week,
+        airlineId: rivalAirline.id,
+        airlineName: rivalAirline.name,
+        status: rivalAirline.status,
+        completedOdTrips: typeof m.completedOdTrips === 'string' ? m.completedOdTrips : '0',
+        marketShareBps: typeof m.marketShareBps === 'number' ? m.marketShareBps : null,
+        marketShareByOdBps: marketShareByOdRaw,
+        flightsCompleted: typeof m.flightsCompleted === 'number' ? m.flightsCompleted : 0,
+        activeAircraftCount: typeof m.activeAircraftCount === 'number' ? m.activeAircraftCount : 0,
+      });
+    }
+
+    const l = playerAirline.ledger;
+    return {
+      stateVersion: world.currentVersion,
+      airlineId: playerAirline.id,
+      currentLedger: {
+        cash: l.cash.toString(10),
+        aircraft_assets: l.aircraft_assets.toString(10),
+        accumulated_depreciation: l.accumulated_depreciation.toString(10),
+        debt: l.debt.toString(10),
+        equity: l.equity.toString(10),
+        ticket_revenue: l.ticket_revenue.toString(10),
+        operating_expenses: l.operating_expenses.toString(10),
+        depreciation_expense: l.depreciation_expense.toString(10),
+        interest_expense: l.interest_expense.toString(10),
+      },
+      ledgerEntries: ownLedgerEntries.map((e) => ({
+        entryId: e.entryId,
+        version: e.version,
+        account: e.account,
+        debitCents: e.debitCents.toString(10),
+        creditCents: e.creditCents.toString(10),
+        transactionId: e.transactionId,
+        settlementId: e.settlementId,
+      })),
+      weeklyReports: ownReports,
+      rivalPublicReports,
+    };
+  }
+
+  public async exportSaveBundle(worldId: WorldId): Promise<WorldSaveBundle> {
+    await this.loadOwnedWorld(worldId);
+    const exported = await exportWorld({
+      repo: this.persistence.worlds,
+      worldId,
+      includeCommandHistory: true,
+    });
+    return exported.bundle;
+  }
+
+  public async importSaveBundle(rawBody: unknown): Promise<WorldSummaryResponse> {
+    // Support both `{ bundle: <WorldSaveBundle> }` wrapper and direct `WorldSaveBundle` body.
+    const candidateBundle =
+      typeof rawBody === 'object' &&
+      rawBody !== null &&
+      !Array.isArray(rawBody) &&
+      'bundle' in rawBody &&
+      !('format' in rawBody)
+        ? rawBody.bundle
+        : rawBody;
+
+    // Ensure the catalog referenced by the bundle is available if it's the default MVP catalog.
+    if (
+      typeof candidateBundle === 'object' &&
+      candidateBundle !== null &&
+      typeof (candidateBundle as { catalogId?: unknown }).catalogId === 'string'
+    ) {
+      const catId = (candidateBundle as { catalogId: string }).catalogId as CatalogId;
+      const existingCat = await this.persistence.worlds.getCatalogBundle(catId);
+      if (!existingCat) {
+        const def = this.getDefaultCatalog();
+        if (def.bundle.catalogId === catId) {
+          await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
+        }
+      }
+    }
+
+    const newWorldId = asWorldId(`w-imp-${randomUUID().slice(0, 12)}`);
+
+    try {
+      const imported = await importWorld({
+        repo: this.persistence.worlds,
+        bundleInput: candidateBundle,
+        newWorldId,
+        ownerId: this.localActorId,
+      });
+      return await this.buildWorldSummaryResponse(imported.world.id, imported.state, imported.world);
+    } catch (err) {
+      if (err instanceof SaveImportValidationError) {
+        const isSchemaOrSize =
+          err.reason === 'BUNDLE_SIZE' || err.reason === 'BUNDLE_SCHEMA';
+        throw new ApiHttpError({
+          statusCode: isSchemaOrSize ? 400 : 422,
+          code: err.code,
+          message: err.message,
+          details: { reason: err.reason },
+        });
+      }
+      if (err instanceof PersistenceNotFoundError) {
+        throw new ApiHttpError({
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          message: err.message,
+        });
+      }
+      throw err;
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.inFlightJobs.size > 0) {
+      await Promise.allSettled([...this.inFlightJobs]);
+    }
+    await this.coordinator.close();
+  }
+}

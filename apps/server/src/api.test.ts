@@ -1,0 +1,766 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AdvanceWorldResponseSchema,
+  ApiErrorEnvelopeSchema,
+  ForecastResponseSchema,
+  GetFleetResponseSchema,
+  GetJobResponseSchema,
+  GetReportsResponseSchema,
+  ListAirportsResponseSchema,
+  ListRoutesResponseSchema,
+  ListWorldsResponseSchema,
+  MINUTES_PER_WEEK,
+  SubmitCommandBatchResponseSchema,
+  WorldSummaryResponseSchema,
+  asAircraftId,
+  asAircraftTypeId,
+  asAirlineId,
+  asAirportId,
+  asBatchId,
+  asCommandId,
+  asRevisionId,
+  asRotationId,
+  asServiceId,
+  asSimMinute,
+  asThroughServiceId,
+  type CommandBatch,
+  type WorldId,
+} from '@airline-tycoon/shared';
+import { createPersistence, type Persistence } from '@airline-tycoon/database';
+import {
+  applyCommandBatch,
+  computeWorldStateHash,
+  deserializeWorldStateFromJson,
+  serializeWorldStateToJson,
+  type WorldState,
+} from '@airline-tycoon/simulation';
+import {
+  PLAYER_AIRLINE_ID,
+  buildServerApp,
+  recoverAuthoritativeWorldState,
+  type WorldSaveBundle,
+} from './index.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+async function pollJobUntilDone(
+  app: ReturnType<typeof buildServerApp>,
+  worldId: WorldId,
+  jobId: string,
+): Promise<ReturnType<typeof GetJobResponseSchema.parse>> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/v1/worlds/${worldId}/jobs/${jobId}`,
+    });
+    expect(res.statusCode).toBe(200);
+    const parsed = GetJobResponseSchema.parse(res.json());
+    if (parsed.status === 'SUCCEEDED' || parsed.status === 'FAILED') {
+      return parsed;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out polling job ${jobId}`);
+}
+
+function buildPlayerSetupBatch(worldId: WorldId, batchId: string, expectedVersion: number): CommandBatch {
+  return {
+    id: asBatchId(batchId),
+    commands: [
+      {
+        id: asCommandId(`${batchId}-buy`),
+        worldId,
+        airlineId: PLAYER_AIRLINE_ID,
+        expectedVersion,
+        command: {
+          kind: 'BuyAircraft',
+          ref: 'jet1',
+          typeId: asAircraftTypeId('AC_NB_180'),
+          baseId: asAirportId('APT_WST'),
+        },
+      },
+      {
+        id: asCommandId(`${batchId}-svc1`),
+        worldId,
+        airlineId: PLAYER_AIRLINE_ID,
+        expectedVersion,
+        command: {
+          kind: 'UpsertService',
+          serviceId: asServiceId('SVC_WST_MNT'),
+          originId: asAirportId('APT_WST'),
+          destinationId: asAirportId('APT_MNT'),
+          fareCents: 18_500,
+        },
+      },
+      {
+        id: asCommandId(`${batchId}-svc2`),
+        worldId,
+        airlineId: PLAYER_AIRLINE_ID,
+        expectedVersion,
+        command: {
+          kind: 'UpsertService',
+          serviceId: asServiceId('SVC_MNT_EST'),
+          originId: asAirportId('APT_MNT'),
+          destinationId: asAirportId('APT_EST'),
+          fareCents: 24_000,
+        },
+      },
+      {
+        id: asCommandId(`${batchId}-svc3`),
+        worldId,
+        airlineId: PLAYER_AIRLINE_ID,
+        expectedVersion,
+        command: {
+          kind: 'UpsertService',
+          serviceId: asServiceId('SVC_EST_WST'),
+          originId: asAirportId('APT_EST'),
+          destinationId: asAirportId('APT_WST'),
+          fareCents: 37_000,
+        },
+      },
+      {
+        id: asCommandId(`${batchId}-ts`),
+        worldId,
+        airlineId: PLAYER_AIRLINE_ID,
+        expectedVersion,
+        command: {
+          kind: 'UpsertThroughService',
+          throughServiceId: asThroughServiceId('TS_WST_MNT_EST'),
+          legServiceIds: [asServiceId('SVC_WST_MNT'), asServiceId('SVC_MNT_EST')],
+          fareCents: 36_500,
+        },
+      },
+      {
+        id: asCommandId(`${batchId}-sched`),
+        worldId,
+        airlineId: PLAYER_AIRLINE_ID,
+        expectedVersion,
+        command: {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'jet1' },
+          revision: {
+            revisionId: asRevisionId('REV_PLAYER_W0'),
+            effectiveFromMinute: 0,
+            rotations: [
+              {
+                rotationId: asRotationId('ROT_TUE'),
+                aircraft: { batchRef: 'jet1' },
+                departureMinuteOfWeek: 1_800,
+                legs: [
+                  { legId: 'L1', serviceId: asServiceId('SVC_WST_MNT'), dwellAfterArrivalMinutes: 60 },
+                  { legId: 'L2', serviceId: asServiceId('SVC_MNT_EST'), dwellAfterArrivalMinutes: 60 },
+                  { legId: 'L3', serviceId: asServiceId('SVC_EST_WST'), dwellAfterArrivalMinutes: 50 },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    ],
+  };
+}
+
+function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persistence>): void {
+  describe(`M2-B Fastify /api/v1 vertical API & redaction (${suiteLabel})`, () => {
+    it('executes full create -> forecast -> commands -> advance -> reports -> export/import flow with strict error envelopes and rival redaction', async () => {
+      const persistence = await openPersistence();
+      await persistence.migrate();
+      const app = buildServerApp({ persistence });
+
+      try {
+        // 1. POST /api/v1/worlds (defaults to 100-airport MVP catalog, seeds player + 5 AI rivals with $100m)
+        const createRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds',
+          payload: {
+            seed: 'm2b-api-seed-001',
+            name: 'Pacifica Sandbox',
+            airlineName: 'Pacifica Flagship',
+            homeAirportId: 'APT_WST',
+            difficulty: 'normal',
+            maxPartnersPerAirline: 3,
+          },
+        });
+        expect(createRes.statusCode).toBe(201);
+        const worldSummary = WorldSummaryResponseSchema.parse(createRes.json());
+        const worldId = worldSummary.worldId;
+        expect(worldSummary.catalogId).toBe('cat-mvp-100-synthetic-v1');
+        expect(worldSummary.stateVersion).toBe(0);
+        expect(worldSummary.simMinute).toBe(0);
+        expect(worldSummary.player.id).toBe(PLAYER_AIRLINE_ID);
+        expect(worldSummary.player.cashCents).toBe('10000000000');
+        expect(worldSummary.rivals).toHaveLength(5);
+
+        // Verify rivals on GET /worlds/:id expose ONLY public fields (no cash/equity/ledger)
+        for (const rival of worldSummary.rivals) {
+          expect('cashCents' in rival).toBe(false);
+          expect('equityCents' in rival).toBe(false);
+          expect('ledger' in rival).toBe(false);
+        }
+
+        // 2. GET /api/v1/worlds lists saved worlds for local actor
+        const listRes = await app.inject({ method: 'GET', url: '/api/v1/worlds' });
+        expect(listRes.statusCode).toBe(200);
+        const listed = ListWorldsResponseSchema.parse(listRes.json());
+        expect(listed.worlds.some((w) => w.worldId === worldId)).toBe(true);
+
+        // 3. GET /api/v1/worlds/:id/airports pagination & region/search filtering
+        const aptRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/airports?region=NA&page=1&pageSize=10`,
+        });
+        expect(aptRes.statusCode).toBe(200);
+        const aptParsed = ListAirportsResponseSchema.parse(aptRes.json());
+        expect(aptParsed.stateVersion).toBe(0);
+        expect(aptParsed.total).toBe(22);
+        expect(aptParsed.airports).toHaveLength(10);
+        expect(aptParsed.airports.every((a) => a.region === 'NA')).toBe(true);
+
+        // 4. POST /api/v1/worlds/:id/forecast (non-mutating preview + 24h demand & slot curves + invalid conflict test)
+        const preForecastRec = await recoverAuthoritativeWorldState({
+          repo: persistence.worlds,
+          worldId,
+        });
+        const setupBatch = buildPlayerSetupBatch(worldId, 'batch-w0-player', 0);
+
+        const forecastRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/forecast`,
+          payload: { batch: setupBatch },
+        });
+        expect(forecastRes.statusCode).toBe(200);
+        const forecast = ForecastResponseSchema.parse(forecastRes.json());
+        expect(forecast.isEstimate).toBe(true);
+        expect(forecast.valid).toBe(true);
+        expect(forecast.stateVersion).toBe(0);
+        expect(forecast.conflicts).toHaveLength(0);
+        expect(forecast.occurrences).toHaveLength(3);
+        expect(forecast.totals.estimatedPassengers).toBeGreaterThan(0);
+        expect(BigInt(forecast.totals.estimatedRevenueCents) > 0n).toBe(true);
+        expect(BigInt(forecast.totals.estimatedOperatingCostCents) > 0n).toBe(true);
+        expect(forecast.local24hDemandCurves.length).toBeGreaterThanOrEqual(3);
+        expect(forecast.local24hDemandCurves[0]?.hourly).toHaveLength(24);
+        expect(forecast.airportSlotCurves.length).toBeGreaterThanOrEqual(3);
+        expect(forecast.airportSlotCurves[0]?.hourly).toHaveLength(24);
+
+        // Verify ZERO state mutation after forecast!
+        const postForecastRec = await recoverAuthoritativeWorldState({
+          repo: persistence.worlds,
+          worldId,
+        });
+        expect(postForecastRec.stateHash).toBe(preForecastRec.stateHash);
+        expect(Object.keys(postForecastRec.state.fleet)).toHaveLength(0);
+
+        // Forecast on an invalid batch (insufficient cash) returns valid=false + structured requiredCents/availableCents details
+        const tooExpensiveBatch: CommandBatch = {
+          id: asBatchId('batch-forecast-bad'),
+          commands: [
+            {
+              id: asCommandId('c-too-expensive'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: 0,
+              command: {
+                kind: 'BuyAircraft',
+                ref: 'big1',
+                typeId: asAircraftTypeId('AC_VL_460'), // $210M > $100M cash
+                baseId: asAirportId('APT_WST'),
+              },
+            },
+          ],
+        };
+        const badForecastRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/forecast`,
+          payload: { batch: tooExpensiveBatch },
+        });
+        expect(badForecastRes.statusCode).toBe(200);
+        const badForecast = ForecastResponseSchema.parse(badForecastRes.json());
+        expect(badForecast.valid).toBe(false);
+        expect(badForecast.conflicts[0]?.code).toBe('INSUFFICIENT_CASH');
+        expect(badForecast.conflicts[0]?.details?.requiredCents).toBe('21000000000');
+        expect(badForecast.conflicts[0]?.details?.availableCents).toBe('10000000000');
+
+        // 5. Security & validation error code gates on /commands and /fleet and /routes:
+        // 403 FORBIDDEN when targeting rival airline on /fleet, /routes?scope=own, or /commands
+        const rivalFleetRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/fleet?airlineId=AIRLINE_AI_1`,
+        });
+        expect(rivalFleetRes.statusCode).toBe(403);
+        expect(ApiErrorEnvelopeSchema.parse(rivalFleetRes.json()).error.code).toBe('FORBIDDEN');
+
+        const rivalOwnRoutesRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/routes?scope=own&airlineId=AIRLINE_AI_1`,
+        });
+        expect(rivalOwnRoutesRes.statusCode).toBe(403);
+        expect(ApiErrorEnvelopeSchema.parse(rivalOwnRoutesRes.json()).error.code).toBe('FORBIDDEN');
+
+        const rivalCmdRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-impersonate',
+            commands: [
+              {
+                id: 'cmd-imp-1',
+                worldId,
+                airlineId: 'AIRLINE_AI_1',
+                expectedVersion: 0,
+                command: {
+                  kind: 'BuyAircraft',
+                  ref: 'r1',
+                  typeId: 'AC_NB_180',
+                  baseId: 'APT_WST',
+                },
+              },
+            ],
+          },
+        });
+        expect(rivalCmdRes.statusCode).toBe(403);
+        expect(ApiErrorEnvelopeSchema.parse(rivalCmdRes.json()).error.code).toBe('FORBIDDEN');
+
+        // 409 STALE_VERSION on /commands
+        const staleCmdRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: buildPlayerSetupBatch(worldId, 'batch-stale', 9),
+        });
+        expect(staleCmdRes.statusCode).toBe(409);
+        const staleErr = ApiErrorEnvelopeSchema.parse(staleCmdRes.json());
+        expect(staleErr.error.code).toBe('STALE_VERSION');
+
+        // 422 domain invalid (INSUFFICIENT_CASH) on /commands with structured details
+        const infeasibleCmdRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: tooExpensiveBatch,
+        });
+        expect(infeasibleCmdRes.statusCode).toBe(422);
+        const infeasibleErr = ApiErrorEnvelopeSchema.parse(infeasibleCmdRes.json());
+        expect(infeasibleErr.error.code).toBe('INSUFFICIENT_CASH');
+        expect(
+          (infeasibleErr.error.details as Record<string, unknown> | undefined)?.requiredCents,
+        ).toBe('21000000000');
+
+        // 6. POST /api/v1/worlds/:id/commands valid submission + duplicate idempotency
+        const submitRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: setupBatch,
+        });
+        expect(submitRes.statusCode).toBe(202);
+        const receipt = SubmitCommandBatchResponseSchema.parse(submitRes.json());
+        expect(receipt.status).toBe('PENDING');
+        expect(receipt.deduplicated).toBe(false);
+
+        const submitDupRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: setupBatch,
+        });
+        expect(submitDupRes.statusCode).toBe(202);
+        expect(SubmitCommandBatchResponseSchema.parse(submitDupRes.json()).deduplicated).toBe(true);
+
+        // World summary shows PENDING batch before advance
+        const preAdvSummary = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        expect(preAdvSummary.recentBatches[0]?.status).toBe('PENDING');
+
+        // 7. POST /api/v1/worlds/:id/advance (409 on stale version, 202 on valid, deduplicated on same key)
+        const staleAdvRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: 5, idempotencyKey: 'adv-stale' },
+        });
+        expect(staleAdvRes.statusCode).toBe(409);
+        expect(ApiErrorEnvelopeSchema.parse(staleAdvRes.json()).error.code).toBe('STALE_VERSION');
+
+        const advRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: 0, idempotencyKey: 'adv-week-0' },
+        });
+        expect(advRes.statusCode).toBe(202);
+        const advAccepted = AdvanceWorldResponseSchema.parse(advRes.json());
+        expect(advAccepted.deduplicated).toBe(false);
+
+        const advDupRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: 0, idempotencyKey: 'adv-week-0' },
+        });
+        expect(advDupRes.statusCode).toBe(202);
+        const advDup = AdvanceWorldResponseSchema.parse(advDupRes.json());
+        expect(advDup.deduplicated).toBe(true);
+        expect(advDup.jobId).toBe(advAccepted.jobId);
+
+        // 8. Poll GET /api/v1/worlds/:id/jobs/:jobId until SUCCEEDED
+        const completedJob = await pollJobUntilDone(app, worldId, advAccepted.jobId);
+        expect(completedJob.status).toBe('SUCCEEDED');
+        expect(completedJob.committedVersion).toBe(1);
+
+        // 9. Verify updated world, fleet, routes, and reports after Week 0
+        const postSummary = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        expect(postSummary.simMinute).toBe(MINUTES_PER_WEEK);
+        expect(postSummary.player.fleetCount).toBe(1);
+        expect(postSummary.player.activeServiceCount).toBe(3);
+        expect(postSummary.player.activeThroughServiceCount).toBe(1);
+        expect(postSummary.recentBatches[0]?.status).toBe('APPLIED');
+
+        const fleetRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/fleet`,
+        });
+        expect(fleetRes.statusCode).toBe(200);
+        const fleetData = GetFleetResponseSchema.parse(fleetRes.json());
+        expect(fleetData.aircraftTypes).toHaveLength(10);
+        expect(fleetData.fleet).toHaveLength(1);
+        expect(fleetData.fleet[0]?.earliestUnfrozenTransitionMinute).toBeGreaterThanOrEqual(
+          MINUTES_PER_WEEK,
+        );
+
+        const ownRoutesRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/routes?scope=own`,
+        });
+        expect(ownRoutesRes.statusCode).toBe(200);
+        const ownRoutes = ListRoutesResponseSchema.parse(ownRoutesRes.json());
+        expect(ownRoutes.services).toHaveLength(3);
+        expect(ownRoutes.throughServices).toHaveLength(1);
+        expect(ownRoutes.services[0]?.fareHistory?.length).toBeGreaterThanOrEqual(1);
+
+        const reportsRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/reports?fromWeek=0&toWeek=0`,
+        });
+        expect(reportsRes.statusCode).toBe(200);
+        const reports = GetReportsResponseSchema.parse(reportsRes.json());
+        expect(reports.airlineId).toBe(PLAYER_AIRLINE_ID);
+        expect(reports.weeklyReports).toHaveLength(1);
+        expect(reports.ledgerEntries.length).toBeGreaterThan(2);
+        // Every ledger entry belongs to player airline (never rival!)
+        expect(
+          reports.ledgerEntries.every((e) => !e.settlementId.includes('AIRLINE_AI_')),
+        ).toBe(true);
+        // Rival public reports exist for all 5 rivals and strictly exclude private financial fields!
+        expect(reports.rivalPublicReports).toHaveLength(5);
+        for (const rivalRep of reports.rivalPublicReports) {
+          const rawObj = rivalRep as Record<string, unknown>;
+          expect(rawObj.endingCashCents).toBeUndefined();
+          expect(rawObj.endingEquityCents).toBeUndefined();
+          expect(rawObj.ticketRevenueCents).toBeUndefined();
+          expect(rawObj.legOperatingCostCents).toBeUndefined();
+          expect(rawObj.cask).toBeUndefined();
+          expect(rawObj.rask).toBeUndefined();
+          expect(rawObj.yield).toBeUndefined();
+          expect(rawObj.netProfitCents).toBeUndefined();
+        }
+
+        // 10. Inject a rival active service + unactivated future revision into DB snapshot to prove
+        //     GET /routes redacts rival reservedSeats, fareHistory, aircraftId, and unactivated future pending revisions!
+        const recForRival = await recoverAuthoritativeWorldState({
+          repo: persistence.worlds,
+          worldId,
+        });
+        const rivalId = asAirlineId('AIRLINE_AI_1');
+        const rivalHome = recForRival.state.airlines[rivalId]?.homeAirportId;
+        const rivalDest = recForRival.catalog.sortedAirports.find(
+          (a) =>
+            a.id !== rivalHome &&
+            a.runwayCount > 0 &&
+            a.longestRunwayMeters >= 2_500 &&
+            rivalHome !== undefined &&
+            recForRival.catalog.getPairDistanceMeters(rivalHome, a.id) <= 4_000_000,
+        );
+        expect(rivalHome && rivalDest).toBeTruthy();
+        if (rivalHome && rivalDest) {
+          const rivalSetup = applyCommandBatch({
+            state: recForRival.state,
+            catalog: recForRival.catalog,
+            nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+            batch: {
+              id: asBatchId('rival-seed-batch'),
+              commands: [
+                {
+                  id: asCommandId('r-buy'),
+                  worldId,
+                  airlineId: rivalId,
+                  expectedVersion: recForRival.state.currentVersion,
+                  command: {
+                    kind: 'BuyAircraft',
+                    ref: 'rjet',
+                    typeId: asAircraftTypeId('AC_NB_180'),
+                    baseId: rivalHome,
+                  },
+                },
+                {
+                  id: asCommandId('r-s1'),
+                  worldId,
+                  airlineId: rivalId,
+                  expectedVersion: recForRival.state.currentVersion,
+                  command: {
+                    kind: 'UpsertService',
+                    serviceId: asServiceId('SVC_RIVAL_1'),
+                    originId: rivalHome,
+                    destinationId: rivalDest.id,
+                    fareCents: 21_000,
+                  },
+                },
+                {
+                  id: asCommandId('r-s2'),
+                  worldId,
+                  airlineId: rivalId,
+                  expectedVersion: recForRival.state.currentVersion,
+                  command: {
+                    kind: 'UpsertService',
+                    serviceId: asServiceId('SVC_RIVAL_2'),
+                    originId: rivalDest.id,
+                    destinationId: rivalHome,
+                    fareCents: 21_000,
+                  },
+                },
+                {
+                  id: asCommandId('r-sch-active'),
+                  worldId,
+                  airlineId: rivalId,
+                  expectedVersion: recForRival.state.currentVersion,
+                  command: {
+                    kind: 'SetAircraftSchedule',
+                    aircraft: { batchRef: 'rjet' },
+                    revision: {
+                      revisionId: asRevisionId('REV_RIVAL_ACTIVE'),
+                      effectiveFromMinute: MINUTES_PER_WEEK,
+                      rotations: [
+                        {
+                          rotationId: asRotationId('ROT_RIVAL_ACT'),
+                          aircraft: { batchRef: 'rjet' },
+                          departureMinuteOfWeek: 1_200,
+                          legs: [
+                            { legId: 'L1', serviceId: asServiceId('SVC_RIVAL_1'), dwellAfterArrivalMinutes: 50 },
+                            { legId: 'L2', serviceId: asServiceId('SVC_RIVAL_2'), dwellAfterArrivalMinutes: 50 },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          });
+          expect(rivalSetup.ok).toBe(true);
+          if (rivalSetup.ok) {
+            const rivalAcId = Object.keys(rivalSetup.state.fleet).find(
+              (id) => rivalSetup.state.fleet[id]?.ownerAirlineId === rivalId,
+            );
+            expect(rivalAcId).toBeDefined();
+            if (rivalAcId) {
+              // Stage an unactivated future revision for Week 2 (effectiveFromMinute = 20,160 > simMinute 10,080!)
+              const rivalFuture = applyCommandBatch({
+                state: rivalSetup.state,
+                catalog: recForRival.catalog,
+                nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+                batch: {
+                  id: asBatchId('rival-future-batch'),
+                  commands: [
+                    {
+                      id: asCommandId('r-sch-future'),
+                      worldId,
+                      airlineId: rivalId,
+                      expectedVersion: rivalSetup.state.currentVersion,
+                      command: {
+                        kind: 'SetAircraftSchedule',
+                        aircraft: { aircraftId: asAircraftId(rivalAcId) },
+                        revision: {
+                          revisionId: asRevisionId('REV_RIVAL_HIDDEN_FUTURE'),
+                          effectiveFromMinute: 2 * MINUTES_PER_WEEK,
+                          rotations: [
+                            {
+                              rotationId: asRotationId('ROT_RIVAL_HIDDEN'),
+                              aircraft: { aircraftId: asAircraftId(rivalAcId) },
+                              departureMinuteOfWeek: 5_000,
+                              legs: [
+                                { legId: 'L1', serviceId: asServiceId('SVC_RIVAL_1'), dwellAfterArrivalMinutes: 50 },
+                                { legId: 'L2', serviceId: asServiceId('SVC_RIVAL_2'), dwellAfterArrivalMinutes: 50 },
+                              ],
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  ],
+                },
+              });
+              expect(rivalFuture.ok).toBe(true);
+              if (rivalFuture.ok) {
+                const nextVer = recForRival.world.currentVersion + 1;
+                const stateWithRival: WorldState = {
+                  ...rivalFuture.state,
+                  currentVersion: nextVer,
+                };
+                await persistence.worlds.claimWorld({
+                  worldId,
+                  expectedVersion: recForRival.world.currentVersion,
+                  claimToken: 'test-rival-seed',
+                });
+                await persistence.worlds.commitChunk({
+                  worldId,
+                  claimToken: 'test-rival-seed',
+                  expectedVersion: recForRival.world.currentVersion,
+                  newVersion: nextVer,
+                  simMinute: recForRival.world.simMinute,
+                  eventCursor: recForRival.world.eventCursor,
+                  snapshot: {
+                    schemaVersion: stateWithRival.schemaVersion,
+                    stateJson: serializeWorldStateToJson(stateWithRival),
+                    stateHash: computeWorldStateHash(stateWithRival),
+                  },
+                });
+
+                const pubRoutesRes = await app.inject({
+                  method: 'GET',
+                  url: `/api/v1/worlds/${worldId}/routes?scope=public&airlineId=${rivalId}`,
+                });
+                expect(pubRoutesRes.statusCode).toBe(200);
+                const pubRoutes = ListRoutesResponseSchema.parse(pubRoutesRes.json());
+                expect(pubRoutes.services).toHaveLength(2);
+                // Rival private fields strictly redacted!
+                for (const svc of pubRoutes.services) {
+                  expect(svc.fareHistory).toBeUndefined();
+                }
+                for (const occ of pubRoutes.occurrences) {
+                  expect(occ.reservedSeats).toBeUndefined();
+                  expect(occ.aircraftId).toBeUndefined();
+                  expect(occ.frozen).toBeUndefined();
+                  // Hidden future rotation ROT_RIVAL_HIDDEN must NOT appear!
+                  expect(occ.rotationId !== 'ROT_RIVAL_HIDDEN').toBe(true);
+                }
+              }
+            }
+          }
+        }
+
+        // 11. GET /api/v1/worlds/:id/export & POST /api/v1/worlds/import (valid + 400 malformed + 422 tampered)
+        const exportRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/export`,
+        });
+        expect(exportRes.statusCode).toBe(200);
+        const exportedBundle = exportRes.json<WorldSaveBundle>();
+        expect(exportedBundle.format).toBe('airline-tycoon-save');
+        expect(exportedBundle.stateHash).toMatch(/^[a-f0-9]{64}$/);
+
+        // Malformed import -> 400
+        const badShapeImport = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds/import',
+          payload: { format: 'wrong-format' },
+        });
+        expect(badShapeImport.statusCode).toBe(400);
+        expect(ApiErrorEnvelopeSchema.parse(badShapeImport.json()).error.code).toBe('INVALID_INPUT');
+
+        // Tampered ledger (with recomputed stateHash) -> 422
+        const decodedState = deserializeWorldStateFromJson(exportedBundle.state);
+        const playerAir = decodedState.airlines[PLAYER_AIRLINE_ID];
+        if (!playerAir) throw new Error('Expected player airline');
+        const tamperedState: WorldState = {
+          ...decodedState,
+          airlines: {
+            ...decodedState.airlines,
+            [PLAYER_AIRLINE_ID]: {
+              ...playerAir,
+              ledger: {
+                ...playerAir.ledger,
+                cash: playerAir.ledger.cash + 999_999n,
+              },
+            },
+          },
+        };
+        const tamperedImport = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds/import',
+          payload: {
+            ...exportedBundle,
+            state: serializeWorldStateToJson(tamperedState),
+            stateHash: computeWorldStateHash(tamperedState),
+          },
+        });
+        expect(tamperedImport.statusCode).toBe(422);
+        const tamperedErr = ApiErrorEnvelopeSchema.parse(tamperedImport.json());
+        expect(tamperedErr.error.code).toBe('INVALID_INPUT');
+        expect(
+          (tamperedErr.error.details as Record<string, unknown> | undefined)?.reason,
+        ).toBe('LEDGER_BALANCE');
+
+        // Valid import creates a new playable world at the exact exported cursor!
+        const importRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds/import',
+          payload: exportedBundle,
+        });
+        expect(importRes.statusCode).toBe(201);
+        const importedSummary = WorldSummaryResponseSchema.parse(importRes.json());
+        expect(importedSummary.worldId !== worldId).toBe(true);
+        expect(importedSummary.simMinute).toBe(MINUTES_PER_WEEK);
+        expect(importedSummary.player.fleetCount).toBe(1);
+        expect(importedSummary.rivals).toHaveLength(5);
+      } finally {
+        await app.close();
+        await persistence.close();
+      }
+    });
+  });
+}
+
+runApiSuite('pglite-memory', async () =>
+  createPersistence({
+    driver: 'pglite',
+    pgliteDataDir: 'memory://',
+  }),
+);
+
+runApiSuite('pglite-disk', async () => {
+  const dir = makeTempDir('airline-tycoon-m2b-api-');
+  return createPersistence({
+    driver: 'pglite',
+    pgliteDataDir: dir,
+  });
+});
+
+const postgresUrl = process.env.DATABASE_URL;
+if ((process.env.CI === 'true' || process.env.DB_DRIVER === 'postgres') && !postgresUrl) {
+  throw new Error(
+    'DATABASE_URL is required when CI=true or DB_DRIVER=postgres so PostgreSQL M2-B API parity tests cannot be skipped',
+  );
+}
+
+describe.skipIf(!postgresUrl)('PostgreSQL M2-B API parity (requires DATABASE_URL)', () => {
+  runApiSuite('postgres', async () =>
+    createPersistence({
+      driver: 'postgres',
+      databaseUrl: postgresUrl ?? '',
+    }),
+  );
+});

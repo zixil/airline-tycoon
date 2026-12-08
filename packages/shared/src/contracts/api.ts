@@ -1,0 +1,493 @@
+import { z } from 'zod';
+import {
+  AircraftIdSchema,
+  AircraftTypeIdSchema,
+  AirlineIdSchema,
+  AirportIdSchema,
+  BatchIdSchema,
+  CatalogIdSchema,
+  CommandIdSchema,
+  JobIdSchema,
+  OccurrenceIdSchema,
+  RevisionIdSchema,
+  RotationIdSchema,
+  ServiceIdSchema,
+  ThroughServiceIdSchema,
+  WorldIdSchema,
+} from '../ids/index.js';
+import { CommandBatchSchema, ScheduleRevisionSchema } from '../commands/index.js';
+import {
+  AircraftTypeFixtureSchema,
+  AirportFixtureObjectSchema,
+  BatchStatusSchema,
+  ErrorCodeSchema,
+  JobStatusSchema,
+  WorldStatusSchema,
+} from './core.js';
+
+export const DecimalBigIntStringSchema = z.string().regex(/^-?[0-9]+$/);
+export const DifficultySchema = z.enum(['easy', 'normal', 'hard']);
+export type Difficulty = z.infer<typeof DifficultySchema>;
+
+export const AirlineStatusSchema = z.enum(['active', 'distressed', 'bankrupt']);
+export const ServiceLifecycleSchema = z.enum(['active', 'discontinuing', 'discontinued']);
+export const AircraftLifecycleSchema = z.enum(['active', 'retiring', 'sold']);
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/worlds, GET /api/v1/worlds, GET /api/v1/worlds/:id
+// ---------------------------------------------------------------------------
+
+export const CreateWorldRequestSchema = z.object({
+  seed: z.string().trim().min(1).max(128),
+  name: z.string().trim().min(1).max(120),
+  airlineName: z.string().trim().min(1).max(120).optional(),
+  homeAirportId: AirportIdSchema,
+  difficulty: DifficultySchema.default('normal'),
+  maxPartnersPerAirline: z.number().int().min(0).max(5).default(3),
+  startingCashCents: DecimalBigIntStringSchema.optional(),
+  catalogId: CatalogIdSchema.optional(),
+});
+export type CreateWorldRequest = z.infer<typeof CreateWorldRequestSchema>;
+
+export const WorldBatchStatusSummarySchema = z.object({
+  batchId: BatchIdSchema,
+  airlineId: AirlineIdSchema,
+  expectedVersion: z.number().int().min(0),
+  status: BatchStatusSchema,
+  appliedVersion: z.number().int().min(0).nullable(),
+  outcome: z.unknown().nullable(),
+});
+export type WorldBatchStatusSummary = z.infer<typeof WorldBatchStatusSummarySchema>;
+
+export const PlayerAirlineSummarySchema = z.object({
+  id: AirlineIdSchema,
+  name: z.string().min(1),
+  homeAirportId: AirportIdSchema,
+  status: AirlineStatusSchema,
+  cashCents: DecimalBigIntStringSchema,
+  equityCents: DecimalBigIntStringSchema,
+  fleetCount: z.number().int().min(0),
+  activeServiceCount: z.number().int().min(0),
+  activeThroughServiceCount: z.number().int().min(0),
+});
+export type PlayerAirlineSummary = z.infer<typeof PlayerAirlineSummarySchema>;
+
+/**
+ * Public-only rival airline summary: strictly excludes private cash, ledger, costs, and hidden plans.
+ */
+export const PublicRivalSummarySchema = z.object({
+  id: AirlineIdSchema,
+  name: z.string().min(1),
+  homeAirportId: AirportIdSchema,
+  status: AirlineStatusSchema,
+  fleetCount: z.number().int().min(0),
+  activeServiceCount: z.number().int().min(0),
+});
+export type PublicRivalSummary = z.infer<typeof PublicRivalSummarySchema>;
+
+export const WorldSummaryResponseSchema = z.object({
+  worldId: WorldIdSchema,
+  ownerId: z.string().min(1),
+  name: z.string().min(1),
+  seed: z.string().min(1),
+  catalogId: CatalogIdSchema,
+  catalogVersion: z.string().min(1),
+  rulesVersion: z.string().min(1),
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  eventCursor: z.string().min(1),
+  status: WorldStatusSchema,
+  pausedForBankruptcy: z.boolean(),
+  settings: z.object({
+    maxPartnersPerAirline: z.number().int().min(0),
+  }),
+  playerAirlineId: AirlineIdSchema,
+  player: PlayerAirlineSummarySchema,
+  rivals: z.array(PublicRivalSummarySchema),
+  recentBatches: z.array(WorldBatchStatusSummarySchema),
+});
+export type WorldSummaryResponse = z.infer<typeof WorldSummaryResponseSchema>;
+
+export const WorldListItemSchema = z.object({
+  worldId: WorldIdSchema,
+  name: z.string().min(1),
+  seed: z.string().min(1),
+  catalogId: CatalogIdSchema,
+  catalogVersion: z.string().min(1),
+  rulesVersion: z.string().min(1),
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  eventCursor: z.string().min(1),
+  status: WorldStatusSchema,
+});
+export type WorldListItem = z.infer<typeof WorldListItemSchema>;
+
+export const ListWorldsResponseSchema = z.object({
+  worlds: z.array(WorldListItemSchema),
+});
+export type ListWorldsResponse = z.infer<typeof ListWorldsResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/worlds/:id/airports
+// ---------------------------------------------------------------------------
+
+export const ListAirportsQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(100),
+  region: z.string().trim().min(1).max(32).optional(),
+  search: z.string().trim().min(1).max(64).optional(),
+});
+export type ListAirportsQuery = z.infer<typeof ListAirportsQuerySchema>;
+
+export const PublicAirportViewSchema = AirportFixtureObjectSchema.extend({
+  localizedNames: z.record(z.string(), z.string()).optional(),
+});
+export type PublicAirportView = z.infer<typeof PublicAirportViewSchema>;
+
+export const ListAirportsResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  catalogId: CatalogIdSchema,
+  catalogVersion: z.string().min(1),
+  total: z.number().int().min(0),
+  page: z.number().int().min(1),
+  pageSize: z.number().int().min(1),
+  airports: z.array(PublicAirportViewSchema),
+});
+export type ListAirportsResponse = z.infer<typeof ListAirportsResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/worlds/:id/routes
+// ---------------------------------------------------------------------------
+
+export const ListRoutesQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(100),
+  scope: z.enum(['public', 'own']).default('public'),
+  airlineId: AirlineIdSchema.optional(),
+  originId: AirportIdSchema.optional(),
+  destinationId: AirportIdSchema.optional(),
+});
+export type ListRoutesQuery = z.infer<typeof ListRoutesQuerySchema>;
+
+export const PublicScheduledLegViewSchema = z.object({
+  id: OccurrenceIdSchema,
+  rotationId: RotationIdSchema,
+  serviceId: ServiceIdSchema,
+  operatingAirlineId: AirlineIdSchema,
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  departureMinute: z.number().int().min(0),
+  arrivalMinute: z.number().int().min(0),
+  capacity: z.number().int().min(1),
+  /** Only populated for the player's own airline; omitted for rival airlines. */
+  reservedSeats: z.number().int().min(0).optional(),
+  aircraftId: AircraftIdSchema.optional(),
+  frozen: z.boolean().optional(),
+});
+export type PublicScheduledLegView = z.infer<typeof PublicScheduledLegViewSchema>;
+
+export const RouteServiceViewSchema = z.object({
+  id: ServiceIdSchema,
+  airlineId: AirlineIdSchema,
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  fareCents: DecimalBigIntStringSchema,
+  lifecycle: ServiceLifecycleSchema,
+  discontinueEffectiveMinute: z.number().int().min(0).nullable(),
+  /** Only included for player's own airline. */
+  fareHistory: z
+    .array(
+      z.object({
+        fareCents: DecimalBigIntStringSchema,
+        effectiveAtMinute: z.number().int().min(0),
+      }),
+    )
+    .optional(),
+});
+export type RouteServiceView = z.infer<typeof RouteServiceViewSchema>;
+
+export const RouteThroughServiceViewSchema = z.object({
+  id: ThroughServiceIdSchema,
+  airlineId: AirlineIdSchema,
+  legServiceIds: z.array(ServiceIdSchema).min(2),
+  fareCents: DecimalBigIntStringSchema,
+  lifecycle: ServiceLifecycleSchema,
+  discontinueEffectiveMinute: z.number().int().min(0).nullable(),
+});
+export type RouteThroughServiceView = z.infer<typeof RouteThroughServiceViewSchema>;
+
+export const ListRoutesResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  scope: z.enum(['public', 'own']),
+  total: z.number().int().min(0),
+  page: z.number().int().min(1),
+  pageSize: z.number().int().min(1),
+  services: z.array(RouteServiceViewSchema),
+  throughServices: z.array(RouteThroughServiceViewSchema),
+  occurrences: z.array(PublicScheduledLegViewSchema),
+});
+export type ListRoutesResponse = z.infer<typeof ListRoutesResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/worlds/:id/fleet
+// ---------------------------------------------------------------------------
+
+export const FleetQuerySchema = z.object({
+  airlineId: AirlineIdSchema.optional(),
+});
+export type FleetQuery = z.infer<typeof FleetQuerySchema>;
+
+export const OwnAircraftViewSchema = z.object({
+  id: AircraftIdSchema,
+  ownerAirlineId: AirlineIdSchema,
+  typeId: AircraftTypeIdSchema,
+  maintenanceBaseId: AirportIdSchema,
+  currentAirportId: AirportIdSchema,
+  lifecycle: AircraftLifecycleSchema,
+  purchasePriceCents: DecimalBigIntStringSchema,
+  accumulatedDepreciationCents: DecimalBigIntStringSchema,
+  purchasedAtMinute: z.number().int().min(0),
+  groundOccupancyUntilMinute: z.number().int().min(0),
+  retirementEffectiveMinute: z.number().int().min(0).nullable(),
+  ageWeeks: z.number().int().min(0),
+  inFlightOccurrenceId: OccurrenceIdSchema.nullable(),
+  activeRevision: ScheduleRevisionSchema.nullable(),
+  pendingRevisions: z.array(ScheduleRevisionSchema),
+  earliestUnfrozenTransitionMinute: z.number().int().min(0).nullable(),
+  nextOccurrences: z.array(PublicScheduledLegViewSchema),
+});
+export type OwnAircraftView = z.infer<typeof OwnAircraftViewSchema>;
+
+export const GetFleetResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  airlineId: AirlineIdSchema,
+  nextBoundaryMinute: z.number().int().min(0),
+  aircraftTypes: z.array(AircraftTypeFixtureSchema),
+  fleet: z.array(OwnAircraftViewSchema),
+});
+export type GetFleetResponse = z.infer<typeof GetFleetResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/worlds/:id/forecast
+// ---------------------------------------------------------------------------
+
+export const ForecastRequestSchema = z.object({
+  batch: CommandBatchSchema,
+});
+export type ForecastRequest = z.infer<typeof ForecastRequestSchema>;
+
+export const ForecastConflictSchema = z.object({
+  code: ErrorCodeSchema,
+  message: z.string(),
+  failedCommandId: CommandIdSchema.optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
+  params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+});
+export type ForecastConflict = z.infer<typeof ForecastConflictSchema>;
+
+export const ForecastSafeTransitionSchema = z.object({
+  aircraftId: AircraftIdSchema,
+  earliestUnfrozenTransitionMinute: z.number().int().min(0),
+  effectiveBaseAirportId: AirportIdSchema,
+});
+export type ForecastSafeTransition = z.infer<typeof ForecastSafeTransitionSchema>;
+
+export const ForecastOccurrenceEstimateSchema = z.object({
+  occurrenceId: OccurrenceIdSchema,
+  aircraftId: AircraftIdSchema,
+  revisionId: RevisionIdSchema,
+  rotationId: RotationIdSchema,
+  serviceId: ServiceIdSchema,
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  departureMinute: z.number().int().min(0),
+  arrivalMinute: z.number().int().min(0),
+  capacity: z.number().int().min(1),
+  estimatedBookedSeats: z.number().int().min(0),
+  estimatedLoadFactorBps: z.number().int().min(0).max(10_000),
+  estimatedRevenueCents: DecimalBigIntStringSchema,
+  estimatedOperatingCostCents: DecimalBigIntStringSchema,
+  estimatedContributionCents: DecimalBigIntStringSchema,
+});
+export type ForecastOccurrenceEstimate = z.infer<typeof ForecastOccurrenceEstimateSchema>;
+
+export const LocalHourDemandPointSchema = z.object({
+  localHour: z.number().int().min(0).max(23),
+  leisureDemand: DecimalBigIntStringSchema,
+  businessDemand: DecimalBigIntStringSchema,
+  premiumDemand: DecimalBigIntStringSchema,
+  totalDemand: DecimalBigIntStringSchema,
+});
+export type LocalHourDemandPoint = z.infer<typeof LocalHourDemandPointSchema>;
+
+export const OdDemandCurve24hSchema = z.object({
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  originUtcOffsetMinutes: z.number().int().min(-720).max(840),
+  weeklyPotentialDemand: DecimalBigIntStringSchema,
+  hourly: z.array(LocalHourDemandPointSchema).length(24),
+});
+export type OdDemandCurve24h = z.infer<typeof OdDemandCurve24hSchema>;
+
+export const LocalHourSlotPointSchema = z.object({
+  localHour: z.number().int().min(0).max(23),
+  existingMovements: z.number().int().min(0),
+  proposedMovements: z.number().int().min(0),
+  peak60MinMovements: z.number().int().min(0),
+  peak15MinMovements: z.number().int().min(0),
+});
+export type LocalHourSlotPoint = z.infer<typeof LocalHourSlotPointSchema>;
+
+export const AirportSlotCurve24hSchema = z.object({
+  airportId: AirportIdSchema,
+  iataCode: z.string().min(3).max(3),
+  utcOffsetMinutes: z.number().int().min(-720).max(840),
+  movementsPerHour: z.number().int().min(0),
+  movementsPer15Minutes: z.number().int().min(0),
+  hourly: z.array(LocalHourSlotPointSchema).length(24),
+});
+export type AirportSlotCurve24h = z.infer<typeof AirportSlotCurve24hSchema>;
+
+export const ForecastResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  nextBoundaryMinute: z.number().int().min(0),
+  isEstimate: z.literal(true),
+  valid: z.boolean(),
+  conflicts: z.array(ForecastConflictSchema),
+  earliestSafeTransitions: z.array(ForecastSafeTransitionSchema),
+  occurrences: z.array(ForecastOccurrenceEstimateSchema),
+  totals: z.object({
+    estimatedPassengers: z.number().int().min(0),
+    estimatedRevenueCents: DecimalBigIntStringSchema,
+    estimatedOperatingCostCents: DecimalBigIntStringSchema,
+    estimatedContributionCents: DecimalBigIntStringSchema,
+  }),
+  local24hDemandCurves: z.array(OdDemandCurve24hSchema),
+  airportSlotCurves: z.array(AirportSlotCurve24hSchema),
+});
+export type ForecastResponse = z.infer<typeof ForecastResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/worlds/:id/commands
+// ---------------------------------------------------------------------------
+
+export const SubmitCommandBatchResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  batchId: BatchIdSchema,
+  status: BatchStatusSchema,
+  expectedVersion: z.number().int().min(0),
+  deduplicated: z.boolean(),
+});
+export type SubmitCommandBatchResponse = z.infer<typeof SubmitCommandBatchResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/worlds/:id/advance & GET /api/v1/worlds/:id/jobs/:jobId
+// ---------------------------------------------------------------------------
+
+export const AdvanceWorldRequestSchema = z.object({
+  expectedVersion: z.number().int().min(0),
+  idempotencyKey: z.string().trim().min(1).max(128),
+  targetMinute: z.number().int().min(0).optional(),
+});
+export type AdvanceWorldRequest = z.infer<typeof AdvanceWorldRequestSchema>;
+
+export const AdvanceWorldResponseSchema = z.object({
+  jobId: JobIdSchema,
+  worldId: WorldIdSchema,
+  status: JobStatusSchema,
+  stage: z.string().min(1),
+  inputVersion: z.number().int().min(0),
+  committedVersion: z.number().int().min(0).nullable(),
+  deduplicated: z.boolean(),
+});
+export type AdvanceWorldResponse = z.infer<typeof AdvanceWorldResponseSchema>;
+
+export const GetJobResponseSchema = z.object({
+  jobId: JobIdSchema,
+  worldId: WorldIdSchema,
+  status: JobStatusSchema,
+  stage: z.string().min(1),
+  inputVersion: z.number().int().min(0),
+  committedVersion: z.number().int().min(0).nullable(),
+  error: z.unknown().nullable(),
+});
+export type GetJobResponse = z.infer<typeof GetJobResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/worlds/:id/reports
+// ---------------------------------------------------------------------------
+
+export const ReportsQuerySchema = z.object({
+  fromWeek: z.coerce.number().int().min(0).optional(),
+  toWeek: z.coerce.number().int().min(0).optional(),
+});
+export type ReportsQuery = z.infer<typeof ReportsQuerySchema>;
+
+export const OwnLedgerBalancesViewSchema = z.object({
+  cash: DecimalBigIntStringSchema,
+  aircraft_assets: DecimalBigIntStringSchema,
+  accumulated_depreciation: DecimalBigIntStringSchema,
+  debt: DecimalBigIntStringSchema,
+  equity: DecimalBigIntStringSchema,
+  ticket_revenue: DecimalBigIntStringSchema,
+  operating_expenses: DecimalBigIntStringSchema,
+  depreciation_expense: DecimalBigIntStringSchema,
+  interest_expense: DecimalBigIntStringSchema,
+});
+export type OwnLedgerBalancesView = z.infer<typeof OwnLedgerBalancesViewSchema>;
+
+export const OwnLedgerEntryViewSchema = z.object({
+  entryId: z.string().min(1),
+  version: z.number().int().min(0),
+  account: z.string().min(1),
+  debitCents: DecimalBigIntStringSchema,
+  creditCents: DecimalBigIntStringSchema,
+  transactionId: z.string().min(1),
+  settlementId: z.string().min(1),
+});
+export type OwnLedgerEntryView = z.infer<typeof OwnLedgerEntryViewSchema>;
+
+/**
+ * Public-only rival weekly metrics: strictly excludes cash, equity, revenue, costs, profit, and unit CASK/RASK/yield.
+ */
+export const PublicRivalWeeklySummarySchema = z.object({
+  weekIndex: z.number().int().min(0),
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  status: AirlineStatusSchema,
+  completedOdTrips: DecimalBigIntStringSchema,
+  marketShareBps: z.number().int().min(0).max(10_000).nullable(),
+  marketShareByOdBps: z.record(z.string(), z.number().int().min(0).max(10_000)),
+  flightsCompleted: z.number().int().min(0),
+  activeAircraftCount: z.number().int().min(0),
+});
+export type PublicRivalWeeklySummary = z.infer<typeof PublicRivalWeeklySummarySchema>;
+
+export const GetReportsResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  airlineId: AirlineIdSchema,
+  currentLedger: OwnLedgerBalancesViewSchema,
+  ledgerEntries: z.array(OwnLedgerEntryViewSchema),
+  weeklyReports: z.array(
+    z.object({
+      week: z.number().int().min(0),
+      airlineId: AirlineIdSchema,
+      metrics: z.record(z.string(), z.unknown()),
+    }),
+  ),
+  rivalPublicReports: z.array(PublicRivalWeeklySummarySchema),
+});
+export type GetReportsResponse = z.infer<typeof GetReportsResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/worlds/import
+// ---------------------------------------------------------------------------
+
+export const ImportWorldRequestSchema = z.union([
+  z.object({
+    bundle: z.unknown(),
+    name: z.string().trim().min(1).max(120).optional(),
+  }),
+  z.record(z.string(), z.unknown()),
+]);
+export type ImportWorldRequest = z.infer<typeof ImportWorldRequestSchema>;

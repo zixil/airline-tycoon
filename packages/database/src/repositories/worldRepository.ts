@@ -474,6 +474,17 @@ export class DrizzleWorldRepository implements WorldRepository {
     });
   }
 
+  public async listWorlds(ownerId: string): Promise<WorldRecord[]> {
+    return this.serialize(async () => {
+      const rows = await this.db
+        .select()
+        .from(schema.worlds)
+        .where(eq(schema.worlds.ownerId, ownerId))
+        .orderBy(desc(schema.worlds.updatedAt), asc(schema.worlds.id));
+      return rows.map(mapWorldRow);
+    });
+  }
+
   public async loadCheckpoint(worldId: WorldId): Promise<CheckpointRecord> {
     return this.serialize(async () => {
       const [worldRow] = await this.db.select().from(schema.worlds).where(eq(schema.worlds.id, worldId));
@@ -670,6 +681,18 @@ export class DrizzleWorldRepository implements WorldRepository {
         .from(schema.commandBatches)
         .where(and(eq(schema.commandBatches.worldId, worldId), eq(schema.commandBatches.batchId, batchId)));
       return row ? mapBatchRow(row) : null;
+    });
+  }
+
+  public async listCommandBatches(worldId: WorldId, limit = 50): Promise<PersistedBatchRecord[]> {
+    return this.serialize(async () => {
+      const rows = await this.db
+        .select()
+        .from(schema.commandBatches)
+        .where(eq(schema.commandBatches.worldId, worldId))
+        .orderBy(desc(schema.commandBatches.createdAt), asc(schema.commandBatches.batchId))
+        .limit(limit);
+      return rows.map(mapBatchRow);
     });
   }
 
