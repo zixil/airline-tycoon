@@ -5,3 +5,5 @@ export * from './ledger/index.js';
 export * from './world/index.js';
 export * from './network/index.js';
 export * from './fleet/index.js';
+export * from './demand/index.js';
+export * from './allocation/index.js';
