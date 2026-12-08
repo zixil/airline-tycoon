@@ -67,6 +67,7 @@ import {
 
 export interface CommandBatchStepOutcome {
   readonly batchId: BatchId;
+  readonly commandIds: readonly CommandId[];
   readonly simMinute: SimMinute;
   readonly ok: boolean;
   readonly error?: DomainValidationError;
@@ -155,7 +156,7 @@ export function enqueueCommandBatch(params: {
     simMinute: atMinute,
     priority: EVENT_PRIORITY.QUEUED_COMMAND_BATCHES,
     sequence: nextSeq,
-    payload: { batch },
+    payload: { batch, frozenAtVersion: state.currentVersion },
   };
   assertValidEventEnqueue(state.clock, event);
   return {
@@ -1017,9 +1018,15 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         if (!batch) {
           throw new RangeError(`command_batch event "${ev.id}" missing batch payload`);
         }
+        const frozenAtVersion =
+          typeof ev.payload.frozenAtVersion === 'number'
+            ? ev.payload.frozenAtVersion
+            : workingState.currentVersion;
+        const outerVersion = workingState.currentVersion;
         const preFleetSnapshot = workingState.fleet;
         const stateForBatch: WorldState = {
           ...workingState,
+          currentVersion: frozenAtVersion,
           eventQueue: heap.toSortedArray(),
           eventSequenceCounter: seqCounter,
         };
@@ -1031,10 +1038,13 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           materializeOccurrences: true,
         });
 
+        const batchCommandIds = batch.commands.map((c) => c.id);
+
         if (!batchRes.ok) {
           // Atomic rollback: workingState (cash, fleet, schedules, queue, RNG) remains unchanged.
           batchOutcomes.push({
             batchId: batch.id,
+            commandIds: batchCommandIds,
             simMinute: ev.simMinute,
             ok: false,
             error: batchRes.error,
@@ -1051,7 +1061,10 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
             }
           }
 
-          let committedState = batchRes.state;
+          let committedState: WorldState = {
+            ...batchRes.state,
+            currentVersion: outerVersion,
+          };
 
           // Record disposal gain/loss from any immediate SellAircraft command in opening week's accumulator
           // so operational CASK stays strictly isolated from one-off disposal gains/losses.
@@ -1095,6 +1108,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
 
           batchOutcomes.push({
             batchId: batch.id,
+            commandIds: batchCommandIds,
             simMinute: ev.simMinute,
             ok: true,
           });

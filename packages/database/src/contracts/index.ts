@@ -143,10 +143,19 @@ export interface LedgerEntryInput {
   readonly settlementId: string;
 }
 
+export interface PersistedLedgerEntryRecord extends LedgerEntryInput {
+  readonly worldId: WorldId;
+  readonly version: number;
+}
+
 export interface WeeklyReportInput {
   readonly week: number;
   readonly airlineId: string;
   readonly metricsJson: unknown;
+}
+
+export interface PersistedWeeklyReportRecord extends WeeklyReportInput {
+  readonly worldId: WorldId;
 }
 
 export interface BatchOutcomeInput {
@@ -171,6 +180,10 @@ export interface CreateWorldInput {
   readonly schemaVersion: number;
   readonly initialStateJson: unknown;
   readonly initialStateHash: string;
+  readonly initialVersion?: number;
+  readonly simMinute?: SimMinute;
+  readonly eventCursor?: string;
+  readonly initialLedgerEntries?: readonly LedgerEntryInput[];
 }
 
 export interface ClaimWorldInput {
@@ -191,12 +204,16 @@ export interface CreateAdvanceJobInput {
 export interface CommitChunkInput {
   readonly worldId: WorldId;
   readonly claimToken: string;
+  readonly fencingToken?: string;
   readonly expectedVersion: number;
   readonly newVersion: number;
   readonly simMinute: SimMinute;
   readonly eventCursor: string;
+  readonly keepClaimed?: boolean;
   readonly jobId?: JobId;
   readonly jobStatus?: Extract<JobStatus, 'SUCCEEDED' | 'FAILED'>;
+  readonly jobStage?: string;
+  readonly jobLeaseUntil?: Date;
   readonly jobError?: unknown;
   readonly snapshot?: {
     readonly schemaVersion: number;
@@ -215,19 +232,50 @@ export interface CommitChunkInput {
   readonly batchOutcomes?: readonly BatchOutcomeInput[];
 }
 
+export interface ReclaimExpiredJobInput {
+  readonly worldId: WorldId;
+  readonly jobId: JobId;
+  readonly now: Date;
+  readonly newFencingToken: string;
+  readonly newLeaseUntil: Date;
+}
+
+export interface FailAdvanceJobInput {
+  readonly worldId: WorldId;
+  readonly jobId: JobId;
+  readonly claimToken: string;
+  readonly error: unknown;
+  readonly markWorldFailed?: boolean;
+}
+
+export interface MaterializeSnapshotInput {
+  readonly worldId: WorldId;
+  readonly expectedVersion: number;
+  readonly schemaVersion: number;
+  readonly stateJson: unknown;
+  readonly stateHash: string;
+}
+
 export interface WorldRepository {
   upsertCatalog(bundle: CatalogBundle, contentHash: string): Promise<void>;
+  getCatalogBundle(catalogId: CatalogId): Promise<{ bundle: CatalogBundle; contentHash: string } | null>;
   listAirports(catalogId: CatalogId): Promise<AirportFixture[]>;
   listAircraftTypes(catalogId: CatalogId): Promise<AircraftTypeFixture[]>;
   createWorld(input: CreateWorldInput): Promise<WorldRecord>;
   getWorld(worldId: WorldId): Promise<WorldRecord | null>;
   loadCheckpoint(worldId: WorldId): Promise<CheckpointRecord>;
   loadReplayLog(worldId: WorldId, fromVersionExclusive: number): Promise<ReplayLog>;
+  materializeSnapshot(input: MaterializeSnapshotInput): Promise<void>;
   enqueueCommandBatch(batch: CommandBatch): Promise<PersistedBatchRecord>;
   getCommandBatch(worldId: WorldId, batchId: BatchId): Promise<PersistedBatchRecord | null>;
+  listPendingCommandBatches(worldId: WorldId, expectedVersion?: number): Promise<CommandBatch[]>;
+  listLedgerEntries(worldId: WorldId, airlineId?: string): Promise<PersistedLedgerEntryRecord[]>;
+  listWeeklyReports(worldId: WorldId, airlineId?: string): Promise<PersistedWeeklyReportRecord[]>;
   createAdvanceJob(input: CreateAdvanceJobInput): Promise<{ job: PersistedJobRecord; deduplicated: boolean }>;
   getJob(worldId: WorldId, jobId: JobId): Promise<PersistedJobRecord | null>;
   claimWorld(input: ClaimWorldInput): Promise<WorldRecord>;
+  reclaimExpiredAdvanceJob(input: ReclaimExpiredJobInput): Promise<{ world: WorldRecord; job: PersistedJobRecord }>;
+  failAdvanceJob(input: FailAdvanceJobInput): Promise<WorldRecord>;
   commitChunk(input: CommitChunkInput): Promise<WorldRecord>;
 }
 

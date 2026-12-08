@@ -1,5 +1,6 @@
 import {
   asDistanceMeters,
+  compareCodepoint,
   divRoundHalfAwayFromZero,
   type AircraftTypeFixture,
   type AircraftTypeId,
@@ -9,6 +10,7 @@ import {
   type CatalogId,
   type DistanceMeters,
 } from '@airline-tycoon/shared';
+import { canonicalJsonStringify, sha256Hex } from '../hash/index.js';
 import { isqrtBigInt } from '../lut/index.js';
 
 export const EARTH_RADIUS_METERS = 6_371_000n;
@@ -257,7 +259,10 @@ export function estimateAirportRunwayCapacity(
 export interface CatalogIndex {
   readonly catalogId: CatalogId;
   readonly version: string;
+  /** Deterministic content key combining catalogId, catalog version, and airport/override geometry fingerprint. */
+  readonly cacheKey: string;
   readonly airports: ReadonlyMap<AirportId, AirportFixture>;
+  readonly sortedAirports: readonly AirportFixture[];
   readonly aircraftTypes: ReadonlyMap<AircraftTypeId, AircraftTypeFixture>;
   getPairDistanceMeters(originId: AirportId, destinationId: AirportId): DistanceMeters;
 }
@@ -266,10 +271,43 @@ export function makeAirportPairKey(originId: AirportId, destinationId: AirportId
   return `${originId}:${destinationId}`;
 }
 
+const MAX_CACHED_DISTANCE_TABLES = 16;
+const distanceTableCache = new Map<string, ReadonlyMap<string, DistanceMeters>>();
+
+function computeCatalogCacheKey(
+  bundle: CatalogBundle,
+  distanceOverrides?: Readonly<Record<string, DistanceMeters>>,
+): string {
+  const airportGeometry = [...bundle.airports]
+    .sort((a, b) => compareCodepoint(a.id, b.id))
+    .map((a) => [
+      a.id,
+      a.latitudeMicrodeg,
+      a.longitudeMicrodeg,
+      a.populationCatchment,
+      a.incomeIndexBps,
+      a.tourismIndexBps,
+      a.utcOffsetMinutes,
+    ]);
+  const overridesSpec = distanceOverrides
+    ? Object.keys(distanceOverrides)
+        .sort(compareCodepoint)
+        .map((k) => [k, distanceOverrides[k]])
+    : [];
+  const fingerprint = sha256Hex(
+    canonicalJsonStringify({
+      catalogId: bundle.catalogId,
+      version: bundle.version,
+      airports: airportGeometry,
+      overrides: overridesSpec,
+    }),
+  ).slice(0, 24);
+  return `${bundle.catalogId}@${bundle.version}#${fingerprint}`;
+}
+
 /**
- * Builds an immutable CatalogIndex with precomputed integer-meter pair distances.
- * Optional distanceOverrides (keyed by `${originId}:${destinationId}`) allow synthetic test fixtures
- * to pin exact integer meter distances while defaulting to deterministic Haversine.
+ * Builds an immutable CatalogIndex with precomputed integer-meter pair distances,
+ * memoized by (catalogId, catalogVersion, geometry/override fingerprint) per ARCHITECTURE.md §7.
  */
 export function createCatalogIndex(
   bundle: CatalogBundle,
@@ -283,6 +321,8 @@ export function createCatalogIndex(
     airports.set(airport.id, airport);
   }
 
+  const sortedAirports = [...airports.values()].sort((a, b) => compareCodepoint(a.id, b.id));
+
   const aircraftTypes = new Map<AircraftTypeId, AircraftTypeFixture>();
   for (const aircraftType of bundle.aircraftTypes) {
     if (aircraftTypes.has(aircraftType.id)) {
@@ -291,43 +331,70 @@ export function createCatalogIndex(
     aircraftTypes.set(aircraftType.id, aircraftType);
   }
 
-  const pairDistances = new Map<string, DistanceMeters>();
-  for (const origin of bundle.airports) {
-    for (const dest of bundle.airports) {
-      if (origin.id === dest.id) {
-        continue;
-      }
-      const key = makeAirportPairKey(origin.id, dest.id);
-      const override = distanceOverrides?.[key];
-      if (override !== undefined) {
-        if (!Number.isSafeInteger(override) || override <= 0) {
-          throw new RangeError(`Distance override for "${key}" must be a positive safe integer`);
-        }
-        pairDistances.set(key, override);
-      } else {
-        const computed = computeHaversineDistanceMeters(
-          origin.latitudeMicrodeg,
-          origin.longitudeMicrodeg,
-          dest.latitudeMicrodeg,
-          dest.longitudeMicrodeg,
-        );
-        pairDistances.set(key, computed > 0 ? computed : asDistanceMeters(1));
+  // Validate overrides eagerly even on cache hit.
+  if (distanceOverrides) {
+    for (const [key, override] of Object.entries(distanceOverrides)) {
+      if (!Number.isSafeInteger(override) || override <= 0) {
+        throw new RangeError(`Distance override for "${key}" must be a positive safe integer`);
       }
     }
   }
 
+  const cacheKey = computeCatalogCacheKey(bundle, distanceOverrides);
+  let pairDistances = distanceTableCache.get(cacheKey);
+
+  if (!pairDistances) {
+    const computedMap = new Map<string, DistanceMeters>();
+    for (const origin of sortedAirports) {
+      for (const dest of sortedAirports) {
+        if (origin.id === dest.id) {
+          continue;
+        }
+        const key = makeAirportPairKey(origin.id, dest.id);
+        const override = distanceOverrides?.[key];
+        if (override !== undefined) {
+          computedMap.set(key, override);
+        } else {
+          const computed = computeHaversineDistanceMeters(
+            origin.latitudeMicrodeg,
+            origin.longitudeMicrodeg,
+            dest.latitudeMicrodeg,
+            dest.longitudeMicrodeg,
+          );
+          computedMap.set(key, computed > 0 ? computed : asDistanceMeters(1));
+        }
+      }
+    }
+    if (distanceTableCache.size >= MAX_CACHED_DISTANCE_TABLES) {
+      const oldestKey = distanceTableCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        distanceTableCache.delete(oldestKey);
+      }
+    }
+    distanceTableCache.set(cacheKey, computedMap);
+    pairDistances = computedMap;
+  }
+
+  const resolvedDistances = pairDistances;
+
   return {
     catalogId: bundle.catalogId,
     version: bundle.version,
+    cacheKey,
     airports,
+    sortedAirports,
     aircraftTypes,
     getPairDistanceMeters(originId: AirportId, destinationId: AirportId): DistanceMeters {
       if (originId === destinationId) {
-        throw new RangeError(`Identical origin and destination airport "${originId}" has no flight leg distance`);
+        throw new RangeError(
+          `Identical origin and destination airport "${originId}" has no flight leg distance`,
+        );
       }
-      const dist = pairDistances.get(makeAirportPairKey(originId, destinationId));
+      const dist = resolvedDistances.get(makeAirportPairKey(originId, destinationId));
       if (dist === undefined) {
-        throw new RangeError(`Unknown airport pair "${originId}" -> "${destinationId}" in catalog "${bundle.catalogId}"`);
+        throw new RangeError(
+          `Unknown airport pair "${originId}" -> "${destinationId}" in catalog "${bundle.catalogId}"`,
+        );
       }
       return dist;
     },

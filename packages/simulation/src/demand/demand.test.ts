@@ -19,6 +19,7 @@ import {
   computeWeeklyOdDemand,
   createCatalogIndex,
   generateCohortsForBookingEpoch,
+  getStaticCatalogOdDemandTable,
   splitDemandBySegment,
   splitSegmentInto84LocalAnchors,
 } from '../index.js';
@@ -344,5 +345,31 @@ describe('M1-C gravity OD demand, 42-window splits, and generalized cost', () =>
       stops: 0,
     });
     expect(nightG > fastG).toBe(true);
+  });
+
+  it('memoizes static catalog OD base demand by (catalogVersion, rulesVersion) and excludes zero-population pairs', () => {
+    const t1 = getStaticCatalogOdDemandTable(catalog, RULES_VERSION);
+    const t2 = getStaticCatalogOdDemandTable(catalog, RULES_VERSION);
+    expect(t1).toBe(t2);
+
+    // Distinct rulesVersion or catalogVersion produces a separate cache entry
+    const tOtherRules = getStaticCatalogOdDemandTable(catalog, `${RULES_VERSION}-alt`);
+    expect(tOtherRules !== t1).toBe(true);
+
+    const bumpedCatalog = createCatalogIndex({ ...bundle, version: '1.0.1-m2a' });
+    const tBumpedCatalog = getStaticCatalogOdDemandTable(bumpedCatalog, RULES_VERSION);
+    expect(tBumpedCatalog !== t1).toBe(true);
+
+    // Zero-population airport APT_ZERO is excluded from activePairs
+    expect(t1.getPairBaseDemand(asAirportId('APT_WST'), asAirportId('APT_ZERO'))).toBeNull();
+    const wstInd = t1.getPairBaseDemand(asAirportId('APT_WST'), asAirportId('APT_IND'));
+    expect(wstInd !== null).toBe(true);
+    if (wstInd) {
+      expect(
+        wstInd.segmentTotals.leisure +
+          wstInd.segmentTotals.business +
+          wstInd.segmentTotals.premium,
+      ).toBe(wstInd.weeklyPotentialDemand);
+    }
   });
 });

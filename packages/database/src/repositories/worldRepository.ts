@@ -1,9 +1,12 @@
 import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
+  CommandSchema,
   asAircraftTypeId,
+  asAirlineId,
   asAirportId,
   asBatchId,
+  asCatalogId,
   asCommandId,
   asJobId,
   asSimMinute,
@@ -15,6 +18,7 @@ import {
   type CatalogBundle,
   type CatalogId,
   type CommandBatch,
+  type CommandEnvelope,
   type CommandStatus,
   type JobId,
   type JobStatus,
@@ -29,10 +33,16 @@ import {
   type CommitChunkInput,
   type CreateAdvanceJobInput,
   type CreateWorldInput,
+  type FailAdvanceJobInput,
+  type LedgerEntryInput,
+  type MaterializeSnapshotInput,
   type PersistedBatchRecord,
   type PersistedCommandRecord,
   type PersistedEventRecord,
   type PersistedJobRecord,
+  type PersistedLedgerEntryRecord,
+  type PersistedWeeklyReportRecord,
+  type ReclaimExpiredJobInput,
   type ReplayLog,
   type WorldRecord,
   type WorldRepository,
@@ -130,6 +140,44 @@ function getPgConstraintName(error: unknown): string | undefined {
     }
   }
   return undefined;
+}
+
+function validateBalancedLedgerInputs(entries: readonly LedgerEntryInput[]): void {
+  if (entries.length === 0) {
+    return;
+  }
+  const txTotals = new Map<string, { debit: bigint; credit: bigint }>();
+  for (const entry of entries) {
+    if (entry.debitCents < 0n || entry.creditCents < 0n) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `Negative ledger entry amount on "${entry.entryId}"`,
+      );
+    }
+    const singleSide =
+      (entry.debitCents > 0n && entry.creditCents === 0n) ||
+      (entry.debitCents === 0n && entry.creditCents > 0n);
+    if (!singleSide) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `Ledger entry "${entry.entryId}" must have exactly one positive side`,
+      );
+    }
+    const prev = txTotals.get(entry.transactionId) ?? { debit: 0n, credit: 0n };
+    txTotals.set(entry.transactionId, {
+      debit: prev.debit + entry.debitCents,
+      credit: prev.credit + entry.creditCents,
+    });
+  }
+
+  for (const [transactionId, totals] of txTotals.entries()) {
+    if (totals.debit !== totals.credit) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `Unbalanced ledger transaction "${transactionId}": debit=${totals.debit.toString()} credit=${totals.credit.toString()}`,
+      );
+    }
+  }
 }
 
 export class DrizzleWorldRepository implements WorldRepository {
@@ -264,6 +312,30 @@ export class DrizzleWorldRepository implements WorldRepository {
     });
   }
 
+  public async getCatalogBundle(
+    catalogId: CatalogId,
+  ): Promise<{ bundle: CatalogBundle; contentHash: string } | null> {
+    const [catRow] = await this.serialize(async () =>
+      this.db.select().from(schema.catalogs).where(eq(schema.catalogs.id, catalogId)),
+    );
+    if (!catRow) {
+      return null;
+    }
+    const airports = await this.listAirports(catalogId);
+    const aircraftTypes = await this.listAircraftTypes(catalogId);
+    return {
+      bundle: {
+        catalogId: asCatalogId(catRow.id),
+        version: catRow.version,
+        provenance: catRow.provenance,
+        licenseId: catRow.licenseId,
+        airports,
+        aircraftTypes,
+      },
+      contentHash: catRow.contentHash,
+    };
+  }
+
   public async listAirports(catalogId: CatalogId): Promise<AirportFixture[]> {
     return this.serialize(async () => {
       const rows = await this.db
@@ -328,6 +400,13 @@ export class DrizzleWorldRepository implements WorldRepository {
   }
 
   public async createWorld(input: CreateWorldInput): Promise<WorldRecord> {
+    if (input.initialLedgerEntries && input.initialLedgerEntries.length > 0) {
+      validateBalancedLedgerInputs(input.initialLedgerEntries);
+    }
+    const initialVersion = input.initialVersion ?? 0;
+    const simMinute = input.simMinute ?? asSimMinute(0);
+    const eventCursor = input.eventCursor ?? '0:0:0';
+
     return this.serialize(async () => {
       try {
         return await this.db.transaction(async (tx) => {
@@ -341,9 +420,9 @@ export class DrizzleWorldRepository implements WorldRepository {
               rulesVersion: input.rulesVersion,
               catalogId: input.catalogId,
               catalogVersion: input.catalogVersion,
-              currentVersion: 0,
-              simMinute: 0,
-              eventCursor: '0:0:0',
+              currentVersion: initialVersion,
+              simMinute: Number(simMinute),
+              eventCursor,
               status: 'READY',
               claimToken: null,
             })
@@ -355,11 +434,27 @@ export class DrizzleWorldRepository implements WorldRepository {
 
           await tx.insert(schema.snapshots).values({
             worldId: input.id,
-            version: 0,
+            version: initialVersion,
             schemaVersion: input.schemaVersion,
             stateJson: input.initialStateJson,
             stateHash: input.initialStateHash,
           });
+
+          if (input.initialLedgerEntries && input.initialLedgerEntries.length > 0) {
+            await tx.insert(schema.ledgerEntries).values(
+              input.initialLedgerEntries.map((entry) => ({
+                worldId: input.id,
+                entryId: entry.entryId,
+                version: initialVersion,
+                airlineId: entry.airlineId,
+                account: entry.account,
+                debitCents: entry.debitCents,
+                creditCents: entry.creditCents,
+                transactionId: entry.transactionId,
+                settlementId: entry.settlementId,
+              })),
+            );
+          }
 
           return mapWorldRow(inserted);
         });
@@ -442,6 +537,39 @@ export class DrizzleWorldRepository implements WorldRepository {
           payload: row.payload,
         })),
       };
+    });
+  }
+
+  public async materializeSnapshot(input: MaterializeSnapshotInput): Promise<void> {
+    await this.serialize(async () => {
+      await this.db.transaction(async (tx) => {
+        const [worldRow] = await tx
+          .select()
+          .from(schema.worlds)
+          .where(eq(schema.worlds.id, input.worldId))
+          .for('update');
+        if (!worldRow) {
+          throw new PersistenceNotFoundError(`World "${input.worldId}" not found`);
+        }
+        if (worldRow.status !== 'READY' || worldRow.currentVersion !== input.expectedVersion) {
+          throw new PersistenceConflictError(
+            'STALE_VERSION',
+            `Cannot materialize snapshot at version ${String(input.expectedVersion)} (world status=${worldRow.status}, version=${String(worldRow.currentVersion)})`,
+          );
+        }
+        await tx
+          .insert(schema.snapshots)
+          .values({
+            worldId: input.worldId,
+            version: input.expectedVersion,
+            schemaVersion: input.schemaVersion,
+            stateJson: input.stateJson,
+            stateHash: input.stateHash,
+          })
+          .onConflictDoNothing({
+            target: [schema.snapshots.worldId, schema.snapshots.version],
+          });
+      });
     });
   }
 
@@ -542,6 +670,124 @@ export class DrizzleWorldRepository implements WorldRepository {
         .from(schema.commandBatches)
         .where(and(eq(schema.commandBatches.worldId, worldId), eq(schema.commandBatches.batchId, batchId)));
       return row ? mapBatchRow(row) : null;
+    });
+  }
+
+  public async listPendingCommandBatches(
+    worldId: WorldId,
+    expectedVersion?: number,
+  ): Promise<CommandBatch[]> {
+    return this.serialize(async () => {
+      const batchRows = await this.db
+        .select()
+        .from(schema.commandBatches)
+        .where(
+          expectedVersion !== undefined
+            ? and(
+                eq(schema.commandBatches.worldId, worldId),
+                eq(schema.commandBatches.status, 'PENDING'),
+                eq(schema.commandBatches.expectedVersion, expectedVersion),
+              )
+            : and(
+                eq(schema.commandBatches.worldId, worldId),
+                eq(schema.commandBatches.status, 'PENDING'),
+              ),
+        )
+        .orderBy(asc(schema.commandBatches.createdAt), asc(schema.commandBatches.batchId));
+
+      if (batchRows.length === 0) {
+        return [];
+      }
+
+      const cmdRows = await this.db
+        .select()
+        .from(schema.commands)
+        .where(and(eq(schema.commands.worldId, worldId), eq(schema.commands.status, 'PENDING')))
+        .orderBy(asc(schema.commands.sequence));
+
+      const commandsByBatch = new Map<string, CommandEnvelope[]>();
+      for (const cmdRow of cmdRows) {
+        const list = commandsByBatch.get(cmdRow.batchId) ?? [];
+        list.push({
+          id: asCommandId(cmdRow.commandId),
+          worldId: asWorldId(cmdRow.worldId),
+          airlineId: asAirlineId(cmdRow.airlineId),
+          expectedVersion: cmdRow.expectedVersion,
+          command: CommandSchema.parse(cmdRow.payload),
+        });
+        commandsByBatch.set(cmdRow.batchId, list);
+      }
+
+      const batches: CommandBatch[] = [];
+      for (const bRow of batchRows) {
+        const cmds = commandsByBatch.get(bRow.batchId) ?? [];
+        if (cmds.length > 0) {
+          batches.push({
+            id: asBatchId(bRow.batchId),
+            commands: cmds,
+          });
+        }
+      }
+      return batches;
+    });
+  }
+
+  public async listLedgerEntries(
+    worldId: WorldId,
+    airlineId?: string,
+  ): Promise<PersistedLedgerEntryRecord[]> {
+    return this.serialize(async () => {
+      const rows = await this.db
+        .select()
+        .from(schema.ledgerEntries)
+        .where(
+          airlineId !== undefined
+            ? and(
+                eq(schema.ledgerEntries.worldId, worldId),
+                eq(schema.ledgerEntries.airlineId, airlineId),
+              )
+            : eq(schema.ledgerEntries.worldId, worldId),
+        )
+        .orderBy(asc(schema.ledgerEntries.version), asc(schema.ledgerEntries.entryId));
+
+      return rows.map((row) => ({
+        worldId: asWorldId(row.worldId),
+        version: row.version,
+        entryId: row.entryId,
+        airlineId: row.airlineId,
+        account: row.account,
+        debitCents: row.debitCents,
+        creditCents: row.creditCents,
+        transactionId: row.transactionId,
+        settlementId: row.settlementId,
+      }));
+    });
+  }
+
+  public async listWeeklyReports(
+    worldId: WorldId,
+    airlineId?: string,
+  ): Promise<PersistedWeeklyReportRecord[]> {
+    return this.serialize(async () => {
+      const rows = await this.db
+        .select()
+        .from(schema.weeklyReports)
+        .where(
+          airlineId !== undefined
+            ? and(
+                eq(schema.weeklyReports.worldId, worldId),
+                eq(schema.weeklyReports.airlineId, airlineId),
+              )
+            : eq(schema.weeklyReports.worldId, worldId),
+        )
+        .orderBy(asc(schema.weeklyReports.week), asc(schema.weeklyReports.airlineId));
+
+      return rows.map((row) => ({
+        worldId: asWorldId(row.worldId),
+        week: row.week,
+        airlineId: row.airlineId,
+        metricsJson: row.metricsJson,
+      }));
     });
   }
 
@@ -690,46 +936,176 @@ export class DrizzleWorldRepository implements WorldRepository {
     });
   }
 
+  public async reclaimExpiredAdvanceJob(
+    input: ReclaimExpiredJobInput,
+  ): Promise<{ world: WorldRecord; job: PersistedJobRecord }> {
+    return this.serialize(async () => {
+      return this.db.transaction(async (tx) => {
+        const [worldRow] = await tx
+          .select()
+          .from(schema.worlds)
+          .where(eq(schema.worlds.id, input.worldId))
+          .for('update');
+        if (!worldRow) {
+          throw new PersistenceNotFoundError(`World "${input.worldId}" not found`);
+        }
+
+        const [jobRow] = await tx
+          .select()
+          .from(schema.jobs)
+          .where(and(eq(schema.jobs.worldId, input.worldId), eq(schema.jobs.id, input.jobId)))
+          .for('update');
+        if (!jobRow) {
+          throw new PersistenceNotFoundError(
+            `Job "${input.jobId}" not found on world "${input.worldId}"`,
+          );
+        }
+
+        if (jobRow.status !== 'PENDING' && jobRow.status !== 'RUNNING') {
+          throw new PersistenceConflictError(
+            'STALE_VERSION',
+            `Cannot reclaim terminal job "${input.jobId}" in status "${jobRow.status}"`,
+          );
+        }
+
+        if (jobRow.leaseUntil !== null && jobRow.leaseUntil.getTime() > input.now.getTime()) {
+          throw new PersistenceConflictError(
+            'WORLD_BUSY',
+            `Job "${input.jobId}" lease has not expired (${jobRow.leaseUntil.toISOString()} > ${input.now.toISOString()})`,
+          );
+        }
+
+        const [updatedJob] = await tx
+          .update(schema.jobs)
+          .set({
+            status: 'RUNNING',
+            stage: 'RECLAIMED',
+            fencingToken: input.newFencingToken,
+            leaseUntil: input.newLeaseUntil,
+            updatedAt: input.now,
+          })
+          .where(and(eq(schema.jobs.id, input.jobId), eq(schema.jobs.worldId, input.worldId)))
+          .returning();
+
+        const [updatedWorld] = await tx
+          .update(schema.worlds)
+          .set({
+            status: 'RUNNING',
+            claimToken: input.newFencingToken,
+            updatedAt: input.now,
+          })
+          .where(eq(schema.worlds.id, input.worldId))
+          .returning();
+
+        if (!updatedJob || !updatedWorld) {
+          throw new Error('Failed to reclaim expired advance job');
+        }
+
+        return {
+          world: mapWorldRow(updatedWorld),
+          job: mapJobRow(updatedJob),
+        };
+      });
+    });
+  }
+
+  public async failAdvanceJob(input: FailAdvanceJobInput): Promise<WorldRecord> {
+    return this.serialize(async () => {
+      return this.db.transaction(async (tx) => {
+        const [jobRow] = await tx
+          .select()
+          .from(schema.jobs)
+          .where(and(eq(schema.jobs.worldId, input.worldId), eq(schema.jobs.id, input.jobId)))
+          .for('update');
+
+        if (!jobRow) {
+          throw new PersistenceNotFoundError(`Job "${input.jobId}" not found`);
+        }
+        if (jobRow.fencingToken !== input.claimToken) {
+          throw new PersistenceConflictError(
+            'STALE_VERSION',
+            `Stale fencing token when failing job "${input.jobId}"`,
+          );
+        }
+
+        const nextStatus: WorldStatus = input.markWorldFailed ? 'FAILED' : 'READY';
+        const [updatedWorld] = await tx
+          .update(schema.worlds)
+          .set({
+            status: nextStatus,
+            claimToken: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.worlds.id, input.worldId),
+              eq(schema.worlds.claimToken, input.claimToken),
+            ),
+          )
+          .returning();
+
+        if (!updatedWorld) {
+          throw new PersistenceConflictError(
+            'STALE_VERSION',
+            `World "${input.worldId}" claim token mismatch during failAdvanceJob`,
+          );
+        }
+
+        await tx
+          .update(schema.jobs)
+          .set({
+            status: 'FAILED',
+            stage: 'FAILED',
+            leaseUntil: null,
+            error: input.error,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(schema.jobs.id, input.jobId), eq(schema.jobs.worldId, input.worldId)));
+
+        return mapWorldRow(updatedWorld);
+      });
+    });
+  }
+
   public async commitChunk(input: CommitChunkInput): Promise<WorldRecord> {
     // Validate double-entry ledger balance before starting the database transaction.
     if (input.ledgerEntries && input.ledgerEntries.length > 0) {
-      const txTotals = new Map<string, { debit: bigint; credit: bigint }>();
-      for (const entry of input.ledgerEntries) {
-        if (entry.debitCents < 0n || entry.creditCents < 0n) {
-          throw new PersistenceConflictError(
-            'INVARIANT_VIOLATION',
-            `Negative ledger entry amount on "${entry.entryId}"`,
-          );
-        }
-        const singleSide =
-          (entry.debitCents > 0n && entry.creditCents === 0n) ||
-          (entry.debitCents === 0n && entry.creditCents > 0n);
-        if (!singleSide) {
-          throw new PersistenceConflictError(
-            'INVARIANT_VIOLATION',
-            `Ledger entry "${entry.entryId}" must have exactly one positive side`,
-          );
-        }
-        const prev = txTotals.get(entry.transactionId) ?? { debit: 0n, credit: 0n };
-        txTotals.set(entry.transactionId, {
-          debit: prev.debit + entry.debitCents,
-          credit: prev.credit + entry.creditCents,
-        });
-      }
-
-      for (const [transactionId, totals] of txTotals.entries()) {
-        if (totals.debit !== totals.credit) {
-          throw new PersistenceConflictError(
-            'INVARIANT_VIOLATION',
-            `Unbalanced ledger transaction "${transactionId}": debit=${totals.debit.toString()} credit=${totals.credit.toString()}`,
-          );
-        }
-      }
+      validateBalancedLedgerInputs(input.ledgerEntries);
     }
 
     return this.serialize(async () => {
       return this.db.transaction(async (tx) => {
-        const nextWorldStatus: WorldStatus = input.jobStatus === 'FAILED' ? 'FAILED' : 'READY';
+        if (input.jobId) {
+          const [jobRow] = await tx
+            .select()
+            .from(schema.jobs)
+            .where(and(eq(schema.jobs.id, input.jobId), eq(schema.jobs.worldId, input.worldId)))
+            .for('update');
+          if (!jobRow) {
+            throw new PersistenceNotFoundError(`Job "${input.jobId}" not found`);
+          }
+          if (jobRow.status !== 'PENDING' && jobRow.status !== 'RUNNING') {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Cannot commit chunk for inactive job "${input.jobId}" in status "${jobRow.status}"`,
+            );
+          }
+          if (input.fencingToken !== undefined && jobRow.fencingToken !== input.fencingToken) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Fencing token rejected for job "${input.jobId}"`,
+            );
+          }
+        }
+
+        const keepClaimed = input.keepClaimed === true && input.jobStatus === undefined;
+        const nextWorldStatus: WorldStatus = keepClaimed
+          ? 'RUNNING'
+          : input.jobStatus === 'FAILED'
+            ? 'FAILED'
+            : 'READY';
+        const nextClaimToken = keepClaimed ? input.claimToken : null;
+
         const [updatedWorld] = await tx
           .update(schema.worlds)
           .set({
@@ -737,7 +1113,7 @@ export class DrizzleWorldRepository implements WorldRepository {
             simMinute: input.simMinute,
             eventCursor: input.eventCursor,
             status: nextWorldStatus,
-            claimToken: null,
+            claimToken: nextClaimToken,
             updatedAt: new Date(),
           })
           .where(
@@ -854,9 +1230,20 @@ export class DrizzleWorldRepository implements WorldRepository {
             .update(schema.jobs)
             .set({
               status: input.jobStatus,
-              stage: input.jobStatus === 'SUCCEEDED' ? 'COMMITTED' : 'FAILED',
+              stage: input.jobStage ?? (input.jobStatus === 'SUCCEEDED' ? 'COMMITTED' : 'FAILED'),
               committedVersion: input.jobStatus === 'SUCCEEDED' ? input.newVersion : null,
+              leaseUntil: null,
               error: input.jobError ?? null,
+              updatedAt: new Date(),
+            })
+            .where(and(eq(schema.jobs.id, input.jobId), eq(schema.jobs.worldId, input.worldId)));
+        } else if (input.jobId && keepClaimed) {
+          await tx
+            .update(schema.jobs)
+            .set({
+              status: 'RUNNING',
+              stage: input.jobStage ?? 'RUNNING',
+              ...(input.jobLeaseUntil ? { leaseUntil: input.jobLeaseUntil } : {}),
               updatedAt: new Date(),
             })
             .where(and(eq(schema.jobs.id, input.jobId), eq(schema.jobs.worldId, input.worldId)));

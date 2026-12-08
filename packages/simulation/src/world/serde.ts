@@ -1,0 +1,721 @@
+import {
+  RngStateSnapshotSchema,
+  ScheduleRevisionSchema,
+  WorldStatusSchema,
+  asAircraftId,
+  asAircraftTypeId,
+  asAirlineId,
+  asAirportId,
+  asBookingId,
+  asCatalogId,
+  asCohortId,
+  asEventId,
+  asOccurrenceId,
+  asOfferId,
+  asPartnershipId,
+  asRevisionId,
+  asRotationId,
+  asServiceId,
+  asSimMinute,
+  asThroughServiceId,
+  asWorldId,
+  type SimMinute,
+} from '@airline-tycoon/shared';
+import { EVENT_PRIORITY, type EventPriorityCode } from '../clock/index.js';
+import type { AirlineLedgerBalances } from '../ledger/index.js';
+import { serializeCanonicalWorldState } from './canonical.js';
+import type {
+  AircraftLifecycle,
+  AircraftScheduleState,
+  AircraftState,
+  AirlineState,
+  AirlineStatus,
+  BookingLifecycleStatus,
+  BookingManifestState,
+  CommercialServiceState,
+  ConnectionKind,
+  FareSnapshot,
+  PartnershipOfferState,
+  PartnershipOfferStatus,
+  PartnershipState,
+  PassengerItineraryState,
+  PassengerSegment,
+  QueuedEventKind,
+  QueuedSimulationEvent,
+  ScheduledLegState,
+  ServiceLifecycle,
+  SimulationClockCursor,
+  ThroughServiceState,
+  WeeklyAirlineMetricsBucket,
+  WeeklyMetricsAccumulator,
+  WorldState,
+} from './index.js';
+
+const VALID_PRIORITIES = new Set<number>(Object.values(EVENT_PRIORITY));
+const DECIMAL_BIGINT_REGEX = /^-?[0-9]+$/;
+
+/**
+ * Formats an authoritative SimulationClockCursor into the canonical `simMinute:phase:sequence` string
+ * persisted in `worlds.event_cursor`.
+ */
+export function formatEventCursor(clock: SimulationClockCursor): string {
+  return `${String(clock.simMinute)}:${String(clock.phase)}:${String(clock.sequence)}`;
+}
+
+/**
+ * Parses and validates a `simMinute:phase:sequence` event cursor string.
+ */
+export function parseEventCursor(cursor: string): SimulationClockCursor {
+  const parts = cursor.split(':');
+  if (parts.length !== 3) {
+    throw new RangeError(`Invalid event_cursor format "${cursor}" (expected "simMinute:phase:sequence")`);
+  }
+  const [minStr, phaseStr, seqStr] = parts;
+  if (!minStr || !phaseStr || !seqStr) {
+    throw new RangeError(`Invalid event_cursor "${cursor}"`);
+  }
+  if (!/^[0-9]+$/.test(minStr) || !/^[0-9]+$/.test(phaseStr) || !/^[0-9]+$/.test(seqStr)) {
+    throw new RangeError(`Non-numeric component in event_cursor "${cursor}"`);
+  }
+  const minNum = Number(minStr);
+  const phaseNum = Number(phaseStr);
+  const seqNum = Number(seqStr);
+  if (!Number.isSafeInteger(minNum) || !Number.isSafeInteger(phaseNum) || !Number.isSafeInteger(seqNum)) {
+    throw new RangeError(`Unsafe integer component in event_cursor "${cursor}"`);
+  }
+  if (!VALID_PRIORITIES.has(phaseNum)) {
+    throw new RangeError(`Invalid event priority phase ${String(phaseNum)} in event_cursor "${cursor}"`);
+  }
+  return {
+    simMinute: asSimMinute(minNum),
+    phase: phaseNum as EventPriorityCode,
+    sequence: seqNum,
+  };
+}
+
+/**
+ * Serializes an authoritative WorldState to a canonical JSON-safe object where all `bigint` fields
+ * are encoded as explicit base-10 decimal strings and operational metadata is stripped.
+ */
+export function serializeWorldStateToJson(state: WorldState): Record<string, unknown> {
+  return JSON.parse(serializeCanonicalWorldState(state)) as Record<string, unknown>;
+}
+
+function asObj(val: unknown, label: string): Record<string, unknown> {
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+    throw new TypeError(`${label} must be a non-null plain object`);
+  }
+  return val as Record<string, unknown>;
+}
+
+function asStr(val: unknown, label: string): string {
+  if (typeof val !== 'string') {
+    throw new TypeError(`${label} must be a string`);
+  }
+  return val;
+}
+
+function asNonEmptyStr(val: unknown, label: string): string {
+  const s = asStr(val, label);
+  if (s.length === 0) {
+    throw new RangeError(`${label} must be a non-empty string`);
+  }
+  return s;
+}
+
+function asBool(val: unknown, label: string): boolean {
+  if (typeof val !== 'boolean') {
+    throw new TypeError(`${label} must be a boolean`);
+  }
+  return val;
+}
+
+function asSafeInt(val: unknown, label: string, min?: number): number {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val)) {
+    throw new TypeError(`${label} must be a safe integer`);
+  }
+  if (min !== undefined && val < min) {
+    throw new RangeError(`${label} must be >= ${String(min)}, received ${String(val)}`);
+  }
+  return val;
+}
+
+function asDecimalBigInt(val: unknown, label: string): bigint {
+  if (typeof val !== 'string' || !DECIMAL_BIGINT_REGEX.test(val)) {
+    throw new TypeError(`${label} must be an explicit decimal string for bigint`);
+  }
+  return BigInt(val);
+}
+
+function asSimMin(val: unknown, label: string): SimMinute {
+  return asSimMinute(asSafeInt(val, label, 0));
+}
+
+function asOptionalSimMin(val: unknown, label: string): SimMinute | null {
+  if (val === null) {
+    return null;
+  }
+  return asSimMin(val, label);
+}
+
+function parseAirlineStatus(val: unknown, label: string): AirlineStatus {
+  if (val === 'active' || val === 'distressed' || val === 'bankrupt') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseAircraftLifecycle(val: unknown, label: string): AircraftLifecycle {
+  if (val === 'active' || val === 'retiring' || val === 'sold') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseServiceLifecycle(val: unknown, label: string): ServiceLifecycle {
+  if (val === 'active' || val === 'discontinuing' || val === 'discontinued') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseConnectionKind(val: unknown, label: string): ConnectionKind {
+  if (val === 'through' || val === 'same-airline' || val === 'partner' || val === 'self-transfer') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parsePassengerSegment(val: unknown, label: string): PassengerSegment {
+  if (val === 'leisure' || val === 'business' || val === 'premium') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseBookingStatus(val: unknown, label: string): BookingLifecycleStatus {
+  if (val === 'booked' || val === 'inTransit' || val === 'completed') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseOfferStatus(val: unknown, label: string): PartnershipOfferStatus {
+  if (val === 'pending' || val === 'accepted' || val === 'rejected' || val === 'expired') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+const VALID_EVENT_KINDS = new Set<QueuedEventKind>([
+  'departure',
+  'arrival',
+  'demand_refresh',
+  'ai_planning',
+  'accounting_close',
+  'command_batch',
+  'revision_activation',
+  'service_discontinuation',
+  'aircraft_retirement',
+]);
+
+function parseEventKind(val: unknown, label: string): QueuedEventKind {
+  if (typeof val === 'string' && VALID_EVENT_KINDS.has(val as QueuedEventKind)) {
+    return val as QueuedEventKind;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseLedgerBalances(raw: unknown, label: string): AirlineLedgerBalances {
+  const obj = asObj(raw, label);
+  return {
+    cash: asDecimalBigInt(obj.cash, `${label}.cash`),
+    aircraft_assets: asDecimalBigInt(obj.aircraft_assets, `${label}.aircraft_assets`),
+    accumulated_depreciation: asDecimalBigInt(
+      obj.accumulated_depreciation,
+      `${label}.accumulated_depreciation`,
+    ),
+    debt: asDecimalBigInt(obj.debt, `${label}.debt`),
+    equity: asDecimalBigInt(obj.equity, `${label}.equity`),
+    ticket_revenue: asDecimalBigInt(obj.ticket_revenue, `${label}.ticket_revenue`),
+    operating_expenses: asDecimalBigInt(obj.operating_expenses, `${label}.operating_expenses`),
+    depreciation_expense: asDecimalBigInt(obj.depreciation_expense, `${label}.depreciation_expense`),
+    interest_expense: asDecimalBigInt(obj.interest_expense, `${label}.interest_expense`),
+  };
+}
+
+function parseFareHistory(raw: unknown, label: string): readonly FareSnapshot[] {
+  if (!Array.isArray(raw)) {
+    throw new TypeError(`${label} must be an array`);
+  }
+  return raw.map((item, idx) => {
+    const obj = asObj(item, `${label}[${String(idx)}]`);
+    return {
+      fareCents: asDecimalBigInt(obj.fareCents, `${label}[${String(idx)}].fareCents`),
+      effectiveAtMinute: asSimMin(
+        obj.effectiveAtMinute,
+        `${label}[${String(idx)}].effectiveAtMinute`,
+      ),
+    };
+  });
+}
+
+function parseWeeklyBucket(raw: unknown, label: string): WeeklyAirlineMetricsBucket {
+  const obj = asObj(raw, label);
+  const depObj = asObj(obj.departuresByAirport, `${label}.departuresByAirport`);
+  const departuresByAirport: Record<string, number> = {};
+  for (const [k, v] of Object.entries(depObj)) {
+    departuresByAirport[k] = asSafeInt(v, `${label}.departuresByAirport.${k}`, 0);
+  }
+
+  const odObj = asObj(obj.completedOdTripsByMarket, `${label}.completedOdTripsByMarket`);
+  const completedOdTripsByMarket: Record<string, bigint> = {};
+  for (const [k, v] of Object.entries(odObj)) {
+    completedOdTripsByMarket[k] = asDecimalBigInt(v, `${label}.completedOdTripsByMarket.${k}`);
+  }
+
+  return {
+    offeredSeats: asDecimalBigInt(obj.offeredSeats, `${label}.offeredSeats`),
+    boardedSeats: asDecimalBigInt(obj.boardedSeats, `${label}.boardedSeats`),
+    rpkMeters: asDecimalBigInt(obj.rpkMeters, `${label}.rpkMeters`),
+    askMeters: asDecimalBigInt(obj.askMeters, `${label}.askMeters`),
+    legRevenueCents: asDecimalBigInt(obj.legRevenueCents, `${label}.legRevenueCents`),
+    legOperatingCostCents: asDecimalBigInt(
+      obj.legOperatingCostCents,
+      `${label}.legOperatingCostCents`,
+    ),
+    disposalGainOrLossCents: asDecimalBigInt(
+      obj.disposalGainOrLossCents,
+      `${label}.disposalGainOrLossCents`,
+    ),
+    blockMinutesFlown: asSafeInt(obj.blockMinutesFlown, `${label}.blockMinutesFlown`, 0),
+    flightsCompleted: asSafeInt(obj.flightsCompleted, `${label}.flightsCompleted`, 0),
+    baseReturns: asSafeInt(obj.baseReturns, `${label}.baseReturns`, 0),
+    localPassengers: asDecimalBigInt(obj.localPassengers, `${label}.localPassengers`),
+    throughPassengers: asDecimalBigInt(obj.throughPassengers, `${label}.throughPassengers`),
+    transferPassengers: asDecimalBigInt(obj.transferPassengers, `${label}.transferPassengers`),
+    completedOdTrips: asDecimalBigInt(obj.completedOdTrips, `${label}.completedOdTrips`),
+    departuresByAirport,
+    completedOdTripsByMarket,
+  };
+}
+
+/**
+ * Deserializes and strictly validates a JSON-decoded WorldState checkpoint or save bundle payload,
+ * restoring all decimal-string `bigint` values and branded domain identifiers.
+ */
+export function deserializeWorldStateFromJson(raw: unknown): WorldState {
+  const root = asObj(raw, 'WorldState');
+
+  const clockObj = asObj(root.clock, 'WorldState.clock');
+  const phaseNum = asSafeInt(clockObj.phase, 'WorldState.clock.phase', 0);
+  if (!VALID_PRIORITIES.has(phaseNum)) {
+    throw new RangeError(`Invalid WorldState.clock.phase: ${String(phaseNum)}`);
+  }
+  const clock: SimulationClockCursor = {
+    simMinute: asSimMin(clockObj.simMinute, 'WorldState.clock.simMinute'),
+    phase: phaseNum as EventPriorityCode,
+    sequence: asSafeInt(clockObj.sequence, 'WorldState.clock.sequence', 0),
+  };
+
+  const rng = RngStateSnapshotSchema.parse(root.rng);
+  if (rng.state[0] === 0 && rng.state[1] === 0 && rng.state[2] === 0 && rng.state[3] === 0) {
+    throw new RangeError('WorldState.rng xoshiro128++ state cannot be all zeroes');
+  }
+
+  const settingsObj = asObj(root.settings, 'WorldState.settings');
+  const settings = {
+    maxPartnersPerAirline: asSafeInt(
+      settingsObj.maxPartnersPerAirline,
+      'WorldState.settings.maxPartnersPerAirline',
+      0,
+    ),
+  };
+
+  const airlinesObj = asObj(root.airlines, 'WorldState.airlines');
+  const airlines: Record<string, AirlineState> = {};
+  for (const [key, val] of Object.entries(airlinesObj)) {
+    const obj = asObj(val, `airlines.${key}`);
+    const id = asAirlineId(asNonEmptyStr(obj.id, `airlines.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`Airline record key "${key}" does not match id "${id}"`);
+    }
+    airlines[key] = {
+      id,
+      name: asNonEmptyStr(obj.name, `airlines.${key}.name`),
+      isHuman: asBool(obj.isHuman, `airlines.${key}.isHuman`),
+      homeAirportId: asAirportId(asNonEmptyStr(obj.homeAirportId, `airlines.${key}.homeAirportId`)),
+      status: parseAirlineStatus(obj.status, `airlines.${key}.status`),
+      ledger: parseLedgerBalances(obj.ledger, `airlines.${key}.ledger`),
+    };
+  }
+
+  const fleetObj = asObj(root.fleet, 'WorldState.fleet');
+  const fleet: Record<string, AircraftState> = {};
+  for (const [key, val] of Object.entries(fleetObj)) {
+    const obj = asObj(val, `fleet.${key}`);
+    const id = asAircraftId(asNonEmptyStr(obj.id, `fleet.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`Aircraft record key "${key}" does not match id "${id}"`);
+    }
+    const inFlightRaw = obj.inFlightOccurrenceId;
+    const inFlightOccurrenceId =
+      inFlightRaw === undefined
+        ? undefined
+        : inFlightRaw === null
+          ? null
+          : asOccurrenceId(asNonEmptyStr(inFlightRaw, `fleet.${key}.inFlightOccurrenceId`));
+    const ageWeeks =
+      obj.ageWeeks === undefined
+        ? undefined
+        : asSafeInt(obj.ageWeeks, `fleet.${key}.ageWeeks`, 0);
+
+    fleet[key] = {
+      id,
+      ownerAirlineId: asAirlineId(asNonEmptyStr(obj.ownerAirlineId, `fleet.${key}.ownerAirlineId`)),
+      typeId: asAircraftTypeId(asNonEmptyStr(obj.typeId, `fleet.${key}.typeId`)),
+      maintenanceBaseId: asAirportId(
+        asNonEmptyStr(obj.maintenanceBaseId, `fleet.${key}.maintenanceBaseId`),
+      ),
+      currentAirportId: asAirportId(
+        asNonEmptyStr(obj.currentAirportId, `fleet.${key}.currentAirportId`),
+      ),
+      lifecycle: parseAircraftLifecycle(obj.lifecycle, `fleet.${key}.lifecycle`),
+      purchasePriceCents: asDecimalBigInt(
+        obj.purchasePriceCents,
+        `fleet.${key}.purchasePriceCents`,
+      ),
+      accumulatedDepreciationCents: asDecimalBigInt(
+        obj.accumulatedDepreciationCents,
+        `fleet.${key}.accumulatedDepreciationCents`,
+      ),
+      purchasedAtMinute: asSimMin(obj.purchasedAtMinute, `fleet.${key}.purchasedAtMinute`),
+      groundOccupancyUntilMinute: asSimMin(
+        obj.groundOccupancyUntilMinute,
+        `fleet.${key}.groundOccupancyUntilMinute`,
+      ),
+      retirementEffectiveMinute: asOptionalSimMin(
+        obj.retirementEffectiveMinute,
+        `fleet.${key}.retirementEffectiveMinute`,
+      ),
+      saleSettlementId:
+        obj.saleSettlementId === null
+          ? null
+          : asNonEmptyStr(obj.saleSettlementId, `fleet.${key}.saleSettlementId`),
+      ...(inFlightOccurrenceId !== undefined ? { inFlightOccurrenceId } : {}),
+      ...(ageWeeks !== undefined ? { ageWeeks } : {}),
+    };
+  }
+
+  const servicesObj = asObj(root.services, 'WorldState.services');
+  const services: Record<string, CommercialServiceState> = {};
+  for (const [key, val] of Object.entries(servicesObj)) {
+    const obj = asObj(val, `services.${key}`);
+    const id = asServiceId(asNonEmptyStr(obj.id, `services.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`Service record key "${key}" does not match id "${id}"`);
+    }
+    services[key] = {
+      id,
+      airlineId: asAirlineId(asNonEmptyStr(obj.airlineId, `services.${key}.airlineId`)),
+      originId: asAirportId(asNonEmptyStr(obj.originId, `services.${key}.originId`)),
+      destinationId: asAirportId(asNonEmptyStr(obj.destinationId, `services.${key}.destinationId`)),
+      fareCents: asDecimalBigInt(obj.fareCents, `services.${key}.fareCents`),
+      fareHistory: parseFareHistory(obj.fareHistory, `services.${key}.fareHistory`),
+      lifecycle: parseServiceLifecycle(obj.lifecycle, `services.${key}.lifecycle`),
+      discontinueEffectiveMinute: asOptionalSimMin(
+        obj.discontinueEffectiveMinute,
+        `services.${key}.discontinueEffectiveMinute`,
+      ),
+    };
+  }
+
+  const throughServicesObj = asObj(root.throughServices, 'WorldState.throughServices');
+  const throughServices: Record<string, ThroughServiceState> = {};
+  for (const [key, val] of Object.entries(throughServicesObj)) {
+    const obj = asObj(val, `throughServices.${key}`);
+    const id = asThroughServiceId(asNonEmptyStr(obj.id, `throughServices.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`ThroughService record key "${key}" does not match id "${id}"`);
+    }
+    if (!Array.isArray(obj.legServiceIds) || obj.legServiceIds.length < 2) {
+      throw new RangeError(`throughServices.${key}.legServiceIds must have >= 2 legs`);
+    }
+    throughServices[key] = {
+      id,
+      airlineId: asAirlineId(asNonEmptyStr(obj.airlineId, `throughServices.${key}.airlineId`)),
+      legServiceIds: obj.legServiceIds.map((s, idx) =>
+        asServiceId(asNonEmptyStr(s, `throughServices.${key}.legServiceIds[${String(idx)}]`)),
+      ),
+      fareCents: asDecimalBigInt(obj.fareCents, `throughServices.${key}.fareCents`),
+      fareHistory: parseFareHistory(obj.fareHistory, `throughServices.${key}.fareHistory`),
+      lifecycle: parseServiceLifecycle(obj.lifecycle, `throughServices.${key}.lifecycle`),
+      discontinueEffectiveMinute: asOptionalSimMin(
+        obj.discontinueEffectiveMinute,
+        `throughServices.${key}.discontinueEffectiveMinute`,
+      ),
+    };
+  }
+
+  const schedulesObj = asObj(root.schedules, 'WorldState.schedules');
+  const schedules: Record<string, AircraftScheduleState> = {};
+  for (const [key, val] of Object.entries(schedulesObj)) {
+    const obj = asObj(val, `schedules.${key}`);
+    const aircraftId = asAircraftId(asNonEmptyStr(obj.aircraftId, `schedules.${key}.aircraftId`));
+    if (aircraftId !== key) {
+      throw new RangeError(`Schedule record key "${key}" does not match aircraftId "${aircraftId}"`);
+    }
+    if (!Array.isArray(obj.pendingRevisions)) {
+      throw new TypeError(`schedules.${key}.pendingRevisions must be an array`);
+    }
+    const archivedRevisions =
+      obj.archivedRevisions === undefined
+        ? undefined
+        : Array.isArray(obj.archivedRevisions)
+          ? obj.archivedRevisions.map((r) => ScheduleRevisionSchema.parse(r))
+          : (() => {
+              throw new TypeError(`schedules.${key}.archivedRevisions must be an array`);
+            })();
+
+    schedules[key] = {
+      aircraftId,
+      activeRevision:
+        obj.activeRevision === null ? null : ScheduleRevisionSchema.parse(obj.activeRevision),
+      pendingRevisions: obj.pendingRevisions.map((r) => ScheduleRevisionSchema.parse(r)),
+      ...(archivedRevisions !== undefined && archivedRevisions.length > 0
+        ? { archivedRevisions }
+        : {}),
+    };
+  }
+
+  const occurrencesObj = asObj(root.occurrences, 'WorldState.occurrences');
+  const occurrences: Record<string, ScheduledLegState> = {};
+  for (const [key, val] of Object.entries(occurrencesObj)) {
+    const obj = asObj(val, `occurrences.${key}`);
+    const id = asOccurrenceId(asNonEmptyStr(obj.id, `occurrences.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`Occurrence record key "${key}" does not match id "${id}"`);
+    }
+    occurrences[key] = {
+      id,
+      rotationId: asRotationId(asNonEmptyStr(obj.rotationId, `occurrences.${key}.rotationId`)),
+      revisionId: asRevisionId(asNonEmptyStr(obj.revisionId, `occurrences.${key}.revisionId`)),
+      legId: asNonEmptyStr(obj.legId, `occurrences.${key}.legId`),
+      absoluteRotationStartWeek: asSafeInt(
+        obj.absoluteRotationStartWeek,
+        `occurrences.${key}.absoluteRotationStartWeek`,
+      ),
+      serviceId: asServiceId(asNonEmptyStr(obj.serviceId, `occurrences.${key}.serviceId`)),
+      aircraftId: asAircraftId(asNonEmptyStr(obj.aircraftId, `occurrences.${key}.aircraftId`)),
+      operatingAirlineId: asAirlineId(
+        asNonEmptyStr(obj.operatingAirlineId, `occurrences.${key}.operatingAirlineId`),
+      ),
+      originId: asAirportId(asNonEmptyStr(obj.originId, `occurrences.${key}.originId`)),
+      destinationId: asAirportId(
+        asNonEmptyStr(obj.destinationId, `occurrences.${key}.destinationId`),
+      ),
+      departureMinute: asSimMin(obj.departureMinute, `occurrences.${key}.departureMinute`),
+      arrivalMinute: asSimMin(obj.arrivalMinute, `occurrences.${key}.arrivalMinute`),
+      reservedDwellAfterArrivalMinutes: asSafeInt(
+        obj.reservedDwellAfterArrivalMinutes,
+        `occurrences.${key}.reservedDwellAfterArrivalMinutes`,
+        0,
+      ),
+      capacity: asSafeInt(obj.capacity, `occurrences.${key}.capacity`),
+      reservedSeats: asSafeInt(obj.reservedSeats, `occurrences.${key}.reservedSeats`),
+      frozen: asBool(obj.frozen, `occurrences.${key}.frozen`),
+    };
+  }
+
+  const bookingsObj = asObj(root.bookings, 'WorldState.bookings');
+  const bookings: Record<string, BookingManifestState> = {};
+  for (const [key, val] of Object.entries(bookingsObj)) {
+    const obj = asObj(val, `bookings.${key}`);
+    const id = asBookingId(asNonEmptyStr(obj.id, `bookings.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`Booking record key "${key}" does not match id "${id}"`);
+    }
+    const itinObj = asObj(obj.itinerary, `bookings.${key}.itinerary`);
+    if (!Array.isArray(itinObj.legOccurrenceIds) || !Array.isArray(itinObj.connectionKinds)) {
+      throw new TypeError(`bookings.${key}.itinerary leg arrays are invalid`);
+    }
+    const itinerary: PassengerItineraryState = {
+      id: asNonEmptyStr(itinObj.id, `bookings.${key}.itinerary.id`),
+      nestOwnerAirlineId: asAirlineId(
+        asNonEmptyStr(itinObj.nestOwnerAirlineId, `bookings.${key}.itinerary.nestOwnerAirlineId`),
+      ),
+      legOccurrenceIds: itinObj.legOccurrenceIds.map((occId, i) =>
+        asOccurrenceId(
+          asNonEmptyStr(occId, `bookings.${key}.itinerary.legOccurrenceIds[${String(i)}]`),
+        ),
+      ),
+      connectionKinds: itinObj.connectionKinds.map((ck, i) =>
+        parseConnectionKind(ck, `bookings.${key}.itinerary.connectionKinds[${String(i)}]`),
+      ),
+      totalFareCents: asDecimalBigInt(
+        itinObj.totalFareCents,
+        `bookings.${key}.itinerary.totalFareCents`,
+      ),
+      departureMinute: asSimMin(
+        itinObj.departureMinute,
+        `bookings.${key}.itinerary.departureMinute`,
+      ),
+      arrivalMinute: asSimMin(itinObj.arrivalMinute, `bookings.${key}.itinerary.arrivalMinute`),
+    };
+
+    if (!Array.isArray(obj.legRevenueCents) || !Array.isArray(obj.settledLegOccurrenceIds)) {
+      throw new TypeError(`bookings.${key} revenue/settlement arrays must be arrays`);
+    }
+
+    bookings[key] = {
+      id,
+      cohortId: asCohortId(asNonEmptyStr(obj.cohortId, `bookings.${key}.cohortId`)),
+      itinerary,
+      passengerCount: asSafeInt(obj.passengerCount, `bookings.${key}.passengerCount`),
+      segment: parsePassengerSegment(obj.segment, `bookings.${key}.segment`),
+      legRevenueCents: obj.legRevenueCents.map((rev, i) =>
+        asDecimalBigInt(rev, `bookings.${key}.legRevenueCents[${String(i)}]`),
+      ),
+      settledLegOccurrenceIds: obj.settledLegOccurrenceIds.map((occId, i) =>
+        asOccurrenceId(
+          asNonEmptyStr(occId, `bookings.${key}.settledLegOccurrenceIds[${String(i)}]`),
+        ),
+      ),
+      status: parseBookingStatus(obj.status, `bookings.${key}.status`),
+    };
+  }
+
+  const offersObj = asObj(root.partnershipOffers, 'WorldState.partnershipOffers');
+  const partnershipOffers: Record<string, PartnershipOfferState> = {};
+  for (const [key, val] of Object.entries(offersObj)) {
+    const obj = asObj(val, `partnershipOffers.${key}`);
+    const id = asOfferId(asNonEmptyStr(obj.id, `partnershipOffers.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`PartnershipOffer record key "${key}" does not match id "${id}"`);
+    }
+    partnershipOffers[key] = {
+      id,
+      fromAirlineId: asAirlineId(
+        asNonEmptyStr(obj.fromAirlineId, `partnershipOffers.${key}.fromAirlineId`),
+      ),
+      toAirlineId: asAirlineId(
+        asNonEmptyStr(obj.toAirlineId, `partnershipOffers.${key}.toAirlineId`),
+      ),
+      proposedAtMinute: asSimMin(
+        obj.proposedAtMinute,
+        `partnershipOffers.${key}.proposedAtMinute`,
+      ),
+      status: parseOfferStatus(obj.status, `partnershipOffers.${key}.status`),
+    };
+  }
+
+  const partnershipsObj = asObj(root.partnerships, 'WorldState.partnerships');
+  const partnerships: Record<string, PartnershipState> = {};
+  for (const [key, val] of Object.entries(partnershipsObj)) {
+    const obj = asObj(val, `partnerships.${key}`);
+    const id = asPartnershipId(asNonEmptyStr(obj.id, `partnerships.${key}.id`));
+    if (id !== key) {
+      throw new RangeError(`Partnership record key "${key}" does not match id "${id}"`);
+    }
+    partnerships[key] = {
+      id,
+      airlineAId: asAirlineId(asNonEmptyStr(obj.airlineAId, `partnerships.${key}.airlineAId`)),
+      airlineBId: asAirlineId(asNonEmptyStr(obj.airlineBId, `partnerships.${key}.airlineBId`)),
+      effectiveFromMinute: asSimMin(
+        obj.effectiveFromMinute,
+        `partnerships.${key}.effectiveFromMinute`,
+      ),
+      effectiveUntilMinute: asOptionalSimMin(
+        obj.effectiveUntilMinute,
+        `partnerships.${key}.effectiveUntilMinute`,
+      ),
+    };
+  }
+
+  if (!Array.isArray(root.eventQueue)) {
+    throw new TypeError('WorldState.eventQueue must be an array');
+  }
+  const eventQueue: QueuedSimulationEvent[] = root.eventQueue.map((item, idx) => {
+    const obj = asObj(item, `eventQueue[${String(idx)}]`);
+    const prio = asSafeInt(obj.priority, `eventQueue[${String(idx)}].priority`, 0);
+    if (!VALID_PRIORITIES.has(prio)) {
+      throw new RangeError(`Invalid priority ${String(prio)} at eventQueue[${String(idx)}]`);
+    }
+    return {
+      id: asEventId(asNonEmptyStr(obj.id, `eventQueue[${String(idx)}].id`)),
+      kind: parseEventKind(obj.kind, `eventQueue[${String(idx)}].kind`),
+      simMinute: asSimMin(obj.simMinute, `eventQueue[${String(idx)}].simMinute`),
+      priority: prio as EventPriorityCode,
+      sequence: asSafeInt(obj.sequence, `eventQueue[${String(idx)}].sequence`, 0),
+      payload: asObj(obj.payload, `eventQueue[${String(idx)}].payload`),
+    };
+  });
+
+  if (!Array.isArray(root.settledIds)) {
+    throw new TypeError('WorldState.settledIds must be an array');
+  }
+  const settledIds = root.settledIds.map((id, idx) =>
+    asNonEmptyStr(id, `settledIds[${String(idx)}]`),
+  );
+
+  const eventSequenceCounter =
+    root.eventSequenceCounter === undefined
+      ? undefined
+      : asSafeInt(root.eventSequenceCounter, 'WorldState.eventSequenceCounter', 0);
+
+  let weekAccumulator: WeeklyMetricsAccumulator | undefined;
+  if (root.weekAccumulator !== undefined) {
+    const accObj = asObj(root.weekAccumulator, 'WorldState.weekAccumulator');
+    const byAirlineObj = asObj(accObj.byAirline, 'WorldState.weekAccumulator.byAirline');
+    const byAirline: Record<string, WeeklyAirlineMetricsBucket> = {};
+    for (const [airlineId, b] of Object.entries(byAirlineObj)) {
+      byAirline[airlineId] = parseWeeklyBucket(
+        b,
+        `WorldState.weekAccumulator.byAirline.${airlineId}`,
+      );
+    }
+    weekAccumulator = {
+      weekIndex: asSafeInt(accObj.weekIndex, 'WorldState.weekAccumulator.weekIndex', 0),
+      byAirline,
+    };
+  }
+
+  const pausedForBankruptcy =
+    root.pausedForBankruptcy === undefined
+      ? undefined
+      : asBool(root.pausedForBankruptcy, 'WorldState.pausedForBankruptcy');
+
+  return {
+    worldId: asWorldId(asNonEmptyStr(root.worldId, 'WorldState.worldId')),
+    ownerId: asNonEmptyStr(root.ownerId, 'WorldState.ownerId'),
+    name: asNonEmptyStr(root.name, 'WorldState.name'),
+    seed: asNonEmptyStr(root.seed, 'WorldState.seed'),
+    rulesVersion: asNonEmptyStr(root.rulesVersion, 'WorldState.rulesVersion'),
+    schemaVersion: asSafeInt(root.schemaVersion, 'WorldState.schemaVersion', 1),
+    catalogId: asCatalogId(asNonEmptyStr(root.catalogId, 'WorldState.catalogId')),
+    catalogVersion: asNonEmptyStr(root.catalogVersion, 'WorldState.catalogVersion'),
+    currentVersion: asSafeInt(root.currentVersion, 'WorldState.currentVersion', 0),
+    status: WorldStatusSchema.parse(root.status),
+    clock,
+    rng,
+    settings,
+    cohortGenerationWatermarkMinute: asSimMin(
+      root.cohortGenerationWatermarkMinute,
+      'WorldState.cohortGenerationWatermarkMinute',
+    ),
+    airlines,
+    fleet,
+    services,
+    throughServices,
+    schedules,
+    occurrences,
+    bookings,
+    partnershipOffers,
+    partnerships,
+    eventQueue,
+    settledIds,
+    ...(eventSequenceCounter !== undefined ? { eventSequenceCounter } : {}),
+    ...(weekAccumulator !== undefined ? { weekAccumulator } : {}),
+    ...(pausedForBankruptcy !== undefined ? { pausedForBankruptcy } : {}),
+  };
+}

@@ -1,0 +1,493 @@
+import { MINUTES_PER_WEEK, asSimMinute } from '@airline-tycoon/shared';
+import {
+  RULES_VERSION,
+  STATE_SCHEMA_VERSION,
+  assertValidEventEnqueue,
+} from '../clock/index.js';
+import { validateAirportAircraftCompatibility } from '../fleet/feasibility.js';
+import { validateAircraftTimelineTransitions } from '../fleet/schedule.js';
+import { verifyAccountingEquation } from '../ledger/index.js';
+import type { CatalogIndex } from '../network/catalog.js';
+import { validateAllServiceDiscontinuations } from '../network/services.js';
+import { validateGlobalAirportSlots } from '../network/slots.js';
+import type { WorldState } from './index.js';
+
+export type WorldInvariantCategory =
+  | 'VERSION_COMPATIBILITY'
+  | 'LEDGER_BALANCE'
+  | 'SEAT_AND_MANIFEST_CONSERVATION'
+  | 'FLEET_AND_LOCATION_CONTINUITY'
+  | 'LIFECYCLE_INTEGRITY'
+  | 'EVENT_QUEUE_MONOTONICITY'
+  | 'GLOBAL_SLOT_CAPACITY';
+
+export interface WorldInvariantViolation {
+  readonly category: WorldInvariantCategory;
+  readonly message: string;
+}
+
+export type WorldInvariantValidationResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly violation: WorldInvariantViolation };
+
+function fail(
+  category: WorldInvariantCategory,
+  message: string,
+): WorldInvariantValidationResult {
+  return { ok: false, violation: { category, message } };
+}
+
+/**
+ * Performs comprehensive authoritative domain invariant validation on a deserialized WorldState
+ * prior to publishing an imported save bundle or verifying recovered world integrity
+ * (ARCHITECTURE.md §4):
+ * 1. Schema, rules, and catalog version compatibility
+ * 2. Double-entry ledger balance & gross asset / accumulated depreciation fleet reconciliation
+ * 3. Occurrence seat bounds, passenger manifest seat conservation, and locked revenue conservation
+ * 4. Event queue uniqueness & cursor monotonicity
+ * 5. Service, through-service, and aircraft retirement/sale lifecycle integrity
+ * 6. Circular multi-leg aircraft location continuity, turnaround, base maintenance, and global rolling slots.
+ */
+export function validateWorldStateInvariants(params: {
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+  readonly expectedRulesVersion?: string;
+  readonly expectedSchemaVersion?: number;
+}): WorldInvariantValidationResult {
+  const { state, catalog } = params;
+  const expectedRules = params.expectedRulesVersion ?? RULES_VERSION;
+  const expectedSchema = params.expectedSchemaVersion ?? STATE_SCHEMA_VERSION;
+
+  // 1. Version & catalog compatibility
+  if (state.schemaVersion !== expectedSchema) {
+    return fail(
+      'VERSION_COMPATIBILITY',
+      `Unsupported schemaVersion ${String(state.schemaVersion)}, expected ${String(expectedSchema)}`,
+    );
+  }
+  if (state.rulesVersion !== expectedRules) {
+    return fail(
+      'VERSION_COMPATIBILITY',
+      `Incompatible rulesVersion "${state.rulesVersion}", expected "${expectedRules}"`,
+    );
+  }
+  if (state.catalogId !== catalog.catalogId || state.catalogVersion !== catalog.version) {
+    return fail(
+      'VERSION_COMPATIBILITY',
+      `Catalog mismatch: state expects ${state.catalogId}@${state.catalogVersion}, host loaded ${catalog.catalogId}@${catalog.version}`,
+    );
+  }
+
+  const settledSet = new Set(state.settledIds);
+  if (settledSet.size !== state.settledIds.length) {
+    return fail('LIFECYCLE_INTEGRITY', 'WorldState.settledIds contains duplicate settlement IDs');
+  }
+
+  // 2. Airlines & double-entry ledger balance + fleet book-value reconciliation
+  if (Object.keys(state.airlines).length === 0) {
+    return fail('LEDGER_BALANCE', 'WorldState must contain at least one airline');
+  }
+
+  const fleetAssetsByAirline = new Map<string, bigint>();
+  const fleetDeprByAirline = new Map<string, bigint>();
+
+  for (const aircraft of Object.values(state.fleet)) {
+    if (!state.airlines[aircraft.ownerAirlineId]) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Aircraft "${aircraft.id}" references unknown owner airline "${aircraft.ownerAirlineId}"`,
+      );
+    }
+    const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+    if (!aircraftType) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Aircraft "${aircraft.id}" references unknown aircraftType "${aircraft.typeId}"`,
+      );
+    }
+    const baseAirport = catalog.airports.get(aircraft.maintenanceBaseId);
+    const curAirport = catalog.airports.get(aircraft.currentAirportId);
+    if (!baseAirport || !curAirport) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Aircraft "${aircraft.id}" references unknown airport`,
+      );
+    }
+    const baseCompatErr = validateAirportAircraftCompatibility(baseAirport, aircraftType);
+    if (baseCompatErr !== null) {
+      return fail('FLEET_AND_LOCATION_CONTINUITY', baseCompatErr.message);
+    }
+
+    if (
+      aircraft.purchasePriceCents <= 0n ||
+      aircraft.accumulatedDepreciationCents < 0n ||
+      aircraft.accumulatedDepreciationCents > aircraft.purchasePriceCents
+    ) {
+      return fail(
+        'LEDGER_BALANCE',
+        `Aircraft "${aircraft.id}" has invalid book value / accumulated depreciation`,
+      );
+    }
+
+    if (aircraft.lifecycle === 'sold') {
+      if (!aircraft.saleSettlementId || !settledSet.has(aircraft.saleSettlementId)) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Sold aircraft "${aircraft.id}" is missing its persisted saleSettlementId marker`,
+        );
+      }
+      if (aircraft.inFlightOccurrenceId) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Sold aircraft "${aircraft.id}" cannot be airborne`,
+        );
+      }
+      const sched = state.schedules[aircraft.id];
+      if (sched && (sched.activeRevision !== null || sched.pendingRevisions.length > 0)) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Sold aircraft "${aircraft.id}" cannot retain active or pending schedule revisions`,
+        );
+      }
+    } else {
+      fleetAssetsByAirline.set(
+        aircraft.ownerAirlineId,
+        (fleetAssetsByAirline.get(aircraft.ownerAirlineId) ?? 0n) + aircraft.purchasePriceCents,
+      );
+      fleetDeprByAirline.set(
+        aircraft.ownerAirlineId,
+        (fleetDeprByAirline.get(aircraft.ownerAirlineId) ?? 0n) +
+          aircraft.accumulatedDepreciationCents,
+      );
+
+      if (aircraft.lifecycle === 'retiring' && aircraft.retirementEffectiveMinute === null) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Retiring aircraft "${aircraft.id}" is missing retirementEffectiveMinute`,
+        );
+      }
+
+      if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
+        const airborneOcc = state.occurrences[aircraft.inFlightOccurrenceId];
+        if (!airborneOcc || airborneOcc.aircraftId !== aircraft.id) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" airborne occurrence "${aircraft.inFlightOccurrenceId}" is missing or mismatched`,
+          );
+        }
+        if (
+          airborneOcc.departureMinute > state.clock.simMinute ||
+          airborneOcc.arrivalMinute < state.clock.simMinute ||
+          aircraft.currentAirportId !== airborneOcc.originId
+        ) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" airborne state on "${airborneOcc.id}" is inconsistent with clock or origin airport`,
+          );
+        }
+      } else {
+        const acOccurrences = Object.values(state.occurrences)
+          .filter((o) => o.aircraftId === aircraft.id)
+          .sort((a, b) => a.departureMinute - b.departureMinute);
+        const settledLegs = acOccurrences.filter((o) => settledSet.has(`leg-settle:${o.id}`));
+        const lastSettled = settledLegs[settledLegs.length - 1];
+        if (lastSettled && aircraft.currentAirportId !== lastSettled.destinationId) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" currentAirportId "${aircraft.currentAirportId}" disagrees with latest settled arrival "${lastSettled.destinationId}"`,
+          );
+        }
+        const nextUnflown = acOccurrences.find(
+          (o) => !settledSet.has(`leg-settle:${o.id}`) && o.departureMinute >= state.clock.simMinute,
+        );
+        if (nextUnflown && nextUnflown.originId !== aircraft.currentAirportId) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" currentAirportId "${aircraft.currentAirportId}" disagrees with next scheduled departure origin "${nextUnflown.originId}"`,
+          );
+        }
+      }
+    }
+  }
+
+  for (const airline of Object.values(state.airlines)) {
+    if (!catalog.airports.has(airline.homeAirportId)) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Airline "${airline.id}" home airport "${airline.homeAirportId}" is missing from catalog`,
+      );
+    }
+    const l = airline.ledger;
+    if (
+      l.aircraft_assets < 0n ||
+      l.accumulated_depreciation < 0n ||
+      l.debt < 0n ||
+      l.equity < 0n ||
+      l.ticket_revenue < 0n ||
+      l.depreciation_expense < 0n ||
+      l.interest_expense < 0n
+    ) {
+      return fail(
+        'LEDGER_BALANCE',
+        `Airline "${airline.id}" has invalid negative non-cash account balance`,
+      );
+    }
+    if (!verifyAccountingEquation(l)) {
+      return fail(
+        'LEDGER_BALANCE',
+        `Double-entry accounting equation failed for airline "${airline.id}"`,
+      );
+    }
+    const expectedAssets = fleetAssetsByAirline.get(airline.id) ?? 0n;
+    const expectedDepr = fleetDeprByAirline.get(airline.id) ?? 0n;
+    if (l.aircraft_assets !== expectedAssets || l.accumulated_depreciation !== expectedDepr) {
+      return fail(
+        'LEDGER_BALANCE',
+        `Airline "${airline.id}" ledger aircraft_assets/accumulated_depreciation does not reconcile with active fleet book values`,
+      );
+    }
+  }
+
+  // 3. Occurrences, seat bounds, manifest seat conservation, and locked revenue conservation
+  const manifestSeatsByOccurrence = new Map<string, number>();
+
+  for (const booking of Object.values(state.bookings)) {
+    if (booking.passengerCount <= 0) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Booking "${booking.id}" must have positive passengerCount`,
+      );
+    }
+    if (!state.airlines[booking.itinerary.nestOwnerAirlineId]) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Booking "${booking.id}" references unknown nestOwnerAirlineId "${booking.itinerary.nestOwnerAirlineId}"`,
+      );
+    }
+    const legIds = booking.itinerary.legOccurrenceIds;
+    if (legIds.length === 0 || booking.legRevenueCents.length !== legIds.length) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Booking "${booking.id}" legOccurrenceIds and legRevenueCents length mismatch`,
+      );
+    }
+    if (booking.itinerary.totalFareCents < 0n) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Booking "${booking.id}" has negative totalFareCents`,
+      );
+    }
+
+    let revSum = 0n;
+    for (const split of booking.legRevenueCents) {
+      if (split < 0n) {
+        return fail(
+          'SEAT_AND_MANIFEST_CONSERVATION',
+          `Booking "${booking.id}" has negative legRevenueCents entry`,
+        );
+      }
+      revSum += split;
+    }
+    const expectedRev = booking.itinerary.totalFareCents * BigInt(booking.passengerCount);
+    if (revSum !== expectedRev) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Booking "${booking.id}" legRevenueCents sum (${revSum.toString()}) !== totalFareCents * passengerCount (${expectedRev.toString()})`,
+      );
+    }
+
+    for (let i = 0; i < legIds.length; i += 1) {
+      const occId = legIds[i];
+      if (!occId) continue;
+      const occ = state.occurrences[occId];
+      if (!occ) {
+        return fail(
+          'SEAT_AND_MANIFEST_CONSERVATION',
+          `Booking "${booking.id}" references missing occurrence "${occId}"`,
+        );
+      }
+      if (i > 0) {
+        const prevOccId = legIds[i - 1];
+        const prevOcc = prevOccId ? state.occurrences[prevOccId] : undefined;
+        if (!prevOcc || prevOcc.destinationId !== occ.originId || occ.departureMinute < prevOcc.arrivalMinute) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Booking "${booking.id}" multi-leg itinerary "${prevOccId ?? ''}" -> "${occId}" has broken airport or time continuity`,
+          );
+        }
+      }
+      manifestSeatsByOccurrence.set(
+        occId,
+        (manifestSeatsByOccurrence.get(occId) ?? 0) + booking.passengerCount,
+      );
+    }
+
+    const settledLegSet = new Set(booking.settledLegOccurrenceIds);
+    if (settledLegSet.size !== booking.settledLegOccurrenceIds.length) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Booking "${booking.id}" contains duplicate settledLegOccurrenceIds`,
+      );
+    }
+    for (const sId of settledLegSet) {
+      if (!legIds.includes(sId)) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Booking "${booking.id}" settledLegOccurrenceIds contains non-constituent leg "${sId}"`,
+        );
+      }
+    }
+    if (booking.status === 'completed' && settledLegSet.size !== legIds.length) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Booking "${booking.id}" marked completed before all constituent legs settled`,
+      );
+    }
+  }
+
+  for (const occ of Object.values(state.occurrences)) {
+    if (occ.capacity <= 0) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Occurrence "${occ.id}" must have positive capacity`,
+      );
+    }
+    if (occ.reservedSeats < 0 || occ.reservedSeats > occ.capacity) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Occurrence "${occ.id}" reservedSeats (${String(occ.reservedSeats)}) violates [0, capacity=${String(occ.capacity)}]`,
+      );
+    }
+    const manifestTotal = manifestSeatsByOccurrence.get(occ.id) ?? 0;
+    if (occ.reservedSeats !== manifestTotal) {
+      return fail(
+        'SEAT_AND_MANIFEST_CONSERVATION',
+        `Occurrence "${occ.id}" reservedSeats (${String(occ.reservedSeats)}) !== booked manifest sum (${String(manifestTotal)})`,
+      );
+    }
+    if (occ.originId === occ.destinationId || occ.arrivalMinute <= occ.departureMinute) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Occurrence "${occ.id}" has invalid endpoints or non-positive duration`,
+      );
+    }
+    if (!state.fleet[occ.aircraftId] || !state.services[occ.serviceId]) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Occurrence "${occ.id}" references missing aircraft or service`,
+      );
+    }
+  }
+
+  // 4. Event queue uniqueness & cursor monotonicity
+  const seenEventIds = new Set<string>();
+  const seenEventSeqs = new Set<number>();
+  for (const ev of state.eventQueue) {
+    if (seenEventIds.has(ev.id)) {
+      return fail('EVENT_QUEUE_MONOTONICITY', `Duplicate event id "${ev.id}" in eventQueue`);
+    }
+    seenEventIds.add(ev.id);
+    if (seenEventSeqs.has(ev.sequence)) {
+      return fail(
+        'EVENT_QUEUE_MONOTONICITY',
+        `Duplicate event sequence ${String(ev.sequence)} in eventQueue`,
+      );
+    }
+    seenEventSeqs.add(ev.sequence);
+
+    try {
+      assertValidEventEnqueue(state.clock, ev);
+    } catch (err) {
+      return fail(
+        'EVENT_QUEUE_MONOTONICITY',
+        err instanceof Error ? err.message : 'Event queue cursor violation',
+      );
+    }
+    if (
+      ev.simMinute === state.clock.simMinute &&
+      ev.priority === state.clock.phase &&
+      ev.sequence <= state.clock.sequence
+    ) {
+      return fail(
+        'EVENT_QUEUE_MONOTONICITY',
+        `Queued event "${ev.id}" at cursor (${String(ev.simMinute)}, ${String(ev.priority)}) has non-advancing sequence ${String(ev.sequence)} <= ${String(state.clock.sequence)}`,
+      );
+    }
+  }
+
+  // 5. Commercial service & through-service lifecycles + upcoming week schedule & global slot checks
+  for (const svc of Object.values(state.services)) {
+    if (!state.airlines[svc.airlineId]) {
+      return fail('LIFECYCLE_INTEGRITY', `Service "${svc.id}" references unknown airline`);
+    }
+    if (svc.originId === svc.destinationId || !catalog.airports.has(svc.originId) || !catalog.airports.has(svc.destinationId)) {
+      return fail('LIFECYCLE_INTEGRITY', `Service "${svc.id}" has invalid airport endpoints`);
+    }
+    if (svc.fareCents < 0n) {
+      return fail('LIFECYCLE_INTEGRITY', `Service "${svc.id}" has negative fareCents`);
+    }
+    if (svc.lifecycle !== 'active' && svc.discontinueEffectiveMinute === null) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Service "${svc.id}" in lifecycle "${svc.lifecycle}" is missing discontinueEffectiveMinute`,
+      );
+    }
+  }
+
+  for (const ts of Object.values(state.throughServices)) {
+    if (!state.airlines[ts.airlineId]) {
+      return fail('LIFECYCLE_INTEGRITY', `ThroughService "${ts.id}" references unknown airline`);
+    }
+    if (ts.fareCents < 0n) {
+      return fail('LIFECYCLE_INTEGRITY', `ThroughService "${ts.id}" has negative fareCents`);
+    }
+    if (ts.lifecycle !== 'active' && ts.discontinueEffectiveMinute === null) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `ThroughService "${ts.id}" in lifecycle "${ts.lifecycle}" is missing discontinueEffectiveMinute`,
+      );
+    }
+  }
+
+  const nextBoundaryMinute = asSimMinute(
+    Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
+  );
+
+  const discCheck = validateAllServiceDiscontinuations({
+    state,
+    nextBoundaryMinute,
+    catalog,
+  });
+  if (!discCheck.ok) {
+    return fail('LIFECYCLE_INTEGRITY', discCheck.error.message);
+  }
+
+  // 6. Circular multi-leg schedule location continuity, 420m base maintenance, and global rolling slots
+  for (const aircraft of Object.values(state.fleet)) {
+    if (aircraft.lifecycle === 'sold') continue;
+    const sched = state.schedules[aircraft.id];
+    if (!sched || (sched.activeRevision === null && sched.pendingRevisions.length === 0)) {
+      continue;
+    }
+    const timelineCheck = validateAircraftTimelineTransitions({
+      state,
+      aircraftId: aircraft.id,
+      nextBoundaryMinute,
+      catalog,
+    });
+    if (!timelineCheck.ok) {
+      return fail('FLEET_AND_LOCATION_CONTINUITY', timelineCheck.error.message);
+    }
+  }
+
+  const slotCheck = validateGlobalAirportSlots({
+    state,
+    nextBoundaryMinute,
+    catalog,
+  });
+  if (!slotCheck.ok) {
+    return fail('GLOBAL_SLOT_CAPACITY', slotCheck.error.message);
+  }
+
+  return { ok: true };
+}

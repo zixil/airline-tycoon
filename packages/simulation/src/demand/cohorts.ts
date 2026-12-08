@@ -3,17 +3,15 @@ import {
   allocateLargestRemainder,
   asCohortId,
   asSimMinute,
-  asUtcOffsetMinutes,
   compareCodepoint,
   floorDiv,
-  type AirportFixture,
   type AirportId,
   type CohortId,
   type SimMinute,
 } from '@airline-tycoon/shared';
+import { RULES_VERSION } from '../clock/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import type { PassengerSegment } from '../world/index.js';
-import { computeWeeklyOdDemand, splitDemandBySegment } from './gravity.js';
 import {
   PASSENGER_SEGMENTS,
   SEGMENT_42_WINDOW_WEIGHTS,
@@ -23,6 +21,7 @@ import {
   WINDOW_ANCHOR_WEIGHTS,
   WINDOW_DURATION_MINUTES,
 } from './profiles.js';
+import { getStaticCatalogOdDemandTable } from './staticCache.js';
 
 export interface DemandCohort {
   readonly id: CohortId;
@@ -129,10 +128,12 @@ export function generateCohortsForBookingEpoch(params: {
   readonly cohortGenerationWatermarkMinute: SimMinute;
   readonly reachableOdPairKeys: ReadonlySet<string>;
   readonly initialEpochMinute?: SimMinute;
+  readonly rulesVersion?: string;
 }): EpochCohortGenerationResult {
   const { catalog, bookingEpochMinute, cohortGenerationWatermarkMinute, reachableOdPairKeys } =
     params;
   const initialEpoch = params.initialEpochMinute ?? asSimMinute(0);
+  const rulesVersion = params.rulesVersion ?? RULES_VERSION;
 
   if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
     throw new RangeError(
@@ -145,9 +146,7 @@ export function generateCohortsForBookingEpoch(params: {
     );
   }
 
-  const sortedAirports: AirportFixture[] = [...catalog.airports.values()].sort((a, b) =>
-    compareCodepoint(a.id, b.id),
-  );
+  const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
 
   // Determine the range of localWeekIndex values whose UTC anchors could possibly map to bookingEpochMinute.
   // Since utcOffset in [-720, +840] and maxDisplacement <= 1440:
@@ -157,112 +156,157 @@ export function generateCohortsForBookingEpoch(params: {
   const minLocalWeek = bookingWeek - 1;
   const maxLocalWeek = bookingWeek + 1;
 
+  interface MatchedEpochSlot {
+    readonly localWeek: number;
+    readonly winIdx: number;
+    readonly anchorIdx: 0 | 1;
+    readonly slotIdx: number;
+    readonly utcAnchorMinute: SimMinute;
+    readonly minEligibleDepartureMinute: SimMinute;
+    readonly maxEligibleDepartureMinute: SimMinute;
+  }
+
+  interface OffsetSegmentEpochPlan {
+    readonly slots: readonly MatchedEpochSlot[];
+    /** True iff each of the 84 weekly local anchor slots appears exactly once in `slots`. */
+    readonly coversAll84SlotsOnce: boolean;
+  }
+
+  // Precompute matching epoch anchor slots per (originOffsetMinutes, segment) once per call.
+  // Because utcAnchor and bookingEpoch depend only on (originOffset, segment, localWeek, slot),
+  // this avoids repeating 252 date-window checks for every destination airport while staying
+  // 100% bit-identical to exhaustive per-pair evaluation.
+  const planByOffsetAndSegment = new Map<string, OffsetSegmentEpochPlan>();
+
+  function getEpochPlan(originOffset: number, segment: PassengerSegment): OffsetSegmentEpochPlan {
+    const key = `${String(originOffset)}:${segment}`;
+    const cached = planByOffsetAndSegment.get(key);
+    if (cached) {
+      return cached;
+    }
+
+    const maxDisp = SEGMENT_COEFFICIENTS[segment].maxDisplacementMinutes;
+    const slots: MatchedEpochSlot[] = [];
+    const slotHitCounts = new Int32Array(WINDOWS_PER_WEEK * 2);
+
+    for (let localWeek = minLocalWeek; localWeek <= maxLocalWeek; localWeek += 1) {
+      for (let winIdx = 0; winIdx < WINDOWS_PER_WEEK; winIdx += 1) {
+        const winStartMinuteOfWeek = winIdx * WINDOW_DURATION_MINUTES;
+
+        for (const anchorIdx of [0, 1] as const) {
+          const localMinuteOfWeek =
+            winStartMinuteOfWeek + WINDOW_ANCHOR_OFFSETS_MINUTES[anchorIdx];
+          const localTotalMinute = localWeek * MINUTES_PER_WEEK + localMinuteOfWeek;
+          const utcAnchorNum = localTotalMinute - originOffset;
+
+          if (utcAnchorNum < initialEpoch) {
+            continue;
+          }
+
+          const assignedEpoch = computeCohortBookingEpoch(utcAnchorNum, maxDisp, initialEpoch);
+          if (assignedEpoch !== bookingEpochMinute) {
+            continue;
+          }
+
+          const slotIdx = winIdx * 2 + anchorIdx;
+          slotHitCounts[slotIdx] = (slotHitCounts[slotIdx] ?? 0) + 1;
+          const minDep = Math.max(Number(bookingEpochMinute), utcAnchorNum - maxDisp);
+          const maxDep = utcAnchorNum + maxDisp;
+
+          slots.push({
+            localWeek,
+            winIdx,
+            anchorIdx,
+            slotIdx,
+            utcAnchorMinute: asSimMinute(utcAnchorNum),
+            minEligibleDepartureMinute: asSimMinute(minDep),
+            maxEligibleDepartureMinute: asSimMinute(maxDep),
+          });
+        }
+      }
+    }
+
+    let coversAll84SlotsOnce = slots.length === WINDOWS_PER_WEEK * 2;
+    if (coversAll84SlotsOnce) {
+      for (let i = 0; i < slotHitCounts.length; i += 1) {
+        if (slotHitCounts[i] !== 1) {
+          coversAll84SlotsOnce = false;
+          break;
+        }
+      }
+    }
+
+    const plan: OffsetSegmentEpochPlan = { slots, coversAll84SlotsOnce };
+    planByOffsetAndSegment.set(key, plan);
+    return plan;
+  }
+
   const cohorts: DemandCohort[] = [];
   let totalPotentialDemand = 0n;
   let reachablePotentialDemand = 0n;
   let unreachableDemand = 0n;
 
-  for (const origin of sortedAirports) {
-    if (origin.populationCatchment <= 0 || origin.incomeIndexBps <= 0) {
-      continue;
-    }
-    const originOffset = asUtcOffsetMinutes(origin.utcOffsetMinutes);
+  for (const pairEntry of staticDemand.activePairs) {
+    const isReachable = reachableOdPairKeys.has(pairEntry.pairKey);
 
-    for (const destination of sortedAirports) {
-      if (origin.id === destination.id) {
-        continue;
-      }
-      if (destination.populationCatchment <= 0 || destination.incomeIndexBps <= 0) {
+    for (const segment of PASSENGER_SEGMENTS) {
+      const segTotal = pairEntry.segmentTotals[segment];
+      if (segTotal <= 0n) {
         continue;
       }
 
-      const distanceMeters = catalog.getPairDistanceMeters(origin.id, destination.id);
-      const weeklyOd = computeWeeklyOdDemand({
-        origin,
-        destination,
-        distanceMeters,
-      });
-      if (weeklyOd <= 0n) {
+      const plan = getEpochPlan(pairEntry.originOffsetMinutes, segment);
+      if (plan.slots.length === 0) {
         continue;
       }
 
-      const segmentTotals = splitDemandBySegment(weeklyOd);
-      const isReachable = reachableOdPairKeys.has(`${origin.id}:${destination.id}`);
+      // Fast exact O(1) shortcut for unreachable pairs when all 84 local weekly anchor slots
+      // map bijectively into this booking epoch (every steady-state week W >= 1):
+      // sum_{slotIdx=0..83} anchorCounts[slotIdx] === segTotal by largest-remainder conservation!
+      if (!isReachable && plan.coversAll84SlotsOnce) {
+        totalPotentialDemand += segTotal;
+        unreachableDemand += segTotal;
+        continue;
+      }
 
-      for (const segment of PASSENGER_SEGMENTS) {
-        const segTotal = segmentTotals[segment];
-        if (segTotal <= 0n) {
+      const anchorCounts = pairEntry.getSegment84Anchors(segment);
+
+      for (const slot of plan.slots) {
+        const count = anchorCounts[slot.slotIdx] ?? 0n;
+        if (count <= 0n) {
           continue;
         }
-        const maxDisp = SEGMENT_COEFFICIENTS[segment].maxDisplacementMinutes;
-        const anchorCounts = splitSegmentInto84LocalAnchors(segment, segTotal);
 
-        for (let localWeek = minLocalWeek; localWeek <= maxLocalWeek; localWeek += 1) {
-          for (let winIdx = 0; winIdx < WINDOWS_PER_WEEK; winIdx += 1) {
-            const winStartMinuteOfWeek = winIdx * WINDOW_DURATION_MINUTES;
+        totalPotentialDemand += count;
 
-            for (const anchorIdx of [0, 1] as const) {
-              const count = anchorCounts[winIdx * 2 + anchorIdx] ?? 0n;
-              if (count <= 0n) {
-                continue;
-              }
-
-              const localMinuteOfWeek =
-                winStartMinuteOfWeek + WINDOW_ANCHOR_OFFSETS_MINUTES[anchorIdx];
-              const localTotalMinute = localWeek * MINUTES_PER_WEEK + localMinuteOfWeek;
-              const utcAnchorNum = localTotalMinute - originOffset;
-
-              // Pre-world anchors (before initialEpoch) are outside simulation history.
-              if (utcAnchorNum < initialEpoch) {
-                continue;
-              }
-
-              const assignedEpoch = computeCohortBookingEpoch(
-                utcAnchorNum,
-                maxDisp,
-                initialEpoch,
-              );
-              if (assignedEpoch !== bookingEpochMinute) {
-                continue;
-              }
-
-              totalPotentialDemand += count;
-
-              if (!isReachable) {
-                unreachableDemand += count;
-                continue;
-              }
-
-              reachablePotentialDemand += count;
-
-              // Explicitly truncate minimum eligible departure at bookingEpochMinute (>= initialEpoch).
-              const minDep = Math.max(Number(bookingEpochMinute), utcAnchorNum - maxDisp);
-              const maxDep = utcAnchorNum + maxDisp;
-
-              cohorts.push({
-                id: deriveCohortId({
-                  originId: origin.id,
-                  destinationId: destination.id,
-                  segment,
-                  localWeekIndex: localWeek,
-                  windowIndex: winIdx,
-                  anchorIndex: anchorIdx,
-                }),
-                originId: origin.id,
-                destinationId: destination.id,
-                segment,
-                localWeekIndex: localWeek,
-                windowIndex: winIdx,
-                anchorIndex: anchorIdx,
-                utcAnchorMinute: asSimMinute(utcAnchorNum),
-                bookingEpochMinute,
-                minEligibleDepartureMinute: asSimMinute(minDep),
-                maxEligibleDepartureMinute: asSimMinute(maxDep),
-                potentialTravelers: count,
-              });
-            }
-          }
+        if (!isReachable) {
+          unreachableDemand += count;
+          continue;
         }
+
+        reachablePotentialDemand += count;
+
+        cohorts.push({
+          id: deriveCohortId({
+            originId: pairEntry.originId,
+            destinationId: pairEntry.destinationId,
+            segment,
+            localWeekIndex: slot.localWeek,
+            windowIndex: slot.winIdx,
+            anchorIndex: slot.anchorIdx,
+          }),
+          originId: pairEntry.originId,
+          destinationId: pairEntry.destinationId,
+          segment,
+          localWeekIndex: slot.localWeek,
+          windowIndex: slot.winIdx,
+          anchorIndex: slot.anchorIdx,
+          utcAnchorMinute: slot.utcAnchorMinute,
+          bookingEpochMinute,
+          minEligibleDepartureMinute: slot.minEligibleDepartureMinute,
+          maxEligibleDepartureMinute: slot.maxEligibleDepartureMinute,
+          potentialTravelers: count,
+        });
       }
     }
   }

@@ -398,3 +398,5 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
 }
 
 export * from './canonical.js';
+export * from './serde.js';
+export * from './invariants.js';
