@@ -1307,7 +1307,7 @@ export function applyCommandBatch(params: {
 
   let nextEventSeq = workingState.eventQueue.reduce(
     (max, ev) => (ev.sequence > max ? ev.sequence : max),
-    workingState.clock.sequence,
+    Math.max(workingState.clock.sequence, workingState.eventSequenceCounter ?? 0),
   );
 
   for (const envelope of batch.commands) {

@@ -10,9 +10,9 @@ import {
   WORLD_EPOCH_MINUTE,
 } from './index.js';
 
-describe('packages/simulation M1-C rules metadata', () => {
+describe('packages/simulation M1-D rules metadata', () => {
   it('exposes pinned rules version with embedded LUT and demand table hashes and event priority ordering', () => {
-    expect(RULES_BASE_VERSION).toBe('0.3.4-m1c');
+    expect(RULES_BASE_VERSION).toBe('0.3.4-m1d');
     expect(LUT_HASH).toMatch(/^[a-f0-9]{64}$/);
     expect(DEMAND_TABLES_HASH).toMatch(/^[a-f0-9]{64}$/);
     expect(RULES_VERSION).toBe(

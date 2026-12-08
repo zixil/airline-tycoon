@@ -12,6 +12,10 @@ export function resolveDefaultCatalogFixturePath(): string {
   return path.resolve(import.meta.dirname, '../../../../data/fixtures/catalog-m0-v1.json');
 }
 
+export function resolveMvp100CatalogFixturePath(): string {
+  return path.resolve(import.meta.dirname, '../../../../data/fixtures/catalog-mvp-100-v1.json');
+}
+
 export function loadCatalogFixture(filePath = resolveDefaultCatalogFixturePath()): LoadedCatalogFixture {
   const raw = fs.readFileSync(filePath, 'utf8');
   const parsedJson: unknown = JSON.parse(raw);

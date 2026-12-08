@@ -4,6 +4,8 @@ import type {
   AircraftScheduleState,
   BookingManifestState,
   QueuedSimulationEvent,
+  WeeklyAirlineMetricsBucket,
+  WeeklyMetricsAccumulator,
   WorldState,
 } from './index.js';
 
@@ -75,6 +77,36 @@ function compareQueuedEvents(a: QueuedSimulationEvent, b: QueuedSimulationEvent)
   return compareCodepoint(a.id, b.id);
 }
 
+function canonicalizeWeeklyBucket(bucket: WeeklyAirlineMetricsBucket): Record<string, unknown> {
+  return {
+    offeredSeats: bucket.offeredSeats,
+    boardedSeats: bucket.boardedSeats,
+    rpkMeters: bucket.rpkMeters,
+    askMeters: bucket.askMeters,
+    legRevenueCents: bucket.legRevenueCents,
+    legOperatingCostCents: bucket.legOperatingCostCents,
+    disposalGainOrLossCents: bucket.disposalGainOrLossCents,
+    blockMinutesFlown: bucket.blockMinutesFlown,
+    flightsCompleted: bucket.flightsCompleted,
+    baseReturns: bucket.baseReturns,
+    localPassengers: bucket.localPassengers,
+    throughPassengers: bucket.throughPassengers,
+    transferPassengers: bucket.transferPassengers,
+    completedOdTrips: bucket.completedOdTrips,
+    departuresByAirport: sortRecordByKey(bucket.departuresByAirport),
+    completedOdTripsByMarket: sortRecordByKey(bucket.completedOdTripsByMarket),
+  };
+}
+
+function canonicalizeWeekAccumulator(
+  accumulator: WeeklyMetricsAccumulator,
+): Record<string, unknown> {
+  return {
+    weekIndex: accumulator.weekIndex,
+    byAirline: sortRecordByKey(accumulator.byAirline, canonicalizeWeeklyBucket),
+  };
+}
+
 /**
  * Strips non-authoritative operational metadata and normalizes all maps and entity arrays
  * into canonical deterministic ordering for hashing and checkpoint serialization.
@@ -106,6 +138,15 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
     partnerships: sortRecordByKey(state.partnerships),
     eventQueue: [...state.eventQueue].sort(compareQueuedEvents),
     settledIds: [...state.settledIds].sort(compareCodepoint),
+    ...(state.eventSequenceCounter !== undefined
+      ? { eventSequenceCounter: state.eventSequenceCounter }
+      : {}),
+    ...(state.weekAccumulator !== undefined
+      ? { weekAccumulator: canonicalizeWeekAccumulator(state.weekAccumulator) }
+      : {}),
+    ...(state.pausedForBankruptcy !== undefined
+      ? { pausedForBankruptcy: state.pausedForBankruptcy }
+      : {}),
   };
 }
 

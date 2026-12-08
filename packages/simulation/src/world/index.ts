@@ -77,6 +77,8 @@ export interface AircraftState {
   readonly groundOccupancyUntilMinute: SimMinute;
   readonly retirementEffectiveMinute: SimMinute | null;
   readonly saleSettlementId: string | null;
+  readonly inFlightOccurrenceId?: OccurrenceId | null;
+  readonly ageWeeks?: number;
 }
 
 export type ServiceLifecycle = 'active' | 'discontinuing' | 'discontinued';
@@ -182,6 +184,7 @@ export type QueuedEventKind =
   | 'demand_refresh'
   | 'ai_planning'
   | 'accounting_close'
+  | 'command_batch'
   | 'revision_activation'
   | 'service_discontinuation'
   | 'aircraft_retirement';
@@ -201,6 +204,30 @@ export interface AircraftRetirementEvent {
   readonly aircraftId: AircraftId;
   readonly simMinute: SimMinute;
   readonly sequence: number;
+}
+
+export interface WeeklyAirlineMetricsBucket {
+  readonly offeredSeats: bigint;
+  readonly boardedSeats: bigint;
+  readonly rpkMeters: bigint;
+  readonly askMeters: bigint;
+  readonly legRevenueCents: bigint;
+  readonly legOperatingCostCents: bigint;
+  readonly disposalGainOrLossCents: bigint;
+  readonly blockMinutesFlown: number;
+  readonly flightsCompleted: number;
+  readonly baseReturns: number;
+  readonly localPassengers: bigint;
+  readonly throughPassengers: bigint;
+  readonly transferPassengers: bigint;
+  readonly completedOdTrips: bigint;
+  readonly departuresByAirport: Readonly<Record<string, number>>;
+  readonly completedOdTripsByMarket: Readonly<Record<string, bigint>>;
+}
+
+export interface WeeklyMetricsAccumulator {
+  readonly weekIndex: number;
+  readonly byAirline: Readonly<Record<string, WeeklyAirlineMetricsBucket>>;
 }
 
 /**
@@ -238,6 +265,9 @@ export interface WorldState {
   readonly partnerships: Readonly<Record<string, PartnershipState>>;
   readonly eventQueue: readonly QueuedSimulationEvent[];
   readonly settledIds: readonly string[];
+  readonly eventSequenceCounter?: number;
+  readonly weekAccumulator?: WeeklyMetricsAccumulator;
+  readonly pausedForBankruptcy?: boolean;
   readonly operationalMeta?: WorldOperationalMeta;
 }
 
@@ -345,7 +375,7 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
     status: 'READY',
     clock: {
       simMinute: WORLD_EPOCH_MINUTE,
-      phase: EVENT_PRIORITY.ARRIVALS_AND_GROUND_OCCUPANCY,
+      phase: EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
       sequence: 0,
     },
     rng: rng.snapshot(),

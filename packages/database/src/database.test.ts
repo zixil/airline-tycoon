@@ -21,6 +21,7 @@ import {
   createPersistence,
   loadCatalogFixture,
   probePidLiveness,
+  resolveMvp100CatalogFixturePath,
   resolvePersistenceConfigFromEnv,
   type Persistence,
 } from './index.js';
@@ -68,6 +69,21 @@ describe('packages/database config and fixtures', () => {
     expect(closed?.runwayCount).toBe(0);
     expect(closed?.movementsPerHour).toBe(0);
     expect(closed?.movementsPer15Minutes).toBe(0);
+  });
+
+  it('loads and validates the synthetic 100-airport / 10-aircraft MVP catalog fixture', () => {
+    const { bundle, contentHash } = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+    expect(contentHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(bundle.airports).toHaveLength(100);
+    expect(bundle.aircraftTypes).toHaveLength(10);
+
+    const regions = new Set(bundle.airports.map((a) => a.region));
+    expect(regions.size).toBeGreaterThanOrEqual(6);
+
+    const offsets = bundle.airports.map((a) => a.utcOffsetMinutes);
+    expect(Math.min(...offsets)).toBe(-720);
+    expect(Math.max(...offsets)).toBe(840);
+    expect(offsets.some((o) => o % 60 !== 0)).toBe(true);
   });
 });
 
