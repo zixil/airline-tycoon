@@ -1,0 +1,119 @@
+import { compareCodepoint, type ScheduleRevision } from '@airline-tycoon/shared';
+import { canonicalJsonStringify, sha256Hex } from '../hash/index.js';
+import type {
+  AircraftScheduleState,
+  BookingManifestState,
+  QueuedSimulationEvent,
+  WorldState,
+} from './index.js';
+
+function sortRecordByKey<T>(
+  record: Readonly<Record<string, T>>,
+  transform?: (value: T) => unknown,
+): Record<string, unknown> {
+  const sorted: Record<string, unknown> = {};
+  const keys = Object.keys(record).sort(compareCodepoint);
+  for (const key of keys) {
+    const val = record[key];
+    if (val !== undefined) {
+      sorted[key] = transform ? transform(val) : val;
+    }
+  }
+  return sorted;
+}
+
+function canonicalizeRevision(revision: ScheduleRevision): ScheduleRevision {
+  const sortedRotations = [...revision.rotations].sort((a, b) =>
+    compareCodepoint(a.rotationId, b.rotationId),
+  );
+  return {
+    revisionId: revision.revisionId,
+    effectiveFromMinute: revision.effectiveFromMinute,
+    rotations: sortedRotations,
+  };
+}
+
+function canonicalizeScheduleState(schedule: AircraftScheduleState): AircraftScheduleState {
+  const sortedPending = [...schedule.pendingRevisions]
+    .map(canonicalizeRevision)
+    .sort((a, b) => {
+      if (a.effectiveFromMinute !== b.effectiveFromMinute) {
+        return a.effectiveFromMinute - b.effectiveFromMinute;
+      }
+      return compareCodepoint(a.revisionId, b.revisionId);
+    });
+  return {
+    aircraftId: schedule.aircraftId,
+    activeRevision: schedule.activeRevision ? canonicalizeRevision(schedule.activeRevision) : null,
+    pendingRevisions: sortedPending,
+  };
+}
+
+function canonicalizeBooking(booking: BookingManifestState): BookingManifestState {
+  return {
+    ...booking,
+    settledLegOccurrenceIds: [...booking.settledLegOccurrenceIds].sort(compareCodepoint),
+  };
+}
+
+function compareQueuedEvents(a: QueuedSimulationEvent, b: QueuedSimulationEvent): number {
+  if (a.simMinute !== b.simMinute) {
+    return a.simMinute - b.simMinute;
+  }
+  if (a.priority !== b.priority) {
+    return a.priority - b.priority;
+  }
+  if (a.sequence !== b.sequence) {
+    return a.sequence - b.sequence;
+  }
+  return compareCodepoint(a.id, b.id);
+}
+
+/**
+ * Strips non-authoritative operational metadata and normalizes all maps and entity arrays
+ * into canonical deterministic ordering for hashing and checkpoint serialization.
+ */
+export function canonicalizeWorldState(state: WorldState): Record<string, unknown> {
+  return {
+    worldId: state.worldId,
+    ownerId: state.ownerId,
+    name: state.name,
+    seed: state.seed,
+    rulesVersion: state.rulesVersion,
+    schemaVersion: state.schemaVersion,
+    catalogId: state.catalogId,
+    catalogVersion: state.catalogVersion,
+    currentVersion: state.currentVersion,
+    status: state.status,
+    clock: state.clock,
+    rng: state.rng,
+    settings: state.settings,
+    cohortGenerationWatermarkMinute: state.cohortGenerationWatermarkMinute,
+    airlines: sortRecordByKey(state.airlines),
+    fleet: sortRecordByKey(state.fleet),
+    services: sortRecordByKey(state.services),
+    throughServices: sortRecordByKey(state.throughServices),
+    schedules: sortRecordByKey(state.schedules, canonicalizeScheduleState),
+    occurrences: sortRecordByKey(state.occurrences),
+    bookings: sortRecordByKey(state.bookings, canonicalizeBooking),
+    partnershipOffers: sortRecordByKey(state.partnershipOffers),
+    partnerships: sortRecordByKey(state.partnerships),
+    eventQueue: [...state.eventQueue].sort(compareQueuedEvents),
+    settledIds: [...state.settledIds].sort(compareCodepoint),
+  };
+}
+
+/**
+ * Serializes authoritative WorldState to canonical JSON (sorted keys, decimal bigint strings,
+ * operational metadata excluded).
+ */
+export function serializeCanonicalWorldState(state: WorldState): string {
+  return canonicalJsonStringify(canonicalizeWorldState(state));
+}
+
+/**
+ * Computes deterministic lowercase SHA-256 hex digest of authoritative WorldState.
+ */
+export function computeWorldStateHash(state: WorldState): string {
+  return sha256Hex(serializeCanonicalWorldState(state));
+}

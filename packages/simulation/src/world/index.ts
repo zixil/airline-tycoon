@@ -1,14 +1,224 @@
-import type {
-  CatalogId,
-  CommandBatch,
-  RngStateSnapshot,
-  SimMinute,
-  WorldId,
-  WorldStatus,
+import {
+  asSimMinute,
+  createSeededRng,
+  type AircraftId,
+  type AircraftTypeId,
+  type AirlineId,
+  type AirportId,
+  type BookingId,
+  type CatalogId,
+  type CohortId,
+  type CommandBatch,
+  type EventId,
+  type OccurrenceId,
+  type OfferId,
+  type PartnershipId,
+  type RevisionId,
+  type RngStateSnapshot,
+  type RotationId,
+  type ScheduleRevision,
+  type ServiceId,
+  type SimMinute,
+  type ThroughServiceId,
+  type WorldId,
+  type WorldStatus,
 } from '@airline-tycoon/shared';
+import {
+  EVENT_PRIORITY,
+  RULES_VERSION,
+  STATE_SCHEMA_VERSION,
+  WORLD_EPOCH_MINUTE,
+  type EventPriorityCode,
+} from '../clock/index.js';
+import {
+  createEmptyLedgerBalances,
+  postInitialEquityFunding,
+  type AirlineLedgerBalances,
+  type SimulationLedgerEntry,
+} from '../ledger/index.js';
+
+/** Default starting cash ($100m = 10,000,000,000 cents, GAME_DESIGN.md §2). */
+export const DEFAULT_STARTING_CASH_CENTS = 10_000_000_000n;
+export const DEFAULT_MAX_PARTNERS_PER_AIRLINE = 3;
 
 export interface WorldSettings {
   readonly maxPartnersPerAirline: number;
+}
+
+export interface SimulationClockCursor {
+  readonly simMinute: SimMinute;
+  readonly phase: EventPriorityCode;
+  readonly sequence: number;
+}
+
+export type AirlineStatus = 'active' | 'distressed' | 'bankrupt';
+
+export interface AirlineState {
+  readonly id: AirlineId;
+  readonly name: string;
+  readonly isHuman: boolean;
+  readonly homeAirportId: AirportId;
+  readonly status: AirlineStatus;
+  readonly ledger: AirlineLedgerBalances;
+}
+
+export type AircraftLifecycle = 'active' | 'retiring' | 'sold';
+
+export interface AircraftState {
+  readonly id: AircraftId;
+  readonly ownerAirlineId: AirlineId;
+  readonly typeId: AircraftTypeId;
+  readonly maintenanceBaseId: AirportId;
+  readonly currentAirportId: AirportId;
+  readonly lifecycle: AircraftLifecycle;
+  readonly purchasePriceCents: bigint;
+  readonly accumulatedDepreciationCents: bigint;
+  readonly purchasedAtMinute: SimMinute;
+  readonly retirementEffectiveMinute: SimMinute | null;
+  readonly saleSettlementId: string | null;
+}
+
+export type ServiceLifecycle = 'active' | 'discontinuing' | 'discontinued';
+
+export interface CommercialServiceState {
+  readonly id: ServiceId;
+  readonly airlineId: AirlineId;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly fareCents: bigint;
+  readonly lifecycle: ServiceLifecycle;
+  readonly discontinueEffectiveMinute: SimMinute | null;
+}
+
+export interface ThroughServiceState {
+  readonly id: ThroughServiceId;
+  readonly airlineId: AirlineId;
+  readonly legServiceIds: readonly ServiceId[];
+  readonly fareCents: bigint;
+  readonly lifecycle: ServiceLifecycle;
+  readonly discontinueEffectiveMinute: SimMinute | null;
+}
+
+export interface AircraftScheduleState {
+  readonly aircraftId: AircraftId;
+  readonly activeRevision: ScheduleRevision | null;
+  readonly pendingRevisions: readonly ScheduleRevision[];
+}
+
+export interface ScheduledLegState {
+  readonly id: OccurrenceId;
+  readonly rotationId: RotationId;
+  readonly revisionId: RevisionId;
+  readonly serviceId: ServiceId;
+  readonly aircraftId: AircraftId;
+  readonly operatingAirlineId: AirlineId;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly departureMinute: SimMinute;
+  readonly arrivalMinute: SimMinute;
+  readonly capacity: number;
+  readonly reservedSeats: number;
+  readonly frozen: boolean;
+}
+
+export type ConnectionKind = 'through' | 'same-airline' | 'partner' | 'self-transfer';
+export type PassengerSegment = 'leisure' | 'business' | 'premium';
+export type BookingLifecycleStatus = 'booked' | 'inTransit' | 'completed';
+
+export interface PassengerItineraryState {
+  readonly id: string;
+  readonly nestOwnerAirlineId: AirlineId;
+  readonly legOccurrenceIds: readonly OccurrenceId[];
+  readonly connectionKinds: readonly ConnectionKind[];
+  readonly totalFareCents: bigint;
+  readonly departureMinute: SimMinute;
+  readonly arrivalMinute: SimMinute;
+}
+
+export interface BookingManifestState {
+  readonly id: BookingId;
+  readonly cohortId: CohortId;
+  readonly itinerary: PassengerItineraryState;
+  readonly passengerCount: number;
+  readonly segment: PassengerSegment;
+  readonly legRevenueCents: readonly bigint[];
+  readonly settledLegOccurrenceIds: readonly OccurrenceId[];
+  readonly status: BookingLifecycleStatus;
+}
+
+export type PartnershipOfferStatus = 'pending' | 'accepted' | 'rejected' | 'expired';
+
+export interface PartnershipOfferState {
+  readonly id: OfferId;
+  readonly fromAirlineId: AirlineId;
+  readonly toAirlineId: AirlineId;
+  readonly proposedAtMinute: SimMinute;
+  readonly status: PartnershipOfferStatus;
+}
+
+export interface PartnershipState {
+  readonly id: PartnershipId;
+  readonly airlineAId: AirlineId;
+  readonly airlineBId: AirlineId;
+  readonly effectiveFromMinute: SimMinute;
+  readonly effectiveUntilMinute: SimMinute | null;
+}
+
+export type QueuedEventKind =
+  | 'departure'
+  | 'arrival'
+  | 'demand_refresh'
+  | 'ai_planning'
+  | 'accounting_close'
+  | 'revision_activation'
+  | 'service_discontinuation'
+  | 'aircraft_retirement';
+
+export interface QueuedSimulationEvent {
+  readonly id: EventId;
+  readonly kind: QueuedEventKind;
+  readonly simMinute: SimMinute;
+  readonly priority: EventPriorityCode;
+  readonly sequence: number;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Non-authoritative operational metadata excluded from canonical state hashes.
+ */
+export interface WorldOperationalMeta {
+  readonly claimToken?: string | null;
+  readonly lastCommittedAtIso?: string;
+  readonly workerInstanceId?: string;
+}
+
+export interface WorldState {
+  readonly worldId: WorldId;
+  readonly ownerId: string;
+  readonly name: string;
+  readonly seed: string;
+  readonly rulesVersion: string;
+  readonly schemaVersion: number;
+  readonly catalogId: CatalogId;
+  readonly catalogVersion: string;
+  readonly currentVersion: number;
+  readonly status: WorldStatus;
+  readonly clock: SimulationClockCursor;
+  readonly rng: RngStateSnapshot;
+  readonly settings: WorldSettings;
+  readonly cohortGenerationWatermarkMinute: SimMinute;
+  readonly airlines: Readonly<Record<string, AirlineState>>;
+  readonly fleet: Readonly<Record<string, AircraftState>>;
+  readonly services: Readonly<Record<string, CommercialServiceState>>;
+  readonly throughServices: Readonly<Record<string, ThroughServiceState>>;
+  readonly schedules: Readonly<Record<string, AircraftScheduleState>>;
+  readonly occurrences: Readonly<Record<string, ScheduledLegState>>;
+  readonly bookings: Readonly<Record<string, BookingManifestState>>;
+  readonly partnershipOffers: Readonly<Record<string, PartnershipOfferState>>;
+  readonly partnerships: Readonly<Record<string, PartnershipState>>;
+  readonly eventQueue: readonly QueuedSimulationEvent[];
+  readonly settledIds: readonly string[];
+  readonly operationalMeta?: WorldOperationalMeta;
 }
 
 export interface WorldStateHeader {
@@ -28,3 +238,113 @@ export interface StepInput {
   readonly commands: readonly CommandBatch[];
   readonly targetMinute: SimMinute;
 }
+
+export function extractWorldStateHeader(state: WorldState): WorldStateHeader {
+  return {
+    worldId: state.worldId,
+    rulesVersion: state.rulesVersion,
+    schemaVersion: state.schemaVersion,
+    catalogId: state.catalogId,
+    simMinute: state.clock.simMinute,
+    currentVersion: state.currentVersion,
+    status: state.status,
+    rng: state.rng,
+    settings: state.settings,
+  };
+}
+
+export interface InitialAirlineSeed {
+  readonly id: AirlineId;
+  readonly name: string;
+  readonly isHuman: boolean;
+  readonly homeAirportId: AirportId;
+  readonly startingCashCents?: bigint;
+}
+
+export interface CreateInitialWorldStateInput {
+  readonly worldId: WorldId;
+  readonly ownerId: string;
+  readonly name: string;
+  readonly seed: string;
+  readonly catalogId: CatalogId;
+  readonly catalogVersion: string;
+  readonly maxPartnersPerAirline?: number;
+  readonly airlines: readonly InitialAirlineSeed[];
+}
+
+export interface InitialWorldStateResult {
+  readonly state: WorldState;
+  readonly ledgerEntries: readonly SimulationLedgerEntry[];
+}
+
+export function createInitialWorldState(input: CreateInitialWorldStateInput): InitialWorldStateResult {
+  const maxPartnersPerAirline = input.maxPartnersPerAirline ?? DEFAULT_MAX_PARTNERS_PER_AIRLINE;
+  if (!Number.isInteger(maxPartnersPerAirline) || maxPartnersPerAirline < 0) {
+    throw new RangeError(`maxPartnersPerAirline must be a nonnegative integer, received ${String(maxPartnersPerAirline)}`);
+  }
+
+  const rng = createSeededRng(input.seed);
+  const airlines: Record<string, AirlineState> = {};
+  const ledgerEntries: SimulationLedgerEntry[] = [];
+  const settledIds: string[] = [];
+
+  for (const seedAirline of input.airlines) {
+    if (airlines[seedAirline.id] !== undefined) {
+      throw new RangeError(`Duplicate initial airline id: "${seedAirline.id}"`);
+    }
+    const startingCash = seedAirline.startingCashCents ?? DEFAULT_STARTING_CASH_CENTS;
+    const settlementId = `init:${seedAirline.id}`;
+    const funded = postInitialEquityFunding({
+      airlineId: seedAirline.id,
+      balances: createEmptyLedgerBalances(),
+      amountCents: startingCash,
+      settlementId,
+    });
+    airlines[seedAirline.id] = {
+      id: seedAirline.id,
+      name: seedAirline.name,
+      isHuman: seedAirline.isHuman,
+      homeAirportId: seedAirline.homeAirportId,
+      status: 'active',
+      ledger: funded.balances,
+    };
+    ledgerEntries.push(...funded.entries);
+    settledIds.push(settlementId);
+  }
+
+  const state: WorldState = {
+    worldId: input.worldId,
+    ownerId: input.ownerId,
+    name: input.name,
+    seed: input.seed,
+    rulesVersion: RULES_VERSION,
+    schemaVersion: STATE_SCHEMA_VERSION,
+    catalogId: input.catalogId,
+    catalogVersion: input.catalogVersion,
+    currentVersion: 0,
+    status: 'READY',
+    clock: {
+      simMinute: WORLD_EPOCH_MINUTE,
+      phase: EVENT_PRIORITY.ARRIVALS_AND_GROUND_OCCUPANCY,
+      sequence: 0,
+    },
+    rng: rng.snapshot(),
+    settings: { maxPartnersPerAirline },
+    cohortGenerationWatermarkMinute: asSimMinute(0),
+    airlines,
+    fleet: {},
+    services: {},
+    throughServices: {},
+    schedules: {},
+    occurrences: {},
+    bookings: {},
+    partnershipOffers: {},
+    partnerships: {},
+    eventQueue: [],
+    settledIds,
+  };
+
+  return { state, ledgerEntries };
+}
+
+export * from './canonical.js';

@@ -34,7 +34,14 @@ const DETERMINISTIC_FORBIDDEN_PROPERTIES = [
   { object: 'Date', property: 'now', message: 'Wall clock Date.now() is forbidden in simulation and AI.' },
   { object: 'Math', property: 'random', message: 'Unseeded Math.random() is forbidden in simulation and AI.' },
   { object: 'Math', property: 'exp', message: 'Platform Math.exp() is forbidden in authoritative logic; use versioned LUTs.' },
+  { object: 'Math', property: 'expm1', message: 'Platform Math.expm1() is forbidden in authoritative logic; use versioned LUTs.' },
+  { object: 'Math', property: 'log', message: 'Platform Math.log() is forbidden in authoritative logic; use versioned LUTs.' },
+  { object: 'Math', property: 'log1p', message: 'Platform Math.log1p() is forbidden in authoritative logic; use versioned LUTs.' },
+  { object: 'Math', property: 'log2', message: 'Platform Math.log2() is forbidden in authoritative logic; use versioned LUTs.' },
+  { object: 'Math', property: 'log10', message: 'Platform Math.log10() is forbidden in authoritative logic; use versioned LUTs.' },
   { object: 'Math', property: 'pow', message: 'Platform Math.pow() is forbidden in authoritative logic; use checked integer/LUT math.' },
+  { object: 'Math', property: 'sqrt', message: 'Platform Math.sqrt() is forbidden in authoritative logic; use exact BigInt isqrt.' },
+  { object: 'Math', property: 'cbrt', message: 'Platform Math.cbrt() is forbidden in authoritative logic; use checked integer/LUT math.' },
   { object: 'performance', property: 'now', message: 'Wall clock performance.now() is forbidden in simulation and AI.' },
   { object: 'crypto', property: 'randomUUID', message: 'Non-deterministic crypto.randomUUID() is forbidden in simulation and AI.' },
   { object: 'crypto', property: 'getRandomValues', message: 'Non-deterministic crypto.getRandomValues() is forbidden in simulation and AI.' },
@@ -155,6 +162,7 @@ export default defineConfig(
   },
   {
     files: ['packages/simulation/src/**/*.ts', 'packages/ai/src/**/*.ts'],
+    ignores: ['**/*.test.ts'],
     languageOptions: {
       globals: { ...globals.es2024 },
     },
