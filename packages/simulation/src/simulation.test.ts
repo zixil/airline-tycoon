@@ -11,7 +11,7 @@ import {
 
 describe('packages/simulation M1-A rules metadata', () => {
   it('exposes pinned rules version with embedded LUT hash and event priority ordering', () => {
-    expect(RULES_BASE_VERSION).toBe('0.3.4-m1a');
+    expect(RULES_BASE_VERSION).toBe('0.3.4-m1b');
     expect(LUT_HASH).toMatch(/^[a-f0-9]{64}$/);
     expect(RULES_VERSION).toBe(`${RULES_BASE_VERSION}+lut1.${LUT_HASH.slice(0, 12)}`);
     expect(STATE_SCHEMA_VERSION).toBe(1);

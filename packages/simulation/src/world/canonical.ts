@@ -33,8 +33,8 @@ function canonicalizeRevision(revision: ScheduleRevision): ScheduleRevision {
   };
 }
 
-function canonicalizeScheduleState(schedule: AircraftScheduleState): AircraftScheduleState {
-  const sortedPending = [...schedule.pendingRevisions]
+function sortRevisions(revisions: readonly ScheduleRevision[]): ScheduleRevision[] {
+  return [...revisions]
     .map(canonicalizeRevision)
     .sort((a, b) => {
       if (a.effectiveFromMinute !== b.effectiveFromMinute) {
@@ -42,10 +42,16 @@ function canonicalizeScheduleState(schedule: AircraftScheduleState): AircraftSch
       }
       return compareCodepoint(a.revisionId, b.revisionId);
     });
+}
+
+function canonicalizeScheduleState(schedule: AircraftScheduleState): AircraftScheduleState {
+  const sortedPending = sortRevisions(schedule.pendingRevisions);
+  const sortedArchived = sortRevisions(schedule.archivedRevisions ?? []);
   return {
     aircraftId: schedule.aircraftId,
     activeRevision: schedule.activeRevision ? canonicalizeRevision(schedule.activeRevision) : null,
     pendingRevisions: sortedPending,
+    ...(sortedArchived.length > 0 ? { archivedRevisions: sortedArchived } : {}),
   };
 }
 

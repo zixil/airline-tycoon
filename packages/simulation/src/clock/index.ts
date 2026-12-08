@@ -1,7 +1,7 @@
 import { asSimMinute, type SimMinute } from '@airline-tycoon/shared';
 import { LUT_HASH, LUT_VERSION } from '../lut/index.js';
 
-export const RULES_BASE_VERSION = '0.3.4-m1a' as const;
+export const RULES_BASE_VERSION = '0.3.4-m1b' as const;
 export const RULES_VERSION = `${RULES_BASE_VERSION}+lut${String(LUT_VERSION)}.${LUT_HASH.slice(0, 12)}` as const;
 export const STATE_SCHEMA_VERSION = 1 as const;
 export const WORLD_EPOCH_MINUTE: SimMinute = asSimMinute(0);

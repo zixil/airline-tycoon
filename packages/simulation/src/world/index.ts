@@ -74,11 +74,17 @@ export interface AircraftState {
   readonly purchasePriceCents: bigint;
   readonly accumulatedDepreciationCents: bigint;
   readonly purchasedAtMinute: SimMinute;
+  readonly groundOccupancyUntilMinute: SimMinute;
   readonly retirementEffectiveMinute: SimMinute | null;
   readonly saleSettlementId: string | null;
 }
 
 export type ServiceLifecycle = 'active' | 'discontinuing' | 'discontinued';
+
+export interface FareSnapshot {
+  readonly fareCents: bigint;
+  readonly effectiveAtMinute: SimMinute;
+}
 
 export interface CommercialServiceState {
   readonly id: ServiceId;
@@ -86,6 +92,7 @@ export interface CommercialServiceState {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: bigint;
+  readonly fareHistory: readonly FareSnapshot[];
   readonly lifecycle: ServiceLifecycle;
   readonly discontinueEffectiveMinute: SimMinute | null;
 }
@@ -95,6 +102,7 @@ export interface ThroughServiceState {
   readonly airlineId: AirlineId;
   readonly legServiceIds: readonly ServiceId[];
   readonly fareCents: bigint;
+  readonly fareHistory: readonly FareSnapshot[];
   readonly lifecycle: ServiceLifecycle;
   readonly discontinueEffectiveMinute: SimMinute | null;
 }
@@ -103,12 +111,15 @@ export interface AircraftScheduleState {
   readonly aircraftId: AircraftId;
   readonly activeRevision: ScheduleRevision | null;
   readonly pendingRevisions: readonly ScheduleRevision[];
+  readonly archivedRevisions?: readonly ScheduleRevision[];
 }
 
 export interface ScheduledLegState {
   readonly id: OccurrenceId;
   readonly rotationId: RotationId;
   readonly revisionId: RevisionId;
+  readonly legId: string;
+  readonly absoluteRotationStartWeek: number;
   readonly serviceId: ServiceId;
   readonly aircraftId: AircraftId;
   readonly operatingAirlineId: AirlineId;
@@ -116,6 +127,7 @@ export interface ScheduledLegState {
   readonly destinationId: AirportId;
   readonly departureMinute: SimMinute;
   readonly arrivalMinute: SimMinute;
+  readonly reservedDwellAfterArrivalMinutes: number;
   readonly capacity: number;
   readonly reservedSeats: number;
   readonly frozen: boolean;
@@ -181,6 +193,14 @@ export interface QueuedSimulationEvent {
   readonly priority: EventPriorityCode;
   readonly sequence: number;
   readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export interface AircraftRetirementEvent {
+  readonly kind: 'aircraft_retirement';
+  readonly id: EventId;
+  readonly aircraftId: AircraftId;
+  readonly simMinute: SimMinute;
+  readonly sequence: number;
 }
 
 /**
