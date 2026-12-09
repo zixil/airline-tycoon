@@ -1,0 +1,402 @@
+import {
+  createSeededRng,
+  type AircraftId,
+  type CommandBatch,
+  type CostFixed,
+  type Difficulty,
+} from '@airline-tycoon/shared';
+import type { CatalogIndex, SimulationEconomicConfig } from '@airline-tycoon/simulation';
+import {
+  generateAiCandidatePlans,
+  type AiCandidatePlan,
+} from '../candidates/generator.js';
+import {
+  createAiRoundBaselineCache,
+  evaluateAiCandidateForecast,
+} from '../forecast/evaluator.js';
+import {
+  compareScoredAiCandidates,
+  scoreAiCandidateForecast,
+  type AiCandidateEvaluationLogEntry,
+  type AiPlanningDecisionLog,
+  type RankedScoredCandidate,
+} from '../score/scorer.js';
+import {
+  checkDiscretionaryPurchaseCashReserve,
+  checkRouteReversalCooldown,
+  isAirlineFinanciallyDistressed,
+  recordAcceptedBatchInCooldownMemory,
+  type AiRouteCooldownMemory,
+} from './cooldowns.js';
+import {
+  DIFFICULTY_BUDGETS,
+  MIN_AI_ACCEPT_SCORE_COST,
+  resolveAiPersonality,
+  type AiDifficultyBudget,
+  type AiPersonalityId,
+  type AiPersonalityProfile,
+} from './personalities.js';
+import type { AiPlanningSnapshot } from './snapshot.js';
+
+export interface PlanRivalAirlineWeekParams {
+  /** Strict public-barrier snapshot produced by `buildAiPlanningSnapshot`. */
+  readonly snapshot: AiPlanningSnapshot;
+  readonly catalog: CatalogIndex;
+  readonly difficulty?: Difficulty;
+  readonly personalityId?: AiPersonalityId;
+  readonly customPersonality?: AiPersonalityProfile;
+  readonly customBudget?: AiDifficultyBudget;
+  readonly minScoreThresholdCost?: CostFixed;
+  readonly economicConfig?: Partial<SimulationEconomicConfig>;
+  /**
+   * Optional explicit candidate plans injected alongside (or replacing) generated candidates
+   * for deterministic policy/validator regression testing.
+   */
+  readonly injectedCandidates?: readonly AiCandidatePlan[];
+  readonly includeGeneratedCandidates?: boolean;
+}
+
+export interface AiWeeklyPlanningResult {
+  readonly acceptedBatches: readonly CommandBatch[];
+  readonly updatedCooldownMemory: AiRouteCooldownMemory;
+  readonly decisionLog: AiPlanningDecisionLog;
+}
+
+/**
+ * Pure, deterministic weekly AI decision engine (`GAME_DESIGN.md` §8 & M3-A):
+ * - Consumes ONLY `AiPlanningSnapshot` (public market data + own private state) and static `CatalogIndex`.
+ * - Zero LLMs, zero `Math.random`, zero wall clock, zero mutation of caller `WorldState` or `WorldState.rng`.
+ * - Executes up to `3` sequential action rounds on an isolated working copy, recomputing remaining cash,
+ *   estimated weekly operating-cost reserve, fleet timelines, cooldown memory, and global rolling airport slots
+ *   after each accepted action so actions `1..3` compose validly.
+ */
+export function planRivalAirlineWeek(
+  params: PlanRivalAirlineWeekParams,
+): AiWeeklyPlanningResult {
+  const { snapshot, catalog } = params;
+  const difficulty: Difficulty = params.difficulty ?? 'normal';
+  const budget = params.customBudget ?? DIFFICULTY_BUDGETS[difficulty];
+  const personality =
+    params.customPersonality ??
+    resolveAiPersonality(snapshot.self.airlineId, snapshot.seed, params.personalityId);
+  const minScoreThresholdCost = params.minScoreThresholdCost ?? MIN_AI_ACCEPT_SCORE_COST;
+  const includeGenerated = params.includeGeneratedCandidates ?? true;
+
+  const airlineId = snapshot.self.airlineId;
+  const rng = createSeededRng(
+    `${snapshot.worldId}:${snapshot.seed}:ai-plan:${airlineId}:w${String(snapshot.weekIndex)}:v${String(snapshot.currentVersion)}`,
+  );
+
+  let workingState = snapshot.sandboxState;
+  let workingCooldownMemory = snapshot.self.cooldownMemory;
+  let workingEstimatedOperatingCostCents = snapshot.self.estimatedWeeklyOperatingCostCents;
+  const preExistingOwnAircraftIds = new Set<AircraftId>(
+    snapshot.self.fleet.map((ac) => ac.id),
+  );
+
+  const startingCashCents = snapshot.self.cashCents;
+  const isDistressedAtStart = isAirlineFinanciallyDistressed({
+    status: snapshot.self.status,
+    cashCents: startingCashCents,
+    estimatedWeeklyOperatingCostCents: workingEstimatedOperatingCostCents,
+    latestOperationalProfitCents: snapshot.self.latestOperationalProfitCents,
+  });
+
+  const acceptedBatches: CommandBatch[] = [];
+  const evaluations: AiCandidateEvaluationLogEntry[] = [];
+
+  if (snapshot.self.status === 'bankrupt') {
+    for (const inj of params.injectedCandidates ?? []) {
+      evaluations.push({
+        roundIndex: 1,
+        candidateId: inj.candidateId,
+        kind: inj.kind,
+        batchId: inj.batch.id,
+        description: inj.description,
+        effectiveFromMinute: inj.effectiveFromMinute,
+        outcome: 'rejected',
+        rejectionSource: 'policy',
+        rejectionCode: 'AIRLINE_BANKRUPT',
+        rejectionMessage: `Airline "${airlineId}" is bankrupt and cannot issue new operational batches`,
+      });
+    }
+
+    return {
+      acceptedBatches: [],
+      updatedCooldownMemory: workingCooldownMemory,
+      decisionLog: {
+        airlineId,
+        weekIndex: snapshot.weekIndex,
+        simMinute: Number(snapshot.simMinute),
+        nextBoundaryMinute: Number(snapshot.nextBoundaryMinute),
+        personalityId: personality.id,
+        difficulty,
+        isDistressedAtStart,
+        startingCashCents,
+        endingProjectedCashCents: startingCashCents,
+        startingEstimatedWeeklyOperatingCostCents:
+          snapshot.self.estimatedWeeklyOperatingCostCents,
+        endingEstimatedWeeklyOperatingCostCents: workingEstimatedOperatingCostCents,
+        acceptedBatchIds: [],
+        evaluations,
+      },
+    };
+  }
+
+  const maxActions = Math.min(3, Math.max(0, budget.maxAcceptedActionsPerWeek));
+
+  for (let roundIndex = 1; roundIndex <= maxActions; roundIndex += 1) {
+    const workingAirline = workingState.airlines[airlineId];
+    if (!workingAirline || workingAirline.status === 'bankrupt') {
+      break;
+    }
+
+    const roundIsDistressed = isAirlineFinanciallyDistressed({
+      status: workingAirline.status,
+      cashCents: workingAirline.ledger.cash,
+      estimatedWeeklyOperatingCostCents: workingEstimatedOperatingCostCents,
+      latestOperationalProfitCents: snapshot.self.latestOperationalProfitCents,
+    });
+
+    const baseline = createAiRoundBaselineCache({
+      state: workingState,
+      airlineId,
+      nextBoundaryMinute: snapshot.nextBoundaryMinute,
+      catalog,
+      currentWeeklyOperatingCostCents: workingEstimatedOperatingCostCents,
+      ...(params.economicConfig ? { economicConfig: params.economicConfig } : {}),
+    });
+    workingEstimatedOperatingCostCents = baseline.currentWeeklyOperatingCostCents;
+
+    const generated = includeGenerated
+      ? generateAiCandidatePlans({
+          snapshot,
+          workingState,
+          catalog,
+          personality,
+          budget,
+          rng,
+          roundIndex,
+          preExistingOwnAircraftIds,
+          isDistressed: roundIsDistressed,
+        })
+      : [];
+
+    const roundCandidates: AiCandidatePlan[] =
+      roundIndex === 1 && params.injectedCandidates && params.injectedCandidates.length > 0
+        ? [...params.injectedCandidates, ...generated]
+        : [...generated];
+
+    if (roundCandidates.length === 0) {
+      break;
+    }
+
+    const eligibleRanked: RankedScoredCandidate[] = [];
+    const pendingRoundEntries = new Map<string, AiCandidateEvaluationLogEntry>();
+
+    for (const candidate of roundCandidates) {
+      // 1. Shared authoritative command validator & multi-week horizon forecast.
+      const forecast = evaluateAiCandidateForecast({
+        candidate,
+        baseline,
+      });
+
+      if (!forecast.valid) {
+        const validatorReason =
+          typeof forecast.validatorError.details?.reason === 'string'
+            ? forecast.validatorError.details.reason
+            : undefined;
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: candidate.effectiveFromMinute,
+          outcome: 'rejected',
+          rejectionSource: 'validator',
+          rejectionCode: forecast.validatorError.code,
+          rejectionMessage: forecast.validatorError.message,
+          ...(validatorReason ? { validatorReason } : {}),
+        });
+        continue;
+      }
+
+      // 2. Discretionary 4-week operating-cost cash reserve check (excluding disposal gain/loss).
+      const reserveCheck = checkDiscretionaryPurchaseCashReserve({
+        batch: candidate.batch,
+        catalog,
+        availableCashCents: workingAirline.ledger.cash,
+        estimatedWeeklyOperatingCostCents: baseline.currentWeeklyOperatingCostCents,
+      });
+
+      if (!reserveCheck.allowed) {
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: forecast.actualEffectiveMinute,
+          outcome: 'rejected',
+          rejectionSource: 'policy',
+          rejectionCode: 'INSUFFICIENT_CASH_RESERVE',
+          ...(reserveCheck.reason ? { rejectionMessage: reserveCheck.reason } : {}),
+          horizonWeeks: forecast.horizonWeeks,
+          expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+          expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+          expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+          expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+        });
+        continue;
+      }
+
+      // 3. 4-week route entry/exit reversal cooldown check (overridden under financial distress).
+      const cooldownCheck = checkRouteReversalCooldown({
+        beforeState: workingState,
+        afterState: forecast.postBatchState,
+        batch: candidate.batch,
+        airlineId,
+        currentWeekIndex: snapshot.weekIndex,
+        cooldownMemory: workingCooldownMemory,
+        isDistressed: roundIsDistressed,
+      });
+
+      if (!cooldownCheck.allowed) {
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: forecast.actualEffectiveMinute,
+          outcome: 'rejected',
+          rejectionSource: 'policy',
+          rejectionCode: 'COOLDOWN_ROUTE_REVERSAL',
+          ...(cooldownCheck.reason ? { rejectionMessage: cooldownCheck.reason } : {}),
+          horizonWeeks: forecast.horizonWeeks,
+          expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+          expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+          expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+          expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+        });
+        continue;
+      }
+
+      // 4. Fixed-point utility scoring & > 0.05 (50,000) threshold filter.
+      const score = scoreAiCandidateForecast({
+        forecast,
+        currentWeeklyOperatingCostCents: baseline.currentWeeklyOperatingCostCents,
+        availableCashCents: workingAirline.ledger.cash,
+        personality,
+        minScoreThresholdCost,
+      });
+
+      if (!score.meetsThreshold) {
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: forecast.actualEffectiveMinute,
+          outcome: 'rejected',
+          rejectionSource: 'policy',
+          rejectionCode: 'SCORE_BELOW_THRESHOLD',
+          rejectionMessage: `Utility score ${score.totalScoreCost.toString()} <= threshold ${minScoreThresholdCost.toString()}`,
+          horizonWeeks: forecast.horizonWeeks,
+          expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+          expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+          expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+          expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+          score,
+        });
+        continue;
+      }
+
+      eligibleRanked.push({ candidate, forecast, score });
+      pendingRoundEntries.set(candidate.candidateId, {
+        roundIndex,
+        candidateId: candidate.candidateId,
+        kind: candidate.kind,
+        batchId: candidate.batch.id,
+        description: candidate.description,
+        effectiveFromMinute: forecast.actualEffectiveMinute,
+        outcome: 'superseded_in_round',
+        horizonWeeks: forecast.horizonWeeks,
+        expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+        expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+        expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+        expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+        score,
+      });
+    }
+
+    if (eligibleRanked.length === 0) {
+      break;
+    }
+
+    eligibleRanked.sort(compareScoredAiCandidates);
+    const winner = eligibleRanked[0];
+    if (!winner) {
+      break;
+    }
+
+    // Record outcomes for all threshold-passing candidates in canonical round order.
+    for (const candidate of roundCandidates) {
+      const entry = pendingRoundEntries.get(candidate.candidateId);
+      if (!entry) continue;
+      if (candidate.candidateId === winner.candidate.candidateId) {
+        evaluations.push({
+          ...entry,
+          outcome: 'accepted',
+        });
+      } else {
+        evaluations.push(entry);
+      }
+    }
+
+    // Commit winner onto isolated working state so subsequent rounds 2..3 compose validly!
+    workingCooldownMemory = recordAcceptedBatchInCooldownMemory({
+      beforeState: workingState,
+      afterState: winner.forecast.postBatchState,
+      batch: winner.candidate.batch,
+      airlineId,
+      currentWeekIndex: snapshot.weekIndex,
+      cooldownMemory: workingCooldownMemory,
+    });
+    workingState = winner.forecast.postBatchState;
+    workingEstimatedOperatingCostCents = winner.forecast.postPlanRecurringWeeklyOperatingCostCents;
+
+    const committedBatch: CommandBatch = {
+      id: winner.candidate.batch.id,
+      commands: winner.candidate.batch.commands.map((env) => ({
+        ...env,
+        expectedVersion: snapshot.currentVersion,
+      })),
+    };
+    acceptedBatches.push(committedBatch);
+  }
+
+  const endingCashCents = workingState.airlines[airlineId]?.ledger.cash ?? startingCashCents;
+
+  return {
+    acceptedBatches,
+    updatedCooldownMemory: workingCooldownMemory,
+    decisionLog: {
+      airlineId,
+      weekIndex: snapshot.weekIndex,
+      simMinute: Number(snapshot.simMinute),
+      nextBoundaryMinute: Number(snapshot.nextBoundaryMinute),
+      personalityId: personality.id,
+      difficulty,
+      isDistressedAtStart,
+      startingCashCents,
+      endingProjectedCashCents: endingCashCents,
+      startingEstimatedWeeklyOperatingCostCents: snapshot.self.estimatedWeeklyOperatingCostCents,
+      endingEstimatedWeeklyOperatingCostCents: workingEstimatedOperatingCostCents,
+      acceptedBatchIds: acceptedBatches.map((b) => b.id),
+      evaluations,
+    },
+  };
+}

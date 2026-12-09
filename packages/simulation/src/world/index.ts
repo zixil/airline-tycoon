@@ -237,6 +237,7 @@ export interface WorldOperationalMeta {
   readonly claimToken?: string | null;
   readonly lastCommittedAtIso?: string;
   readonly workerInstanceId?: string;
+  readonly lastAiDecisionLogs?: readonly unknown[];
 }
 
 export interface WorldState {
@@ -400,3 +401,4 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
 export * from './canonical.js';
 export * from './serde.js';
 export * from './invariants.js';
+export * from './publicProjection.js';

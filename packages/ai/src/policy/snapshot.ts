@@ -1,0 +1,502 @@
+import {
+  MINUTES_PER_WEEK,
+  asSimMinute,
+  compareCodepoint,
+  divRoundHalfAwayFromZero,
+  floorDiv,
+  type AircraftTypeFixture,
+  type AirlineId,
+  type AirportFixture,
+  type AirportId,
+  type CatalogId,
+  type ServiceId,
+  type SimMinute,
+  type ThroughServiceId,
+  type WorldId,
+} from '@airline-tycoon/shared';
+import {
+  DEFAULT_ECONOMIC_CONFIG,
+  computeLegOperatingCost,
+  extractPublicCompletedOdTotals,
+  getOrderedAircraftRevisions,
+  materializeAircraftOccurrences,
+  projectWorldStateForActor,
+  resolveNextCommandBoundaryMinute,
+  type AircraftScheduleState,
+  type AircraftState,
+  type AirlineStatus,
+  type AirlineWeekReport,
+  type CatalogIndex,
+  type CommercialServiceState,
+  type SimulationEconomicConfig,
+  type ThroughServiceState,
+  type WeekReport,
+  type WorldSettings,
+  type WorldState,
+} from '@airline-tycoon/simulation';
+import {
+  inferRouteCooldownMemory,
+  type AiRouteCooldownMemory,
+} from './cooldowns.js';
+
+export interface PublicCarrierMarketSummary {
+  readonly id: AirlineId;
+  readonly name: string;
+  readonly homeAirportId: AirportId;
+  readonly status: AirlineStatus;
+  readonly activeFleetCount: number;
+  readonly activeServiceCount: number;
+}
+
+export interface PublicMarketRouteSummary {
+  readonly serviceId: ServiceId;
+  readonly airlineId: AirlineId;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly fareCents: bigint;
+  readonly weeklyFrequency: number;
+  readonly weeklySeatsOffered: number;
+}
+
+export interface PublicThroughRouteSummary {
+  readonly throughServiceId: ThroughServiceId;
+  readonly airlineId: AirlineId;
+  readonly legServiceIds: readonly ServiceId[];
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly fareCents: bigint;
+}
+
+export interface AiSelfPrivateSnapshot {
+  readonly airlineId: AirlineId;
+  readonly name: string;
+  readonly homeAirportId: AirportId;
+  readonly status: AirlineStatus;
+  readonly cashCents: bigint;
+  /**
+   * Own recurring weekly operating-cost history (flight + passenger service + fixed overhead),
+   * strictly excluding one-off aircraft disposal gain/loss.
+   */
+  readonly recurringOperatingCostHistoryCents: readonly bigint[];
+  /** Current estimated weekly recurring operating cost in cents (>= fixed overhead). */
+  readonly estimatedWeeklyOperatingCostCents: bigint;
+  readonly latestOperationalProfitCents: bigint | null;
+  readonly fleet: readonly AircraftState[];
+  readonly schedules: Readonly<Record<string, AircraftScheduleState>>;
+  readonly services: readonly CommercialServiceState[];
+  readonly throughServices: readonly ThroughServiceState[];
+  readonly cooldownMemory: AiRouteCooldownMemory;
+}
+
+export interface AiPublicMarketSnapshot {
+  readonly catalogAirports: readonly AirportFixture[];
+  readonly catalogAircraftTypes: readonly AircraftTypeFixture[];
+  readonly airlines: readonly PublicCarrierMarketSummary[];
+  readonly routes: readonly PublicMarketRouteSummary[];
+  readonly throughRoutes: readonly PublicThroughRouteSummary[];
+  readonly completedOdTripsByMarket: Readonly<Record<string, bigint>>;
+}
+
+export interface AiPlanningSnapshot {
+  readonly worldId: WorldId;
+  readonly seed: string;
+  readonly rulesVersion: string;
+  readonly catalogId: CatalogId;
+  readonly catalogVersion: string;
+  readonly currentVersion: number;
+  readonly simMinute: SimMinute;
+  readonly nextBoundaryMinute: SimMinute;
+  readonly weekIndex: number;
+  readonly settings: WorldSettings;
+  readonly self: AiSelfPrivateSnapshot;
+  readonly publicMarket: AiPublicMarketSnapshot;
+  /**
+   * Authoritative public-barrier-projected WorldState containing ONLY `self`'s private finances/plans
+   * and public-only timetables of other carriers (all other carriers' private cash, ledgers,
+   * reservedSeats, bookings, and unactivated future ScheduleRevisions/RetireAircraft stripped).
+   */
+  readonly sandboxState: WorldState;
+}
+
+export interface BuildAiPlanningSnapshotOptions {
+  readonly catalog?: CatalogIndex;
+  readonly cooldownMemory?: AiRouteCooldownMemory;
+  readonly recentWeekReports?: readonly WeekReport[];
+  readonly recentOwnReports?: readonly AirlineWeekReport[];
+  readonly recurringOperatingCostHistoryCents?: readonly bigint[];
+  readonly economicConfig?: Partial<SimulationEconomicConfig>;
+}
+
+/**
+ * Estimates recurring weekly operating cost (flight leg costs + passenger service + fixed weekly overhead,
+ * strictly excluding one-off aircraft disposal gain/loss and non-cash depreciation) for `airlineId`
+ * on `sandboxState` across `[horizonStartMinute, horizonStartMinute + 10080)`.
+ */
+export function estimateRecurringWeeklyOperatingCostCents(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly horizonStartMinute: SimMinute;
+  readonly catalog?: CatalogIndex;
+  readonly economicConfig?: Partial<SimulationEconomicConfig>;
+  readonly fallbackHistoryCents?: readonly bigint[];
+  /** Assumed load factor in bps for unbooked future occurrences when estimating variable passenger service cost. */
+  readonly unbookedLoadAssumedBps?: bigint;
+}): bigint {
+  const { state, airlineId, horizonStartMinute, catalog, economicConfig, fallbackHistoryCents } =
+    params;
+  const fuelPrice =
+    economicConfig?.fuelPriceCentsPerKg ?? DEFAULT_ECONOMIC_CONFIG.fuelPriceCentsPerKg;
+  const paxService =
+    economicConfig?.passengerServiceCents ?? DEFAULT_ECONOMIC_CONFIG.passengerServiceCents;
+  const weeklyOverhead =
+    economicConfig?.weeklyOverheadCents ?? DEFAULT_ECONOMIC_CONFIG.weeklyOverheadCents;
+  const assumedLoadBps = params.unbookedLoadAssumedBps ?? 6_500n;
+
+  const fromMin = Number(horizonStartMinute);
+  const toMin = fromMin + MINUTES_PER_WEEK;
+
+  if (!catalog) {
+    const latestHistory =
+      fallbackHistoryCents && fallbackHistoryCents.length > 0
+        ? fallbackHistoryCents[fallbackHistoryCents.length - 1]
+        : undefined;
+    return latestHistory !== undefined && latestHistory > weeklyOverhead
+      ? latestHistory
+      : weeklyOverhead;
+  }
+
+  let flightAndServiceCostCents = 0n;
+  let scheduledLegCount = 0;
+
+  for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
+    const ac = state.fleet[acId];
+    if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') {
+      continue;
+    }
+    const acType = catalog.aircraftTypes.get(ac.typeId);
+    if (!acType) continue;
+
+    const legs = materializeAircraftOccurrences({
+      state,
+      aircraftId: ac.id,
+      catalog,
+      fromMinute: fromMin,
+      toMinute: toMin,
+      includeCarryIn: false,
+      committedBeforeMinute: fromMin,
+    });
+
+    for (const leg of legs) {
+      const origin = catalog.airports.get(leg.originId);
+      const destination = catalog.airports.get(leg.destinationId);
+      if (!origin || !destination) continue;
+
+      scheduledLegCount += 1;
+      const distanceMeters = catalog.getPairDistanceMeters(leg.originId, leg.destinationId);
+      const blockMinutes = leg.arrivalMinute - leg.departureMinute;
+      const estimatedPax =
+        leg.reservedSeats > 0
+          ? leg.reservedSeats
+          : Number(divRoundHalfAwayFromZero(BigInt(leg.capacity) * assumedLoadBps, 10_000n));
+
+      const cost = computeLegOperatingCost({
+        aircraftType: acType,
+        origin,
+        destination,
+        distanceMeters,
+        blockMinutes,
+        boardedPassengers: estimatedPax,
+        fuelPriceCentsPerKg: fuelPrice,
+        passengerServiceCents: paxService,
+      });
+      flightAndServiceCostCents += cost.totalOperatingCostCents;
+    }
+  }
+
+  const computedTotal = weeklyOverhead + flightAndServiceCostCents;
+  if (scheduledLegCount === 0 && fallbackHistoryCents && fallbackHistoryCents.length > 0) {
+    // Only fall back to historical recurring cost if the airline still owns active scheduled rotations
+    // that were not materialized; if fleet has 0 scheduled rotations, recurring burn is overhead only.
+    const hasAnyActiveRotations = Object.values(state.fleet).some((ac) => {
+      if (ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') return false;
+      const revs = getOrderedAircraftRevisions(state.schedules[ac.id]);
+      const lastRev = revs[revs.length - 1];
+      return Boolean(lastRev && lastRev.rotations.length > 0);
+    });
+    if (hasAnyActiveRotations) {
+      const latest = fallbackHistoryCents[fallbackHistoryCents.length - 1] ?? weeklyOverhead;
+      return latest > computedTotal ? latest : computedTotal;
+    }
+  }
+
+  // If historical recurring operating cost (excluding disposal gain/loss) is higher while active rotations remain,
+  // respect the higher of current scheduled recurring burn and latest actual recurring burn so cash reserves stay prudent.
+  if (scheduledLegCount > 0 && fallbackHistoryCents && fallbackHistoryCents.length > 0) {
+    const latest = fallbackHistoryCents[fallbackHistoryCents.length - 1] ?? 0n;
+    if (latest > computedTotal) {
+      return latest;
+    }
+  }
+
+  return computedTotal;
+}
+
+/**
+ * Builds an isolated `AiPlanningSnapshot` enforcing the M3-A Strict Public Information Barrier:
+ * - Exposes ONLY `actorAirlineId`'s private cash, recurring operating-cost history (excluding disposal gain/loss),
+ *   own fleet, own pending revisions, and route-reversal cooldown memory.
+ * - Exposes public-only market data (catalog airports/aircraft, active public routes/fares/frequencies across
+ *   all carriers, and public completed OD market totals).
+ * - Strips player and other-rival private cash, ledgers, bookings, per-occurrence `reservedSeats`, and
+ *   unactivated future `ScheduleRevision`s / `RetireAircraft` / `CancelService` cutoffs.
+ */
+export function buildAiPlanningSnapshot(
+  worldState: WorldState,
+  actorAirlineId: AirlineId,
+  options?: BuildAiPlanningSnapshotOptions,
+): AiPlanningSnapshot {
+  const catalog = options?.catalog;
+  const sandboxState = projectWorldStateForActor({
+    state: worldState,
+    actorAirlineId,
+    ...(catalog ? { catalog } : {}),
+  });
+
+  const actorAirline = sandboxState.airlines[actorAirlineId];
+  if (!actorAirline) {
+    throw new RangeError(`Unknown actorAirlineId "${actorAirlineId}" in buildAiPlanningSnapshot`);
+  }
+
+  const simMinute = sandboxState.clock.simMinute;
+  const nextBoundaryNum = resolveNextCommandBoundaryMinute(Number(simMinute));
+  const nextBoundaryMinute = asSimMinute(nextBoundaryNum);
+  const weekIndex = floorDiv(nextBoundaryNum, MINUTES_PER_WEEK);
+
+  // Extract own fleet, schedules, services, and through-services in canonical order.
+  const ownFleet: AircraftState[] = [];
+  const ownSchedules: Record<string, AircraftScheduleState> = {};
+  for (const acId of Object.keys(sandboxState.fleet).sort(compareCodepoint)) {
+    const ac = sandboxState.fleet[acId];
+    if (!ac || ac.ownerAirlineId !== actorAirlineId || ac.lifecycle === 'sold') {
+      continue;
+    }
+    ownFleet.push(ac);
+    const sched = sandboxState.schedules[acId];
+    if (sched) {
+      ownSchedules[acId] = sched;
+    }
+  }
+
+  const ownServices: CommercialServiceState[] = [];
+  for (const svcId of Object.keys(sandboxState.services).sort(compareCodepoint)) {
+    const svc = sandboxState.services[svcId];
+    if (svc && svc.airlineId === actorAirlineId) {
+      ownServices.push(svc);
+    }
+  }
+
+  const ownThroughServices: ThroughServiceState[] = [];
+  for (const tsId of Object.keys(sandboxState.throughServices).sort(compareCodepoint)) {
+    const ts = sandboxState.throughServices[tsId];
+    if (ts && ts.airlineId === actorAirlineId) {
+      ownThroughServices.push(ts);
+    }
+  }
+
+  // Build own recurring operating-cost history (strictly excluding one-off disposal gain/loss).
+  const recurringCostHistory: bigint[] = [];
+  let latestOperationalProfitCents: bigint | null = null;
+
+  if (options?.recurringOperatingCostHistoryCents) {
+    for (const c of options.recurringOperatingCostHistoryCents) {
+      if (c >= 0n) recurringCostHistory.push(c);
+    }
+  }
+  if (options?.recentOwnReports) {
+    for (const rep of options.recentOwnReports) {
+      if (rep.airlineId !== actorAirlineId) continue;
+      // Recurring cost = flight/passenger leg operating costs + fixed weekly overhead (excludes disposalGainOrLossCents).
+      recurringCostHistory.push(rep.legOperatingCostCents + rep.weeklyOverheadCents);
+      latestOperationalProfitCents = rep.operationalProfitCents;
+    }
+  }
+  if (options?.recentWeekReports) {
+    for (const wkRep of options.recentWeekReports) {
+      const ownRep = wkRep.airlines[actorAirlineId];
+      if (!ownRep) continue;
+      recurringCostHistory.push(ownRep.legOperatingCostCents + ownRep.weeklyOverheadCents);
+      latestOperationalProfitCents = ownRep.operationalProfitCents;
+    }
+  }
+
+  const estimatedWeeklyOperatingCostCents = estimateRecurringWeeklyOperatingCostCents({
+    state: sandboxState,
+    airlineId: actorAirlineId,
+    horizonStartMinute: nextBoundaryMinute,
+    ...(catalog ? { catalog } : {}),
+    ...(options?.economicConfig ? { economicConfig: options.economicConfig } : {}),
+    fallbackHistoryCents: recurringCostHistory,
+  });
+
+  const cooldownMemory = inferRouteCooldownMemory({
+    ownServices,
+    ownThroughServices,
+    ...(options?.cooldownMemory ? { explicitMemory: options.cooldownMemory } : {}),
+  });
+
+  // Build public-only carrier summaries (zero private cash/ledger/costs).
+  const activeFleetCountByCarrier = new Map<string, number>();
+  for (const ac of Object.values(sandboxState.fleet)) {
+    if (ac.lifecycle === 'sold') continue;
+    activeFleetCountByCarrier.set(
+      ac.ownerAirlineId,
+      (activeFleetCountByCarrier.get(ac.ownerAirlineId) ?? 0) + 1,
+    );
+  }
+
+  const activeServiceCountByCarrier = new Map<string, number>();
+  for (const svc of Object.values(sandboxState.services)) {
+    if (svc.lifecycle === 'discontinued') continue;
+    activeServiceCountByCarrier.set(
+      svc.airlineId,
+      (activeServiceCountByCarrier.get(svc.airlineId) ?? 0) + 1,
+    );
+  }
+
+  const publicAirlines: PublicCarrierMarketSummary[] = Object.keys(sandboxState.airlines)
+    .sort(compareCodepoint)
+    .map((id) => {
+      const a = sandboxState.airlines[id];
+      if (!a) {
+        throw new Error(`Missing airline "${id}"`);
+      }
+      return {
+        id: a.id,
+        name: a.name,
+        homeAirportId: a.homeAirportId,
+        status: a.status,
+        activeFleetCount: activeFleetCountByCarrier.get(a.id) ?? 0,
+        activeServiceCount: activeServiceCountByCarrier.get(a.id) ?? 0,
+      };
+    });
+
+  // Compute public weekly frequency & offered seats per service from public active revisions ONLY
+  // (using actorAirlineId's activeRevision for public summary parity, while own pendingRevisions live in `self.schedules`).
+  const freqByService = new Map<string, number>();
+  const seatsByService = new Map<string, number>();
+
+  for (const acId of Object.keys(sandboxState.fleet).sort(compareCodepoint)) {
+    const ac = sandboxState.fleet[acId];
+    if (!ac || ac.lifecycle === 'sold') continue;
+    const sched = sandboxState.schedules[acId];
+    const publicRev = sched?.activeRevision ?? null;
+    if (!publicRev) continue;
+    const seatCap = catalog?.aircraftTypes.get(ac.typeId)?.economySeats ?? 0;
+
+    for (const rot of publicRev.rotations) {
+      for (const leg of rot.legs) {
+        freqByService.set(leg.serviceId, (freqByService.get(leg.serviceId) ?? 0) + 1);
+        if (seatCap > 0) {
+          seatsByService.set(leg.serviceId, (seatsByService.get(leg.serviceId) ?? 0) + seatCap);
+        }
+      }
+    }
+  }
+
+  // Fallback to occurrence counts in [nextBoundary, nextBoundary + 10080) when catalog is omitted so seats are known from materialized legs.
+  if (!catalog) {
+    for (const occ of Object.values(sandboxState.occurrences)) {
+      if (
+        Number(occ.departureMinute) >= nextBoundaryNum &&
+        Number(occ.departureMinute) < nextBoundaryNum + MINUTES_PER_WEEK
+      ) {
+        if ((seatsByService.get(occ.serviceId) ?? 0) === 0) {
+          seatsByService.set(
+            occ.serviceId,
+            (seatsByService.get(occ.serviceId) ?? 0) + occ.capacity,
+          );
+        }
+      }
+    }
+  }
+
+  const publicRoutes: PublicMarketRouteSummary[] = [];
+  for (const svcId of Object.keys(sandboxState.services).sort(compareCodepoint)) {
+    const svc = sandboxState.services[svcId];
+    if (!svc || svc.lifecycle === 'discontinued') continue;
+    // Unactivated future service creations of actorAirlineId exist only in own state; public routes list active services.
+    publicRoutes.push({
+      serviceId: svc.id,
+      airlineId: svc.airlineId,
+      originId: svc.originId,
+      destinationId: svc.destinationId,
+      fareCents: svc.fareCents,
+      weeklyFrequency: freqByService.get(svc.id) ?? 0,
+      weeklySeatsOffered: seatsByService.get(svc.id) ?? 0,
+    });
+  }
+
+  const publicThroughRoutes: PublicThroughRouteSummary[] = [];
+  for (const tsId of Object.keys(sandboxState.throughServices).sort(compareCodepoint)) {
+    const ts = sandboxState.throughServices[tsId];
+    if (!ts || ts.lifecycle === 'discontinued') continue;
+    const firstSvc = sandboxState.services[ts.legServiceIds[0] ?? ''];
+    const lastSvc = sandboxState.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+    if (!firstSvc || !lastSvc) continue;
+    publicThroughRoutes.push({
+      throughServiceId: ts.id,
+      airlineId: ts.airlineId,
+      legServiceIds: ts.legServiceIds,
+      originId: firstSvc.originId,
+      destinationId: lastSvc.destinationId,
+      fareCents: ts.fareCents,
+    });
+  }
+
+  const completedOdTripsByMarket = extractPublicCompletedOdTotals(
+    worldState,
+    options?.recentWeekReports,
+  );
+
+  const catalogAirports = catalog ? [...catalog.sortedAirports] : [];
+  const catalogAircraftTypes = catalog
+    ? [...catalog.aircraftTypes.values()].sort((a, b) => compareCodepoint(a.id, b.id))
+    : [];
+
+  return {
+    worldId: sandboxState.worldId,
+    seed: sandboxState.seed,
+    rulesVersion: sandboxState.rulesVersion,
+    catalogId: sandboxState.catalogId,
+    catalogVersion: sandboxState.catalogVersion,
+    currentVersion: sandboxState.currentVersion,
+    simMinute,
+    nextBoundaryMinute,
+    weekIndex,
+    settings: sandboxState.settings,
+    self: {
+      airlineId: actorAirline.id,
+      name: actorAirline.name,
+      homeAirportId: actorAirline.homeAirportId,
+      status: actorAirline.status,
+      cashCents: actorAirline.ledger.cash,
+      recurringOperatingCostHistoryCents: recurringCostHistory,
+      estimatedWeeklyOperatingCostCents,
+      latestOperationalProfitCents,
+      fleet: ownFleet,
+      schedules: ownSchedules,
+      services: ownServices,
+      throughServices: ownThroughServices,
+      cooldownMemory,
+    },
+    publicMarket: {
+      catalogAirports,
+      catalogAircraftTypes,
+      airlines: publicAirlines,
+      routes: publicRoutes,
+      throughRoutes: publicThroughRoutes,
+      completedOdTripsByMarket,
+    },
+    sandboxState,
+  };
+}
