@@ -27,6 +27,12 @@ import {
 } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import {
+  applyAcceptPartnership,
+  applyEndPartnership,
+  applyOfferPartnership,
+  applySetPartnerLimit,
+} from '../network/partnerships.js';
+import {
   applyCancelService,
   applyCancelThroughService,
   applyUpsertService,
@@ -1525,54 +1531,75 @@ export function applyCommandBatch(params: {
       }
 
       case 'SetPartnerLimit': {
-        if (!actingAirline.isHuman) {
+        const res = applySetPartnerLimit({
+          state: workingState,
+          actingAirlineIsHuman: actingAirline.isHuman,
+          maxPartnersPerAirline: cmd.maxPartnersPerAirline,
+          nextBoundaryMinute,
+        });
+        if (!res.ok) {
           return {
             ok: false,
             failedCommandId: envelope.id,
-            error: {
-              code: 'FORBIDDEN',
-              message: 'Only the world owner can change partner limits',
-            },
+            error: res.error,
           };
         }
-        const otherAirlineCount = Math.max(0, Object.keys(workingState.airlines).length - 1);
-        if (
-          !Number.isSafeInteger(cmd.maxPartnersPerAirline) ||
-          cmd.maxPartnersPerAirline < 0 ||
-          cmd.maxPartnersPerAirline > otherAirlineCount
-        ) {
-          return {
-            ok: false,
-            failedCommandId: envelope.id,
-            error: {
-              code: 'PARTNER_LIMIT',
-              message: `maxPartnersPerAirline must be in [0, ${String(otherAirlineCount)}]`,
-              params: { maxPartners: cmd.maxPartnersPerAirline },
-            },
-          };
-        }
-        workingState = {
-          ...workingState,
-          settings: {
-            ...workingState.settings,
-            maxPartnersPerAirline: cmd.maxPartnersPerAirline,
-          },
-        };
+        workingState = res.value;
         break;
       }
 
-      case 'OfferPartnership':
-      case 'AcceptPartnership':
+      case 'OfferPartnership': {
+        const res = applyOfferPartnership({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          partnerAirlineId: cmd.partnerAirlineId,
+          nextBoundaryMinute,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        break;
+      }
+
+      case 'AcceptPartnership': {
+        const res = applyAcceptPartnership({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          offerId: cmd.offerId,
+          nextBoundaryMinute,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        break;
+      }
+
       case 'EndPartnership': {
-        return {
-          ok: false,
-          failedCommandId: envelope.id,
-          error: {
-            code: 'INVALID_INPUT',
-            message: `Partnership command "${cmd.kind}" is deferred until Milestone 4`,
-            details: { reason: 'PARTNERSHIPS_NOT_ENABLED_IN_M1', kind: cmd.kind },
-          },
-        };
+        const res = applyEndPartnership({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          partnerAirlineId: cmd.partnerAirlineId,
+          nextBoundaryMinute,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        break;
       }
     }
 

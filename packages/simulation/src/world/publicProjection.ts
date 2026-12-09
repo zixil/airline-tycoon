@@ -361,7 +361,11 @@ export function projectWorldStateForActor(params: {
     }
   }
 
-  // 5. Redact partnership offers: keep only offers involving actorAirlineId; public active partnerships remain visible.
+  // 5. Redact partnership offers & relationships:
+  //    - keep only offers involving actorAirlineId;
+  //    - keep actor's own partnerships verbatim; for third-party pairs, expose only public active
+  //      partnerships (effectiveFromMinute <= simMinute and not yet ended at simMinute), hiding
+  //      unactivated future third-party cutoffs (> simMinute).
   const nextOffers: Record<string, PartnershipOfferState> = {};
   for (const offerId of Object.keys(duePromoted.partnershipOffers).sort(compareCodepoint)) {
     const offer = duePromoted.partnershipOffers[offerId];
@@ -369,6 +373,26 @@ export function projectWorldStateForActor(params: {
     if (offer.fromAirlineId === actorAirlineId || offer.toAirlineId === actorAirlineId) {
       nextOffers[offerId] = offer;
     }
+  }
+
+  const nextPartnerships: Record<string, (typeof duePromoted.partnerships)[string]> = {};
+  for (const pId of Object.keys(duePromoted.partnerships).sort(compareCodepoint)) {
+    const p = duePromoted.partnerships[pId];
+    if (!p) continue;
+    if (p.airlineAId === actorAirlineId || p.airlineBId === actorAirlineId) {
+      nextPartnerships[pId] = p;
+      continue;
+    }
+    if (Number(p.effectiveFromMinute) > simMinuteNum) {
+      continue;
+    }
+    if (p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) <= simMinuteNum) {
+      continue;
+    }
+    nextPartnerships[pId] =
+      p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) > simMinuteNum
+        ? { ...p, effectiveUntilMinute: null }
+        : p;
   }
 
   // 6. Redact eventQueue, sequence counters, settledIds, and RNG so other carriers' hidden actions cannot leak via counters.
@@ -476,7 +500,7 @@ export function projectWorldStateForActor(params: {
     occurrences: nextOccurrences,
     bookings: nextBookings,
     partnershipOffers: nextOffers,
-    partnerships: duePromoted.partnerships,
+    partnerships: nextPartnerships,
     eventQueue: normalizedQueue,
     settledIds: nextSettledIds,
     eventSequenceCounter: normalizedQueue.length,

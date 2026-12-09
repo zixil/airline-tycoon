@@ -104,6 +104,8 @@ export interface AdvanceToParams {
   readonly economicConfig?: Partial<SimulationEconomicConfig>;
   readonly nestedLogitParams?: NestedLogitParams;
   readonly aiPlanningHook?: AiPlanningHook;
+  /** Defaults to `true` (M4 1-transfer connections enabled); `false` runs M1 nonstop/through-only mode. */
+  readonly allowTransfers?: boolean;
 }
 
 export interface AdvanceToResult {
@@ -126,6 +128,8 @@ export interface AdvanceWeekParams {
   readonly economicConfig?: Partial<SimulationEconomicConfig>;
   readonly nestedLogitParams?: NestedLogitParams;
   readonly aiPlanningHook?: AiPlanningHook;
+  /** Defaults to `true` (M4 1-transfer connections enabled); `false` runs M1 nonstop/through-only mode. */
+  readonly allowTransfers?: boolean;
 }
 
 export interface AdvanceWeekResult extends AdvanceToResult {
@@ -347,7 +351,7 @@ function handleArrivalEvent(params: {
     readonly nestOwnerAirlineId: AirlineId;
     readonly odKey: string;
     readonly passengerCount: bigint;
-    readonly isThrough: boolean;
+    readonly tripKind: 'local' | 'through' | 'transfer';
   }
   const completedTrips: CompletedTripAttribution[] = [];
 
@@ -393,11 +397,21 @@ function handleArrivalEvent(params: {
       const lastOcc = lastOccId ? state.occurrences[lastOccId] : undefined;
       const odOrigin = firstOcc?.originId ?? occ.originId;
       const odDest = lastOcc?.destinationId ?? occ.destinationId;
+      const hasTransferConnection = manifest.itinerary.connectionKinds.some(
+        (ck) => ck === 'same-airline' || ck === 'partner' || ck === 'self-transfer',
+      );
+      const tripKind: 'local' | 'through' | 'transfer' =
+        manifest.itinerary.legOccurrenceIds.length <= 1
+          ? 'local'
+          : hasTransferConnection
+            ? 'transfer'
+            : 'through';
+
       completedTrips.push({
         nestOwnerAirlineId: manifest.itinerary.nestOwnerAirlineId,
         odKey: `${odOrigin}:${odDest}`,
         passengerCount: BigInt(manifest.passengerCount),
-        isThrough: manifest.itinerary.legOccurrenceIds.length > 1,
+        tripKind,
       });
     }
   }
@@ -459,8 +473,12 @@ function handleArrivalEvent(params: {
     nextAccumulator = updateAirlineWeekBucket(nextAccumulator, trip.nestOwnerAirlineId, (prev) => ({
       ...prev,
       completedOdTrips: prev.completedOdTrips + trip.passengerCount,
-      localPassengers: prev.localPassengers + (trip.isThrough ? 0n : trip.passengerCount),
-      throughPassengers: prev.throughPassengers + (trip.isThrough ? trip.passengerCount : 0n),
+      localPassengers:
+        prev.localPassengers + (trip.tripKind === 'local' ? trip.passengerCount : 0n),
+      throughPassengers:
+        prev.throughPassengers + (trip.tripKind === 'through' ? trip.passengerCount : 0n),
+      transferPassengers:
+        prev.transferPassengers + (trip.tripKind === 'transfer' ? trip.passengerCount : 0n),
       completedOdTripsByMarket: {
         ...prev.completedOdTripsByMarket,
         [trip.odKey]: (prev.completedOdTripsByMarket[trip.odKey] ?? 0n) + trip.passengerCount,
@@ -837,6 +855,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     commandBatches,
     nestedLogitParams,
     aiPlanningHook,
+    allowTransfers,
   } = params;
   const targetPhase = params.targetPhase ?? EVENT_PRIORITY.DEPARTURES;
   const economicConfig = getEffectiveEconomicConfig(params.economicConfig);
@@ -1223,6 +1242,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           catalog,
           bookingEpochMinute,
           ...(nestedLogitParams ? { nestedLogitParams } : {}),
+          ...(allowTransfers !== undefined ? { allowTransfers } : {}),
         });
         workingState = allocRes.state;
         for (const newBkg of allocRes.newBookings) {
@@ -1323,8 +1343,15 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
  * accepts Week 0 commands at (0, 40) and each weekly step closes at ((W + 1) * 10080, 30).
  */
 export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
-  const { state, catalog, commandBatches, economicConfig, nestedLogitParams, aiPlanningHook } =
-    params;
+  const {
+    state,
+    catalog,
+    commandBatches,
+    economicConfig,
+    nestedLogitParams,
+    aiPlanningHook,
+    allowTransfers,
+  } = params;
 
   const currentMin = Number(state.clock.simMinute);
   if (
@@ -1346,6 +1373,7 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     ...(economicConfig ? { economicConfig } : {}),
     ...(nestedLogitParams ? { nestedLogitParams } : {}),
     ...(aiPlanningHook ? { aiPlanningHook } : {}),
+    ...(allowTransfers !== undefined ? { allowTransfers } : {}),
   });
 
   const lastReport = res.weekReports[res.weekReports.length - 1] ?? null;

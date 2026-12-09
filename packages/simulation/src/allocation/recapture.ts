@@ -42,7 +42,7 @@ import {
   type NestedLogitAlternative,
   type NestedLogitParams,
 } from './nestedLogit.js';
-import { prorateItineraryRevenueCents } from './revenue.js';
+import { computeLockedItineraryLegRevenuesCents } from './revenue.js';
 
 export const MAX_RECAPTURE_ROUNDS = 5;
 
@@ -535,6 +535,8 @@ export function allocateBookingEpoch(params: {
   readonly bookingEpochMinute: SimMinute;
   readonly nestedLogitParams?: NestedLogitParams;
   readonly enableEqualCostCapacitySplit?: boolean;
+  /** Defaults to `true` (M4 1-transfer connections enabled); `false` runs M1 nonstop/through-only mode. */
+  readonly allowTransfers?: boolean;
   /**
    * Optional OD pair scope (`"originId:destinationId"`) for fast isolated forecasting/AI evaluation.
    * When omitted, runs full-world booking allocation over all catalog OD pairs.
@@ -542,6 +544,7 @@ export function allocateBookingEpoch(params: {
   readonly onlyOdKeys?: ReadonlySet<string>;
 }): AllocateBookingEpochResult {
   const { state, catalog, bookingEpochMinute, onlyOdKeys } = params;
+  const allowTransfers = params.allowTransfers ?? true;
 
   if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
     throw new RangeError(
@@ -566,25 +569,68 @@ export function allocateBookingEpoch(params: {
     MINUTES_PER_WEEK + 2 * maxDisp + MAX_THROUGH_ELAPSED_MINUTES + MINUTES_PER_WEEK;
 
   // When `onlyOdKeys` is supplied (isolated forecast / AI candidate evaluation), restrict
-  // materialization & itinerary indexing strictly to aircraft/services touching `onlyOdKeys`
-  // (including all competitors on those OD pairs and any shared through-service legs).
+  // materialization strictly to aircraft operating at least one unit that serves `onlyOdKeys`
+  // directly (0-transfer) OR bridges `(O -> X)` + `(X -> D)` for some `(O:D)` in `onlyOdKeys`.
   let stateForMaterialization = state;
   if (onlyOdKeys) {
-    const relevantServiceIds = new Set<string>();
-    for (const svc of Object.values(state.services)) {
-      if (onlyOdKeys.has(`${svc.originId}:${svc.destinationId}`)) {
-        relevantServiceIds.add(svc.id);
+    const unitDefs: {
+      readonly originId: string;
+      readonly destinationId: string;
+      readonly legServiceIds: readonly string[];
+    }[] = [];
+    const outNeighbors = new Map<string, Set<string>>();
+    const inNeighbors = new Map<string, Set<string>>();
+    const recordUnitEdge = (orig: string, dest: string, legServiceIds: readonly string[]): void => {
+      unitDefs.push({ originId: orig, destinationId: dest, legServiceIds });
+      let outs = outNeighbors.get(orig);
+      if (!outs) {
+        outs = new Set<string>();
+        outNeighbors.set(orig, outs);
       }
+      outs.add(dest);
+      let ins = inNeighbors.get(dest);
+      if (!ins) {
+        ins = new Set<string>();
+        inNeighbors.set(dest, ins);
+      }
+      ins.add(orig);
+    };
+
+    for (const svc of Object.values(state.services)) {
+      recordUnitEdge(svc.originId, svc.destinationId, [svc.id]);
     }
     for (const ts of Object.values(state.throughServices)) {
       const firstSvc = state.services[ts.legServiceIds[0] ?? ''];
       const lastSvc = state.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
-      if (
-        (firstSvc && lastSvc && onlyOdKeys.has(`${firstSvc.originId}:${lastSvc.destinationId}`)) ||
-        ts.legServiceIds.some((id) => relevantServiceIds.has(id))
-      ) {
-        for (const legId of ts.legServiceIds) {
-          relevantServiceIds.add(legId);
+      if (firstSvc && lastSvc) {
+        recordUnitEdge(firstSvc.originId, lastSvc.destinationId, ts.legServiceIds);
+      }
+    }
+
+    const relevantUnitPairs = new Set<string>();
+    for (const pairKey of onlyOdKeys) {
+      relevantUnitPairs.add(pairKey);
+      if (!allowTransfers) continue;
+      const sep = pairKey.indexOf(':');
+      if (sep <= 0) continue;
+      const orig = pairKey.slice(0, sep);
+      const dest = pairKey.slice(sep + 1);
+      const outs = outNeighbors.get(orig);
+      const ins = inNeighbors.get(dest);
+      if (!outs || !ins) continue;
+      for (const hub of outs) {
+        if (hub !== orig && hub !== dest && ins.has(hub)) {
+          relevantUnitPairs.add(`${orig}:${hub}`);
+          relevantUnitPairs.add(`${hub}:${dest}`);
+        }
+      }
+    }
+
+    const relevantServiceIds = new Set<string>();
+    for (const unit of unitDefs) {
+      if (relevantUnitPairs.has(`${unit.originId}:${unit.destinationId}`)) {
+        for (const svcId of unit.legServiceIds) {
+          relevantServiceIds.add(svcId);
         }
       }
     }
@@ -642,6 +688,8 @@ export function allocateBookingEpoch(params: {
     catalog,
     bookingEpochMinute,
     maxDepartureSearchMinute,
+    allowTransfers,
+    ...(onlyOdKeys ? { onlyOdKeys } : {}),
   });
 
   const scopedReachableOdKeys = onlyOdKeys
@@ -764,10 +812,11 @@ export function allocateBookingEpoch(params: {
       };
     });
 
-    const legRevenueCents = prorateItineraryRevenueCents({
+    const legRevenueCents = computeLockedItineraryLegRevenuesCents({
       totalFareCents: offer.totalFareCents,
       passengerCount: res.passengerCount,
       legs: prorateInputs,
+      ticketUnits: offer.ticketUnits,
     });
 
     const bookingId = deriveBookingId(bookingEpochMinute, res.cohortId, offer.id);

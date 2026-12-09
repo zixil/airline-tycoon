@@ -1,4 +1,4 @@
-import { MINUTES_PER_WEEK, asSimMinute } from '@airline-tycoon/shared';
+import { MINUTES_PER_WEEK, asSimMinute, compareCodepoint } from '@airline-tycoon/shared';
 import {
   RULES_VERSION,
   STATE_SCHEMA_VERSION,
@@ -8,6 +8,11 @@ import { validateAirportAircraftCompatibility } from '../fleet/feasibility.js';
 import { validateAircraftTimelineTransitions } from '../fleet/schedule.js';
 import { verifyAccountingEquation } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
+import {
+  computeEffectivePartnerCap,
+  countActivePartnershipsForAirline,
+  isPartnershipOccupyingSlotAt,
+} from '../network/partnerships.js';
 import { validateAllServiceDiscontinuations } from '../network/services.js';
 import { validateGlobalAirportSlots } from '../network/slots.js';
 import type { WorldState } from './index.js';
@@ -265,10 +270,14 @@ export function validateWorldStateInvariants(params: {
       );
     }
     const legIds = booking.itinerary.legOccurrenceIds;
-    if (legIds.length === 0 || booking.legRevenueCents.length !== legIds.length) {
+    if (
+      legIds.length === 0 ||
+      booking.legRevenueCents.length !== legIds.length ||
+      booking.itinerary.connectionKinds.length !== legIds.length - 1
+    ) {
       return fail(
         'SEAT_AND_MANIFEST_CONSERVATION',
-        `Booking "${booking.id}" legOccurrenceIds and legRevenueCents length mismatch`,
+        `Booking "${booking.id}" legOccurrenceIds, connectionKinds, and legRevenueCents length mismatch`,
       );
     }
     if (booking.itinerary.totalFareCents < 0n) {
@@ -296,6 +305,7 @@ export function validateWorldStateInvariants(params: {
       );
     }
 
+    const visitedAirports = new Set<string>();
     for (let i = 0; i < legIds.length; i += 1) {
       const occId = legIds[i];
       if (!occId) continue;
@@ -306,6 +316,16 @@ export function validateWorldStateInvariants(params: {
           `Booking "${booking.id}" references missing occurrence "${occId}"`,
         );
       }
+      if (i === 0) {
+        visitedAirports.add(occ.originId);
+      }
+      if (visitedAirports.has(occ.destinationId)) {
+        return fail(
+          'FLEET_AND_LOCATION_CONTINUITY',
+          `Booking "${booking.id}" itinerary repeats airport "${occ.destinationId}"`,
+        );
+      }
+      visitedAirports.add(occ.destinationId);
       if (i > 0) {
         const prevOccId = legIds[i - 1];
         const prevOcc = prevOccId ? state.occurrences[prevOccId] : undefined;
@@ -452,6 +472,86 @@ export function validateWorldStateInvariants(params: {
   const nextBoundaryMinute = asSimMinute(
     Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
   );
+
+  // 5b. Bilateral partnership offers, active relationships, cutoffs, and configurable cap integrity
+  if (
+    !Number.isSafeInteger(state.settings.maxPartnersPerAirline) ||
+    state.settings.maxPartnersPerAirline < 0
+  ) {
+    return fail(
+      'LIFECYCLE_INTEGRITY',
+      `WorldState.settings.maxPartnersPerAirline must be a nonnegative integer`,
+    );
+  }
+
+  const pendingOfferPairs = new Set<string>();
+  for (const offer of Object.values(state.partnershipOffers)) {
+    if (!state.airlines[offer.fromAirlineId] || !state.airlines[offer.toAirlineId]) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `PartnershipOffer "${offer.id}" references unknown airline`,
+      );
+    }
+    if (offer.fromAirlineId === offer.toAirlineId) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `PartnershipOffer "${offer.id}" cannot target the same airline "${offer.fromAirlineId}"`,
+      );
+    }
+    if (offer.status === 'pending') {
+      const pairKey =
+        compareCodepoint(offer.fromAirlineId, offer.toAirlineId) <= 0
+          ? `${offer.fromAirlineId}:${offer.toAirlineId}`
+          : `${offer.toAirlineId}:${offer.fromAirlineId}`;
+      if (pendingOfferPairs.has(pairKey)) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Duplicate pending partnership offers exist for pair "${pairKey}"`,
+        );
+      }
+      pendingOfferPairs.add(pairKey);
+    }
+  }
+
+  const activePartnerPairs = new Set<string>();
+  for (const p of Object.values(state.partnerships)) {
+    if (!state.airlines[p.airlineAId] || !state.airlines[p.airlineBId]) {
+      return fail('LIFECYCLE_INTEGRITY', `Partnership "${p.id}" references unknown airline`);
+    }
+    if (p.airlineAId === p.airlineBId || compareCodepoint(p.airlineAId, p.airlineBId) > 0) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Partnership "${p.id}" must reference distinct canonically ordered airlines`,
+      );
+    }
+    if (p.effectiveUntilMinute !== null && p.effectiveUntilMinute < p.effectiveFromMinute) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Partnership "${p.id}" effectiveUntilMinute (${String(p.effectiveUntilMinute)}) precedes effectiveFromMinute (${String(p.effectiveFromMinute)})`,
+      );
+    }
+    if (isPartnershipOccupyingSlotAt(p, nextBoundaryMinute)) {
+      const pairKey = `${p.airlineAId}:${p.airlineBId}`;
+      if (activePartnerPairs.has(pairKey)) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Duplicate active partnerships exist for pair "${pairKey}"`,
+        );
+      }
+      activePartnerPairs.add(pairKey);
+    }
+  }
+
+  const effectivePartnerCap = computeEffectivePartnerCap(state);
+  for (const airline of Object.values(state.airlines)) {
+    const activeDeg = countActivePartnershipsForAirline(state, airline.id, nextBoundaryMinute);
+    if (activeDeg > effectivePartnerCap) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Airline "${airline.id}" active partnerships (${String(activeDeg)}) exceed effective partner cap (${String(effectivePartnerCap)})`,
+      );
+    }
+  }
 
   const discCheck = validateAllServiceDiscontinuations({
     state,

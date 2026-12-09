@@ -160,6 +160,35 @@ function stripHiddenRivalPendingRevisions(state: WorldState, actorAirlineId: Air
     }
   }
 
+  const nextOffers: Record<string, (typeof state.partnershipOffers)[string]> = {};
+  let offersChanged = false;
+  for (const [offerId, offer] of Object.entries(state.partnershipOffers)) {
+    if (offer.fromAirlineId === actorAirlineId || offer.toAirlineId === actorAirlineId) {
+      nextOffers[offerId] = offer;
+    } else {
+      offersChanged = true;
+    }
+  }
+
+  const nextPartnerships: Record<string, (typeof state.partnerships)[string]> = {};
+  let partnershipsChanged = false;
+  for (const [pId, p] of Object.entries(state.partnerships)) {
+    if (p.airlineAId === actorAirlineId || p.airlineBId === actorAirlineId) {
+      nextPartnerships[pId] = p;
+      continue;
+    }
+    if (p.effectiveFromMinute > simMin) {
+      partnershipsChanged = true;
+      continue;
+    }
+    if (p.effectiveUntilMinute !== null && p.effectiveUntilMinute > simMin) {
+      partnershipsChanged = true;
+      nextPartnerships[pId] = { ...p, effectiveUntilMinute: null };
+    } else {
+      nextPartnerships[pId] = p;
+    }
+  }
+
   const filteredQueue = state.eventQueue.filter((ev) => {
     if (ev.kind !== 'command_batch') {
       return true;
@@ -176,6 +205,8 @@ function stripHiddenRivalPendingRevisions(state: WorldState, actorAirlineId: Air
     !fleetChanged &&
     !servicesChanged &&
     !throughChanged &&
+    !offersChanged &&
+    !partnershipsChanged &&
     !queueChanged &&
     !metaChanged
   ) {
@@ -188,6 +219,8 @@ function stripHiddenRivalPendingRevisions(state: WorldState, actorAirlineId: Air
     ...(fleetChanged ? { fleet: nextFleet } : {}),
     ...(servicesChanged ? { services: nextServices } : {}),
     ...(throughChanged ? { throughServices: nextThroughServices } : {}),
+    ...(offersChanged ? { partnershipOffers: nextOffers } : {}),
+    ...(partnershipsChanged ? { partnerships: nextPartnerships } : {}),
     ...(queueChanged ? { eventQueue: filteredQueue } : {}),
   };
   delete nextState.operationalMeta;

@@ -76,3 +76,74 @@ export function prorateItineraryRevenueCents(params: {
 
   return splits;
 }
+
+export interface TicketUnitRevenueSpec {
+  readonly legCount: number;
+  readonly unitFareCents: bigint;
+}
+
+/**
+ * Computes locked per-leg aggregate revenues (`legRevenueCents`) across an entire itinerary (`GAME_DESIGN.md` §5):
+ * - Single-ticket itineraries (`nonstop`, `through`, `same-airline`, `partner`): prorated across all
+ *   constituent physical legs by standalone `UpsertService.fareCents` weights (falling back to integer
+ *   `distanceMeters` if all zero, largest remainder by `legOccurrenceId`).
+ * - Independent `self-transfer` itineraries (`2` ticket units): each independent ticket unit receives
+ *   its exact `unitFareCents * passengerCount` (prorated internally only if that unit is a multi-leg
+ *   `ThroughService`), never cross-subsidizing across the independent transfer.
+ * - Guarantees `sum(legRevenueCents) === totalFareCents * passengerCount`.
+ */
+export function computeLockedItineraryLegRevenuesCents(params: {
+  readonly totalFareCents: bigint;
+  readonly passengerCount: number;
+  readonly legs: readonly ProrateLegInput[];
+  readonly ticketUnits?: readonly TicketUnitRevenueSpec[];
+}): readonly bigint[] {
+  const { totalFareCents, passengerCount, legs, ticketUnits } = params;
+
+  if (!ticketUnits || ticketUnits.length <= 1) {
+    return prorateItineraryRevenueCents({
+      totalFareCents,
+      passengerCount,
+      legs,
+    });
+  }
+
+  let consumedLegs = 0;
+  let sumUnitFares = 0n;
+  const allSplits: bigint[] = [];
+
+  for (const unit of ticketUnits) {
+    if (!Number.isSafeInteger(unit.legCount) || unit.legCount <= 0) {
+      throw new RangeError(`Invalid ticketUnit legCount ${String(unit.legCount)}`);
+    }
+    const unitLegs = legs.slice(consumedLegs, consumedLegs + unit.legCount);
+    if (unitLegs.length !== unit.legCount) {
+      throw new RangeError('ticketUnits legCount sum disagrees with legs.length');
+    }
+    consumedLegs += unit.legCount;
+    sumUnitFares += unit.unitFareCents;
+
+    const unitSplits = prorateItineraryRevenueCents({
+      totalFareCents: unit.unitFareCents,
+      passengerCount,
+      legs: unitLegs,
+    });
+    allSplits.push(...unitSplits);
+  }
+
+  if (consumedLegs !== legs.length || sumUnitFares !== totalFareCents) {
+    throw new Error(
+      `Ticket unit total mismatch: consumedLegs=${String(consumedLegs)}/${String(legs.length)}, sumUnitFares=${sumUnitFares.toString()}/${totalFareCents.toString()}`,
+    );
+  }
+
+  const expectedTotal = totalFareCents * BigInt(passengerCount);
+  const actualTotal = allSplits.reduce((acc, v) => acc + v, 0n);
+  if (actualTotal !== expectedTotal) {
+    throw new Error(
+      `Locked itinerary revenue conservation failed: sum=${actualTotal.toString()} !== expected=${expectedTotal.toString()}`,
+    );
+  }
+
+  return allSplits;
+}

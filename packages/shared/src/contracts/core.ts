@@ -71,6 +71,10 @@ export const AirportFixtureObjectSchema = z.object({
   departureFeeCents: z.number().int().min(0),
   arrivalFeeCents: z.number().int().min(0),
   utcOffsetMinutes: z.number().int().min(MIN_UTC_OFFSET_MINUTES).max(MAX_UTC_OFFSET_MINUTES),
+  minProtectedTransferMinutes: z.number().int().min(1).max(1_440).optional(),
+  maxProtectedTransferMinutes: z.number().int().min(1).max(1_440).optional(),
+  minSelfTransferMinutes: z.number().int().min(1).max(1_440).optional(),
+  maxSelfTransferMinutes: z.number().int().min(1).max(1_440).optional(),
 });
 
 export const AirportFixtureSchema = AirportFixtureObjectSchema.superRefine((airport, ctx) => {
@@ -86,6 +90,24 @@ export const AirportFixtureSchema = AirportFixtureObjectSchema.superRefine((airp
       code: 'custom',
       path: ['movementsPerHour'],
       message: 'zero operational runways must have zero movementsPerHour and movementsPer15Minutes',
+    });
+  }
+  const minProt = airport.minProtectedTransferMinutes ?? 45;
+  const maxProt = airport.maxProtectedTransferMinutes ?? 360;
+  if (minProt > maxProt) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['minProtectedTransferMinutes'],
+      message: 'minProtectedTransferMinutes cannot exceed maxProtectedTransferMinutes',
+    });
+  }
+  const minSelf = airport.minSelfTransferMinutes ?? 120;
+  const maxSelf = airport.maxSelfTransferMinutes ?? 360;
+  if (minSelf > maxSelf) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['minSelfTransferMinutes'],
+      message: 'minSelfTransferMinutes cannot exceed maxSelfTransferMinutes',
     });
   }
 });
