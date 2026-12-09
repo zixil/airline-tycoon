@@ -38,6 +38,7 @@ import {
   createInitialWorldState,
   decodeSegmentCode,
   deriveCohortId,
+  derivePackedCohortTimingBounds,
   deserializeWorldStateFromJson,
   enumerateCohortCandidates,
   enumerateCohortCandidatesReference,
@@ -744,11 +745,16 @@ describe('Milestone 5-A Differential Equivalence & Error-Budget Suite', () => {
             ? (packedRes.overflowDemands.get(i) ?? 0n)
             : BigInt(rawDem);
 
+        const timing = derivePackedCohortTimingBounds(
+          packedRes,
+          i,
+          orig?.utcOffsetMinutes ?? 0,
+        );
         const derivedId = deriveCohortId({
           originId: orig?.id ?? asAirportId('APT_UNK'),
           destinationId: dest?.id ?? asAirportId('APT_UNK'),
           segment,
-          localWeekIndex: packedRes.localWeeks[i] ?? 0,
+          localWeekIndex: timing.localWeekIndex,
           windowIndex: slotIdx >>> 1,
           anchorIndex: (slotIdx & 1) as 0 | 1,
         });
@@ -756,8 +762,8 @@ describe('Milestone 5-A Differential Equivalence & Error-Budget Suite', () => {
         expect(derivedId).toBe(expected.id);
         expect(demand).toBe(expected.potentialTravelers);
         expect(packedRes.utcAnchors[i]).toBe(Number(expected.utcAnchorMinute));
-        expect(packedRes.minDeps[i]).toBe(Number(expected.minEligibleDepartureMinute));
-        expect(packedRes.maxDeps[i]).toBe(Number(expected.maxEligibleDepartureMinute));
+        expect(timing.minEligibleDepartureMinute).toBe(Number(expected.minEligibleDepartureMinute));
+        expect(timing.maxEligibleDepartureMinute).toBe(Number(expected.maxEligibleDepartureMinute));
       }
     }
   });

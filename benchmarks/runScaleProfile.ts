@@ -50,6 +50,7 @@ export interface TierBenchmarkReport {
   readonly weeksSimulated: number;
   readonly aiEnabled: boolean;
   readonly pruneCompletedBookings: boolean;
+  readonly coalesceEpochManifests: boolean;
   readonly minOdWeeklyDemandThreshold: number;
   readonly environment: {
     readonly nodeVersion: string;
@@ -88,6 +89,7 @@ export interface RunTierProfileOptions {
   readonly weeks?: number;
   readonly enableAi?: boolean;
   readonly pruneCompletedBookings?: boolean;
+  readonly coalesceEpochManifests?: boolean;
   readonly minOdWeeklyDemandThreshold?: number;
   readonly verifyInvariants?: boolean;
   readonly seed?: string;
@@ -117,6 +119,7 @@ export function runSingleTierProfile(options: RunTierProfileOptions): TierBenchm
   const weeks = options.weeks ?? 2;
   const enableAi = options.enableAi ?? false;
   const pruneCompletedBookings = options.pruneCompletedBookings ?? true;
+  const coalesceEpochManifests = options.coalesceEpochManifests ?? true;
   const minOdWeeklyDemandThreshold = options.minOdWeeklyDemandThreshold ?? 0;
   const verifyInvariants = options.verifyInvariants ?? true;
   const verbose = options.verboseProgress ?? false;
@@ -137,6 +140,7 @@ export function runSingleTierProfile(options: RunTierProfileOptions): TierBenchm
     tier: options.tier,
     seed,
     pruneCompletedBookings,
+    coalesceEpochManifests,
     verifyInvariants,
   });
   const fixtureAndInvariantInitMs = roundMs(performance.now() - tFixture0);
@@ -168,6 +172,7 @@ export function runSingleTierProfile(options: RunTierProfileOptions): TierBenchm
       state: currentState,
       catalog: fixture.catalog,
       pruneCompletedBookings,
+      coalesceEpochManifests,
       minOdWeeklyDemandThreshold,
       profiler,
       ...(aiHook ? { aiPlanningHook: aiHook } : {}),
@@ -243,6 +248,7 @@ export function runSingleTierProfile(options: RunTierProfileOptions): TierBenchm
     weeksSimulated: weeks,
     aiEnabled: enableAi,
     pruneCompletedBookings,
+    coalesceEpochManifests,
     minOdWeeklyDemandThreshold,
     environment: {
       nodeVersion: process.version,
@@ -278,7 +284,7 @@ function formatTierSummaryText(report: TierBenchmarkReport): string {
     `Env: ${report.environment.cpuModel} (${String(report.environment.logicalCpus)} logical CPUs, ${String(report.environment.totalSystemMemoryGb)} GB RAM) | Node ${report.environment.nodeVersion} (${report.environment.platform}/${report.environment.arch})`,
   );
   lines.push(
-    `Setup: fixture+invariants=${String(report.setupTimingsMs.fixtureAndInvariantInitMs)}ms | staticOdTable=${String(report.setupTimingsMs.staticOdDemandTableInitMs)}ms | pruneCompleted=${String(report.pruneCompletedBookings)} | minOdThreshold=${String(report.minOdWeeklyDemandThreshold)} | ai=${String(report.aiEnabled)}`,
+    `Setup: fixture+invariants=${String(report.setupTimingsMs.fixtureAndInvariantInitMs)}ms | staticOdTable=${String(report.setupTimingsMs.staticOdDemandTableInitMs)}ms | pruneCompleted=${String(report.pruneCompletedBookings)} | coalesce=${String(report.coalesceEpochManifests)} | minOdThreshold=${String(report.minOdWeeklyDemandThreshold)} | ai=${String(report.aiEnabled)}`,
   );
 
   for (const w of report.weeks) {
@@ -310,6 +316,7 @@ function parseCliArgs(argv: readonly string[]): {
   readonly weeks: number;
   readonly enableAi: boolean;
   readonly pruneCompletedBookings: boolean;
+  readonly coalesceEpochManifests: boolean;
   readonly minOdWeeklyDemandThreshold: number;
   readonly jsonOutput: boolean;
 } {
@@ -317,6 +324,7 @@ function parseCliArgs(argv: readonly string[]): {
   let weeks = 2;
   let enableAi = false;
   let pruneCompletedBookings = true;
+  let coalesceEpochManifests = true;
   let minOdWeeklyDemandThreshold = 0;
   let jsonOutput = false;
 
@@ -334,6 +342,8 @@ function parseCliArgs(argv: readonly string[]): {
       if (next === 'true' || next === 'false') i += 1;
     } else if (arg === '--no-prune') {
       pruneCompletedBookings = false;
+    } else if (arg === '--no-coalesce') {
+      coalesceEpochManifests = false;
     } else if (arg === '--min-demand' && next) {
       minOdWeeklyDemandThreshold = Math.max(0, Number.parseInt(next, 10));
       i += 1;
@@ -354,6 +364,7 @@ function parseCliArgs(argv: readonly string[]): {
     weeks,
     enableAi,
     pruneCompletedBookings,
+    coalesceEpochManifests,
     minOdWeeklyDemandThreshold,
     jsonOutput,
   };
@@ -369,6 +380,7 @@ if (invokedPath && import.meta.url === pathToFileURL(invokedPath).href) {
       weeks: cli.weeks,
       enableAi: cli.enableAi,
       pruneCompletedBookings: cli.pruneCompletedBookings,
+      coalesceEpochManifests: cli.coalesceEpochManifests,
       minOdWeeklyDemandThreshold: cli.minOdWeeklyDemandThreshold,
       verboseProgress: !cli.jsonOutput,
     });

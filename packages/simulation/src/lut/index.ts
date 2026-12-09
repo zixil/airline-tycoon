@@ -88,18 +88,30 @@ function computeLnMantissaHi(k: number): bigint {
 
 interface BuiltTables {
   readonly expNegTable: BigInt64Array;
+  readonly expNegTableNum: Float64Array;
   readonly lnTable: BigInt64Array;
   readonly ln2Weight: bigint;
   readonly sigmoidPosTable: BigInt64Array;
+  readonly sigmoidPosTableNum: Float64Array;
   readonly hash: string;
 }
+
+const EXP_NEG_MAX_COST_NUM = EXP_NEG_MAX_INT * 1_000_000;
+const SIGMOID_MAX_COST_NUM = SIGMOID_MAX_INT * 1_000_000;
+const SIGMOID_MIN_COST_NUM = -SIGMOID_MAX_COST_NUM;
+const WEIGHT_SCALE_NUM = 1_000_000_000_000;
+const SAFE_ISQRT_TOP_ROOT = 94_906_265;
+const SAFE_ISQRT_TOP_SQUARE = SAFE_ISQRT_TOP_ROOT * SAFE_ISQRT_TOP_ROOT; // 9_007_199_129_934_225 <= MAX_SAFE_INTEGER
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function buildVersionedTables(): BuiltTables {
   const expNegUnitHi = computeExpNegRatioHi(1n, 1n, 38);
   const expNegStepHi = computeExpNegRatioHi(1n, 1000n, 16);
 
   const expNegTable = new BigInt64Array(EXP_NEG_TABLE_LEN);
+  const expNegTableNum = new Float64Array(EXP_NEG_TABLE_LEN);
   const sigmoidPosTable = new BigInt64Array(SIGMOID_POS_TABLE_LEN);
+  const sigmoidPosTableNum = new Float64Array(SIGMOID_POS_TABLE_LEN);
 
   // Build exp(-x) and sigmoid(x) = 1 / (1 + exp(-x)) from exact integer anchors exp(-m).
   let anchorHi = BUILD_SCALE;
@@ -108,18 +120,26 @@ function buildVersionedTables(): BuiltTables {
     const baseIdx = m * 1000;
     for (let r = 0; r < 1000; r += 1) {
       const idx = baseIdx + r;
-      expNegTable[idx] = divRoundHalfAwayFromZero(curHi * WEIGHT_SCALE_BIGINT, BUILD_SCALE);
-      sigmoidPosTable[idx] = divRoundHalfAwayFromZero(BUILD_SCALE * WEIGHT_SCALE_BIGINT, BUILD_SCALE + curHi);
+      const expVal = divRoundHalfAwayFromZero(curHi * WEIGHT_SCALE_BIGINT, BUILD_SCALE);
+      const sigVal = divRoundHalfAwayFromZero(BUILD_SCALE * WEIGHT_SCALE_BIGINT, BUILD_SCALE + curHi);
+      expNegTable[idx] = expVal;
+      expNegTableNum[idx] = Number(expVal);
+      sigmoidPosTable[idx] = sigVal;
+      sigmoidPosTableNum[idx] = Number(sigVal);
       curHi = divRoundHalfAwayFromZero(curHi * expNegStepHi, BUILD_SCALE);
     }
     anchorHi = divRoundHalfAwayFromZero(anchorHi * expNegUnitHi, BUILD_SCALE);
   }
   // Endpoint x = 32.000
-  expNegTable[EXP_NEG_TABLE_LEN - 1] = divRoundHalfAwayFromZero(anchorHi * WEIGHT_SCALE_BIGINT, BUILD_SCALE);
-  sigmoidPosTable[SIGMOID_POS_TABLE_LEN - 1] = divRoundHalfAwayFromZero(
+  const lastExpVal = divRoundHalfAwayFromZero(anchorHi * WEIGHT_SCALE_BIGINT, BUILD_SCALE);
+  const lastSigVal = divRoundHalfAwayFromZero(
     BUILD_SCALE * WEIGHT_SCALE_BIGINT,
     BUILD_SCALE + anchorHi,
   );
+  expNegTable[EXP_NEG_TABLE_LEN - 1] = lastExpVal;
+  expNegTableNum[EXP_NEG_TABLE_LEN - 1] = Number(lastExpVal);
+  sigmoidPosTable[SIGMOID_POS_TABLE_LEN - 1] = lastSigVal;
+  sigmoidPosTableNum[SIGMOID_POS_TABLE_LEN - 1] = Number(lastSigVal);
 
   // Build ln(1 + k/1000) at WEIGHT_SCALE = 10^12
   const lnTable = new BigInt64Array(LN_TABLE_LEN);
@@ -151,7 +171,15 @@ function buildVersionedTables(): BuiltTables {
   }
 
   const hash = sha256Bytes(hashBuffer);
-  return { expNegTable, lnTable, ln2Weight, sigmoidPosTable, hash };
+  return {
+    expNegTable,
+    expNegTableNum,
+    lnTable,
+    ln2Weight,
+    sigmoidPosTable,
+    sigmoidPosTableNum,
+    hash,
+  };
 }
 
 const TABLES: BuiltTables = buildVersionedTables();
@@ -179,6 +207,39 @@ export function expNegWeight(xCost: CostFixed): WeightFixed {
   const y1 = TABLES.expNegTable[idx + 1] ?? 0n;
   const interp = y0 + divRoundHalfAwayFromZero((y1 - y0) * rem, LUT_STEP_COST);
   return asWeightFixed(interp < 0n ? 0n : interp);
+}
+
+/**
+ * Zero-BigInt safe-integer `expNegWeight` (`0`-ULP identical to `expNegWeight` for safe-integer `xCostNum >= 0`).
+ * Every LUT entry is in `[0, 10^12]` (`<< Number.MAX_SAFE_INTEGER = 9 * 10^15`).
+ */
+export function expNegWeightNum(xCostNum: number): number {
+  if (xCostNum < 0) {
+    throw new RangeError(`expNegWeightNum requires x >= 0, received ${String(xCostNum)}`);
+  }
+  if (xCostNum >= EXP_NEG_MAX_COST_NUM) {
+    return 0;
+  }
+  const idx = Math.floor(xCostNum / 1000);
+  const rem = xCostNum - idx * 1000;
+  const y0 = TABLES.expNegTableNum[idx] ?? 0;
+  if (rem === 0) {
+    return y0;
+  }
+  const y1 = TABLES.expNegTableNum[idx + 1] ?? 0;
+  const diff = y0 - y1; // >= 0 since exp(-x) is monotonically non-increasing
+  if (diff >= 0) {
+    const prod = diff * rem;
+    const q = Math.floor(prod / 1000);
+    const r = prod - q * 1000;
+    const sub = r >= 500 ? q + 1 : q;
+    const res = y0 - sub;
+    return res < 0 ? 0 : res;
+  }
+  const prod = -diff * rem;
+  const q = Math.floor(prod / 1000);
+  const r = prod - q * 1000;
+  return y0 + (r >= 500 ? q + 1 : q);
 }
 
 /**
@@ -294,19 +355,95 @@ export function sigmoidWeight(xCost: CostFixed): WeightFixed {
   return asWeightFixed(sigmoidPosLookup(xCost));
 }
 
+function sigmoidPosLookupNum(absXCostNum: number): number {
+  if (absXCostNum >= SIGMOID_MAX_COST_NUM) {
+    return WEIGHT_SCALE_NUM;
+  }
+  const idx = Math.floor(absXCostNum / 1000);
+  const rem = absXCostNum - idx * 1000;
+  const y0 = TABLES.sigmoidPosTableNum[idx] ?? WEIGHT_SCALE_NUM;
+  if (rem === 0) {
+    return y0;
+  }
+  const y1 = TABLES.sigmoidPosTableNum[idx + 1] ?? WEIGHT_SCALE_NUM;
+  const diff = y1 - y0; // >= 0 since sigmoid(x) is monotonically non-decreasing
+  if (diff >= 0) {
+    const prod = diff * rem;
+    const q = Math.floor(prod / 1000);
+    const r = prod - q * 1000;
+    return y0 + (r >= 500 ? q + 1 : q);
+  }
+  const prod = -diff * rem;
+  const q = Math.floor(prod / 1000);
+  const r = prod - q * 1000;
+  return y0 - (r >= 500 ? q + 1 : q);
+}
+
 /**
- * Exact integer floor square root for arbitrary nonnegative bigint (Newton-Raphson).
+ * Zero-BigInt safe-integer `sigmoidWeight` (`0`-ULP identical to `sigmoidWeight` for safe-integer `xCostNum`).
+ */
+export function sigmoidWeightNum(xCostNum: number): number {
+  if (xCostNum >= SIGMOID_MAX_COST_NUM) {
+    return WEIGHT_SCALE_NUM;
+  }
+  if (xCostNum <= SIGMOID_MIN_COST_NUM) {
+    return 0;
+  }
+  if (xCostNum < 0) {
+    return WEIGHT_SCALE_NUM - sigmoidPosLookupNum(-xCostNum);
+  }
+  return sigmoidPosLookupNum(xCostNum);
+}
+
+/**
+ * Pure integer `floor(sqrt(num))` for `0 <= num <= Number.MAX_SAFE_INTEGER` (zero `Math.sqrt`,
+ * zero `BigInt`, verified exact to `0` ULP via `r * r <= num && (r + 1) * (r + 1) > num`).
+ */
+export function isqrtSafeInt(num: number): number {
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new RangeError(`isqrtSafeInt requires nonnegative safe integer, received ${String(num)}`);
+  }
+  if (num < 2) {
+    return num;
+  }
+  if (num >= SAFE_ISQRT_TOP_SQUARE) {
+    // 94_906_265^2 = 9_007_199_129_934_225 <= num <= MAX_SAFE_INTEGER < 94_906_266^2.
+    return SAFE_ISQRT_TOP_ROOT;
+  }
+  const bitLen =
+    num <= 0xffff_ffff
+      ? 32 - Math.clz32(num)
+      : 32 + (32 - Math.clz32(Math.floor(num / 0x1_0000_0000)));
+  let x = 1 << ((bitLen + 1) >>> 1);
+  let next = Math.floor((x + Math.floor(num / x)) / 2);
+  while (next < x) {
+    x = next;
+    next = Math.floor((x + Math.floor(num / x)) / 2);
+  }
+  if (x * x > num || (x + 1) * (x + 1) <= num) {
+    throw new Error(`isqrtSafeInt 0-ULP invariant failure for ${String(num)} -> ${String(x)}`);
+  }
+  return x;
+}
+
+/**
+ * Exact integer floor square root for arbitrary nonnegative bigint (Newton-Raphson):
+ * - Uses 0-ULP verified safe-integer fast path when `n <= Number.MAX_SAFE_INTEGER` (zero BigInt divisions).
+ * - Uses top-52-bit safe-integer seed `((isqrtSafeInt(n >> 2s) + 1) << s)` for large BigInts so
+ *   120..160-bit gravity/Haversine radicands converge in 1-2 Newton divisions instead of 8-9.
  */
 export function isqrtBigInt(n: bigint): bigint {
   if (n < 0n) {
     throw new RangeError(`isqrtBigInt requires n >= 0, received ${n.toString()}`);
   }
-  if (n < 2n) {
-    return n;
+  if (n <= MAX_SAFE_BIGINT) {
+    return BigInt(isqrtSafeInt(Number(n)));
   }
-  // Initial estimate strictly >= floor(sqrt(n)) using zero-allocation bit length
-  const bitLen = BigInt(bitLengthBigInt(n));
-  let x = 1n << ((bitLen + 1n) >> 1n);
+  const bitLen = bitLengthBigInt(n);
+  const s = (bitLen - 51) >>> 1;
+  const shiftBig = BigInt(s);
+  const topWord = Number(n >> BigInt(2 * s));
+  let x = (BigInt(isqrtSafeInt(topWord)) + 1n) << shiftBig;
   let next = (x + n / x) >> 1n;
   while (next < x) {
     x = next;

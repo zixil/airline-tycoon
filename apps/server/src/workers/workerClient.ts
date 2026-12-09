@@ -27,6 +27,7 @@ interface PendingRequest {
 
 export interface WorldWorkerClientOptions {
   readonly defaultTimeoutMs?: number;
+  readonly computePoolSize?: number;
 }
 
 /**
@@ -37,10 +38,12 @@ export class WorldWorkerClient {
   private worker: Worker | null = null;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly defaultTimeoutMs: number;
+  private readonly computePoolSize: number;
   private closed = false;
 
   public constructor(options?: WorldWorkerClientOptions) {
     this.defaultTimeoutMs = options?.defaultTimeoutMs ?? 30_000;
+    this.computePoolSize = Math.max(1, Math.trunc(options?.computePoolSize ?? 1));
   }
 
   private ensureWorker(): Worker {
@@ -53,7 +56,9 @@ export class WorldWorkerClient {
 
     const entryExt = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
     const entryUrl = new URL(`./worldWorkerEntry${entryExt}`, import.meta.url);
-    const w = new Worker(entryUrl);
+    const w = new Worker(entryUrl, {
+      workerData: { computePoolSize: this.computePoolSize },
+    });
 
     w.on('message', (msg: WorkerToHostMessage) => {
       const req = this.pending.get(msg.requestId);

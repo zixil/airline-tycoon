@@ -345,6 +345,13 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           settingsObj.pruneCompletedBookings,
           'WorldState.settings.pruneCompletedBookings',
         );
+  const coalesceEpochManifests =
+    settingsObj.coalesceEpochManifests === undefined
+      ? undefined
+      : asBool(
+          settingsObj.coalesceEpochManifests,
+          'WorldState.settings.coalesceEpochManifests',
+        );
   const settings = {
     maxPartnersPerAirline: asSafeInt(
       settingsObj.maxPartnersPerAirline,
@@ -353,6 +360,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     ),
     ...(difficulty !== undefined ? { difficulty } : {}),
     ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
+    ...(coalesceEpochManifests !== undefined ? { coalesceEpochManifests } : {}),
   };
 
   const airlinesObj = asObj(root.airlines, 'WorldState.airlines');

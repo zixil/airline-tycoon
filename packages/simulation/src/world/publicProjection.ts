@@ -109,6 +109,382 @@ export function extractPublicCompletedOdTotals(
   return record;
 }
 
+interface CachedPublicBaseProjection {
+  readonly duePromoted: WorldState;
+  readonly baseHorizonEnd: number;
+  readonly basePublicAirlines: Readonly<Record<string, AirlineState>>;
+  readonly pubFleet: Readonly<Record<string, AircraftState>>;
+  readonly pubSchedules: Readonly<Record<string, AircraftScheduleState>>;
+  readonly pubServices: Readonly<Record<string, CommercialServiceState>>;
+  readonly pubThroughServices: Readonly<Record<string, ThroughServiceState>>;
+  readonly pubPartnerships: Readonly<Record<string, WorldState['partnerships'][string]>>;
+  readonly basePublicMaterializedOccurrences: Readonly<Record<string, ScheduledLegState>>;
+  readonly publicOccIdsByAircraftId: ReadonlyMap<string, readonly string[]>;
+  readonly publicLegsByAircraftId: ReadonlyMap<string, readonly ScheduledLegState[]>;
+  readonly aircraftIdsByOwner: ReadonlyMap<string, readonly string[]>;
+  readonly serviceIdsByAirline: ReadonlyMap<string, readonly string[]>;
+  readonly throughServiceIdsByAirline: ReadonlyMap<string, readonly string[]>;
+  readonly occurrencesByAirline: ReadonlyMap<string, readonly ScheduledLegState[]>;
+  readonly bookingsTouchingAirline: ReadonlyMap<string, readonly BookingManifestState[]>;
+  readonly settledIdsByAirline: ReadonlyMap<string, readonly string[]>;
+  readonly hasCatalog: boolean;
+}
+
+const publicProjectionBaseCache = new WeakMap<WorldState, Map<string, CachedPublicBaseProjection>>();
+
+function getOrBuildPublicProjectionBase(
+  state: WorldState,
+  catalog?: CatalogIndex,
+): CachedPublicBaseProjection {
+  const simMinute = state.clock.simMinute;
+  const simMinuteNum = Number(simMinute);
+  const nextBoundaryNum = resolveNextCommandBoundaryMinute(simMinuteNum);
+  const baseHorizonEnd = nextBoundaryNum + 2 * MINUTES_PER_WEEK;
+  const cacheKey = `${String(simMinuteNum)}|${catalog ? catalog.cacheKey : 'nocat'}`;
+
+  let byKey = publicProjectionBaseCache.get(state);
+  const hit = byKey?.get(cacheKey);
+  if (hit) {
+    return hit;
+  }
+
+  const duePromoted = activateDueServiceDiscontinuations(
+    activateDueScheduleRevisions(state, simMinute),
+    simMinute,
+  );
+
+  const basePublicAirlines: Record<string, AirlineState> = {};
+  for (const airlineId of Object.keys(duePromoted.airlines).sort(compareCodepoint)) {
+    const airline = duePromoted.airlines[airlineId];
+    if (!airline) continue;
+    basePublicAirlines[airlineId] = {
+      id: airline.id,
+      name: airline.name,
+      isHuman: airline.isHuman,
+      homeAirportId: airline.homeAirportId,
+      status: airline.status,
+      ledger: createEmptyLedgerBalances(),
+    };
+  }
+
+  const carryInRevsByAc = new Map<string, Set<string>>();
+  const occurrencesByAirline = new Map<string, ScheduledLegState[]>();
+  const airlineByOccId = new Map<string, string>();
+  for (const occId of Object.keys(duePromoted.occurrences).sort(compareCodepoint)) {
+    const occ = duePromoted.occurrences[occId];
+    if (!occ) continue;
+    airlineByOccId.set(occ.id, occ.operatingAirlineId);
+    let ownList = occurrencesByAirline.get(occ.operatingAirlineId);
+    if (!ownList) {
+      ownList = [];
+      occurrencesByAirline.set(occ.operatingAirlineId, ownList);
+    }
+    ownList.push(occ);
+
+    if (
+      Number(occ.departureMinute) < simMinuteNum &&
+      Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes >=
+        Math.max(0, simMinuteNum - 60)
+    ) {
+      const set = carryInRevsByAc.get(occ.aircraftId) ?? new Set<string>();
+      set.add(occ.revisionId);
+      carryInRevsByAc.set(occ.aircraftId, set);
+    }
+  }
+
+  const pubFleet: Record<string, AircraftState> = {};
+  const pubSchedules: Record<string, AircraftScheduleState> = {};
+  const aircraftIdsByOwner = new Map<string, string[]>();
+  const ownerByAircraftId = new Map<string, string>();
+  const strippedRevisionIds = new Set<string>();
+
+  for (const acId of Object.keys(duePromoted.fleet).sort(compareCodepoint)) {
+    const ac = duePromoted.fleet[acId];
+    if (!ac) continue;
+    ownerByAircraftId.set(ac.id, ac.ownerAirlineId);
+    let ownerList = aircraftIdsByOwner.get(ac.ownerAirlineId);
+    if (!ownerList) {
+      ownerList = [];
+      aircraftIdsByOwner.set(ac.ownerAirlineId, ownerList);
+    }
+    ownerList.push(ac.id);
+
+    if (ac.lifecycle === 'sold') continue;
+    const hasPublicRetirement =
+      ac.retirementEffectiveMinute !== null &&
+      Number(ac.retirementEffectiveMinute) <= simMinuteNum;
+    pubFleet[acId] = {
+      id: ac.id,
+      ownerAirlineId: ac.ownerAirlineId,
+      typeId: ac.typeId,
+      maintenanceBaseId: ac.maintenanceBaseId,
+      currentAirportId: ac.currentAirportId,
+      lifecycle: hasPublicRetirement ? 'retiring' : 'active',
+      purchasePriceCents: 1n,
+      accumulatedDepreciationCents: 0n,
+      purchasedAtMinute: WORLD_EPOCH_MINUTE,
+      groundOccupancyUntilMinute: ac.groundOccupancyUntilMinute,
+      retirementEffectiveMinute: hasPublicRetirement ? ac.retirementEffectiveMinute : null,
+      saleSettlementId: null,
+      ...(ac.inFlightOccurrenceId !== undefined
+        ? { inFlightOccurrenceId: ac.inFlightOccurrenceId }
+        : {}),
+    };
+    const sched = duePromoted.schedules[acId];
+    if (sched) {
+      for (const pending of sched.pendingRevisions) {
+        if (pending.effectiveFromMinute > simMinuteNum) {
+          strippedRevisionIds.add(pending.revisionId);
+        }
+      }
+      const carryInRevs = carryInRevsByAc.get(acId);
+      const retainedArchived: ScheduleRevision[] = (sched.archivedRevisions ?? []).filter((rev) =>
+        Boolean(carryInRevs?.has(rev.revisionId)),
+      );
+      for (const arch of sched.archivedRevisions ?? []) {
+        if (!carryInRevs?.has(arch.revisionId)) {
+          strippedRevisionIds.add(arch.revisionId);
+        }
+      }
+      pubSchedules[acId] = {
+        aircraftId: ac.id,
+        activeRevision: sched.activeRevision,
+        pendingRevisions: [],
+        ...(retainedArchived.length > 0 ? { archivedRevisions: retainedArchived } : {}),
+      };
+    }
+  }
+
+  const pubServices: Record<string, CommercialServiceState> = {};
+  const serviceIdsByAirline = new Map<string, string[]>();
+  for (const svcId of Object.keys(duePromoted.services).sort(compareCodepoint)) {
+    const svc = duePromoted.services[svcId];
+    if (!svc) continue;
+    let svcList = serviceIdsByAirline.get(svc.airlineId);
+    if (!svcList) {
+      svcList = [];
+      serviceIdsByAirline.set(svc.airlineId, svcList);
+    }
+    svcList.push(svc.id);
+
+    if (svc.lifecycle === 'discontinued') continue;
+    const publicDiscontinuing =
+      svc.discontinueEffectiveMinute !== null &&
+      Number(svc.discontinueEffectiveMinute) <= simMinuteNum;
+    pubServices[svcId] = {
+      id: svc.id,
+      airlineId: svc.airlineId,
+      originId: svc.originId,
+      destinationId: svc.destinationId,
+      fareCents: svc.fareCents,
+      fareHistory: [],
+      lifecycle: publicDiscontinuing ? svc.lifecycle : 'active',
+      discontinueEffectiveMinute: publicDiscontinuing ? svc.discontinueEffectiveMinute : null,
+    };
+  }
+
+  const pubThroughServices: Record<string, ThroughServiceState> = {};
+  const throughServiceIdsByAirline = new Map<string, string[]>();
+  for (const tsId of Object.keys(duePromoted.throughServices).sort(compareCodepoint)) {
+    const ts = duePromoted.throughServices[tsId];
+    if (!ts) continue;
+    let tsList = throughServiceIdsByAirline.get(ts.airlineId);
+    if (!tsList) {
+      tsList = [];
+      throughServiceIdsByAirline.set(ts.airlineId, tsList);
+    }
+    tsList.push(ts.id);
+
+    if (ts.lifecycle === 'discontinued') continue;
+    if (!ts.legServiceIds.every((legSvcId) => pubServices[legSvcId] !== undefined)) {
+      continue;
+    }
+    const publicDiscontinuing =
+      ts.discontinueEffectiveMinute !== null &&
+      Number(ts.discontinueEffectiveMinute) <= simMinuteNum;
+    pubThroughServices[tsId] = {
+      id: ts.id,
+      airlineId: ts.airlineId,
+      legServiceIds: ts.legServiceIds,
+      fareCents: ts.fareCents,
+      fareHistory: [],
+      lifecycle: publicDiscontinuing ? ts.lifecycle : 'active',
+      discontinueEffectiveMinute: publicDiscontinuing ? ts.discontinueEffectiveMinute : null,
+    };
+  }
+
+  const pubPartnerships: Record<string, WorldState['partnerships'][string]> = {};
+  for (const pId of Object.keys(duePromoted.partnerships).sort(compareCodepoint)) {
+    const p = duePromoted.partnerships[pId];
+    if (!p) continue;
+    if (Number(p.effectiveFromMinute) > simMinuteNum) continue;
+    if (p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) <= simMinuteNum) continue;
+    pubPartnerships[pId] =
+      p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) > simMinuteNum
+        ? { ...p, effectiveUntilMinute: null }
+        : p;
+  }
+
+  const publicCarryOccurrences: Record<string, ScheduledLegState> = {};
+  const publicOccIdsByAircraftSet = new Map<string, string[]>();
+  const recordPubOcc = (acId: string, occId: string): void => {
+    let list = publicOccIdsByAircraftSet.get(acId);
+    if (!list) {
+      list = [];
+      publicOccIdsByAircraftSet.set(acId, list);
+    }
+    list.push(occId);
+  };
+
+  for (const occId of Object.keys(duePromoted.occurrences).sort(compareCodepoint)) {
+    const occ = duePromoted.occurrences[occId];
+    if (!occ || !pubFleet[occ.aircraftId] || !pubServices[occ.serviceId]) continue;
+    if (Number(occ.departureMinute) < simMinuteNum) {
+      const relevantCarryIn =
+        Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes >=
+          Math.max(0, simMinuteNum - 60) ||
+        pubFleet[occ.aircraftId]?.inFlightOccurrenceId === occ.id;
+      if (relevantCarryIn) {
+        publicCarryOccurrences[occId] = { ...occ, reservedSeats: 0, frozen: true };
+        recordPubOcc(occ.aircraftId, occId);
+      }
+    } else if (!catalog && !strippedRevisionIds.has(occ.revisionId)) {
+      publicCarryOccurrences[occId] = { ...occ, reservedSeats: 0, frozen: false };
+      recordPubOcc(occ.aircraftId, occId);
+    }
+  }
+
+  const publicLegsByAircraftId = new Map<string, readonly ScheduledLegState[]>();
+  const basePublicMaterializedOccurrences: Record<string, ScheduledLegState> = {
+    ...publicCarryOccurrences,
+  };
+
+  if (catalog) {
+    const pubState: WorldState = {
+      ...duePromoted,
+      fleet: pubFleet,
+      schedules: pubSchedules,
+      services: pubServices,
+      occurrences: publicCarryOccurrences,
+    };
+
+    for (const acId of Object.keys(pubFleet).sort(compareCodepoint)) {
+      const pubAc = pubFleet[acId];
+      if (!pubAc) continue;
+      const legs = materializeAircraftOccurrences({
+        state: pubState,
+        aircraftId: pubAc.id,
+        catalog,
+        fromMinute: simMinuteNum,
+        toMinute: baseHorizonEnd,
+        includeCarryIn: false,
+        committedBeforeMinute: simMinuteNum,
+      }).map((leg) => ({
+        ...leg,
+        reservedSeats: 0,
+        frozen: false,
+      }));
+      publicLegsByAircraftId.set(acId, legs);
+      for (const leg of legs) {
+        if (basePublicMaterializedOccurrences[leg.id] === undefined) {
+          basePublicMaterializedOccurrences[leg.id] = leg;
+          recordPubOcc(acId, leg.id);
+        }
+      }
+    }
+  }
+
+  const bookingsTouchingAirline = new Map<string, BookingManifestState[]>();
+  for (const bookingId of Object.keys(duePromoted.bookings).sort(compareCodepoint)) {
+    const manifest = duePromoted.bookings[bookingId];
+    if (!manifest) continue;
+    const nestOwner = manifest.itinerary.nestOwnerAirlineId;
+    let list = bookingsTouchingAirline.get(nestOwner);
+    if (!list) {
+      list = [];
+      bookingsTouchingAirline.set(nestOwner, list);
+    }
+    list.push(manifest);
+
+    // Also index if all legs belong to another single operating carrier != nestOwner.
+    const firstLegOcc = manifest.itinerary.legOccurrenceIds[0];
+    const firstOp = firstLegOcc ? airlineByOccId.get(firstLegOcc) : undefined;
+    if (
+      firstOp &&
+      firstOp !== nestOwner &&
+      manifest.itinerary.legOccurrenceIds.every((id) => airlineByOccId.get(id) === firstOp)
+    ) {
+      let opList = bookingsTouchingAirline.get(firstOp);
+      if (!opList) {
+        opList = [];
+        bookingsTouchingAirline.set(firstOp, opList);
+      }
+      opList.push(manifest);
+    }
+  }
+
+  const settledIdsByAirline = new Map<string, string[]>();
+  const pushSettled = (aid: string, sid: string): void => {
+    let list = settledIdsByAirline.get(aid);
+    if (!list) {
+      list = [];
+      settledIdsByAirline.set(aid, list);
+    }
+    list.push(sid);
+  };
+  for (const id of duePromoted.settledIds) {
+    if (id.startsWith('init:')) {
+      pushSettled(id.slice('init:'.length), id);
+    } else if (id.startsWith('overhead:')) {
+      const rest = id.slice('overhead:'.length);
+      const sep = rest.indexOf(':');
+      if (sep > 0) pushSettled(rest.slice(0, sep), id);
+    } else if (id.startsWith('buy:') || id.startsWith('sell:') || id.startsWith('retire-sale:') || id.startsWith('depr:')) {
+      const sep1 = id.indexOf(':');
+      if (sep1 > 0) {
+        const rest = id.slice(sep1 + 1);
+        const sep2 = rest.indexOf(':');
+        const acId = sep2 >= 0 ? rest.slice(0, sep2) : rest;
+        const owner = ownerByAircraftId.get(acId);
+        if (owner) pushSettled(owner, id);
+      }
+    } else if (id.startsWith('leg-settle:')) {
+      const occId = id.slice('leg-settle:'.length);
+      const op = airlineByOccId.get(occId);
+      if (op) pushSettled(op, id);
+    }
+  }
+  for (const list of settledIdsByAirline.values()) {
+    list.sort(compareCodepoint);
+  }
+
+  const built: CachedPublicBaseProjection = {
+    duePromoted,
+    baseHorizonEnd,
+    basePublicAirlines,
+    pubFleet,
+    pubSchedules,
+    pubServices,
+    pubThroughServices,
+    pubPartnerships,
+    basePublicMaterializedOccurrences,
+    publicOccIdsByAircraftId: publicOccIdsByAircraftSet,
+    publicLegsByAircraftId,
+    aircraftIdsByOwner,
+    serviceIdsByAirline,
+    throughServiceIdsByAirline,
+    occurrencesByAirline,
+    bookingsTouchingAirline,
+    settledIdsByAirline,
+    hasCatalog: Boolean(catalog),
+  };
+  if (!byKey) {
+    byKey = new Map<string, CachedPublicBaseProjection>();
+    publicProjectionBaseCache.set(state, byKey);
+  }
+  byKey.set(cacheKey, built);
+  return built;
+}
 /**
  * Pure read-only simulation projection enforcing the AI public information barrier:
  * - Preserves ONLY `actorAirlineId`'s private ledger/cash, fleet book values, pending revisions,
@@ -135,237 +511,101 @@ export function projectWorldStateForActor(params: {
 
   // Promote any already-due revisions/discontinuations (<= simMinute) on a read-only working view
   // before stripping unactivated (> simMinute) future plans of other carriers.
-  const duePromoted = activateDueServiceDiscontinuations(
-    activateDueScheduleRevisions(state, simMinute),
-    simMinute,
-  );
+  const cachedBase = getOrBuildPublicProjectionBase(state, catalog);
+  const duePromoted = cachedBase.duePromoted;
+  const actorAirline = duePromoted.airlines[actorAirlineId];
+  if (!actorAirline) {
+    throw new RangeError(`Unknown actorAirlineId "${actorAirlineId}" in projectWorldStateForActor`);
+  }
 
   // 1. Redact airlines: zero out all private ledgers except actorAirlineId.
-  const nextAirlines: Record<string, AirlineState> = {};
-  for (const airlineId of Object.keys(duePromoted.airlines).sort(compareCodepoint)) {
-    const airline = duePromoted.airlines[airlineId];
-    if (!airline) continue;
-    if (airline.id === actorAirlineId) {
-      nextAirlines[airlineId] = airline;
-    } else {
-      nextAirlines[airlineId] = {
-        id: airline.id,
-        name: airline.name,
-        isHuman: airline.isHuman,
-        homeAirportId: airline.homeAirportId,
-        status: airline.status,
-        ledger: createEmptyLedgerBalances(),
-      };
-    }
-  }
+  const nextAirlines: Record<string, AirlineState> = {
+    ...cachedBase.basePublicAirlines,
+    [actorAirlineId]: actorAirline,
+  };
 
-  // 2. Redact fleet & schedules: strip other carriers' sold tails, book values, unactivated pending revisions,
-  //    and unactivated future retirement cutoffs.
-  const nextFleet: Record<string, AircraftState> = {};
-  const nextSchedules: Record<string, AircraftScheduleState> = {};
-  const ownAircraftIds = new Set<string>();
-  const strippedOtherRevisionIds = new Set<string>();
+  // 2. Overlay actor's own fleet & schedules onto shared public fleet/schedules.
+  const nextFleet: Record<string, AircraftState> = { ...cachedBase.pubFleet };
+  const nextSchedules: Record<string, AircraftScheduleState> = { ...cachedBase.pubSchedules };
+  const ownAcIdList = cachedBase.aircraftIdsByOwner.get(actorAirlineId) ?? [];
+  const ownAircraftIds = new Set<string>(ownAcIdList);
 
-  // Identify any in-progress carry-in occurrences (< simMinute) of other carriers so we retain their archived revision if needed.
-  const carryInRevisionIdsByAircraft = new Map<string, Set<string>>();
-  for (const occ of Object.values(duePromoted.occurrences)) {
-    if (
-      occ.operatingAirlineId !== actorAirlineId &&
-      Number(occ.departureMinute) < simMinuteNum &&
-      Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes >= Math.max(0, simMinuteNum - 60)
-    ) {
-      const set = carryInRevisionIdsByAircraft.get(occ.aircraftId) ?? new Set<string>();
-      set.add(occ.revisionId);
-      carryInRevisionIdsByAircraft.set(occ.aircraftId, set);
-    }
-  }
-
-  for (const acId of Object.keys(duePromoted.fleet).sort(compareCodepoint)) {
+  for (const acId of ownAcIdList) {
     const ac = duePromoted.fleet[acId];
-    if (!ac) continue;
-
-    if (ac.ownerAirlineId === actorAirlineId) {
-      ownAircraftIds.add(ac.id);
+    if (ac) {
       nextFleet[acId] = ac;
-      const ownSched = duePromoted.schedules[acId];
-      if (ownSched) {
-        nextSchedules[acId] = ownSched;
-      }
-      continue;
     }
-
-    // Other carrier: omit historical sold aircraft so past disposals do not leak fleet IDs/counts.
-    if (ac.lifecycle === 'sold') {
-      continue;
-    }
-
-    // Unactivated future RetireAircraft cutoff (> simMinute) is private to that carrier.
-    const hasPublicRetirement =
-      ac.retirementEffectiveMinute !== null && Number(ac.retirementEffectiveMinute) <= simMinuteNum;
-
-    nextFleet[acId] = {
-      id: ac.id,
-      ownerAirlineId: ac.ownerAirlineId,
-      typeId: ac.typeId,
-      maintenanceBaseId: ac.maintenanceBaseId,
-      currentAirportId: ac.currentAirportId,
-      lifecycle: hasPublicRetirement ? 'retiring' : 'active',
-      purchasePriceCents: 1n,
-      accumulatedDepreciationCents: 0n,
-      purchasedAtMinute: WORLD_EPOCH_MINUTE,
-      groundOccupancyUntilMinute: ac.groundOccupancyUntilMinute,
-      retirementEffectiveMinute: hasPublicRetirement ? ac.retirementEffectiveMinute : null,
-      saleSettlementId: null,
-      ...(ac.inFlightOccurrenceId !== undefined
-        ? { inFlightOccurrenceId: ac.inFlightOccurrenceId }
-        : {}),
-    };
-
-    const sched = duePromoted.schedules[acId];
-    if (sched) {
-      for (const pending of sched.pendingRevisions) {
-        if (pending.effectiveFromMinute > simMinuteNum) {
-          strippedOtherRevisionIds.add(pending.revisionId);
-        }
-      }
-      const carryInRevs = carryInRevisionIdsByAircraft.get(acId);
-      const retainedArchived: ScheduleRevision[] = (sched.archivedRevisions ?? []).filter((rev) =>
-        Boolean(carryInRevs?.has(rev.revisionId)),
-      );
-      for (const arch of sched.archivedRevisions ?? []) {
-        if (!carryInRevs?.has(arch.revisionId)) {
-          strippedOtherRevisionIds.add(arch.revisionId);
-        }
-      }
-
-      nextSchedules[acId] = {
-        aircraftId: ac.id,
-        activeRevision: sched.activeRevision,
-        pendingRevisions: [],
-        ...(retainedArchived.length > 0 ? { archivedRevisions: retainedArchived } : {}),
-      };
+    const ownSched = duePromoted.schedules[acId];
+    if (ownSched) {
+      nextSchedules[acId] = ownSched;
     }
   }
 
-  // 3. Redact services & through-services: strip private fareHistory and unactivated (> simMinute) discontinuations.
-  const nextServices: Record<string, CommercialServiceState> = {};
-  const ownServiceIds = new Set<string>();
-  for (const svcId of Object.keys(duePromoted.services).sort(compareCodepoint)) {
+  // 3. Overlay actor's own services & through-services onto shared public services/through-services.
+  const nextServices: Record<string, CommercialServiceState> = { ...cachedBase.pubServices };
+  const ownSvcIdList = cachedBase.serviceIdsByAirline.get(actorAirlineId) ?? [];
+  const ownServiceIds = new Set<string>(ownSvcIdList);
+  for (const svcId of ownSvcIdList) {
     const svc = duePromoted.services[svcId];
-    if (!svc) continue;
-    if (svc.airlineId === actorAirlineId) {
-      ownServiceIds.add(svc.id);
+    if (svc) {
       nextServices[svcId] = svc;
-      continue;
     }
-    if (svc.lifecycle === 'discontinued') {
-      continue;
-    }
-    const publicDiscontinuing =
-      svc.discontinueEffectiveMinute !== null && Number(svc.discontinueEffectiveMinute) <= simMinuteNum;
-    nextServices[svcId] = {
-      id: svc.id,
-      airlineId: svc.airlineId,
-      originId: svc.originId,
-      destinationId: svc.destinationId,
-      fareCents: svc.fareCents,
-      fareHistory: [],
-      lifecycle: publicDiscontinuing ? svc.lifecycle : 'active',
-      discontinueEffectiveMinute: publicDiscontinuing ? svc.discontinueEffectiveMinute : null,
-    };
   }
 
-  const nextThroughServices: Record<string, ThroughServiceState> = {};
-  const ownThroughServiceIds = new Set<string>();
-  for (const tsId of Object.keys(duePromoted.throughServices).sort(compareCodepoint)) {
+  const nextThroughServices: Record<string, ThroughServiceState> = {
+    ...cachedBase.pubThroughServices,
+  };
+  const ownTsIdList = cachedBase.throughServiceIdsByAirline.get(actorAirlineId) ?? [];
+  const ownThroughServiceIds = new Set<string>(ownTsIdList);
+  for (const tsId of ownTsIdList) {
     const ts = duePromoted.throughServices[tsId];
-    if (!ts) continue;
-    if (ts.airlineId === actorAirlineId) {
-      ownThroughServiceIds.add(ts.id);
+    if (ts) {
       nextThroughServices[tsId] = ts;
-      continue;
     }
-    if (ts.lifecycle === 'discontinued') {
-      continue;
-    }
-    if (!ts.legServiceIds.every((legSvcId) => nextServices[legSvcId] !== undefined)) {
-      continue;
-    }
-    const publicDiscontinuing =
-      ts.discontinueEffectiveMinute !== null && Number(ts.discontinueEffectiveMinute) <= simMinuteNum;
-    nextThroughServices[tsId] = {
-      id: ts.id,
-      airlineId: ts.airlineId,
-      legServiceIds: ts.legServiceIds,
-      fareCents: ts.fareCents,
-      fareHistory: [],
-      lifecycle: publicDiscontinuing ? ts.lifecycle : 'active',
-      discontinueEffectiveMinute: publicDiscontinuing ? ts.discontinueEffectiveMinute : null,
-    };
   }
 
-  // 4. Redact occurrences & bookings: keep actor's own occurrences/bookings; strip all other carriers'
-  //    bookings and per-occurrence reservedSeats, and re-materialize other carriers' future occurrences
-  //    strictly from their public activeRevision.
-  const nextOccurrences: Record<string, ScheduledLegState> = {};
-  const ownOccurrenceIds = new Set<string>();
-
-  for (const occId of Object.keys(duePromoted.occurrences).sort(compareCodepoint)) {
-    const occ = duePromoted.occurrences[occId];
-    if (!occ) continue;
-
-    if (occ.operatingAirlineId === actorAirlineId) {
-      ownOccurrenceIds.add(occ.id);
-      nextOccurrences[occId] = occ;
-      continue;
-    }
-
-    if (!nextFleet[occ.aircraftId] || !nextServices[occ.serviceId]) {
-      continue;
-    }
-
-    if (Number(occ.departureMinute) < simMinuteNum) {
-      const relevantCarryIn =
-        Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes >=
-          Math.max(0, simMinuteNum - 60) ||
-        nextFleet[occ.aircraftId]?.inFlightOccurrenceId === occ.id;
-      if (relevantCarryIn) {
-        nextOccurrences[occId] = {
-          ...occ,
-          reservedSeats: 0,
-          frozen: true,
-        };
+  // 4. Overlay actor's own occurrences & bookings onto shared public occurrences.
+  let maxOwnEffective = nextBoundaryNum;
+  for (const acId of ownAcIdList) {
+    const sched = nextSchedules[acId];
+    if (!sched) continue;
+    for (const rev of sched.pendingRevisions) {
+      if (rev.effectiveFromMinute > maxOwnEffective) {
+        maxOwnEffective = rev.effectiveFromMinute;
       }
-      continue;
     }
+  }
+  const horizonEnd = Math.max(
+    nextBoundaryNum + 2 * MINUTES_PER_WEEK,
+    maxOwnEffective + MINUTES_PER_WEEK,
+  );
 
-    // Future occurrence of another carrier: when catalog is omitted, keep only non-stripped active-revision legs with zeroed seats.
-    if (!catalog && !strippedOtherRevisionIds.has(occ.revisionId)) {
-      nextOccurrences[occId] = {
-        ...occ,
-        reservedSeats: 0,
-        frozen: false,
-      };
+  const ownOccList = cachedBase.occurrencesByAirline.get(actorAirlineId) ?? [];
+  const nextOccurrences: Record<string, ScheduledLegState> = {
+    ...cachedBase.basePublicMaterializedOccurrences,
+  };
+  // Replace actor's zeroed public legs with actor's exact private occurrences.
+  for (const acId of ownAcIdList) {
+    const pubIds = cachedBase.publicOccIdsByAircraftId.get(acId);
+    if (pubIds) {
+      for (const pubOccId of pubIds) {
+        Reflect.deleteProperty(nextOccurrences, pubOccId);
+      }
     }
+  }
+  for (const occ of ownOccList) {
+    nextOccurrences[occ.id] = occ;
   }
 
   const nextBookings: Record<string, BookingManifestState> = {};
-  for (const bookingId of Object.keys(duePromoted.bookings).sort(compareCodepoint)) {
-    const manifest = duePromoted.bookings[bookingId];
-    if (!manifest) continue;
-    const touchesActor =
-      manifest.itinerary.nestOwnerAirlineId === actorAirlineId ||
-      manifest.itinerary.legOccurrenceIds.every((occId) => ownOccurrenceIds.has(occId));
-    if (touchesActor && manifest.itinerary.legOccurrenceIds.every((occId) => nextOccurrences[occId] !== undefined)) {
-      nextBookings[bookingId] = manifest;
+  const candidateBookings = cachedBase.bookingsTouchingAirline.get(actorAirlineId) ?? [];
+  for (const manifest of candidateBookings) {
+    if (manifest.itinerary.legOccurrenceIds.every((occId) => nextOccurrences[occId] !== undefined)) {
+      nextBookings[manifest.id] = manifest;
     }
   }
 
-  // 5. Redact partnership offers & relationships:
-  //    - keep only offers involving actorAirlineId;
-  //    - keep actor's own partnerships verbatim; for third-party pairs, expose only public active
-  //      partnerships (effectiveFromMinute <= simMinute and not yet ended at simMinute), hiding
-  //      unactivated future third-party cutoffs (> simMinute).
+  // 5. Redact partnership offers & relationships.
   const nextOffers: Record<string, PartnershipOfferState> = {};
   for (const offerId of Object.keys(duePromoted.partnershipOffers).sort(compareCodepoint)) {
     const offer = duePromoted.partnershipOffers[offerId];
@@ -375,24 +615,15 @@ export function projectWorldStateForActor(params: {
     }
   }
 
-  const nextPartnerships: Record<string, (typeof duePromoted.partnerships)[string]> = {};
+  const nextPartnerships: Record<string, (typeof duePromoted.partnerships)[string]> = {
+    ...cachedBase.pubPartnerships,
+  };
   for (const pId of Object.keys(duePromoted.partnerships).sort(compareCodepoint)) {
     const p = duePromoted.partnerships[pId];
     if (!p) continue;
     if (p.airlineAId === actorAirlineId || p.airlineBId === actorAirlineId) {
       nextPartnerships[pId] = p;
-      continue;
     }
-    if (Number(p.effectiveFromMinute) > simMinuteNum) {
-      continue;
-    }
-    if (p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) <= simMinuteNum) {
-      continue;
-    }
-    nextPartnerships[pId] =
-      p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) > simMinuteNum
-        ? { ...p, effectiveUntilMinute: null }
-        : p;
   }
 
   // 6. Redact eventQueue, sequence counters, settledIds, and RNG so other carriers' hidden actions cannot leak via counters.
@@ -430,39 +661,7 @@ export function projectWorldStateForActor(params: {
     sequence: idx + 1,
   }));
 
-  const nextSettledIds: string[] = [];
-  for (const id of duePromoted.settledIds) {
-    if (
-      id === `init:${actorAirlineId}` ||
-      id.startsWith(`overhead:${actorAirlineId}:`)
-    ) {
-      nextSettledIds.push(id);
-      continue;
-    }
-    if (id.startsWith('buy:') || id.startsWith('sell:') || id.startsWith('retire-sale:')) {
-      const parts = id.split(':');
-      const acId = parts[1] ?? '';
-      if (ownAircraftIds.has(acId)) {
-        nextSettledIds.push(id);
-      }
-      continue;
-    }
-    if (id.startsWith('depr:')) {
-      const parts = id.split(':');
-      const acId = parts[1] ?? '';
-      if (ownAircraftIds.has(acId)) {
-        nextSettledIds.push(id);
-      }
-      continue;
-    }
-    if (id.startsWith('leg-settle:')) {
-      const occId = id.slice('leg-settle:'.length);
-      if (ownOccurrenceIds.has(occId)) {
-        nextSettledIds.push(id);
-      }
-    }
-  }
-  nextSettledIds.sort(compareCodepoint);
+  const nextSettledIds: string[] = [...(cachedBase.settledIdsByAirline.get(actorAirlineId) ?? [])];
 
   const isolatedRng = createSeededRng(
     `${duePromoted.seed}:public-projection:${actorAirlineId}:${String(simMinuteNum)}`,
@@ -506,25 +705,12 @@ export function projectWorldStateForActor(params: {
     eventSequenceCounter: normalizedQueue.length,
   };
 
-  if (!catalog) {
+  if (!catalog || horizonEnd <= cachedBase.baseHorizonEnd) {
     return preliminaryState;
   }
 
-  // Materialize public steady-state occurrences for all other carriers across [simMinute, nextBoundary + 2 weeks)
-  // with reservedSeats = 0 and frozen = false.
-  let maxOwnEffective = nextBoundaryNum;
-  for (const acId of ownAircraftIds) {
-    const sched = nextSchedules[acId];
-    if (!sched) continue;
-    for (const rev of sched.pendingRevisions) {
-      if (rev.effectiveFromMinute > maxOwnEffective) {
-        maxOwnEffective = rev.effectiveFromMinute;
-      }
-    }
-  }
-  const horizonEnd = Math.max(nextBoundaryNum + 2 * MINUTES_PER_WEEK, maxOwnEffective + MINUTES_PER_WEEK);
+  // Only when actor has a distant-future pending revision (> nextBoundary + 1 week), extend other carriers' public horizon to match.
   const materializedOccurrences: Record<string, ScheduledLegState> = { ...nextOccurrences };
-
   for (const acId of Object.keys(nextFleet).sort(compareCodepoint)) {
     const ac = nextFleet[acId];
     if (!ac || ac.ownerAirlineId === actorAirlineId) continue;
@@ -540,11 +726,14 @@ export function projectWorldStateForActor(params: {
     });
     for (const leg of legs) {
       if (materializedOccurrences[leg.id] === undefined) {
-        materializedOccurrences[leg.id] = {
-          ...leg,
-          reservedSeats: 0,
-          frozen: false,
-        };
+        materializedOccurrences[leg.id] =
+          leg.reservedSeats === 0 && !leg.frozen
+            ? leg
+            : {
+                ...leg,
+                reservedSeats: 0,
+                frozen: false,
+              };
       }
     }
   }

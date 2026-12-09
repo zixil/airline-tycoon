@@ -18,6 +18,7 @@ import {
   allocateBookingEpoch,
   type EpochBookingSummary,
   type NestedLogitParams,
+  type ParallelEpochExecutor,
 } from '../allocation/index.js';
 import {
   EVENT_PRIORITY,
@@ -118,6 +119,13 @@ export interface AdvanceToParams {
    * completed booking manifests and retired historical leg occurrences at weekly accounting close.
    */
   readonly pruneCompletedBookings?: boolean;
+  /**
+   * When `true` (or when `state.settings.coalesceEpochManifests === true`), coalesces accepted
+   * bookings per `(bookingEpochMinute, itineraryId)` with exact summed per-leg revenues.
+   */
+  readonly coalesceEpochManifests?: boolean;
+  /** Optional `SharedArrayBuffer` multi-worker round evaluator (`ARCHITECTURE.md` §3 & §7). */
+  readonly parallelExecutor?: ParallelEpochExecutor;
   /** Defaults to `true`; set `false` in differential equivalence tests to bypass itinerary pool caching. */
   readonly useItineraryPoolCache?: boolean;
   /** Optional minimum baseline weekly OD demand threshold (`0` = lossless default). */
@@ -149,6 +157,8 @@ export interface AdvanceWeekParams {
   /** Defaults to `true` (M4 1-transfer connections enabled); `false` runs M1 nonstop/through-only mode. */
   readonly allowTransfers?: boolean;
   readonly pruneCompletedBookings?: boolean;
+  readonly coalesceEpochManifests?: boolean;
+  readonly parallelExecutor?: ParallelEpochExecutor;
   readonly useItineraryPoolCache?: boolean;
   readonly minOdWeeklyDemandThreshold?: number;
   readonly profiler?: SimulationProfiler;
@@ -1275,6 +1285,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     aiPlanningHook,
     allowTransfers,
     pruneCompletedBookings,
+    coalesceEpochManifests,
+    parallelExecutor,
     useItineraryPoolCache,
     minOdWeeklyDemandThreshold,
     profiler,
@@ -1743,6 +1755,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           bookingEpochMinute,
           ...(nestedLogitParams ? { nestedLogitParams } : {}),
           ...(allowTransfers !== undefined ? { allowTransfers } : {}),
+          ...(coalesceEpochManifests !== undefined ? { coalesceEpochManifests } : {}),
+          ...(parallelExecutor ? { parallelExecutor } : {}),
           ...(useItineraryPoolCache !== undefined ? { useItineraryPoolCache } : {}),
           ...(minOdWeeklyDemandThreshold !== undefined ? { minOdWeeklyDemandThreshold } : {}),
           ...(profiler ? { profiler } : {}),
@@ -1858,6 +1872,8 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     aiPlanningHook,
     allowTransfers,
     pruneCompletedBookings,
+    coalesceEpochManifests,
+    parallelExecutor,
     useItineraryPoolCache,
     minOdWeeklyDemandThreshold,
     profiler,
@@ -1885,6 +1901,8 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     ...(aiPlanningHook ? { aiPlanningHook } : {}),
     ...(allowTransfers !== undefined ? { allowTransfers } : {}),
     ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
+    ...(coalesceEpochManifests !== undefined ? { coalesceEpochManifests } : {}),
+    ...(parallelExecutor ? { parallelExecutor } : {}),
     ...(useItineraryPoolCache !== undefined ? { useItineraryPoolCache } : {}),
     ...(minOdWeeklyDemandThreshold !== undefined ? { minOdWeeklyDemandThreshold } : {}),
     ...(profiler ? { profiler } : {}),

@@ -41,8 +41,40 @@ import type {
   PassengerItineraryState,
   PassengerSegment,
   ScheduledLegState,
+  ThroughServiceState,
   WorldState,
 } from '../world/index.js';
+
+const throughServicesByFirstLegCache = new WeakMap<
+  WorldState['throughServices'],
+  ReadonlyMap<string, readonly ThroughServiceState[]>
+>();
+
+function getThroughServicesByFirstLeg(
+  throughServices: WorldState['throughServices'],
+): ReadonlyMap<string, readonly ThroughServiceState[]> {
+  const hit = throughServicesByFirstLegCache.get(throughServices);
+  if (hit) {
+    return hit;
+  }
+  const map = new Map<string, ThroughServiceState[]>();
+  for (const ts of Object.values(throughServices)) {
+    if (ts.legServiceIds.length < 2) continue;
+    const firstSvcId = ts.legServiceIds[0];
+    if (!firstSvcId) continue;
+    let bucket = map.get(firstSvcId);
+    if (!bucket) {
+      bucket = [];
+      map.set(firstSvcId, bucket);
+    }
+    bucket.push(ts);
+  }
+  for (const bucket of map.values()) {
+    bucket.sort((a, b) => compareCodepoint(a.id, b.id));
+  }
+  throughServicesByFirstLegCache.set(throughServices, map);
+  return map;
+}
 
 export const MAX_CANDIDATES_PER_COHORT = 20;
 
@@ -259,12 +291,108 @@ interface FlightUnit {
   readonly destinationIndex: number;
   readonly visitedAirportIndices: readonly number[];
   readonly legOccurrenceIds: readonly OccurrenceId[];
+  readonly legOccDenseIndices: readonly number[];
   readonly legServiceIds: readonly ServiceId[];
   readonly internalConnectionKinds: readonly ConnectionKind[];
   readonly unitFareCents: bigint;
+  readonly singleTicketUnit: OfferTicketUnit;
+  readonly singleTicketUnitList: readonly OfferTicketUnit[];
   readonly flownDistanceMeters: number;
   readonly departureMinute: SimMinute;
   readonly arrivalMinute: SimMinute;
+}
+
+const CONN_KINDS_NONE: readonly ConnectionKind[] = [];
+const CONN_KINDS_THROUGH_1: readonly ConnectionKind[] = ['through'];
+const CONN_KINDS_SA_1: readonly ConnectionKind[] = ['same-airline'];
+const CONN_KINDS_PT_1: readonly ConnectionKind[] = ['partner'];
+const CONN_KINDS_ST_1: readonly ConnectionKind[] = ['self-transfer'];
+
+interface MutableCandidateItineraryOffer {
+  readonly id: string;
+  readonly nestOwnerAirlineId: AirlineId;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly legOccurrenceIds: readonly OccurrenceId[];
+  readonly legServiceIds: readonly ServiceId[];
+  readonly connectionKinds: readonly ConnectionKind[];
+  readonly totalFareCents: bigint;
+  readonly departureMinute: SimMinute;
+  readonly arrivalMinute: SimMinute;
+  readonly elapsedMinutes: number;
+  readonly stops: number;
+  readonly selfTransfers: number;
+  readonly ticketUnits: readonly OfferTicketUnit[];
+  readonly tierRank?: number;
+  baseCostBySegment?: readonly [CostFixed, CostFixed, CostFixed];
+  readonly legOccDenseIndices: readonly number[];
+}
+
+function createEpochItineraryPoolResult(params: {
+  readonly bookingEpochMinute: SimMinute;
+  readonly catalog: CatalogIndex;
+  readonly byOdCell: ReadonlyMap<number, readonly CandidateItineraryOffer[]>;
+  readonly poolOccurrenceIds: readonly OccurrenceId[];
+  readonly reachableOdIndices: Uint32Array;
+  readonly graphReachability?: Epoch2HopBitsetReachability;
+  readonly cacheKey?: string;
+}): EpochItineraryPool {
+  const {
+    bookingEpochMinute,
+    catalog,
+    byOdCell,
+    poolOccurrenceIds,
+    reachableOdIndices,
+    graphReachability,
+    cacheKey,
+  } = params;
+  const A = catalog.airportCount;
+  const sortedAirports = catalog.sortedAirports;
+  let lazyByOdKey: Map<string, readonly CandidateItineraryOffer[]> | null = null;
+  let lazyReachableKeys: Set<string> | null = null;
+
+  const ensureStringMaps = (): {
+    readonly byOdKey: ReadonlyMap<string, readonly CandidateItineraryOffer[]>;
+    readonly reachableOdPairKeys: ReadonlySet<string>;
+  } => {
+    if (!lazyByOdKey || !lazyReachableKeys) {
+      const keyMap = new Map<string, readonly CandidateItineraryOffer[]>();
+      const keySet = new Set<string>();
+      for (let i = 0; i < reachableOdIndices.length; i += 1) {
+        const odCell = reachableOdIndices[i] ?? 0;
+        const offers = byOdCell.get(odCell);
+        if (!offers || offers.length === 0) continue;
+        const oIdx = Math.floor(odCell / A);
+        const dIdx = odCell - oIdx * A;
+        const orig = sortedAirports[oIdx];
+        const dest = sortedAirports[dIdx];
+        if (!orig || !dest) continue;
+        const odKey = `${orig.id}:${dest.id}`;
+        keyMap.set(odKey, offers);
+        keySet.add(odKey);
+      }
+      lazyByOdKey = keyMap;
+      lazyReachableKeys = keySet;
+    }
+    return { byOdKey: lazyByOdKey, reachableOdPairKeys: lazyReachableKeys };
+  };
+
+  const poolObj = {
+    bookingEpochMinute,
+    get byOdKey(): ReadonlyMap<string, readonly CandidateItineraryOffer[]> {
+      return ensureStringMaps().byOdKey;
+    },
+    byOdCell,
+    poolOccurrenceIds,
+    get reachableOdPairKeys(): ReadonlySet<string> {
+      return ensureStringMaps().reachableOdPairKeys;
+    },
+    reachableOdIndices,
+    ...(graphReachability ? { graphReachability } : {}),
+    ...(cacheKey !== undefined ? { cacheKey } : {}),
+  };
+
+  return poolObj;
 }
 
 function lowerBoundMinutes(sortedMinutes: readonly number[], targetMinute: number): number {
@@ -380,8 +508,10 @@ export function buildEpochItineraryPool(params: {
   readonly allowTransfers?: boolean;
   /** Optional OD scope (`"originId:destinationId"`) for fast isolated candidate forecasting. */
   readonly onlyOdKeys?: ReadonlySet<string>;
+  readonly cacheKey?: string;
 }): EpochItineraryPool {
-  const { state, catalog, bookingEpochMinute, maxDepartureSearchMinute, onlyOdKeys } = params;
+  const { state, catalog, bookingEpochMinute, maxDepartureSearchMinute, onlyOdKeys, cacheKey } =
+    params;
   const allowTransfers = params.allowTransfers ?? true;
   const A = catalog.airportCount;
   const sortedAirports = catalog.sortedAirports;
@@ -396,8 +526,12 @@ export function buildEpochItineraryPool(params: {
   }
 
   let onlyOdCellSet: Set<number> | null = null;
+  let onlyOdOriginIndices: Set<number> | null = null;
+  let onlyOdDestIndices: Set<number> | null = null;
   if (onlyOdKeys) {
     onlyOdCellSet = new Set<number>();
+    onlyOdOriginIndices = new Set<number>();
+    onlyOdDestIndices = new Set<number>();
     for (const pairKey of onlyOdKeys) {
       const sep = pairKey.indexOf(':');
       if (sep <= 0) continue;
@@ -405,67 +539,11 @@ export function buildEpochItineraryPool(params: {
       const dIdx = catalog.airportIndexById.get(pairKey.slice(sep + 1) as AirportId);
       if (oIdx !== undefined && dIdx !== undefined && oIdx !== dIdx) {
         onlyOdCellSet.add(oIdx * A + dIdx);
+        onlyOdOriginIndices.add(oIdx);
+        onlyOdDestIndices.add(dIdx);
       }
     }
   }
-
-  interface PhysLegSlot {
-    zeroSelf?: CandidateItineraryOffer;
-    oneSelf?: CandidateItineraryOffer;
-  }
-  const byOdCellAndPhysLegs = new Map<number, Map<string, PhysLegSlot>>();
-
-  const isBetterSameSelfTransfer = (
-    challenger: CandidateItineraryOffer,
-    incumbent: CandidateItineraryOffer,
-  ): boolean => {
-    if (challenger.totalFareCents !== incumbent.totalFareCents) {
-      return challenger.totalFareCents < incumbent.totalFareCents;
-    }
-    const rankC = challenger.tierRank ?? getConnectionTierRank(challenger.connectionKinds);
-    const rankI = incumbent.tierRank ?? getConnectionTierRank(incumbent.connectionKinds);
-    if (rankC !== rankI) {
-      return rankC < rankI;
-    }
-    return compareCodepoint(challenger.id, incumbent.id) < 0;
-  };
-
-  const addOfferForCell = (odCell: number, offer: CandidateItineraryOffer): void => {
-    if (onlyOdCellSet && !onlyOdCellSet.has(odCell)) {
-      return;
-    }
-    let odMap = byOdCellAndPhysLegs.get(odCell);
-    if (!odMap) {
-      odMap = new Map<string, PhysLegSlot>();
-      byOdCellAndPhysLegs.set(odCell, odMap);
-    }
-    const physKey =
-      offer.physLegsKey ??
-      (offer.legOccurrenceIds.length === 1
-        ? (offer.legOccurrenceIds[0] ?? offer.id)
-        : offer.legOccurrenceIds.join('>'));
-    let slot = odMap.get(physKey);
-    if (!slot) {
-      slot = {};
-      odMap.set(physKey, slot);
-    }
-
-    if (offer.selfTransfers === 0) {
-      if (!slot.zeroSelf || isBetterSameSelfTransfer(offer, slot.zeroSelf)) {
-        slot.zeroSelf = offer;
-      }
-      if (slot.oneSelf && slot.oneSelf.totalFareCents >= slot.zeroSelf.totalFareCents) {
-        delete slot.oneSelf;
-      }
-    } else {
-      if (slot.zeroSelf && offer.totalFareCents >= slot.zeroSelf.totalFareCents) {
-        return;
-      }
-      if (!slot.oneSelf || isBetterSameSelfTransfer(offer, slot.oneSelf)) {
-        slot.oneSelf = offer;
-      }
-    }
-  };
 
   const maxSecondUnitDepartureMinute = allowTransfers
     ? maxDepartureSearchMinute + MAX_THROUGH_ELAPSED_MINUTES
@@ -479,9 +557,19 @@ export function buildEpochItineraryPool(params: {
     )
     .sort(compareOccurrences);
 
+  const occCount = allFutureOccurrences.length;
+  const occStride = Math.max(1, occCount);
+  const poolOccurrenceIds: OccurrenceId[] = new Array<OccurrenceId>(occCount);
+  const futureOccIndexById = new Map<OccurrenceId, number>();
   const occurrencesByAircraft = new Map<string, ScheduledLegState[]>();
   const aircraftIdsByFirstService = new Map<string, Set<string>>();
-  for (const occ of allFutureOccurrences) {
+
+  for (let occIdx = 0; occIdx < occCount; occIdx += 1) {
+    const occ = allFutureOccurrences[occIdx];
+    if (!occ) continue;
+    poolOccurrenceIds[occIdx] = occ.id;
+    futureOccIndexById.set(occ.id, occIdx);
+
     let list = occurrencesByAircraft.get(occ.aircraftId);
     if (!list) {
       list = [];
@@ -497,11 +585,101 @@ export function buildEpochItineraryPool(params: {
     acSet.add(occ.aircraftId);
   }
 
+  interface PhysLegSlot {
+    zeroSelf?: MutableCandidateItineraryOffer;
+    oneSelf?: MutableCandidateItineraryOffer;
+  }
+  const oneLegZeroSelf = new Array<MutableCandidateItineraryOffer | undefined>(occCount);
+  const twoLegZeroSelf = new Map<number, MutableCandidateItineraryOffer>();
+  const twoLegOneSelf = new Map<number, MutableCandidateItineraryOffer>();
+  const multiLegSlots = new Map<string, PhysLegSlot>();
+
+  const canBeatIncumbent = (
+    newFare: bigint,
+    newTierRank: number,
+    newId: string,
+    inc: MutableCandidateItineraryOffer,
+  ): boolean => {
+    if (newFare !== inc.totalFareCents) {
+      return newFare < inc.totalFareCents;
+    }
+    const incRank = inc.tierRank ?? getConnectionTierRank(inc.connectionKinds);
+    if (newTierRank !== incRank) {
+      return newTierRank < incRank;
+    }
+    return compareCodepoint(newId, inc.id) < 0;
+  };
+
+  const insertMultiLegOffer = (odCell: number, offer: MutableCandidateItineraryOffer): void => {
+    if (onlyOdCellSet && !onlyOdCellSet.has(odCell)) {
+      return;
+    }
+    const dense = offer.legOccDenseIndices;
+    if (dense.length === 1) {
+      const d0 = dense[0] ?? 0;
+      const inc = oneLegZeroSelf[d0];
+      const rank = offer.tierRank ?? 0;
+      if (!inc || canBeatIncumbent(offer.totalFareCents, rank, offer.id, inc)) {
+        oneLegZeroSelf[d0] = offer;
+      }
+      return;
+    }
+    if (dense.length === 2 && occStride <= 67_108_864) {
+      const key2 = (dense[0] ?? 0) * occStride + (dense[1] ?? 0);
+      const rank = offer.tierRank ?? getConnectionTierRank(offer.connectionKinds);
+      if (offer.selfTransfers === 0) {
+        const inc0 = twoLegZeroSelf.get(key2);
+        if (!inc0 || canBeatIncumbent(offer.totalFareCents, rank, offer.id, inc0)) {
+          twoLegZeroSelf.set(key2, offer);
+          const inc1 = twoLegOneSelf.get(key2);
+          if (inc1 && inc1.totalFareCents >= offer.totalFareCents) {
+            twoLegOneSelf.delete(key2);
+          }
+        }
+      } else {
+        const inc0 = twoLegZeroSelf.get(key2);
+        if (inc0 && offer.totalFareCents >= inc0.totalFareCents) {
+          return;
+        }
+        const inc1 = twoLegOneSelf.get(key2);
+        if (!inc1 || canBeatIncumbent(offer.totalFareCents, rank, offer.id, inc1)) {
+          twoLegOneSelf.set(key2, offer);
+        }
+      }
+      return;
+    }
+
+    const physKey = dense.join(',');
+    let slot = multiLegSlots.get(physKey);
+    if (!slot) {
+      slot = {};
+      multiLegSlots.set(physKey, slot);
+    }
+    const rank = offer.tierRank ?? getConnectionTierRank(offer.connectionKinds);
+    if (offer.selfTransfers === 0) {
+      if (!slot.zeroSelf || canBeatIncumbent(offer.totalFareCents, rank, offer.id, slot.zeroSelf)) {
+        slot.zeroSelf = offer;
+      }
+      if (slot.oneSelf && slot.oneSelf.totalFareCents >= slot.zeroSelf.totalFareCents) {
+        delete slot.oneSelf;
+      }
+    } else {
+      if (slot.zeroSelf && offer.totalFareCents >= slot.zeroSelf.totalFareCents) {
+        return;
+      }
+      if (!slot.oneSelf || canBeatIncumbent(offer.totalFareCents, rank, offer.id, slot.oneSelf)) {
+        slot.oneSelf = offer;
+      }
+    }
+  };
+
   const allUnits: FlightUnit[] = [];
   const unitEdgeList: [number, number][] = [];
 
   // 1. Nonstop units (including local submarkets on multi-leg rotations).
-  for (const occ of allFutureOccurrences) {
+  for (let occIdx = 0; occIdx < occCount; occIdx += 1) {
+    const occ = allFutureOccurrences[occIdx];
+    if (!occ) continue;
     if (occ.capacity - occ.reservedSeats <= 0) {
       continue;
     }
@@ -512,6 +690,20 @@ export function buildEpochItineraryPool(params: {
     const dIdx = catalog.airportIndexById.get(occ.destinationId);
     if (oIdx === undefined || dIdx === undefined) {
       continue;
+    }
+    if (onlyOdCellSet) {
+      if (!allowTransfers) {
+        if (!onlyOdCellSet.has(oIdx * A + dIdx)) {
+          continue;
+        }
+      } else if (
+        onlyOdOriginIndices &&
+        onlyOdDestIndices &&
+        !onlyOdOriginIndices.has(oIdx) &&
+        !onlyOdDestIndices.has(dIdx)
+      ) {
+        continue;
+      }
     }
     const service = state.services[occ.serviceId];
     const aircraft = state.fleet[occ.aircraftId];
@@ -528,6 +720,12 @@ export function buildEpochItineraryPool(params: {
     const distMeters = catalog.getPairDistanceByIndex(oIdx, dIdx);
     const offerId = `itin:ns:${occ.id}`;
     const airlineIdx = airlineIndexById.get(occ.operatingAirlineId) ?? -1;
+    const legOccIds: readonly OccurrenceId[] = [occ.id];
+    const legDense: readonly number[] = [occIdx];
+    const legSvcIds: readonly ServiceId[] = [occ.serviceId];
+    const singleTicketUnit: OfferTicketUnit = { legCount: 1, unitFareCents: service.fareCents };
+    const singleTicketUnitList: readonly OfferTicketUnit[] = [singleTicketUnit];
+
     const unit: FlightUnit = {
       unitKey: occ.id,
       offerId,
@@ -540,10 +738,13 @@ export function buildEpochItineraryPool(params: {
       originIndex: oIdx,
       destinationIndex: dIdx,
       visitedAirportIndices: [oIdx, dIdx],
-      legOccurrenceIds: [occ.id],
-      legServiceIds: [occ.serviceId],
-      internalConnectionKinds: [],
+      legOccurrenceIds: legOccIds,
+      legOccDenseIndices: legDense,
+      legServiceIds: legSvcIds,
+      internalConnectionKinds: CONN_KINDS_NONE,
       unitFareCents: service.fareCents,
+      singleTicketUnit,
+      singleTicketUnitList,
       flownDistanceMeters: distMeters,
       departureMinute: occ.departureMinute,
       arrivalMinute: occ.arrivalMinute,
@@ -552,35 +753,43 @@ export function buildEpochItineraryPool(params: {
     unitEdgeList.push([oIdx, dIdx]);
 
     if (occ.departureMinute <= maxDepartureSearchMinute) {
-      addOfferForCell(oIdx * A + dIdx, {
-        id: offerId,
-        nestOwnerAirlineId: occ.operatingAirlineId,
-        originId: occ.originId,
-        destinationId: occ.destinationId,
-        legOccurrenceIds: [occ.id],
-        legServiceIds: [occ.serviceId],
-        connectionKinds: [],
-        totalFareCents: service.fareCents,
-        departureMinute: occ.departureMinute,
-        arrivalMinute: occ.arrivalMinute,
-        elapsedMinutes: occ.arrivalMinute - occ.departureMinute,
-        stops: 0,
-        selfTransfers: 0,
-        ticketUnits: [{ legCount: 1, unitFareCents: service.fareCents }],
-        physLegsKey: occ.id,
-        tierRank: 0,
-      });
+      const odCell = oIdx * A + dIdx;
+      if (!onlyOdCellSet || onlyOdCellSet.has(odCell)) {
+        oneLegZeroSelf[occIdx] = {
+          id: offerId,
+          nestOwnerAirlineId: occ.operatingAirlineId,
+          originId: occ.originId,
+          destinationId: occ.destinationId,
+          legOccurrenceIds: legOccIds,
+          legServiceIds: legSvcIds,
+          connectionKinds: CONN_KINDS_NONE,
+          totalFareCents: service.fareCents,
+          departureMinute: occ.departureMinute,
+          arrivalMinute: occ.arrivalMinute,
+          elapsedMinutes: occ.arrivalMinute - occ.departureMinute,
+          stops: 0,
+          selfTransfers: 0,
+          ticketUnits: singleTicketUnitList,
+          tierRank: 0,
+          legOccDenseIndices: legDense,
+        };
+      }
     }
   }
 
   // 2. Marketed contiguous same-aircraft ThroughService units (2 or more legs),
-  //    indexed directly by `ts.legServiceIds[0]` to avoid scanning unrelated aircraft at Tier L!
-  const throughServiceIds = Object.keys(state.throughServices).sort(compareCodepoint);
-  for (const tsKey of throughServiceIds) {
-    const ts = state.throughServices[tsKey];
-    if (!ts || ts.legServiceIds.length < 2) {
-      continue;
+  //    indexed directly by `ts.legServiceIds[0]` via WeakMap to avoid scanning unrelated through-services!
+  const tsByFirstLeg = getThroughServicesByFirstLeg(state.throughServices);
+  const matchingThroughServices: ThroughServiceState[] = [];
+  for (const firstSvcId of aircraftIdsByFirstService.keys()) {
+    const bucket = tsByFirstLeg.get(firstSvcId);
+    if (bucket) {
+      matchingThroughServices.push(...bucket);
     }
+  }
+  matchingThroughServices.sort((a, b) => compareCodepoint(a.id, b.id));
+
+  for (const ts of matchingThroughServices) {
     const firstSvcId = ts.legServiceIds[0];
     if (!firstSvcId) continue;
     const candidateAircraftIds = aircraftIdsByFirstService.get(firstSvcId);
@@ -684,9 +893,14 @@ export function buildEpochItineraryPool(params: {
 
         const offerId = `itin:ts:${ts.id}:${first.id}`;
         const legOccurrenceIds = chain.map((l) => l.id);
+        const legOccDenseIndices = chain.map((l) => futureOccIndexById.get(l.id) ?? 0);
         const legServiceIds = chain.map((l) => l.serviceId);
-        const internalConnectionKinds = new Array<ConnectionKind>(legCount - 1).fill('through');
-        const physKey = legOccurrenceIds.join('>');
+        const internalConnectionKinds: readonly ConnectionKind[] =
+          legCount === 2
+            ? CONN_KINDS_THROUGH_1
+            : new Array<ConnectionKind>(legCount - 1).fill('through');
+        const singleTicketUnit: OfferTicketUnit = { legCount, unitFareCents: ts.fareCents };
+        const singleTicketUnitList: readonly OfferTicketUnit[] = [singleTicketUnit];
 
         const unit: FlightUnit = {
           unitKey: `ts:${ts.id}:${first.id}`,
@@ -701,9 +915,12 @@ export function buildEpochItineraryPool(params: {
           destinationIndex: lastDestIdx,
           visitedAirportIndices: visitedIndices,
           legOccurrenceIds,
+          legOccDenseIndices,
           legServiceIds,
           internalConnectionKinds,
           unitFareCents: ts.fareCents,
+          singleTicketUnit,
+          singleTicketUnitList,
           flownDistanceMeters,
           departureMinute: first.departureMinute,
           arrivalMinute: last.arrivalMinute,
@@ -712,7 +929,7 @@ export function buildEpochItineraryPool(params: {
         unitEdgeList.push([firstOriginIdx, lastDestIdx]);
 
         if (first.departureMinute <= maxDepartureSearchMinute) {
-          addOfferForCell(firstOriginIdx * A + lastDestIdx, {
+          insertMultiLegOffer(firstOriginIdx * A + lastDestIdx, {
             id: offerId,
             nestOwnerAirlineId: ts.airlineId,
             originId: first.originId,
@@ -726,21 +943,23 @@ export function buildEpochItineraryPool(params: {
             elapsedMinutes,
             stops: legCount - 1,
             selfTransfers: 0,
-            ticketUnits: [{ legCount, unitFareCents: ts.fareCents }],
-            physLegsKey: physKey,
+            ticketUnits: singleTicketUnitList,
             tierRank: 0,
+            legOccDenseIndices,
           });
         }
       }
     }
   }
 
-  // Compute compact 2-hop bitset reachability across dense airport indices 0..A-1.
-  const graphReachability = computeEpoch2HopReachabilityBitsets({
-    airportCount: A,
-    unitEdges: unitEdgeList,
-    allowTransfers,
-  });
+  // Compute compact 2-hop bitset reachability across dense airport indices 0..A-1 (full-epoch runs only).
+  const graphReachability = onlyOdCellSet
+    ? undefined
+    : computeEpoch2HopReachabilityBitsets({
+        airportCount: A,
+        unitEdges: unitEdgeList,
+        allowTransfers,
+      });
 
   // 3. Time-indexed bounded 1-transfer connections across carriers at each intermediate airport X.
   if (allowTransfers && allUnits.length > 1) {
@@ -761,7 +980,10 @@ export function buildEpochItineraryPool(params: {
     const rawOutboundByHubIdx = new Map<number, FlightUnit[]>();
 
     for (const unit of allUnits) {
-      if (unit.departureMinute <= maxDepartureSearchMinute) {
+      if (
+        unit.departureMinute <= maxDepartureSearchMinute &&
+        (!onlyOdOriginIndices || onlyOdOriginIndices.has(unit.originIndex))
+      ) {
         let inList = inboundByHubIdx.get(unit.destinationIndex);
         if (!inList) {
           inList = [];
@@ -769,12 +991,14 @@ export function buildEpochItineraryPool(params: {
         }
         inList.push(unit);
       }
-      let outList = rawOutboundByHubIdx.get(unit.originIndex);
-      if (!outList) {
-        outList = [];
-        rawOutboundByHubIdx.set(unit.originIndex, outList);
+      if (!onlyOdDestIndices || onlyOdDestIndices.has(unit.destinationIndex)) {
+        let outList = rawOutboundByHubIdx.get(unit.originIndex);
+        if (!outList) {
+          outList = [];
+          rawOutboundByHubIdx.set(unit.originIndex, outList);
+        }
+        outList.push(unit);
       }
-      outList.push(unit);
     }
 
     const outboundIndexByHubIdx = new Map<
@@ -782,6 +1006,9 @@ export function buildEpochItineraryPool(params: {
       { readonly units: readonly FlightUnit[]; readonly depMinutes: readonly number[] }
     >();
     for (const [hubIdx, outUnits] of rawOutboundByHubIdx.entries()) {
+      if (!inboundByHubIdx.has(hubIdx)) {
+        continue;
+      }
       outUnits.sort((a, b) =>
         a.departureMinute !== b.departureMinute
           ? Number(a.departureMinute) - Number(b.departureMinute)
@@ -890,21 +1117,75 @@ export function buildEpochItineraryPool(params: {
             }
           }
 
-          const combinedLegs = [...unit1.legOccurrenceIds, ...unit2.legOccurrenceIds];
-          const combinedServices = [...unit1.legServiceIds, ...unit2.legServiceIds];
           const combinedFareCents = unit1.unitFareCents + unit2.unitFareCents;
-          const stops = combinedLegs.length - 1;
-          const physKey = combinedLegs.join('>');
+          const len1 = unit1.legOccDenseIndices.length;
+          const len2 = unit2.legOccDenseIndices.length;
+          const totalLegCount = len1 + len2;
+          const stops = totalLegCount - 1;
+          const isTwoLegFast = len1 === 1 && len2 === 1 && occStride <= 67_108_864;
+          const key2 = isTwoLegFast
+            ? (unit1.legOccDenseIndices[0] ?? 0) * occStride + (unit2.legOccDenseIndices[0] ?? 0)
+            : -1;
 
           if (protectedKind !== null) {
             const prefix = protectedKind === 'same-airline' ? 'sa' : 'pt';
-            const connectionKinds: ConnectionKind[] = [
-              ...unit1.internalConnectionKinds,
-              protectedKind,
-              ...unit2.internalConnectionKinds,
-            ];
-            addOfferForCell(odCell, {
-              id: `itin:${prefix}:${unit1.unitKey}>${unit2.unitKey}`,
+            const tierRank = protectedKind === 'same-airline' ? 1 : 2;
+            if (isTwoLegFast) {
+              const inc0 = twoLegZeroSelf.get(key2);
+              if (inc0) {
+                if (combinedFareCents > inc0.totalFareCents) continue;
+                if (combinedFareCents === inc0.totalFareCents) {
+                  const incRank = inc0.tierRank ?? 0;
+                  if (tierRank > incRank) continue;
+                }
+              }
+            }
+            const offerId = `itin:${prefix}:${unit1.unitKey}>${unit2.unitKey}`;
+            if (isTwoLegFast) {
+              const inc0 = twoLegZeroSelf.get(key2);
+              if (inc0 && !canBeatIncumbent(combinedFareCents, tierRank, offerId, inc0)) {
+                continue;
+              }
+            }
+
+            const occ10 = unit1.legOccurrenceIds[0];
+            const occ20 = unit2.legOccurrenceIds[0];
+            const den10 = unit1.legOccDenseIndices[0];
+            const den20 = unit2.legOccDenseIndices[0];
+            const svc10 = unit1.legServiceIds[0];
+            const svc20 = unit2.legServiceIds[0];
+            const singlePairFast =
+              len1 === 1 &&
+              len2 === 1 &&
+              occ10 !== undefined &&
+              occ20 !== undefined &&
+              den10 !== undefined &&
+              den20 !== undefined &&
+              svc10 !== undefined &&
+              svc20 !== undefined;
+
+            const combinedLegs: readonly OccurrenceId[] = singlePairFast
+              ? [occ10, occ20]
+              : [...unit1.legOccurrenceIds, ...unit2.legOccurrenceIds];
+            const combinedDense: readonly number[] = singlePairFast
+              ? [den10, den20]
+              : [...unit1.legOccDenseIndices, ...unit2.legOccDenseIndices];
+            const combinedServices: readonly ServiceId[] = singlePairFast
+              ? [svc10, svc20]
+              : [...unit1.legServiceIds, ...unit2.legServiceIds];
+            const connectionKinds: readonly ConnectionKind[] =
+              len1 === 1 && len2 === 1
+                ? protectedKind === 'same-airline'
+                  ? CONN_KINDS_SA_1
+                  : CONN_KINDS_PT_1
+                : [
+                    ...unit1.internalConnectionKinds,
+                    protectedKind,
+                    ...unit2.internalConnectionKinds,
+                  ];
+
+            const offer: MutableCandidateItineraryOffer = {
+              id: offerId,
               nestOwnerAirlineId: unit1.airlineId,
               originId: unit1.originId,
               destinationId: unit2.destinationId,
@@ -917,26 +1198,74 @@ export function buildEpochItineraryPool(params: {
               elapsedMinutes,
               stops,
               selfTransfers: 0,
-              ticketUnits: [
-                {
-                  legCount: combinedLegs.length,
-                  unitFareCents: combinedFareCents,
-                },
-              ],
-              physLegsKey: physKey,
-              tierRank: protectedKind === 'same-airline' ? 1 : 2,
-            });
+              ticketUnits: [{ legCount: totalLegCount, unitFareCents: combinedFareCents }],
+              tierRank,
+              legOccDenseIndices: combinedDense,
+            };
+
+            if (isTwoLegFast) {
+              twoLegZeroSelf.set(key2, offer);
+              const inc1 = twoLegOneSelf.get(key2);
+              if (inc1 && inc1.totalFareCents >= combinedFareCents) {
+                twoLegOneSelf.delete(key2);
+              }
+            } else {
+              insertMultiLegOffer(odCell, offer);
+            }
           } else if (
             layover >= windows.minSelfMinutes &&
             layover <= windows.maxSelfMinutes
           ) {
-            const connectionKinds: ConnectionKind[] = [
-              ...unit1.internalConnectionKinds,
-              'self-transfer',
-              ...unit2.internalConnectionKinds,
-            ];
-            addOfferForCell(odCell, {
-              id: `itin:st:${unit1.unitKey}>${unit2.unitKey}`,
+            if (isTwoLegFast) {
+              const inc0 = twoLegZeroSelf.get(key2);
+              if (inc0 && combinedFareCents >= inc0.totalFareCents) continue;
+              const inc1 = twoLegOneSelf.get(key2);
+              if (inc1 && combinedFareCents > inc1.totalFareCents) continue;
+            }
+            const offerId = `itin:st:${unit1.unitKey}>${unit2.unitKey}`;
+            if (isTwoLegFast) {
+              const inc1 = twoLegOneSelf.get(key2);
+              if (inc1 && !canBeatIncumbent(combinedFareCents, 3, offerId, inc1)) {
+                continue;
+              }
+            }
+
+            const occ10 = unit1.legOccurrenceIds[0];
+            const occ20 = unit2.legOccurrenceIds[0];
+            const den10 = unit1.legOccDenseIndices[0];
+            const den20 = unit2.legOccDenseIndices[0];
+            const svc10 = unit1.legServiceIds[0];
+            const svc20 = unit2.legServiceIds[0];
+            const singlePairFast =
+              len1 === 1 &&
+              len2 === 1 &&
+              occ10 !== undefined &&
+              occ20 !== undefined &&
+              den10 !== undefined &&
+              den20 !== undefined &&
+              svc10 !== undefined &&
+              svc20 !== undefined;
+
+            const combinedLegs: readonly OccurrenceId[] = singlePairFast
+              ? [occ10, occ20]
+              : [...unit1.legOccurrenceIds, ...unit2.legOccurrenceIds];
+            const combinedDense: readonly number[] = singlePairFast
+              ? [den10, den20]
+              : [...unit1.legOccDenseIndices, ...unit2.legOccDenseIndices];
+            const combinedServices: readonly ServiceId[] = singlePairFast
+              ? [svc10, svc20]
+              : [...unit1.legServiceIds, ...unit2.legServiceIds];
+            const connectionKinds: readonly ConnectionKind[] =
+              len1 === 1 && len2 === 1
+                ? CONN_KINDS_ST_1
+                : [
+                    ...unit1.internalConnectionKinds,
+                    'self-transfer',
+                    ...unit2.internalConnectionKinds,
+                  ];
+
+            const offer: MutableCandidateItineraryOffer = {
+              id: offerId,
               nestOwnerAirlineId: unit1.airlineId,
               originId: unit1.originId,
               destinationId: unit2.destinationId,
@@ -949,48 +1278,74 @@ export function buildEpochItineraryPool(params: {
               elapsedMinutes,
               stops,
               selfTransfers: 1,
-              ticketUnits: [
-                {
-                  legCount: unit1.legOccurrenceIds.length,
-                  unitFareCents: unit1.unitFareCents,
-                },
-                {
-                  legCount: unit2.legOccurrenceIds.length,
-                  unitFareCents: unit2.unitFareCents,
-                },
-              ],
-              physLegsKey: physKey,
+              ticketUnits: [unit1.singleTicketUnit, unit2.singleTicketUnit],
               tierRank: 3,
-            });
+              legOccDenseIndices: combinedDense,
+            };
+
+            if (isTwoLegFast) {
+              twoLegOneSelf.set(key2, offer);
+            } else {
+              insertMultiLegOffer(odCell, offer);
+            }
           }
         }
       }
     }
   }
 
-  // Sort reachable OD cells in ascending integer order (which equals canonical (originId, destinationId) order!)
-  // and precompute segment-invariant base generalized cost ONCE on each surviving deduplicated offer.
-  const sortedOdCells = [...byOdCellAndPhysLegs.keys()].sort((a, b) => a - b);
-  const byOdKey = new Map<string, readonly CandidateItineraryOffer[]>();
-  const byOdCell = new Map<number, readonly CandidateItineraryOffer[]>();
-  const poolOccurrenceIds: OccurrenceId[] = [];
-  const denseIdxByOccId = new Map<OccurrenceId, number>();
-  const resolveDenseOccIdx = (occId: OccurrenceId): number => {
-    const existing = denseIdxByOccId.get(occId);
-    if (existing !== undefined) {
-      return existing;
+  // Release temporary join structures before grouping surviving offers by OD cell.
+  allUnits.length = 0;
+  unitEdgeList.length = 0;
+  occurrencesByAircraft.clear();
+  aircraftIdsByFirstService.clear();
+  futureOccIndexById.clear();
+
+  const groupedByOdCell = new Map<number, MutableCandidateItineraryOffer[]>();
+  const pushGrouped = (offer: MutableCandidateItineraryOffer): void => {
+    const oIdx = catalog.airportIndexById.get(offer.originId);
+    const dIdx = catalog.airportIndexById.get(offer.destinationId);
+    if (oIdx === undefined || dIdx === undefined) return;
+    const odCell = oIdx * A + dIdx;
+    let list = groupedByOdCell.get(odCell);
+    if (!list) {
+      list = [];
+      groupedByOdCell.set(odCell, list);
     }
-    const next = poolOccurrenceIds.length;
-    poolOccurrenceIds.push(occId);
-    denseIdxByOccId.set(occId, next);
-    return next;
+    list.push(offer);
   };
-  const reachableOdPairKeys = new Set<string>();
+
+  for (let i = 0; i < oneLegZeroSelf.length; i += 1) {
+    const offer = oneLegZeroSelf[i];
+    if (offer) pushGrouped(offer);
+  }
+  oneLegZeroSelf.length = 0;
+
+  for (const offer of twoLegZeroSelf.values()) {
+    pushGrouped(offer);
+  }
+  twoLegZeroSelf.clear();
+
+  for (const offer of twoLegOneSelf.values()) {
+    pushGrouped(offer);
+  }
+  twoLegOneSelf.clear();
+
+  for (const slot of multiLegSlots.values()) {
+    if (slot.zeroSelf) pushGrouped(slot.zeroSelf);
+    if (slot.oneSelf) pushGrouped(slot.oneSelf);
+  }
+  multiLegSlots.clear();
+
+  // Sort reachable OD cells in ascending integer order (which equals canonical (originId, destinationId) order!)
+  // and precompute segment-invariant base generalized cost ONCE in-place on each surviving deduplicated offer.
+  const sortedOdCells = [...groupedByOdCell.keys()].sort((a, b) => a - b);
+  const byOdCell = new Map<number, readonly CandidateItineraryOffer[]>();
   const reachableCells: number[] = [];
 
   for (const odCell of sortedOdCells) {
-    const physMap = byOdCellAndPhysLegs.get(odCell);
-    if (!physMap) continue;
+    const offers = groupedByOdCell.get(odCell);
+    if (!offers || offers.length === 0) continue;
     const oIdx = Math.floor(odCell / A);
     const dIdx = odCell - oIdx * A;
     const origin = sortedAirports[oIdx];
@@ -1003,28 +1358,16 @@ export function buildEpochItineraryPool(params: {
     const originOffset = asUtcOffsetMinutes(origin.utcOffsetMinutes);
     const destOffset = asUtcOffsetMinutes(dest.utcOffsetMinutes);
 
-    const offers: CandidateItineraryOffer[] = [];
-    const pushWithBaseCost = (rawOffer: CandidateItineraryOffer): void => {
-      offers.push({
-        ...rawOffer,
-        baseCostBySegment: precomputeOfferSegmentBaseCosts({
-          offer: rawOffer,
-          referenceFareCents,
-          denomDirectMinutesBig,
-          originOffset,
-          destOffset,
-        }),
-        legOccDenseIndices: rawOffer.legOccurrenceIds.map(resolveDenseOccIdx),
+    for (let i = 0; i < offers.length; i += 1) {
+      const offer = offers[i];
+      if (!offer) continue;
+      offer.baseCostBySegment = precomputeOfferSegmentBaseCosts({
+        offer,
+        referenceFareCents,
+        denomDirectMinutesBig,
+        originOffset,
+        destOffset,
       });
-    };
-
-    for (const slot of physMap.values()) {
-      if (slot.zeroSelf) {
-        pushWithBaseCost(slot.zeroSelf);
-      }
-      if (slot.oneSelf) {
-        pushWithBaseCost(slot.oneSelf);
-      }
     }
 
     offers.sort((a, b) =>
@@ -1032,27 +1375,23 @@ export function buildEpochItineraryPool(params: {
         ? Number(a.departureMinute) - Number(b.departureMinute)
         : compareCodepoint(a.id, b.id),
     );
-    if (offers.length > 0) {
-      const odKey = `${origin.id}:${dest.id}`;
-      byOdKey.set(odKey, offers);
-      byOdCell.set(odCell, offers);
-      reachableOdPairKeys.add(odKey);
-      reachableCells.push(odCell);
-    }
+    byOdCell.set(odCell, offers);
+    reachableCells.push(odCell);
   }
+  groupedByOdCell.clear();
 
-  return {
+  return createEpochItineraryPoolResult({
     bookingEpochMinute,
-    byOdKey,
+    catalog,
     byOdCell,
     poolOccurrenceIds,
-    reachableOdPairKeys,
     reachableOdIndices: Uint32Array.from(reachableCells),
-    graphReachability,
-  };
+    ...(graphReachability ? { graphReachability } : {}),
+    ...(cacheKey !== undefined ? { cacheKey } : {}),
+  });
 }
 
-const MAX_CACHED_EPOCH_POOLS = 12;
+const MAX_CACHED_EPOCH_POOLS = 1;
 const epochItineraryPoolCache = new Map<string, EpochItineraryPool>();
 
 function computeEpochPoolGraphCacheKey(params: {
@@ -1181,20 +1520,18 @@ export function getOrBuildCachedEpochItineraryPool(params: {
     return { pool: hit, cacheHit: true };
   }
 
-  const built = buildEpochItineraryPool(params);
-  const withKey: EpochItineraryPool = {
-    ...built,
-    cacheKey,
-  };
-
+  // Evict stale pool BEFORE building the new pool so two full-epoch pools never coexist in RAM.
   if (epochItineraryPoolCache.size >= MAX_CACHED_EPOCH_POOLS) {
-    const oldest = epochItineraryPoolCache.keys().next().value;
-    if (oldest !== undefined) {
-      epochItineraryPoolCache.delete(oldest);
-    }
+    epochItineraryPoolCache.clear();
   }
-  epochItineraryPoolCache.set(cacheKey, withKey);
-  return { pool: withKey, cacheHit: false };
+
+  const built = buildEpochItineraryPool({
+    ...params,
+    cacheKey,
+  });
+
+  epochItineraryPoolCache.set(cacheKey, built);
+  return { pool: built, cacheHit: false };
 }
 
 export function clearEpochItineraryPoolCacheForTesting(): void {

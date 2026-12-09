@@ -16,6 +16,8 @@ import {
 } from '@airline-tycoon/shared';
 import {
   DEFAULT_ECONOMIC_CONFIG,
+  activateDueScheduleRevisions,
+  activateDueServiceDiscontinuations,
   computeEffectivePartnerCap,
   computeLegOperatingCost,
   countActivePartnershipsForAirline,
@@ -156,6 +158,8 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
   readonly fallbackHistoryCents?: readonly bigint[];
   /** Assumed load factor in bps for unbooked future occurrences when estimating variable passenger service cost. */
   readonly unbookedLoadAssumedBps?: bigint;
+  /** Optional pre-filtered own non-sold fleet list in canonical ID order. */
+  readonly ownFleet?: readonly AircraftState[];
 }): bigint {
   const { state, airlineId, horizonStartMinute, catalog, economicConfig, fallbackHistoryCents } =
     params;
@@ -183,9 +187,18 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
   let flightAndServiceCostCents = 0n;
   let scheduledLegCount = 0;
 
-  for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
-    const ac = state.fleet[acId];
-    if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') {
+  const fleetList: readonly AircraftState[] =
+    params.ownFleet ??
+    Object.keys(state.fleet)
+      .sort(compareCodepoint)
+      .map((acId) => state.fleet[acId])
+      .filter(
+        (ac): ac is AircraftState =>
+          Boolean(ac && ac.ownerAirlineId === airlineId && ac.lifecycle !== 'sold'),
+      );
+
+  for (const ac of fleetList) {
+    if (ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') {
       continue;
     }
     const acType = catalog.aircraftTypes.get(ac.typeId);
@@ -232,7 +245,7 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
   if (scheduledLegCount === 0 && fallbackHistoryCents && fallbackHistoryCents.length > 0) {
     // Only fall back to historical recurring cost if the airline still owns active scheduled rotations
     // that were not materialized; if fleet has 0 scheduled rotations, recurring burn is overhead only.
-    const hasAnyActiveRotations = Object.values(state.fleet).some((ac) => {
+    const hasAnyActiveRotations = fleetList.some((ac) => {
       if (ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') return false;
       const revs = getOrderedAircraftRevisions(state.schedules[ac.id]);
       const lastRev = revs[revs.length - 1];
@@ -254,6 +267,203 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
   }
 
   return computedTotal;
+}
+
+interface CachedSnapshotWorldIndex {
+  readonly fleetIdsByAirline: ReadonlyMap<string, readonly string[]>;
+  readonly serviceIdsByAirline: ReadonlyMap<string, readonly string[]>;
+  readonly throughServiceIdsByAirline: ReadonlyMap<string, readonly string[]>;
+  readonly publicAirlines: readonly PublicCarrierMarketSummary[];
+  readonly publicRoutes: readonly PublicMarketRouteSummary[];
+  readonly publicThroughRoutes: readonly PublicThroughRouteSummary[];
+  readonly publicActivePartnerships: readonly PartnershipState[];
+  readonly catalogAirports: readonly AirportFixture[];
+  readonly catalogAircraftTypes: readonly AircraftTypeFixture[];
+}
+
+const snapshotWorldIndexCache = new WeakMap<
+  WorldState,
+  Map<string, CachedSnapshotWorldIndex>
+>();
+
+function getOrBuildSnapshotWorldIndex(
+  worldState: WorldState,
+  catalog?: CatalogIndex,
+): CachedSnapshotWorldIndex {
+  const simMinute = worldState.clock.simMinute;
+  const nextBoundaryNum = resolveNextCommandBoundaryMinute(Number(simMinute));
+  const key = `${String(simMinute)}|${catalog ? catalog.cacheKey : 'nocat'}`;
+
+  let byKey = snapshotWorldIndexCache.get(worldState);
+  const hit = byKey?.get(key);
+  if (hit) {
+    return hit;
+  }
+
+  const duePromoted = activateDueServiceDiscontinuations(
+    activateDueScheduleRevisions(worldState, simMinute),
+    simMinute,
+  );
+
+  const fleetIdsByAirline = new Map<string, string[]>();
+  const activeFleetCountByCarrier = new Map<string, number>();
+  const freqByService = new Map<string, number>();
+  const seatsByService = new Map<string, number>();
+
+  for (const acId of Object.keys(duePromoted.fleet).sort(compareCodepoint)) {
+    const ac = duePromoted.fleet[acId];
+    if (!ac || ac.lifecycle === 'sold') continue;
+    let fList = fleetIdsByAirline.get(ac.ownerAirlineId);
+    if (!fList) {
+      fList = [];
+      fleetIdsByAirline.set(ac.ownerAirlineId, fList);
+    }
+    fList.push(acId);
+
+    activeFleetCountByCarrier.set(
+      ac.ownerAirlineId,
+      (activeFleetCountByCarrier.get(ac.ownerAirlineId) ?? 0) + 1,
+    );
+
+    const publicRev = duePromoted.schedules[acId]?.activeRevision ?? null;
+    if (!publicRev) continue;
+    const seatCap = catalog?.aircraftTypes.get(ac.typeId)?.economySeats ?? 0;
+    for (const rot of publicRev.rotations) {
+      for (const leg of rot.legs) {
+        freqByService.set(leg.serviceId, (freqByService.get(leg.serviceId) ?? 0) + 1);
+        if (seatCap > 0) {
+          seatsByService.set(leg.serviceId, (seatsByService.get(leg.serviceId) ?? 0) + seatCap);
+        }
+      }
+    }
+  }
+
+  if (!catalog) {
+    for (const occ of Object.values(duePromoted.occurrences)) {
+      if (
+        Number(occ.departureMinute) >= nextBoundaryNum &&
+        Number(occ.departureMinute) < nextBoundaryNum + MINUTES_PER_WEEK
+      ) {
+        if ((seatsByService.get(occ.serviceId) ?? 0) === 0) {
+          seatsByService.set(
+            occ.serviceId,
+            (seatsByService.get(occ.serviceId) ?? 0) + occ.capacity,
+          );
+        }
+      }
+    }
+  }
+
+  const serviceIdsByAirline = new Map<string, string[]>();
+  const activeServiceCountByCarrier = new Map<string, number>();
+  const publicRoutes: PublicMarketRouteSummary[] = [];
+
+  for (const svcId of Object.keys(duePromoted.services).sort(compareCodepoint)) {
+    const svc = duePromoted.services[svcId];
+    if (!svc) continue;
+    let sList = serviceIdsByAirline.get(svc.airlineId);
+    if (!sList) {
+      sList = [];
+      serviceIdsByAirline.set(svc.airlineId, sList);
+    }
+    sList.push(svcId);
+
+    if (svc.lifecycle === 'discontinued') continue;
+    activeServiceCountByCarrier.set(
+      svc.airlineId,
+      (activeServiceCountByCarrier.get(svc.airlineId) ?? 0) + 1,
+    );
+    publicRoutes.push({
+      serviceId: svc.id,
+      airlineId: svc.airlineId,
+      originId: svc.originId,
+      destinationId: svc.destinationId,
+      fareCents: svc.fareCents,
+      weeklyFrequency: freqByService.get(svc.id) ?? 0,
+      weeklySeatsOffered: seatsByService.get(svc.id) ?? 0,
+    });
+  }
+
+  const throughServiceIdsByAirline = new Map<string, string[]>();
+  const publicThroughRoutes: PublicThroughRouteSummary[] = [];
+  for (const tsId of Object.keys(duePromoted.throughServices).sort(compareCodepoint)) {
+    const ts = duePromoted.throughServices[tsId];
+    if (!ts) continue;
+    let tsList = throughServiceIdsByAirline.get(ts.airlineId);
+    if (!tsList) {
+      tsList = [];
+      throughServiceIdsByAirline.set(ts.airlineId, tsList);
+    }
+    tsList.push(tsId);
+
+    if (ts.lifecycle === 'discontinued') continue;
+    if (!ts.legServiceIds.every((id) => duePromoted.services[id]?.lifecycle !== 'discontinued')) {
+      continue;
+    }
+    const firstSvc = duePromoted.services[ts.legServiceIds[0] ?? ''];
+    const lastSvc = duePromoted.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+    if (!firstSvc || !lastSvc) continue;
+    publicThroughRoutes.push({
+      throughServiceId: ts.id,
+      airlineId: ts.airlineId,
+      legServiceIds: ts.legServiceIds,
+      originId: firstSvc.originId,
+      destinationId: lastSvc.destinationId,
+      fareCents: ts.fareCents,
+    });
+  }
+
+  const publicAirlines: PublicCarrierMarketSummary[] = Object.keys(duePromoted.airlines)
+    .sort(compareCodepoint)
+    .map((id) => {
+      const a = duePromoted.airlines[id];
+      if (!a) {
+        throw new Error(`Missing airline "${id}"`);
+      }
+      return {
+        id: a.id,
+        name: a.name,
+        homeAirportId: a.homeAirportId,
+        status: a.status,
+        activeFleetCount: activeFleetCountByCarrier.get(a.id) ?? 0,
+        activeServiceCount: activeServiceCountByCarrier.get(a.id) ?? 0,
+      };
+    });
+
+  const publicActivePartnerships: PartnershipState[] = [];
+  for (const pId of Object.keys(duePromoted.partnerships).sort(compareCodepoint)) {
+    const p = duePromoted.partnerships[pId];
+    if (p && isPartnershipActiveAt(p, simMinute)) {
+      publicActivePartnerships.push(
+        p.effectiveUntilMinute !== null && Number(p.effectiveUntilMinute) > Number(simMinute)
+          ? { ...p, effectiveUntilMinute: null }
+          : p,
+      );
+    }
+  }
+
+  const catalogAirports = catalog ? [...catalog.sortedAirports] : [];
+  const catalogAircraftTypes = catalog
+    ? [...catalog.aircraftTypes.values()].sort((a, b) => compareCodepoint(a.id, b.id))
+    : [];
+
+  const built: CachedSnapshotWorldIndex = {
+    fleetIdsByAirline,
+    serviceIdsByAirline,
+    throughServiceIdsByAirline,
+    publicAirlines,
+    publicRoutes,
+    publicThroughRoutes,
+    publicActivePartnerships,
+    catalogAirports,
+    catalogAircraftTypes,
+  };
+  if (!byKey) {
+    byKey = new Map<string, CachedSnapshotWorldIndex>();
+    snapshotWorldIndexCache.set(worldState, byKey);
+  }
+  byKey.set(key, built);
+  return built;
 }
 
 /**
@@ -282,15 +492,16 @@ export function buildAiPlanningSnapshot(
     throw new RangeError(`Unknown actorAirlineId "${actorAirlineId}" in buildAiPlanningSnapshot`);
   }
 
+  const worldIdx = getOrBuildSnapshotWorldIndex(worldState, catalog);
   const simMinute = sandboxState.clock.simMinute;
   const nextBoundaryNum = resolveNextCommandBoundaryMinute(Number(simMinute));
   const nextBoundaryMinute = asSimMinute(nextBoundaryNum);
   const weekIndex = floorDiv(nextBoundaryNum, MINUTES_PER_WEEK);
 
-  // Extract own fleet, schedules, services, and through-services in canonical order.
+  // Extract own fleet, schedules, services, and through-services in canonical order in O(|own|).
   const ownFleet: AircraftState[] = [];
   const ownSchedules: Record<string, AircraftScheduleState> = {};
-  for (const acId of Object.keys(sandboxState.fleet).sort(compareCodepoint)) {
+  for (const acId of worldIdx.fleetIdsByAirline.get(actorAirlineId) ?? []) {
     const ac = sandboxState.fleet[acId];
     if (!ac || ac.ownerAirlineId !== actorAirlineId || ac.lifecycle === 'sold') {
       continue;
@@ -303,7 +514,7 @@ export function buildAiPlanningSnapshot(
   }
 
   const ownServices: CommercialServiceState[] = [];
-  for (const svcId of Object.keys(sandboxState.services).sort(compareCodepoint)) {
+  for (const svcId of worldIdx.serviceIdsByAirline.get(actorAirlineId) ?? []) {
     const svc = sandboxState.services[svcId];
     if (svc && svc.airlineId === actorAirlineId) {
       ownServices.push(svc);
@@ -311,7 +522,7 @@ export function buildAiPlanningSnapshot(
   }
 
   const ownThroughServices: ThroughServiceState[] = [];
-  for (const tsId of Object.keys(sandboxState.throughServices).sort(compareCodepoint)) {
+  for (const tsId of worldIdx.throughServiceIdsByAirline.get(actorAirlineId) ?? []) {
     const ts = sandboxState.throughServices[tsId];
     if (ts && ts.airlineId === actorAirlineId) {
       ownThroughServices.push(ts);
@@ -351,6 +562,7 @@ export function buildAiPlanningSnapshot(
     ...(catalog ? { catalog } : {}),
     ...(options?.economicConfig ? { economicConfig: options.economicConfig } : {}),
     fallbackHistoryCents: recurringCostHistory,
+    ownFleet,
   });
 
   const cooldownMemory = inferRouteCooldownMemory({
@@ -359,130 +571,17 @@ export function buildAiPlanningSnapshot(
     ...(options?.cooldownMemory ? { explicitMemory: options.cooldownMemory } : {}),
   });
 
-  // Build public-only carrier summaries (zero private cash/ledger/costs).
-  const activeFleetCountByCarrier = new Map<string, number>();
-  for (const ac of Object.values(sandboxState.fleet)) {
-    if (ac.lifecycle === 'sold') continue;
-    activeFleetCountByCarrier.set(
-      ac.ownerAirlineId,
-      (activeFleetCountByCarrier.get(ac.ownerAirlineId) ?? 0) + 1,
-    );
-  }
-
-  const activeServiceCountByCarrier = new Map<string, number>();
-  for (const svc of Object.values(sandboxState.services)) {
-    if (svc.lifecycle === 'discontinued') continue;
-    activeServiceCountByCarrier.set(
-      svc.airlineId,
-      (activeServiceCountByCarrier.get(svc.airlineId) ?? 0) + 1,
-    );
-  }
-
-  const publicAirlines: PublicCarrierMarketSummary[] = Object.keys(sandboxState.airlines)
-    .sort(compareCodepoint)
-    .map((id) => {
-      const a = sandboxState.airlines[id];
-      if (!a) {
-        throw new Error(`Missing airline "${id}"`);
-      }
-      return {
-        id: a.id,
-        name: a.name,
-        homeAirportId: a.homeAirportId,
-        status: a.status,
-        activeFleetCount: activeFleetCountByCarrier.get(a.id) ?? 0,
-        activeServiceCount: activeServiceCountByCarrier.get(a.id) ?? 0,
-      };
-    });
-
-  // Compute public weekly frequency & offered seats per service from public active revisions ONLY
-  // (using actorAirlineId's activeRevision for public summary parity, while own pendingRevisions live in `self.schedules`).
-  const freqByService = new Map<string, number>();
-  const seatsByService = new Map<string, number>();
-
-  for (const acId of Object.keys(sandboxState.fleet).sort(compareCodepoint)) {
-    const ac = sandboxState.fleet[acId];
-    if (!ac || ac.lifecycle === 'sold') continue;
-    const sched = sandboxState.schedules[acId];
-    const publicRev = sched?.activeRevision ?? null;
-    if (!publicRev) continue;
-    const seatCap = catalog?.aircraftTypes.get(ac.typeId)?.economySeats ?? 0;
-
-    for (const rot of publicRev.rotations) {
-      for (const leg of rot.legs) {
-        freqByService.set(leg.serviceId, (freqByService.get(leg.serviceId) ?? 0) + 1);
-        if (seatCap > 0) {
-          seatsByService.set(leg.serviceId, (seatsByService.get(leg.serviceId) ?? 0) + seatCap);
-        }
-      }
-    }
-  }
-
-  // Fallback to occurrence counts in [nextBoundary, nextBoundary + 10080) when catalog is omitted so seats are known from materialized legs.
-  if (!catalog) {
-    for (const occ of Object.values(sandboxState.occurrences)) {
-      if (
-        Number(occ.departureMinute) >= nextBoundaryNum &&
-        Number(occ.departureMinute) < nextBoundaryNum + MINUTES_PER_WEEK
-      ) {
-        if ((seatsByService.get(occ.serviceId) ?? 0) === 0) {
-          seatsByService.set(
-            occ.serviceId,
-            (seatsByService.get(occ.serviceId) ?? 0) + occ.capacity,
-          );
-        }
-      }
-    }
-  }
-
-  const publicRoutes: PublicMarketRouteSummary[] = [];
-  for (const svcId of Object.keys(sandboxState.services).sort(compareCodepoint)) {
-    const svc = sandboxState.services[svcId];
-    if (!svc || svc.lifecycle === 'discontinued') continue;
-    // Unactivated future service creations of actorAirlineId exist only in own state; public routes list active services.
-    publicRoutes.push({
-      serviceId: svc.id,
-      airlineId: svc.airlineId,
-      originId: svc.originId,
-      destinationId: svc.destinationId,
-      fareCents: svc.fareCents,
-      weeklyFrequency: freqByService.get(svc.id) ?? 0,
-      weeklySeatsOffered: seatsByService.get(svc.id) ?? 0,
-    });
-  }
-
-  const publicThroughRoutes: PublicThroughRouteSummary[] = [];
-  for (const tsId of Object.keys(sandboxState.throughServices).sort(compareCodepoint)) {
-    const ts = sandboxState.throughServices[tsId];
-    if (!ts || ts.lifecycle === 'discontinued') continue;
-    const firstSvc = sandboxState.services[ts.legServiceIds[0] ?? ''];
-    const lastSvc = sandboxState.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
-    if (!firstSvc || !lastSvc) continue;
-    publicThroughRoutes.push({
-      throughServiceId: ts.id,
-      airlineId: ts.airlineId,
-      legServiceIds: ts.legServiceIds,
-      originId: firstSvc.originId,
-      destinationId: lastSvc.destinationId,
-      fareCents: ts.fareCents,
-    });
-  }
-
   const completedOdTripsByMarket = extractPublicCompletedOdTotals(
     worldState,
     options?.recentWeekReports,
   );
 
   const ownPartnerships: PartnershipState[] = [];
-  const publicActivePartnerships: PartnershipState[] = [];
   for (const pId of Object.keys(sandboxState.partnerships).sort(compareCodepoint)) {
     const p = sandboxState.partnerships[pId];
     if (!p) continue;
     if (p.airlineAId === actorAirlineId || p.airlineBId === actorAirlineId) {
       ownPartnerships.push(p);
-    }
-    if (isPartnershipActiveAt(p, simMinute)) {
-      publicActivePartnerships.push(p);
     }
   }
 
@@ -510,11 +609,6 @@ export function buildAiPlanningSnapshot(
     actorAirlineId,
     nextBoundaryMinute,
   );
-
-  const catalogAirports = catalog ? [...catalog.sortedAirports] : [];
-  const catalogAircraftTypes = catalog
-    ? [...catalog.aircraftTypes.values()].sort((a, b) => compareCodepoint(a.id, b.id))
-    : [];
 
   return {
     worldId: sandboxState.worldId,
@@ -549,13 +643,13 @@ export function buildAiPlanningSnapshot(
       ownOutgoingPendingOffers,
     },
     publicMarket: {
-      catalogAirports,
-      catalogAircraftTypes,
-      airlines: publicAirlines,
-      routes: publicRoutes,
-      throughRoutes: publicThroughRoutes,
+      catalogAirports: worldIdx.catalogAirports,
+      catalogAircraftTypes: worldIdx.catalogAircraftTypes,
+      airlines: worldIdx.publicAirlines,
+      routes: worldIdx.publicRoutes,
+      throughRoutes: worldIdx.publicThroughRoutes,
       completedOdTripsByMarket,
-      publicActivePartnerships,
+      publicActivePartnerships: worldIdx.publicActivePartnerships,
     },
     sandboxState,
   };

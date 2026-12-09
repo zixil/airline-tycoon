@@ -18,13 +18,15 @@ import {
 } from '@airline-tycoon/database';
 import {
   EVENT_PRIORITY,
+  RULES_VERSION,
+  STATE_SCHEMA_VERSION,
   compareClockPositions,
   createCatalogIndex,
   parseEventCursor,
   serializeWorldStateToJson,
   type EventPriorityCode,
 } from '@airline-tycoon/simulation';
-import { recoverAuthoritativeWorldState } from '../persistence/recovery.js';
+import { CheckpointCorruptionError, recoverAuthoritativeWorldState } from '../persistence/recovery.js';
 import type { CommittedWorldProjection } from './protocol.js';
 import { WorldWorkerClient } from './workerClient.js';
 
@@ -216,13 +218,83 @@ export class FencedWorldAdvanceCoordinator {
   ): Promise<{ readonly world: WorldRecord; readonly catalogBundle: CatalogBundle }> {
     await this.safeEvictWorkerWorld(worldId);
 
-    const worldMeta = await this.repo.getWorld(worldId);
-    if (!worldMeta) {
-      throw new PersistenceNotFoundError(`World "${worldId}" not found during reconciliation`);
-    }
+    const checkpoint = await this.repo.loadCheckpoint(worldId);
+    const worldMeta = checkpoint.world;
     const catalogBundle = await this.resolveCatalogBundle(worldMeta.catalogId);
-    const catalogIndex = createCatalogIndex(catalogBundle);
+    if (catalogBundle.version !== worldMeta.catalogVersion) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `Catalog "${worldMeta.catalogId}" version mismatch: world pinned "${worldMeta.catalogVersion}", database holds "${catalogBundle.version}"`,
+      );
+    }
 
+    // Fast path (99.9% of cases): durable checkpoint is already at `worldMeta.currentVersion` (`0` replay chunks).
+    // Delegate `deserializeWorldStateFromJson` + `computeWorldStateHash` directly to `WorldComputeWorkerEngine`
+    // inside the worker thread so the Fastify HTTP main event loop is never blocked!
+    if (checkpoint.version === worldMeta.currentVersion) {
+      if (checkpoint.schemaVersion !== STATE_SCHEMA_VERSION) {
+        throw new CheckpointCorruptionError(
+          worldId,
+          `Unsupported checkpoint schemaVersion ${String(checkpoint.schemaVersion)} (expected ${String(STATE_SCHEMA_VERSION)})`,
+        );
+      }
+      if (worldMeta.rulesVersion !== RULES_VERSION) {
+        throw new CheckpointCorruptionError(
+          worldId,
+          `Rules version mismatch on world "${worldId}": world=${worldMeta.rulesVersion}, host=${RULES_VERSION}`,
+        );
+      }
+      const rawJson = checkpoint.stateJson;
+      if (typeof rawJson !== 'object' || rawJson === null || Array.isArray(rawJson)) {
+        throw new CheckpointCorruptionError(
+          worldId,
+          `Checkpoint stateJson is not an object on world "${worldId}" at version ${String(checkpoint.version)}`,
+        );
+      }
+      const stateJsonObj = rawJson as Record<string, unknown>;
+      if (
+        stateJsonObj.schemaVersion !== STATE_SCHEMA_VERSION ||
+        stateJsonObj.rulesVersion !== RULES_VERSION ||
+        stateJsonObj.currentVersion !== checkpoint.version
+      ) {
+        throw new CheckpointCorruptionError(
+          worldId,
+          `Checkpoint header mismatch on world "${worldId}" at version ${String(checkpoint.version)}`,
+        );
+      }
+
+      const hydrated = await this.workerClient.request({
+        kind: 'HydrateWorld',
+        worldId,
+        catalog: catalogBundle,
+        stateJson: stateJsonObj,
+        stateHash: checkpoint.stateHash,
+        version: worldMeta.currentVersion,
+        fencingToken,
+      });
+
+      if (hydrated.kind !== 'WorldHydrated') {
+        if (hydrated.kind === 'WorkerError' && hydrated.code === 'HASH_MISMATCH') {
+          throw new CheckpointCorruptionError(worldId, hydrated.message);
+        }
+        throw new Error(
+          `Failed to hydrate worker for world "${worldId}": ${hydrated.kind === 'WorkerError' ? hydrated.message : hydrated.kind}`,
+        );
+      }
+
+      if (hydrated.eventCursor !== worldMeta.eventCursor) {
+        await this.safeEvictWorkerWorld(worldId);
+        throw new CheckpointCorruptionError(
+          worldId,
+          `Checkpoint cursor "${hydrated.eventCursor}" disagrees with durable world cursor "${worldMeta.eventCursor}" at version ${String(checkpoint.version)}`,
+        );
+      }
+
+      return { world: worldMeta, catalogBundle };
+    }
+
+    // Post-checkpoint replay path (`checkpoint.version < worldMeta.currentVersion`).
+    const catalogIndex = createCatalogIndex(catalogBundle);
     const recovered = await recoverAuthoritativeWorldState({
       repo: this.repo,
       worldId,

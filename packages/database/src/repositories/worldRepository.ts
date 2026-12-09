@@ -180,6 +180,8 @@ function validateBalancedLedgerInputs(entries: readonly LedgerEntryInput[]): voi
   }
 }
 
+const MAX_BULK_INSERT_ROWS = 2_500;
+
 export class DrizzleWorldRepository implements WorldRepository {
   private readonly db: SharedPgDb;
   private readonly serialize: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -441,19 +443,26 @@ export class DrizzleWorldRepository implements WorldRepository {
           });
 
           if (input.initialLedgerEntries && input.initialLedgerEntries.length > 0) {
-            await tx.insert(schema.ledgerEntries).values(
-              input.initialLedgerEntries.map((entry) => ({
-                worldId: input.id,
-                entryId: entry.entryId,
-                version: initialVersion,
-                airlineId: entry.airlineId,
-                account: entry.account,
-                debitCents: entry.debitCents,
-                creditCents: entry.creditCents,
-                transactionId: entry.transactionId,
-                settlementId: entry.settlementId,
-              })),
-            );
+            for (
+              let offset = 0;
+              offset < input.initialLedgerEntries.length;
+              offset += MAX_BULK_INSERT_ROWS
+            ) {
+              const slice = input.initialLedgerEntries.slice(offset, offset + MAX_BULK_INSERT_ROWS);
+              await tx.insert(schema.ledgerEntries).values(
+                slice.map((entry) => ({
+                  worldId: input.id,
+                  entryId: entry.entryId,
+                  version: initialVersion,
+                  airlineId: entry.airlineId,
+                  account: entry.account,
+                  debitCents: entry.debitCents,
+                  creditCents: entry.creditCents,
+                  transactionId: entry.transactionId,
+                  settlementId: entry.settlementId,
+                })),
+              );
+            }
           }
 
           return mapWorldRow(inserted);
@@ -1167,33 +1176,43 @@ export class DrizzleWorldRepository implements WorldRepository {
         }
 
         if (input.events && input.events.length > 0) {
-          await tx.insert(schema.events).values(
-            input.events.map((ev) => ({
-              worldId: input.worldId,
-              version: input.newVersion,
-              sequence: ev.sequence,
-              eventId: ev.eventId,
-              simMinute: ev.simMinute,
-              type: ev.type,
-              payload: ev.payload,
-            })),
-          );
+          for (let offset = 0; offset < input.events.length; offset += MAX_BULK_INSERT_ROWS) {
+            const slice = input.events.slice(offset, offset + MAX_BULK_INSERT_ROWS);
+            await tx.insert(schema.events).values(
+              slice.map((ev) => ({
+                worldId: input.worldId,
+                version: input.newVersion,
+                sequence: ev.sequence,
+                eventId: ev.eventId,
+                simMinute: ev.simMinute,
+                type: ev.type,
+                payload: ev.payload,
+              })),
+            );
+          }
         }
 
         if (input.ledgerEntries && input.ledgerEntries.length > 0) {
-          await tx.insert(schema.ledgerEntries).values(
-            input.ledgerEntries.map((entry) => ({
-              worldId: input.worldId,
-              entryId: entry.entryId,
-              version: input.newVersion,
-              airlineId: entry.airlineId,
-              account: entry.account,
-              debitCents: entry.debitCents,
-              creditCents: entry.creditCents,
-              transactionId: entry.transactionId,
-              settlementId: entry.settlementId,
-            })),
-          );
+          for (
+            let offset = 0;
+            offset < input.ledgerEntries.length;
+            offset += MAX_BULK_INSERT_ROWS
+          ) {
+            const slice = input.ledgerEntries.slice(offset, offset + MAX_BULK_INSERT_ROWS);
+            await tx.insert(schema.ledgerEntries).values(
+              slice.map((entry) => ({
+                worldId: input.worldId,
+                entryId: entry.entryId,
+                version: input.newVersion,
+                airlineId: entry.airlineId,
+                account: entry.account,
+                debitCents: entry.debitCents,
+                creditCents: entry.creditCents,
+                transactionId: entry.transactionId,
+                settlementId: entry.settlementId,
+              })),
+            );
+          }
         }
 
         if (input.weeklyReports && input.weeklyReports.length > 0) {

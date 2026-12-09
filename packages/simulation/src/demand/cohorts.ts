@@ -314,10 +314,7 @@ export interface PackedEpochCohorts {
   readonly destIndices: Uint16Array;
   /** Packed `encodeSegmentCode(segment) * 84 + (winIdx * 2 + anchorIdx)` in `0..251`. */
   readonly segAndSlots: Uint8Array;
-  readonly localWeeks: Int32Array;
   readonly utcAnchors: Int32Array;
-  readonly minDeps: Int32Array;
-  readonly maxDeps: Int32Array;
   /** Potential demand (`0xffff_ffff` sentinel indicates value stored in `overflowDemands`). */
   readonly demands: Uint32Array;
   readonly overflowDemands: ReadonlyMap<number, bigint>;
@@ -327,6 +324,83 @@ export interface PackedEpochCohorts {
 }
 
 export const PACKED_DEMAND_OVERFLOW_SENTINEL = 0xffff_ffff;
+
+/**
+ * Derives `(localWeekIndex, minEligibleDepartureMinute, maxEligibleDepartureMinute)` in `O(1)`
+ * from `PackedEpochCohorts` without allocating `12 * N` bytes of redundant `Int32Array` columns.
+ */
+export function derivePackedCohortTimingBounds(
+  packed: PackedEpochCohorts,
+  index: number,
+  originUtcOffsetMinutes: number,
+): {
+  readonly localWeekIndex: number;
+  readonly minEligibleDepartureMinute: number;
+  readonly maxEligibleDepartureMinute: number;
+} {
+  const segSlot = packed.segAndSlots[index] ?? 0;
+  const segCode: 0 | 1 | 2 = segSlot < 84 ? 0 : segSlot < 168 ? 1 : 2;
+  const segment = decodeSegmentCode(segCode);
+  const maxDisp = SEGMENT_COEFFICIENTS[segment].maxDisplacementMinutes;
+  const utcAnchorNum = packed.utcAnchors[index] ?? 0;
+  const localWeekIndex = floorDiv(utcAnchorNum + originUtcOffsetMinutes, MINUTES_PER_WEEK);
+  const minEligibleDepartureMinute = Math.max(
+    Number(packed.bookingEpochMinute),
+    utcAnchorNum - maxDisp,
+  );
+  const maxEligibleDepartureMinute = utcAnchorNum + maxDisp;
+  return {
+    localWeekIndex,
+    minEligibleDepartureMinute,
+    maxEligibleDepartureMinute,
+  };
+}
+
+interface ArenaBufferSlot {
+  readonly buffer: ArrayBufferLike;
+  readonly isShared: boolean;
+}
+
+const arenaBufferSlots = new Map<string, ArenaBufferSlot>();
+
+/**
+ * Reuses named `SharedArrayBuffer` / `ArrayBuffer` backing stores across epochs so steady-state
+ * multi-step runs allocate zero fresh `SharedArrayBuffer`s (preventing V8 worker `BackingStore` retention).
+ */
+export function getOrGrowArenaTypedArray<
+  T extends
+    | Uint8Array
+    | Uint16Array
+    | Uint32Array
+    | Int32Array
+    | Float64Array
+    | BigInt64Array,
+>(
+  slotName: string,
+  ctor: {
+    readonly BYTES_PER_ELEMENT: number;
+    new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T;
+  },
+  length: number,
+  useShared: boolean,
+  headroomFactor = 1.08,
+): T {
+  const canShare = useShared && typeof SharedArrayBuffer !== 'undefined';
+  const requiredBytes = Math.max(8, length * ctor.BYTES_PER_ELEMENT);
+  const existing = arenaBufferSlots.get(slotName);
+  if (existing && existing.isShared === canShare && existing.buffer.byteLength >= requiredBytes) {
+    return new ctor(existing.buffer, 0, length);
+  }
+  const allocElements = Math.max(length, Math.ceil(length * Math.max(1, headroomFactor)));
+  const allocBytes = Math.max(8, allocElements * ctor.BYTES_PER_ELEMENT);
+  const buffer = canShare ? new SharedArrayBuffer(allocBytes) : new ArrayBuffer(allocBytes);
+  arenaBufferSlots.set(slotName, { buffer, isShared: canShare });
+  return new ctor(buffer, 0, length);
+}
+
+export function releaseSharedArenaBuffers(): void {
+  arenaBufferSlots.clear();
+}
 
 const colonRankCache = new WeakMap<
   CatalogIndex,
@@ -363,19 +437,21 @@ function getCatalogColonRanks(catalog: CatalogIndex): {
 /**
  * Zero-object flat `TypedArray` cohort generator for `allocateBookingEpoch` (`ARCHITECTURE.md` §7):
  * emits all positive-demand reachable cohorts in **exact `compareCodepoint(cohortId)` canonical order**
- * using `25` bytes per cohort (`~54 MB` for 2.2M cohorts on Tier M, `~250 MB` for 10M cohorts on Tier L)
+ * using `13` bytes per cohort (`~28 MB` for 2.2M cohorts on Tier M, `~260 MB` for 20M cohorts on Tier L)
  * instead of allocating millions of JS heap objects, closures, and string IDs.
  */
 export function generatePackedCohortsForBookingEpoch(params: {
   readonly catalog: CatalogIndex;
   readonly bookingEpochMinute: SimMinute;
   readonly cohortGenerationWatermarkMinute: SimMinute;
-  readonly reachableOdPairKeys: ReadonlySet<string>;
+  readonly reachableOdPairKeys?: ReadonlySet<string>;
   readonly reachableOdIndices?: Uint32Array | readonly number[];
   readonly initialEpochMinute?: SimMinute;
   readonly rulesVersion?: string;
   readonly onlyOdKeys?: ReadonlySet<string>;
   readonly minOdWeeklyDemandThreshold?: number;
+  readonly useSharedMemory?: boolean;
+  readonly reuseArena?: boolean;
 }): PackedEpochCohorts {
   const {
     catalog,
@@ -427,7 +503,8 @@ export function generatePackedCohortsForBookingEpoch(params: {
       const origin = sortedAirports[oIdx];
       if (!origin) continue;
 
-      const isReachable = reachableOdPairKeys.has(pairKey) && weeklyDemand >= minThresholdBig;
+      const isReachable =
+        Boolean(reachableOdPairKeys?.has(pairKey)) && weeklyDemand >= minThresholdBig;
       if (isReachable) {
         const oRank = rankByAirportIdx[oIdx] ?? 0;
         const dRank = rankByAirportIdx[dIdx] ?? 0;
@@ -470,71 +547,98 @@ export function generatePackedCohortsForBookingEpoch(params: {
     sortedRankedCells.sort();
   } else {
     const ranked: number[] = [];
-    for (const pairKey of reachableOdPairKeys) {
-      const sep = pairKey.indexOf(':');
-      if (sep <= 0) continue;
-      const origId = pairKey.slice(0, sep) as AirportId;
-      const destId = pairKey.slice(sep + 1) as AirportId;
-      if (origId === destId) continue;
-      const oIdx = catalog.airportIndexById.get(origId);
-      const dIdx = catalog.airportIndexById.get(destId);
-      if (oIdx !== undefined && dIdx !== undefined) {
-        const oRank = rankByAirportIdx[oIdx] ?? 0;
-        const dRank = rankByAirportIdx[dIdx] ?? 0;
-        ranked.push(oRank * A + dRank);
+    if (reachableOdPairKeys) {
+      for (const pairKey of reachableOdPairKeys) {
+        const sep = pairKey.indexOf(':');
+        if (sep <= 0) continue;
+        const origId = pairKey.slice(0, sep) as AirportId;
+        const destId = pairKey.slice(sep + 1) as AirportId;
+        if (origId === destId) continue;
+        const oIdx = catalog.airportIndexById.get(origId);
+        const dIdx = catalog.airportIndexById.get(destId);
+        if (oIdx !== undefined && dIdx !== undefined) {
+          const oRank = rankByAirportIdx[oIdx] ?? 0;
+          const dRank = rankByAirportIdx[dIdx] ?? 0;
+          ranked.push(oRank * A + dRank);
+        }
       }
     }
     sortedRankedCells = Uint32Array.from(ranked);
     sortedRankedCells.sort();
   }
 
-  let capacity = Math.max(256, sortedRankedCells.length * 128);
-  let originIndices = new Uint16Array(capacity);
-  let destIndices = new Uint16Array(capacity);
-  let segAndSlots = new Uint8Array(capacity);
-  let localWeeks = new Int32Array(capacity);
-  let utcAnchors = new Int32Array(capacity);
-  let minDeps = new Int32Array(capacity);
-  let maxDeps = new Int32Array(capacity);
-  let demands = new Uint32Array(capacity);
-  const overflowDemands = new Map<number, bigint>();
+  // Pass 1: exact positive-demand cohort count so buffers allocate tightly (zero 128x over-alloc or reallocation).
+  let exactCount = 0;
+  {
+    let prevCell = -1;
+    for (let k = 0; k < sortedRankedCells.length; k += 1) {
+      const rankedCell = sortedRankedCells[k] ?? 0;
+      if (rankedCell === prevCell) continue;
+      prevCell = rankedCell;
 
-  const growBuffers = (): void => {
-    const nextCap = capacity * 2;
-    const nextO = new Uint16Array(nextCap);
-    nextO.set(originIndices);
-    originIndices = nextO;
+      const oRank = Math.floor(rankedCell / A);
+      const dRank = rankedCell - oRank * A;
+      const oIdx = airportIdxByRank[oRank] ?? 0;
+      const dIdx = airportIdxByRank[dRank] ?? 0;
+      if (oIdx === dIdx) continue;
 
-    const nextD = new Uint16Array(nextCap);
-    nextD.set(destIndices);
-    destIndices = nextD;
+      const weeklyDemand = staticDemand.getPairDemandByIndex(oIdx, dIdx);
+      if (weeklyDemand <= 0n || weeklyDemand < minThresholdBig) {
+        continue;
+      }
 
-    const nextS = new Uint8Array(nextCap);
-    nextS.set(segAndSlots);
-    segAndSlots = nextS;
+      const origin = sortedAirports[oIdx];
+      if (!origin) continue;
 
-    const nextW = new Int32Array(nextCap);
-    nextW.set(localWeeks);
-    localWeeks = nextW;
+      for (let s = 0; s < ALPHABETICAL_SEGMENTS.length; s += 1) {
+        const segment = ALPHABETICAL_SEGMENTS[s];
+        if (!segment) continue;
+        const segTotal = staticDemand.getSegmentDemandByIndex(oIdx, dIdx, segment);
+        if (segTotal <= 0n) continue;
 
-    const nextU = new Int32Array(nextCap);
-    nextU.set(utcAnchors);
-    utcAnchors = nextU;
+        const plan = getEpochPlan(origin.utcOffsetMinutes, segment);
+        const slots = plan.canonicalOrderedSlots;
+        if (slots.length === 0) continue;
 
-    const nextMin = new Int32Array(nextCap);
-    nextMin.set(minDeps);
-    minDeps = nextMin;
+        const anchorCounts = staticDemand.getSegment84AnchorsForValue(segment, segTotal);
+        for (let slotPos = 0; slotPos < slots.length; slotPos += 1) {
+          const slot = slots[slotPos];
+          if (slot && (anchorCounts[slot.slotIdx] ?? 0n) > 0n) {
+            exactCount += 1;
+          }
+        }
+      }
+    }
+  }
 
-    const nextMax = new Int32Array(nextCap);
-    nextMax.set(maxDeps);
-    maxDeps = nextMax;
-
-    const nextDem = new Uint32Array(nextCap);
-    nextDem.set(demands);
-    demands = nextDem;
-
-    capacity = nextCap;
+  const useShared = Boolean(params.useSharedMemory) && typeof SharedArrayBuffer !== 'undefined';
+  const reuseArena = Boolean(params.reuseArena);
+  const allocTyped = <
+    T extends Uint8Array | Uint16Array | Uint32Array | Int32Array,
+  >(
+    slotName: string,
+    ctor: {
+      readonly BYTES_PER_ELEMENT: number;
+      new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T;
+    },
+    len: number,
+  ): T => {
+    if (reuseArena) {
+      return getOrGrowArenaTypedArray(slotName, ctor, len, useShared, 1.06);
+    }
+    const allocLen = Math.max(1, len);
+    const buf = useShared
+      ? new SharedArrayBuffer(allocLen * ctor.BYTES_PER_ELEMENT)
+      : new ArrayBuffer(allocLen * ctor.BYTES_PER_ELEMENT);
+    return new ctor(buf, 0, len);
   };
+
+  const originIndices = allocTyped('cohorts.originIndices', Uint16Array, exactCount);
+  const destIndices = allocTyped('cohorts.destIndices', Uint16Array, exactCount);
+  const segAndSlots = allocTyped('cohorts.segAndSlots', Uint8Array, exactCount);
+  const utcAnchors = allocTyped('cohorts.utcAnchors', Int32Array, exactCount);
+  const demands = allocTyped('cohorts.demands', Uint32Array, exactCount);
+  const overflowDemands = new Map<number, bigint>();
 
   let count = 0;
   let reachablePotentialDemand = 0n;
@@ -578,10 +682,6 @@ export function generatePackedCohortsForBookingEpoch(params: {
         const c = anchorCounts[slot.slotIdx] ?? 0n;
         if (c <= 0n) continue;
 
-        if (count >= capacity) {
-          growBuffers();
-        }
-
         reachablePotentialDemand += c;
         if (onlyOdKeys) {
           scopedTotalPotential += c;
@@ -590,10 +690,7 @@ export function generatePackedCohortsForBookingEpoch(params: {
         originIndices[count] = oIdx;
         destIndices[count] = dIdx;
         segAndSlots[count] = segBase + slot.slotIdx;
-        localWeeks[count] = slot.localWeek;
         utcAnchors[count] = Number(slot.utcAnchorMinute);
-        minDeps[count] = Number(slot.minEligibleDepartureMinute);
-        maxDeps[count] = Number(slot.maxEligibleDepartureMinute);
         if (c >= BigInt(PACKED_DEMAND_OVERFLOW_SENTINEL)) {
           demands[count] = PACKED_DEMAND_OVERFLOW_SENTINEL;
           overflowDemands.set(count, c);
@@ -625,10 +722,7 @@ export function generatePackedCohortsForBookingEpoch(params: {
     originIndices: originIndices.subarray(0, count),
     destIndices: destIndices.subarray(0, count),
     segAndSlots: segAndSlots.subarray(0, count),
-    localWeeks: localWeeks.subarray(0, count),
     utcAnchors: utcAnchors.subarray(0, count),
-    minDeps: minDeps.subarray(0, count),
-    maxDeps: maxDeps.subarray(0, count),
     demands: demands.subarray(0, count),
     overflowDemands,
     totalPotentialDemand,

@@ -6,7 +6,9 @@
     "paths": {
       "@airline-tycoon/shared": ["../packages/shared/src/index.ts"],
       "@airline-tycoon/simulation": ["../packages/simulation/src/index.ts"],
-      "@airline-tycoon/ai": ["../packages/ai/src/index.ts"]
+      "@airline-tycoon/ai": ["../packages/ai/src/index.ts"],
+      "@airline-tycoon/database": ["../packages/database/src/index.ts"],
+      "@airline-tycoon/server": ["../apps/server/src/index.ts"]
     }
   },
   "include": ["./**/*.ts"]

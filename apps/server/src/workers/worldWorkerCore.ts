@@ -23,6 +23,7 @@ import type {
   HostToWorkerMessage,
   WorkerToHostMessage,
 } from './protocol.js';
+import { SharedMemoryComputePool } from './computePool.js';
 
 type HotWorldSlot =
   | {
@@ -110,10 +111,29 @@ function mapBatchOutcomes(
  * - Never advances or publishes projections from an unacknowledged candidate state
  * - Wipes hot state immediately on CommitRejected, EvictWorld, or fencing/version mismatch.
  */
+export interface WorldComputeWorkerEngineOptions {
+  readonly computePoolSize?: number;
+}
+
 export class WorldComputeWorkerEngine {
   private readonly slots = new Map<WorldId, HotWorldSlot>();
   private readonly catalogs = new Map<string, CatalogIndex>();
   private readonly aiPlanningHook = createWorldAiPlanningHook();
+  private readonly computePool: SharedMemoryComputePool | null;
+
+  public constructor(options?: WorldComputeWorkerEngineOptions) {
+    const poolSize = options?.computePoolSize ?? 1;
+    this.computePool =
+      poolSize > 1 ? new SharedMemoryComputePool({ workerCount: poolSize }) : null;
+  }
+
+  public async close(): Promise<void> {
+    this.slots.clear();
+    this.catalogs.clear();
+    if (this.computePool) {
+      await this.computePool.close();
+    }
+  }
 
   public handleMessage(msg: HostToWorkerMessage): WorkerToHostMessage {
     switch (msg.kind) {
@@ -122,7 +142,9 @@ export class WorldComputeWorkerEngine {
           const catKey = `${msg.catalog.catalogId}@${msg.catalog.version}`;
           let catalog = this.catalogs.get(catKey);
           if (!catalog) {
-            catalog = createCatalogIndex(msg.catalog);
+            catalog = this.computePool
+              ? this.computePool.prepareCatalogAndStaticDemand(msg.catalog).catalog
+              : createCatalogIndex(msg.catalog);
             this.catalogs.set(catKey, catalog);
           }
 
@@ -220,6 +242,7 @@ export class WorldComputeWorkerEngine {
             ...(msg.commandBatches && msg.commandBatches.length > 0
               ? { commandBatches: msg.commandBatches }
               : {}),
+            ...(this.computePool ? { parallelExecutor: this.computePool } : {}),
             aiPlanningHook: this.aiPlanningHook,
           });
 

@@ -385,6 +385,11 @@ function computeCatalogCacheKey(
   return `${bundle.catalogId}@${bundle.version}#${fingerprint}`;
 }
 
+export interface CreateCatalogIndexOptions {
+  readonly useSharedMemory?: boolean;
+  readonly prebuiltDistanceMatrix?: Int32Array;
+}
+
 /**
  * Builds an immutable CatalogIndex with precomputed integer-meter pair distances,
  * memoized by (catalogId, catalogVersion, geometry/override fingerprint) per ARCHITECTURE.md §7.
@@ -392,6 +397,7 @@ function computeCatalogCacheKey(
 export function createCatalogIndex(
   bundle: CatalogBundle,
   distanceOverrides?: Readonly<Record<string, DistanceMeters>>,
+  options?: CreateCatalogIndexOptions,
 ): CatalogIndex {
   const airports = new Map<AirportId, AirportFixture>();
   for (const airport of bundle.airports) {
@@ -450,11 +456,44 @@ export function createCatalogIndex(
 
   const cacheKey = computeCatalogCacheKey(bundle, distanceOverrides);
   let cachedMatrix = distanceTableCache.get(cacheKey);
+  if (
+    options?.prebuiltDistanceMatrix &&
+    options.prebuiltDistanceMatrix.length === airportCount * airportCount &&
+    (!cachedMatrix || cachedMatrix.matrix !== options.prebuiltDistanceMatrix)
+  ) {
+    const overrideCellSet = new Set<number>();
+    if (distanceOverrides) {
+      for (const [key, override] of Object.entries(distanceOverrides)) {
+        const sep = key.indexOf(':');
+        if (sep <= 0) continue;
+        const origId = key.slice(0, sep) as AirportId;
+        const destId = key.slice(sep + 1) as AirportId;
+        if (origId === destId) continue;
+        const oIdx = airportIndexById.get(origId);
+        const dIdx = airportIndexById.get(destId);
+        if (oIdx !== undefined && dIdx !== undefined) {
+          const cellIdx = oIdx * airportCount + dIdx;
+          options.prebuiltDistanceMatrix[cellIdx] = override;
+          overrideCellSet.add(cellIdx);
+        }
+      }
+    }
+    cachedMatrix = {
+      matrix: options.prebuiltDistanceMatrix,
+      overrideCellSet,
+      allComputed: false,
+    };
+    distanceTableCache.set(cacheKey, cachedMatrix);
+  }
 
   if (!cachedMatrix) {
     // Flat row-major Int32Array(A * A): 36.00 MB at A = 3,000 (zero heap string keys!).
     // 0 indicates uncomputed off-diagonal cell; positive integer meters >= 1 once computed.
-    const matrix = new Int32Array(airportCount * airportCount);
+    const totalCells = airportCount * airportCount;
+    const useShared = Boolean(options?.useSharedMemory) && typeof SharedArrayBuffer !== 'undefined';
+    const matrix = useShared
+      ? new Int32Array(new SharedArrayBuffer(totalCells * Int32Array.BYTES_PER_ELEMENT))
+      : new Int32Array(totalCells);
     const overrideCellSet = new Set<number>();
 
     if (distanceOverrides) {

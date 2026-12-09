@@ -3,10 +3,13 @@ import {
   WEIGHT_SCALE_BIGINT,
   allocateLargestRemainder,
   asBookingId,
+  asCohortId,
   asWeightFixed,
   compareCodepoint,
   createSeededRng,
   divRoundHalfAwayFromZero,
+  floorDiv,
+  type AircraftId,
   type AirlineId,
   type BookingId,
   type CohortId,
@@ -22,9 +25,11 @@ import {
   deriveCohortId,
   generateCohortsForBookingEpoch,
   generatePackedCohortsForBookingEpoch,
+  getOrGrowArenaTypedArray,
   type DemandCohort,
 } from '../demand/index.js';
 import { refreshMaterializedOccurrences } from '../fleet/commands.js';
+import { getOccurrencesForAircraft } from '../fleet/schedule.js';
 import { sha256Hex } from '../hash/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import { MAX_THROUGH_ELAPSED_MINUTES } from '../network/services.js';
@@ -36,13 +41,12 @@ import type {
 } from '../world/index.js';
 import type { SimulationProfiler } from '../step/profiler.js';
 import {
+  MAX_CANDIDATES_PER_COHORT,
   buildEpochItineraryPool,
   enumerateCohortCandidates,
-  enumerateOffersForPackedCohort,
   getOrBuildCachedEpochItineraryPool,
   toPassengerItineraryState,
   type CandidateItineraryOffer,
-  type PackedCohortCandidateAlternative,
 } from './candidates.js';
 import {
   DEFAULT_NESTED_LOGIT_PARAMS,
@@ -50,9 +54,25 @@ import {
   type NestedLogitAlternative,
   type NestedLogitParams,
 } from './nestedLogit.js';
-import { computeLockedItineraryLegRevenuesCents } from './revenue.js';
+import {
+  ROUND_OUTCOME_EMPTY,
+  ROUND_OUTCOME_INVARIANT_ERROR,
+  ROUND_OUTCOME_SINGLE_OFFER,
+  ROUND_OUTCOME_ZERO_FLY,
+  ROUND_OUTCOME_ZERO_RETAINED,
+  RecaptureSliceScratchWorkspace,
+  clearPackedEpochPoolCache,
+  evaluateRecaptureRoundSlice,
+  getOrPackEpochPoolBuffers,
+  serializeNestedLogitParams,
+  type ParallelEpochExecutor,
+  type RoundSliceEvaluationResult,
+  type SharedRoundOutputBuffers,
+} from './parallelKernel.js';
+import { computeLockedItineraryLegRevenuesCents, type ProrateLegInput } from './revenue.js';
 
 export const MAX_RECAPTURE_ROUNDS = 5;
+const ROUND_BATCH_SIZE = 262_144;
 
 export interface RecaptureAlternativeSpec extends NestedLogitAlternative {
   readonly id: string;
@@ -506,6 +526,14 @@ export function deriveBookingId(
   return asBookingId(`bkg:e${String(bookingEpochMinute)}:${digest}`);
 }
 
+export function deriveCoalescedBookingId(
+  bookingEpochMinute: SimMinute,
+  itineraryId: string,
+): BookingId {
+  const digest = sha256Hex(`${String(bookingEpochMinute)}|coalesced|${itineraryId}`).slice(0, 24);
+  return asBookingId(`bkg:e${String(bookingEpochMinute)}:c:${digest}`);
+}
+
 export interface EpochBookingSummary {
   readonly bookingEpochMinute: SimMinute;
   readonly roundsExecuted: number;
@@ -537,6 +565,151 @@ export interface AllocateBookingEpochResult {
  *    freezing all reserved occurrences and their full physical rotation continuity.
  * 6. Persists BookingManifestState records with locked per-leg prorated revenue splits.
  */
+interface ServiceUnitGraphIndex {
+  readonly outNeighbors: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly inNeighbors: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly serviceIdsByUnitPair: ReadonlyMap<string, readonly string[]>;
+}
+
+const serviceUnitGraphCache = new WeakMap<
+  WorldState['services'],
+  WeakMap<WorldState['throughServices'], ServiceUnitGraphIndex>
+>();
+
+function getServiceUnitGraphIndex(
+  services: WorldState['services'],
+  throughServices: WorldState['throughServices'],
+): ServiceUnitGraphIndex {
+  let byTs = serviceUnitGraphCache.get(services);
+  const hit = byTs?.get(throughServices);
+  if (hit) {
+    return hit;
+  }
+
+  const outNeighbors = new Map<string, Set<string>>();
+  const inNeighbors = new Map<string, Set<string>>();
+  const svcSetsByPair = new Map<string, Set<string>>();
+
+  const recordUnitEdge = (orig: string, dest: string, legServiceIds: readonly string[]): void => {
+    let outs = outNeighbors.get(orig);
+    if (!outs) {
+      outs = new Set<string>();
+      outNeighbors.set(orig, outs);
+    }
+    outs.add(dest);
+
+    let ins = inNeighbors.get(dest);
+    if (!ins) {
+      ins = new Set<string>();
+      inNeighbors.set(dest, ins);
+    }
+    ins.add(orig);
+
+    const pairKey = `${orig}:${dest}`;
+    let set = svcSetsByPair.get(pairKey);
+    if (!set) {
+      set = new Set<string>();
+      svcSetsByPair.set(pairKey, set);
+    }
+    for (const svcId of legServiceIds) {
+      set.add(svcId);
+    }
+  };
+
+  for (const svc of Object.values(services)) {
+    recordUnitEdge(svc.originId, svc.destinationId, [svc.id]);
+  }
+  for (const ts of Object.values(throughServices)) {
+    const firstSvc = services[ts.legServiceIds[0] ?? ''];
+    const lastSvc = services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+    if (firstSvc && lastSvc) {
+      recordUnitEdge(firstSvc.originId, lastSvc.destinationId, ts.legServiceIds);
+    }
+  }
+
+  const serviceIdsByUnitPair = new Map<string, readonly string[]>();
+  for (const [pairKey, set] of svcSetsByPair.entries()) {
+    serviceIdsByUnitPair.set(pairKey, [...set]);
+  }
+
+  const built: ServiceUnitGraphIndex = {
+    outNeighbors,
+    inNeighbors,
+    serviceIdsByUnitPair,
+  };
+  if (!byTs) {
+    byTs = new WeakMap<WorldState['throughServices'], ServiceUnitGraphIndex>();
+    serviceUnitGraphCache.set(services, byTs);
+  }
+  byTs.set(throughServices, built);
+  return built;
+}
+
+const aircraftIdsByServiceCache = new WeakMap<
+  WorldState['schedules'],
+  ReadonlyMap<string, readonly AircraftId[]>
+>();
+
+function getAircraftIdsByService(
+  schedules: WorldState['schedules'],
+): ReadonlyMap<string, readonly AircraftId[]> {
+  const hit = aircraftIdsByServiceCache.get(schedules);
+  if (hit) {
+    return hit;
+  }
+  const sets = new Map<string, Set<AircraftId>>();
+  for (const [acIdStr, sched] of Object.entries(schedules)) {
+    const acId = acIdStr as AircraftId;
+    const revs = [
+      ...(sched.activeRevision ? [sched.activeRevision] : []),
+      ...sched.pendingRevisions,
+    ];
+    for (const rev of revs) {
+      for (const rot of rev.rotations) {
+        for (const leg of rot.legs) {
+          let set = sets.get(leg.serviceId);
+          if (!set) {
+            set = new Set<AircraftId>();
+            sets.set(leg.serviceId, set);
+          }
+          set.add(acId);
+        }
+      }
+    }
+  }
+  const built = new Map<string, readonly AircraftId[]>();
+  for (const [svcId, set] of sets.entries()) {
+    built.set(svcId, [...set]);
+  }
+  aircraftIdsByServiceCache.set(schedules, built);
+  return built;
+}
+
+const occurrencesByServiceCache = new WeakMap<
+  WorldState['occurrences'],
+  ReadonlyMap<string, readonly ScheduledLegState[]>
+>();
+
+function getOccurrencesByService(
+  occurrences: WorldState['occurrences'],
+): ReadonlyMap<string, readonly ScheduledLegState[]> {
+  const hit = occurrencesByServiceCache.get(occurrences);
+  if (hit) {
+    return hit;
+  }
+  const map = new Map<string, ScheduledLegState[]>();
+  for (const occ of Object.values(occurrences)) {
+    let list = map.get(occ.serviceId);
+    if (!list) {
+      list = [];
+      map.set(occ.serviceId, list);
+    }
+    list.push(occ);
+  }
+  occurrencesByServiceCache.set(occurrences, map);
+  return map;
+}
+
 export function allocateBookingEpoch(params: {
   readonly state: WorldState;
   readonly catalog: CatalogIndex;
@@ -550,19 +723,55 @@ export function allocateBookingEpoch(params: {
    * When omitted, runs full-world booking allocation over all catalog OD pairs.
    */
   readonly onlyOdKeys?: ReadonlySet<string>;
-  /** Defaults to `true` (graph-versioned itinerary pool cache enabled; never caches reservedSeats). */
+  /**
+   * When `true`, caller guarantees `state.occurrences` already has uncommitted occurrences materialized
+   * across the booking epoch search horizon, allowing `allocateBookingEpoch` to skip re-materialization.
+   */
+  readonly preMaterialized?: boolean;
+  /**
+   * Optional lazy per-aircraft materializer on `state` when `preMaterialized` is `true`, avoiding
+   * upfront materialization of thousands of untouched unrelated aircraft across the world.
+   */
+  readonly lazyAircraftOccurrences?: (aircraftId: AircraftId) => readonly ScheduledLegState[];
+  /**
+   * Optional delta descriptor when `state` is a localized candidate mutation over a pre-materialized
+   * baseline state (`state.occurrences === baselineMaterialized.occurrences`), avoiding O(|World|)
+   * re-indexing of unchanged services, schedules, and occurrences at Tier M / Tier L.
+   */
+  readonly preMaterializedDelta?: {
+    readonly baseServices: WorldState['services'];
+    readonly baseThroughServices: WorldState['throughServices'];
+    readonly baseSchedules: WorldState['schedules'];
+    readonly changedServiceIds: ReadonlySet<string>;
+    readonly changedThroughServiceIds: ReadonlySet<string>;
+    readonly changedAircraftIds: ReadonlySet<AircraftId>;
+    readonly occurrenceOverridesByAircraft: ReadonlyMap<AircraftId, readonly ScheduledLegState[]>;
+  };
+  /** Defaults to `true` for full-epoch allocations and `false` for `onlyOdKeys` isolated forecasts. */
   readonly useItineraryPoolCache?: boolean;
   /** Optional sparse weekly OD demand threshold (default `0` = 100% lossless). */
   readonly minOdWeeklyDemandThreshold?: number;
   /** Defaults to `true` (flat `TypedArray` cohort allocator); `false` uses object-based reference path. */
   readonly usePackedCohortAllocator?: boolean;
+  /**
+   * When `true` (or `state.settings.coalesceEpochManifests === true`), coalesces accepted bookings
+   * into at most one `BookingManifestState` per active `(bookingEpochMinute, itineraryId)`,
+   * summing `passengerCount` and exact per-cohort largest-remainder `legRevenueCents[k]`.
+   */
+  readonly coalesceEpochManifests?: boolean;
+  /** Optional multi-worker `SharedArrayBuffer` round evaluator (`ARCHITECTURE.md` §3 & §7). */
+  readonly parallelExecutor?: ParallelEpochExecutor;
   /** Optional wall-clock-free dependency-inverted stage profiler (`ARCHITECTURE.md` §7). */
   readonly profiler?: SimulationProfiler;
 }): AllocateBookingEpochResult {
   const { state, catalog, bookingEpochMinute, onlyOdKeys, profiler } = params;
   const allowTransfers = params.allowTransfers ?? true;
-  const usePoolCache = params.useItineraryPoolCache ?? true;
+  const preMaterialized = params.preMaterialized ?? false;
+  const usePoolCache = params.useItineraryPoolCache ?? !onlyOdKeys;
   const usePackedAllocator = params.usePackedCohortAllocator ?? true;
+  const coalesceManifests =
+    params.coalesceEpochManifests ?? Boolean(state.settings.coalesceEpochManifests);
+  const parallelExecutor = params.parallelExecutor;
 
   if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
     throw new RangeError(
@@ -591,37 +800,53 @@ export function allocateBookingEpoch(params: {
   // directly (0-transfer) OR bridges `(O -> X)` + `(X -> D)` for some `(O:D)` in `onlyOdKeys`.
   let stateForMaterialization = state;
   if (onlyOdKeys) {
-    const unitDefs: {
-      readonly originId: string;
-      readonly destinationId: string;
-      readonly legServiceIds: readonly string[];
-    }[] = [];
-    const outNeighbors = new Map<string, Set<string>>();
-    const inNeighbors = new Map<string, Set<string>>();
-    const recordUnitEdge = (orig: string, dest: string, legServiceIds: readonly string[]): void => {
-      unitDefs.push({ originId: orig, destinationId: dest, legServiceIds });
-      let outs = outNeighbors.get(orig);
-      if (!outs) {
-        outs = new Set<string>();
-        outNeighbors.set(orig, outs);
-      }
-      outs.add(dest);
-      let ins = inNeighbors.get(dest);
-      if (!ins) {
-        ins = new Set<string>();
-        inNeighbors.set(dest, ins);
-      }
-      ins.add(orig);
-    };
+    const delta = params.preMaterializedDelta;
+    const unitGraph = delta
+      ? getServiceUnitGraphIndex(delta.baseServices, delta.baseThroughServices)
+      : getServiceUnitGraphIndex(state.services, state.throughServices);
 
-    for (const svc of Object.values(state.services)) {
-      recordUnitEdge(svc.originId, svc.destinationId, [svc.id]);
-    }
-    for (const ts of Object.values(state.throughServices)) {
-      const firstSvc = state.services[ts.legServiceIds[0] ?? ''];
-      const lastSvc = state.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
-      if (firstSvc && lastSvc) {
-        recordUnitEdge(firstSvc.originId, lastSvc.destinationId, ts.legServiceIds);
+    // Layer any 0..4 candidate-added/updated service unit edges on top of the cached base graph.
+    let extraOut: Map<string, Set<string>> | null = null;
+    let extraIn: Map<string, Set<string>> | null = null;
+    let extraSvcByPair: Map<string, string[]> | null = null;
+    if (
+      delta &&
+      (delta.changedServiceIds.size > 0 || delta.changedThroughServiceIds.size > 0)
+    ) {
+      extraOut = new Map<string, Set<string>>();
+      extraIn = new Map<string, Set<string>>();
+      extraSvcByPair = new Map<string, string[]>();
+      const addExtra = (orig: string, dest: string, legServiceIds: readonly string[]): void => {
+        let outs = extraOut?.get(orig);
+        if (!outs && extraOut) {
+          outs = new Set<string>();
+          extraOut.set(orig, outs);
+        }
+        outs?.add(dest);
+        let ins = extraIn?.get(dest);
+        if (!ins && extraIn) {
+          ins = new Set<string>();
+          extraIn.set(dest, ins);
+        }
+        ins?.add(orig);
+        const pk = `${orig}:${dest}`;
+        let svcs = extraSvcByPair?.get(pk);
+        if (!svcs && extraSvcByPair) {
+          svcs = [];
+          extraSvcByPair.set(pk, svcs);
+        }
+        svcs?.push(...legServiceIds);
+      };
+      for (const svcId of delta.changedServiceIds) {
+        const svc = state.services[svcId];
+        if (svc) addExtra(svc.originId, svc.destinationId, [svc.id]);
+      }
+      for (const tsId of delta.changedThroughServiceIds) {
+        const ts = state.throughServices[tsId];
+        if (!ts) continue;
+        const f = state.services[ts.legServiceIds[0] ?? ''];
+        const l = state.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+        if (f && l) addExtra(f.originId, l.destinationId, ts.legServiceIds);
       }
     }
 
@@ -633,57 +858,119 @@ export function allocateBookingEpoch(params: {
       if (sep <= 0) continue;
       const orig = pairKey.slice(0, sep);
       const dest = pairKey.slice(sep + 1);
-      const outs = outNeighbors.get(orig);
-      const ins = inNeighbors.get(dest);
-      if (!outs || !ins) continue;
-      for (const hub of outs) {
-        if (hub !== orig && hub !== dest && ins.has(hub)) {
-          relevantUnitPairs.add(`${orig}:${hub}`);
-          relevantUnitPairs.add(`${hub}:${dest}`);
+      const baseOuts = unitGraph.outNeighbors.get(orig);
+      const extOuts = extraOut?.get(orig);
+      const baseIns = unitGraph.inNeighbors.get(dest);
+      const extIns = extraIn?.get(dest);
+      if (!baseOuts && !extOuts) continue;
+      if (!baseIns && !extIns) continue;
+      const hasIn = (hub: string): boolean =>
+        Boolean(baseIns?.has(hub)) || Boolean(extIns?.has(hub));
+      if (baseOuts) {
+        for (const hub of baseOuts) {
+          if (hub !== orig && hub !== dest && hasIn(hub)) {
+            relevantUnitPairs.add(`${orig}:${hub}`);
+            relevantUnitPairs.add(`${hub}:${dest}`);
+          }
+        }
+      }
+      if (extOuts) {
+        for (const hub of extOuts) {
+          if (hub !== orig && hub !== dest && hasIn(hub)) {
+            relevantUnitPairs.add(`${orig}:${hub}`);
+            relevantUnitPairs.add(`${hub}:${dest}`);
+          }
         }
       }
     }
 
     const relevantServiceIds = new Set<string>();
-    for (const unit of unitDefs) {
-      if (relevantUnitPairs.has(`${unit.originId}:${unit.destinationId}`)) {
-        for (const svcId of unit.legServiceIds) {
+    for (const pairKey of relevantUnitPairs) {
+      const svcIds = unitGraph.serviceIdsByUnitPair.get(pairKey);
+      if (svcIds) {
+        for (const svcId of svcIds) {
+          relevantServiceIds.add(svcId);
+        }
+      }
+      const extSvcs = extraSvcByPair?.get(pairKey);
+      if (extSvcs) {
+        for (const svcId of extSvcs) {
           relevantServiceIds.add(svcId);
         }
       }
     }
 
+    const acByService = getAircraftIdsByService(delta ? delta.baseSchedules : state.schedules);
     const relevantFleet: Record<string, (typeof state.fleet)[string]> = {};
-    for (const [acId, ac] of Object.entries(state.fleet)) {
-      if (ac.lifecycle === 'sold') continue;
-      const sched = state.schedules[acId];
-      if (!sched) continue;
-      const revs = [
-        ...(sched.activeRevision ? [sched.activeRevision] : []),
-        ...sched.pendingRevisions,
-      ];
-      let touchesRelevant = false;
-      for (const rev of revs) {
-        for (const rot of rev.rotations) {
-          for (const leg of rot.legs) {
-            if (relevantServiceIds.has(leg.serviceId)) {
-              touchesRelevant = true;
-              break;
+    for (const svcId of relevantServiceIds) {
+      const acIds = acByService.get(svcId);
+      if (!acIds) continue;
+      for (const acId of acIds) {
+        if (delta?.changedAircraftIds.has(acId)) continue;
+        const ac = state.fleet[acId];
+        if (ac && ac.lifecycle !== 'sold') {
+          relevantFleet[acId] = ac;
+        }
+      }
+    }
+    if (delta && delta.changedAircraftIds.size > 0) {
+      for (const acId of delta.changedAircraftIds) {
+        const ac = state.fleet[acId];
+        if (!ac || ac.lifecycle === 'sold') continue;
+        const sched = state.schedules[acId];
+        if (!sched) continue;
+        const revs = [
+          ...(sched.activeRevision ? [sched.activeRevision] : []),
+          ...sched.pendingRevisions,
+        ];
+        let touchesRelevant = false;
+        for (const rev of revs) {
+          for (const rot of rev.rotations) {
+            for (const leg of rot.legs) {
+              if (relevantServiceIds.has(leg.serviceId)) {
+                touchesRelevant = true;
+                break;
+              }
             }
+            if (touchesRelevant) break;
           }
           if (touchesRelevant) break;
         }
-        if (touchesRelevant) break;
-      }
-      if (touchesRelevant) {
-        relevantFleet[acId] = ac;
+        if (touchesRelevant) {
+          relevantFleet[acId] = ac;
+        }
       }
     }
 
+    const overrides = delta?.occurrenceOverridesByAircraft;
+    const lazyAcOccs = params.lazyAircraftOccurrences;
     const relevantOccurrences: Record<string, ScheduledLegState> = {};
-    for (const [occId, occ] of Object.entries(state.occurrences)) {
-      if (relevantServiceIds.has(occ.serviceId) || relevantFleet[occ.aircraftId] !== undefined) {
-        relevantOccurrences[occId] = occ;
+    for (const acIdStr of Object.keys(relevantFleet)) {
+      const acId = acIdStr as AircraftId;
+      const list =
+        overrides?.get(acId) ??
+        (lazyAcOccs ? lazyAcOccs(acId) : getOccurrencesForAircraft(state.occurrences, acId));
+      for (const occ of list) {
+        relevantOccurrences[occ.id] = occ;
+      }
+    }
+    const occByService = getOccurrencesByService(state.occurrences);
+    for (const svcId of relevantServiceIds) {
+      const list = occByService.get(svcId);
+      if (list) {
+        for (const occ of list) {
+          if (overrides?.has(occ.aircraftId)) continue;
+          relevantOccurrences[occ.id] = occ;
+        }
+      }
+    }
+    if (overrides && overrides.size > 0) {
+      for (const list of overrides.values()) {
+        for (const occ of list) {
+          if (relevantServiceIds.has(occ.serviceId)) {
+            relevantOccurrences[occ.id] = occ;
+          }
+        }
       }
     }
 
@@ -695,16 +982,22 @@ export function allocateBookingEpoch(params: {
   }
 
   const stopMat = profiler?.startStage('occurrenceMaterialization');
-  const materializedState = refreshMaterializedOccurrences({
-    state: stateForMaterialization,
-    catalog,
-    nextBoundaryMinute: bookingEpochMinute,
-    horizonDurationMinutes,
-  });
+  const materializedState = preMaterialized
+    ? stateForMaterialization
+    : refreshMaterializedOccurrences({
+        state: stateForMaterialization,
+        catalog,
+        nextBoundaryMinute: bookingEpochMinute,
+        horizonDurationMinutes,
+      });
   stopMat?.();
 
   const stopPool = profiler?.startStage('itineraryPoolBuild');
-  const poolRes = usePoolCache
+  // Full-epoch simulation ticks on large catalogs (> 250 airports, no `onlyOdKeys`) advance monotonically
+  // by bookingEpochMinute so prior-week pools can never hit again; skipping pool cache retention avoids
+  // both O(|occurrences|) hash-key string assembly and cross-step heap retention.
+  const effectiveUsePoolCache = usePoolCache && (Boolean(onlyOdKeys) || catalog.airportCount <= 250);
+  const poolRes = effectiveUsePoolCache
     ? getOrBuildCachedEpochItineraryPool({
         state: materializedState,
         catalog,
@@ -732,39 +1025,154 @@ export function allocateBookingEpoch(params: {
     profiler?.recordCounter?.('itineraryPoolCacheMisses', 1);
   }
 
-  const scopedReachableOdKeys = onlyOdKeys
-    ? new Set([...pool.reachableOdPairKeys].filter((k) => onlyOdKeys.has(k)))
-    : pool.reachableOdPairKeys;
-
   if (usePackedAllocator && pool.byOdCell && pool.poolOccurrenceIds) {
+    const scopedKeysForPacked = onlyOdKeys
+      ? new Set([...pool.reachableOdPairKeys].filter((k) => onlyOdKeys.has(k)))
+      : undefined;
     const poolOccIds = pool.poolOccurrenceIds;
-    const byOdCell = pool.byOdCell;
     const EMPTY_SETTLED_LEGS: readonly OccurrenceId[] = [];
+    const useSharedMem = Boolean(
+      parallelExecutor && parallelExecutor.useSharedMemory && parallelExecutor.workerCount > 1,
+    );
+    const packedPool = getOrPackEpochPoolBuffers(pool, catalog.airportCount, useSharedMem);
+    const poolShared = packedPool.shared;
+    const offersByGlobalIdx = packedPool.offersByGlobalIdx;
+    const totalOffers = poolShared.totalOffers;
+
+    // Fast proration metadata for coalesced mode (`0` = 1-leg nonstop, `1` = 1+1 self-transfer, `2` = 2-leg closed-form prorated, `3` = general multi-leg).
+    interface FastOfferProrateMeta {
+      readonly mode: 0 | 1 | 2 | 3;
+      readonly fare0: bigint;
+      readonly fare1: bigint;
+      readonly w0: bigint;
+      readonly wTotal: bigint;
+      readonly leg0WinsTie: boolean;
+      readonly prorateInputs: readonly ProrateLegInput[];
+    }
+    const fastProrateByOffer = coalesceManifests
+      ? new Map<number, FastOfferProrateMeta>()
+      : null;
+
+    const getFastProrateMeta = (oGlobal: number): FastOfferProrateMeta => {
+      const hit = fastProrateByOffer?.get(oGlobal);
+      if (hit) return hit;
+      const offer = offersByGlobalIdx[oGlobal];
+      if (!offer) {
+        throw new Error(`Invalid global offer index ${String(oGlobal)}`);
+      }
+      const legs = offer.legOccurrenceIds;
+      if (legs.length === 1) {
+        const meta: FastOfferProrateMeta = {
+          mode: 0,
+          fare0: offer.totalFareCents,
+          fare1: 0n,
+          w0: 1n,
+          wTotal: 1n,
+          leg0WinsTie: true,
+          prorateInputs: [],
+        };
+        fastProrateByOffer?.set(oGlobal, meta);
+        return meta;
+      }
+      if (
+        legs.length === 2 &&
+        offer.ticketUnits.length === 2 &&
+        offer.ticketUnits[0]?.legCount === 1 &&
+        offer.ticketUnits[1]?.legCount === 1
+      ) {
+        const meta: FastOfferProrateMeta = {
+          mode: 1,
+          fare0: offer.ticketUnits[0].unitFareCents,
+          fare1: offer.ticketUnits[1].unitFareCents,
+          w0: 1n,
+          wTotal: 1n,
+          leg0WinsTie: true,
+          prorateInputs: [],
+        };
+        fastProrateByOffer?.set(oGlobal, meta);
+        return meta;
+      }
+
+      const prorateInputs: ProrateLegInput[] = legs.map((occId, idx) => {
+        const occ = materializedState.occurrences[occId];
+        const svcId = offer.legServiceIds[idx];
+        const svc = svcId ? materializedState.services[svcId] : undefined;
+        if (!occ || !svc) {
+          throw new Error(`Missing occurrence "${occId}" or service for revenue proration`);
+        }
+        return {
+          occurrenceId: occId,
+          standaloneFareCents: svc.fareCents,
+          distanceMeters: catalog.getPairDistanceMeters(occ.originId, occ.destinationId),
+        };
+      });
+
+      if (legs.length === 2 && offer.ticketUnits.length <= 1) {
+        const leg0 = prorateInputs[0];
+        const leg1 = prorateInputs[1];
+        if (leg0 && leg1) {
+          const sumFares = leg0.standaloneFareCents + leg1.standaloneFareCents;
+          const w0 = sumFares === 0n ? BigInt(leg0.distanceMeters) : leg0.standaloneFareCents;
+          const w1 = sumFares === 0n ? BigInt(leg1.distanceMeters) : leg1.standaloneFareCents;
+          const meta: FastOfferProrateMeta = {
+            mode: 2,
+            fare0: offer.totalFareCents,
+            fare1: 0n,
+            w0,
+            wTotal: w0 + w1,
+            leg0WinsTie: compareCodepoint(leg0.occurrenceId, leg1.occurrenceId) < 0,
+            prorateInputs,
+          };
+          fastProrateByOffer?.set(oGlobal, meta);
+          return meta;
+        }
+      }
+
+      const meta: FastOfferProrateMeta = {
+        mode: 3,
+        fare0: offer.totalFareCents,
+        fare1: 0n,
+        w0: 0n,
+        wTotal: 1n,
+        leg0WinsTie: true,
+        prorateInputs,
+      };
+      fastProrateByOffer?.set(oGlobal, meta);
+      return meta;
+    };
 
     // Isolate packed TypedArray generation & 5-round recapture buffers inside a scoped helper
-    // so `perm`, `spilled`, `fPrevArr`, `utcAnchors`, `minDeps`, `maxDeps`, `demands`, and `reservationMap`
-    // become GC-reclaimable BEFORE `manifestCreation` allocates `BookingManifestState` records!
+    // so scratch & round TypedArrays become GC-reclaimable BEFORE `manifestCreation` runs!
     const recaptureOut = (() => {
       const stopCohorts = profiler?.startStage('cohortGeneration');
       const packed = generatePackedCohortsForBookingEpoch({
         catalog,
         bookingEpochMinute,
         cohortGenerationWatermarkMinute: materializedState.cohortGenerationWatermarkMinute,
-        reachableOdPairKeys: scopedReachableOdKeys,
+        ...(scopedKeysForPacked
+          ? { reachableOdPairKeys: scopedKeysForPacked }
+          : !pool.reachableOdIndices
+            ? { reachableOdPairKeys: pool.reachableOdPairKeys }
+            : {}),
         ...(!onlyOdKeys && pool.reachableOdIndices ? { reachableOdIndices: pool.reachableOdIndices } : {}),
         ...(onlyOdKeys ? { onlyOdKeys } : {}),
         ...(params.minOdWeeklyDemandThreshold !== undefined
           ? { minOdWeeklyDemandThreshold: params.minOdWeeklyDemandThreshold }
           : {}),
+        useSharedMemory: useSharedMem,
+        reuseArena: true,
       });
       stopCohorts?.();
+      const reachablePairCount = scopedKeysForPacked
+        ? scopedKeysForPacked.size
+        : (pool.reachableOdIndices?.length ?? pool.reachableOdPairKeys.size);
       profiler?.recordCounter?.('generatedCohorts', packed.count);
-      profiler?.recordCounter?.('reachableOdPairs', scopedReachableOdKeys.size);
+      profiler?.recordCounter?.('reachableOdPairs', reachablePairCount);
 
       const stopRecapture = profiler?.startStage('recaptureAllocation');
       const logitParams = params.nestedLogitParams ?? DEFAULT_NESTED_LOGIT_PARAMS;
+      const serializedLogit = serializeNestedLogitParams(logitParams);
       const enableEqualCostCapacitySplit = params.enableEqualCostCapacitySplit ?? true;
-      const A = catalog.airportCount;
 
       const liveSeats = new Int32Array(poolOccIds.length);
       for (let i = 0; i < poolOccIds.length; i += 1) {
@@ -772,24 +1180,86 @@ export function allocateBookingEpoch(params: {
         const occ = occId ? materializedState.occurrences[occId] : undefined;
         liveSeats[i] = occ ? Math.max(0, occ.capacity - occ.reservedSeats) : 0;
       }
+      const roundStartSeats = getOrGrowArenaTypedArray(
+        'recap.roundStartSeats',
+        Int32Array,
+        poolOccIds.length,
+        useSharedMem,
+      );
 
       const N = packed.count;
-      const perm = new Uint32Array(N);
+      const activePerm = getOrGrowArenaTypedArray('recap.activePerm', Uint32Array, N, useSharedMem);
       for (let i = 0; i < N; i += 1) {
-        perm[i] = i;
+        activePerm[i] = i;
       }
       const rng = createSeededRng(`${materializedState.seed}:booking:${String(bookingEpochMinute)}`);
       for (let i = N - 1; i > 0; i -= 1) {
         const j = rng.nextInt(0, i + 1);
-        const tmp = perm[i] ?? 0;
-        perm[i] = perm[j] ?? 0;
-        perm[j] = tmp;
+        const tmp = activePerm[i] ?? 0;
+        activePerm[i] = activePerm[j] ?? 0;
+        activePerm[j] = tmp;
       }
 
-      const spilled = new Uint32Array(packed.demands);
+      // Reuse `packed.demands` in-place as `spilled` (zero 4*N byte duplicate copy).
+      const spilled = packed.demands;
       const spilledOverflow = new Map<number, bigint>(packed.overflowDemands);
-      const fPrevArr = new Float64Array(N);
-      fPrevArr.fill(Number(WEIGHT_SCALE_BIGINT));
+
+      let activeCount = 0;
+      for (let p = 0; p < N; p += 1) {
+        const cIdx = activePerm[p] ?? 0;
+        if ((spilled[cIdx] ?? 0) > 0) {
+          activePerm[activeCount] = cIdx;
+          activeCount += 1;
+        }
+      }
+
+      const batchCap = Math.max(1, Math.min(ROUND_BATCH_SIZE, activeCount));
+      const roundOutputs: SharedRoundOutputBuffers = {
+        outKind: getOrGrowArenaTypedArray('recap.outKind', Uint8Array, batchCap, useSharedMem),
+        outFNew: getOrGrowArenaTypedArray('recap.outFNew', Float64Array, batchCap, useSharedMem),
+        outDropLo: getOrGrowArenaTypedArray('recap.outDropLo', Uint32Array, batchCap, useSharedMem),
+        outSingleOfferIdx: getOrGrowArenaTypedArray(
+          'recap.outSingleOfferIdx',
+          Int32Array,
+          batchCap,
+          useSharedMem,
+        ),
+        outSingleProposed: getOrGrowArenaTypedArray(
+          'recap.outSingleProposed',
+          Uint32Array,
+          batchCap,
+          useSharedMem,
+        ),
+        outSliceIdx: getOrGrowArenaTypedArray('recap.outSliceIdx', Uint8Array, batchCap, useSharedMem),
+        outVarOffset: getOrGrowArenaTypedArray(
+          'recap.outVarOffset',
+          Uint32Array,
+          batchCap,
+          useSharedMem,
+        ),
+      };
+
+      const dummyRound1FPrev = getOrGrowArenaTypedArray(
+        'recap.dummyFPrev',
+        Float64Array,
+        1,
+        useSharedMem,
+      );
+      dummyRound1FPrev[0] = Number(WEIGHT_SCALE_BIGINT);
+
+      const initialFPrevCap = Math.max(1, Math.min(activeCount, Math.max(4096, Math.ceil(activeCount / 16))));
+      let fPrevByPos = getOrGrowArenaTypedArray(
+        'recap.fPrevByPos',
+        Float64Array,
+        initialFPrevCap,
+        useSharedMem,
+      );
+
+      const localScratch = new RecaptureSliceScratchWorkspace(
+        poolShared.totalPhysGroups,
+        poolShared.maxOffersPerOd,
+        poolShared.airlineCount,
+      );
 
       let totalInitialOutside = 0n;
       let totalRecaptureAbandonment = 0n;
@@ -797,22 +1267,97 @@ export function allocateBookingEpoch(params: {
       let totalBooked = 0n;
       let roundsExecuted = 0;
 
-      const reservationMap = new Map<
-        string,
-        { readonly cohortIdx: number; readonly offer: CandidateItineraryOffer; count: number }
-      >();
-      const scratchByPhysLegs = new Map<string, PackedCohortCandidateAlternative>();
+      // Uncoalesced booking map (`coalesceManifests === false`).
+      const reservationMap = coalesceManifests
+        ? null
+        : new Map<
+            string,
+            { readonly cohortIdx: number; readonly offer: CandidateItineraryOffer; count: number }
+          >();
 
-      const getBottleneckDense = (denseIndices: readonly number[]): number => {
+      // Coalesced booking accumulators (`coalesceManifests === true`): <= 1 manifest per booked offer!
+      const coalescedPaxByOffer = coalesceManifests ? new Uint32Array(totalOffers) : null;
+      const coalescedSegPaxByOffer = coalesceManifests ? new Uint32Array(totalOffers * 3) : null;
+      const coalescedProratedRevs = coalesceManifests ? new Map<number, bigint[]>() : null;
+      // Deferred `(cIdx << 32) | oGlobal -> count` ONLY for prorated offers that spilled or ran in round > 1,
+      // guaranteeing 0-cent identity with uncoalesced multi-round `(cohort, offer)` proration!
+      const deferredProrationCounts = coalesceManifests ? new Map<bigint, number>() : null;
+
+      const accumulateImmediateProration = (oGlobal: number, paxCount: number): void => {
+        if (!coalescedProratedRevs || paxCount <= 0) return;
+        const meta = getFastProrateMeta(oGlobal);
+        if (meta.mode === 0 || meta.mode === 1) return;
+        let acc = coalescedProratedRevs.get(oGlobal);
+        const offer = offersByGlobalIdx[oGlobal];
+        if (!offer) return;
+        if (!acc) {
+          acc = new Array<bigint>(offer.legOccurrenceIds.length).fill(0n);
+          coalescedProratedRevs.set(oGlobal, acc);
+        }
+        if (meta.mode === 2) {
+          const totalRev = meta.fare0 * BigInt(paxCount);
+          if (totalRev === 0n) return;
+          const prod0 = totalRev * meta.w0;
+          const base0 = prod0 / meta.wTotal;
+          const rem0 = prod0 % meta.wTotal;
+          let rev0 = base0;
+          if (rem0 > 0n) {
+            const rem1 = meta.wTotal - rem0;
+            if (rem0 > rem1 || (rem0 === rem1 && meta.leg0WinsTie)) {
+              rev0 = base0 + 1n;
+            }
+          }
+          acc[0] = (acc[0] ?? 0n) + rev0;
+          acc[1] = (acc[1] ?? 0n) + (totalRev - rev0);
+          return;
+        }
+        const splits = computeLockedItineraryLegRevenuesCents({
+          totalFareCents: offer.totalFareCents,
+          passengerCount: paxCount,
+          legs: meta.prorateInputs,
+          ticketUnits: offer.ticketUnits,
+        });
+        for (let k = 0; k < splits.length; k += 1) {
+          acc[k] = (acc[k] ?? 0n) + (splits[k] ?? 0n);
+        }
+      };
+
+      const recordDeferredCase3Proration = (cIdx: number, oGlobal: number, paxCount: number): void => {
+        if (!deferredProrationCounts || paxCount <= 0) return;
+        const meta = getFastProrateMeta(oGlobal);
+        if (meta.mode === 0 || meta.mode === 1) return;
+        const key = (BigInt(cIdx) << 32n) | BigInt(oGlobal);
+        deferredProrationCounts.set(key, (deferredProrationCounts.get(key) ?? 0) + paxCount);
+      };
+
+      const offerLegOffsets = poolShared.offerLegOffsets;
+      const offerLegDenseOccs = poolShared.offerLegDenseOccs;
+
+      const getBottleneckGlobalOffer = (oGlobal: number): number => {
+        const lStart = offerLegOffsets[oGlobal] ?? 0;
+        const lEnd = offerLegOffsets[oGlobal + 1] ?? 0;
+        if (lEnd <= lStart) return 0;
         let minS = Number.MAX_SAFE_INTEGER;
-        for (let l = 0; l < denseIndices.length; l += 1) {
-          const dIdx = denseIndices[l];
-          const rem = dIdx !== undefined ? (liveSeats[dIdx] ?? 0) : 0;
+        for (let l = lStart; l < lEnd; l += 1) {
+          const rem = liveSeats[offerLegDenseOccs[l] ?? 0] ?? 0;
           if (rem < minS) {
             minS = rem;
           }
         }
         return minS === Number.MAX_SAFE_INTEGER ? 0 : minS;
+      };
+
+      const decrementGlobalOfferSeats = (oGlobal: number, accepted: number): void => {
+        const lStart = offerLegOffsets[oGlobal] ?? 0;
+        const lEnd = offerLegOffsets[oGlobal + 1] ?? 0;
+        for (let l = lStart; l < lEnd; l += 1) {
+          const denseIdx = offerLegDenseOccs[l] ?? 0;
+          const nextRem = (liveSeats[denseIdx] ?? 0) - accepted;
+          if (nextRem < 0) {
+            throw new Error(`Negative seat invariant violation on dense occurrence #${String(denseIdx)}`);
+          }
+          liveSeats[denseIdx] = nextRem;
+        }
       };
 
       const getSpilledBig = (cIdx: number): bigint => {
@@ -840,224 +1385,379 @@ export function allocateBookingEpoch(params: {
         }
       };
 
-      for (let round = 1; round <= MAX_RECAPTURE_ROUNDS; round += 1) {
-        let hasActiveWork = false;
-        for (let i = 0; i < N; i += 1) {
-          if ((spilled[i] ?? 0) > 0) {
-            hasActiveWork = true;
-            break;
+      const recordAcceptedOfferBooking = (
+        cIdx: number,
+        oGlobal: number,
+        accepted: number,
+        canImmediateProrate: boolean,
+      ): void => {
+        if (coalesceManifests && coalescedPaxByOffer && coalescedSegPaxByOffer) {
+          coalescedPaxByOffer[oGlobal] = (coalescedPaxByOffer[oGlobal] ?? 0) + accepted;
+          const segSlot = packed.segAndSlots[cIdx] ?? 0;
+          const segCode = segSlot < 84 ? 0 : segSlot < 168 ? 1 : 2;
+          const segOff = oGlobal * 3 + segCode;
+          coalescedSegPaxByOffer[segOff] = (coalescedSegPaxByOffer[segOff] ?? 0) + accepted;
+
+          if (canImmediateProrate) {
+            accumulateImmediateProration(oGlobal, accepted);
+          } else {
+            recordDeferredCase3Proration(cIdx, oGlobal, accepted);
           }
+          return;
         }
-        if (!hasActiveWork) {
+
+        const offer = offersByGlobalIdx[oGlobal];
+        if (!offer || !reservationMap) return;
+        const resKey = `${String(cIdx)}|${offer.id}`;
+        const existingRes = reservationMap.get(resKey);
+        if (existingRes) {
+          existingRes.count += accepted;
+        } else {
+          reservationMap.set(resKey, {
+            cohortIdx: cIdx,
+            offer,
+            count: accepted,
+          });
+        }
+      };
+
+      const cohortsSharedView = {
+        count: N,
+        bookingEpochMinuteNum: Number(bookingEpochMinute),
+        originIndices: packed.originIndices,
+        destIndices: packed.destIndices,
+        segAndSlots: packed.segAndSlots,
+        utcAnchors: packed.utcAnchors,
+      };
+
+      const {
+        outKind,
+        outFNew,
+        outDropLo,
+        outSingleOfferIdx,
+        outSingleProposed,
+        outSliceIdx,
+        outVarOffset,
+      } = roundOutputs;
+
+      for (let round = 1; round <= MAX_RECAPTURE_ROUNDS; round += 1) {
+        if (activeCount <= 0) {
           break;
         }
 
         roundsExecuted = round;
-        const roundStartSeats = new Int32Array(liveSeats);
+        roundStartSeats.set(liveSeats);
         let roundReservedPassengers = 0;
+        let nextActiveCount = 0;
 
-        for (let p = 0; p < N; p += 1) {
-          const cIdx = perm[p] ?? 0;
-          if ((spilled[cIdx] ?? 0) === 0) {
-            continue;
-          }
-          const activeDemand = getSpilledBig(cIdx);
-          if (activeDemand <= 0n) {
-            continue;
-          }
-
-          const prevFNum = fPrevArr[cIdx] ?? 0;
-          if (round > 1 && prevFNum === 0) {
-            throw new Error(
-              `Recapture invariant violation: packed cohort #${String(cIdx)} has Fprev=0 with positive spill=${activeDemand.toString()}`,
+        const recordSpilledCohort = (cIdx: number, fNewVal: number): void => {
+          if (nextActiveCount >= fPrevByPos.length) {
+            const preserveLen = Math.min(
+              fPrevByPos.length,
+              round === 1 ? nextActiveCount : Math.max(activeCount, nextActiveCount),
             );
+            const preserved = new Float64Array(preserveLen);
+            preserved.set(fPrevByPos.subarray(0, preserveLen));
+            const nextCap = Math.min(
+              Math.max(activeCount, nextActiveCount + 1),
+              Math.max(4096, fPrevByPos.length * 2),
+            );
+            fPrevByPos = getOrGrowArenaTypedArray(
+              'recap.fPrevByPos',
+              Float64Array,
+              nextCap,
+              useSharedMem,
+            );
+            fPrevByPos.set(preserved, 0);
+          }
+          activePerm[nextActiveCount] = cIdx;
+          fPrevByPos[nextActiveCount] = fNewVal;
+          nextActiveCount += 1;
+        };
+
+        for (let bStart = 0; bStart < activeCount; bStart += ROUND_BATCH_SIZE) {
+          const batchCount = Math.min(ROUND_BATCH_SIZE, activeCount - bStart);
+          const batchActivePerm = activePerm.subarray(bStart, bStart + batchCount);
+          const batchFPrev =
+            round === 1 ? dummyRound1FPrev : fPrevByPos.subarray(bStart, bStart + batchCount);
+
+          const overflowEntries: [number, string][] = [];
+          if (spilledOverflow.size > 0) {
+            for (const [k, v] of spilledOverflow.entries()) {
+              overflowEntries.push([k, v.toString(10)]);
+            }
           }
 
-          const oIdx = packed.originIndices[cIdx] ?? 0;
-          const dIdx = packed.destIndices[cIdx] ?? 0;
-          const segSlot = packed.segAndSlots[cIdx] ?? 0;
-          const segCode: 0 | 1 | 2 = segSlot < 84 ? 0 : segSlot < 168 ? 1 : 2;
-          const offers = byOdCell.get(oIdx * A + dIdx);
-
-          const openCandidates = enumerateOffersForPackedCohort({
-            offers,
-            segCode,
-            utcAnchorMinuteNum: packed.utcAnchors[cIdx] ?? 0,
-            minDepNum: packed.minDeps[cIdx] ?? 0,
-            maxDepNum: packed.maxDeps[cIdx] ?? 0,
-            roundStartSeats,
-            scratchByPhysLegs,
-          });
-
-          if (openCandidates.length === 0) {
-            if (round === 1) {
-              totalInitialOutside += activeDemand;
-              fPrevArr[cIdx] = 0;
-            } else {
-              totalCapacityUnserved += activeDemand;
-            }
-            setSpilledBig(cIdx, 0n);
-            continue;
-          }
-
-          const nl = evaluateNestedLogit(openCandidates, logitParams);
-          const fNew = nl.flyProbability;
-
-          let retainedFlyers: bigint;
-          if (round === 1) {
-            if (fNew === 0n) {
-              totalInitialOutside += activeDemand;
-              fPrevArr[cIdx] = 0;
-              setSpilledBig(cIdx, 0n);
-              continue;
-            }
-            const flySplit = allocateLargestRemainder(activeDemand, [
-              { id: '0_fly', weight: fNew },
-              { id: '1_outside', weight: nl.outsideProbability },
-            ]);
-            retainedFlyers = flySplit[0]?.allocated ?? 0n;
-            const outsideCount = flySplit[1]?.allocated ?? 0n;
-            totalInitialOutside += outsideCount;
-            fPrevArr[cIdx] = Number(fNew);
+          let sliceResults: readonly RoundSliceEvaluationResult[];
+          if (parallelExecutor && parallelExecutor.workerCount > 1 && batchCount >= 512) {
+            sliceResults = parallelExecutor.evaluateRecaptureRound({
+              poolShared,
+              cohortsShared: cohortsSharedView,
+              round,
+              activeCount: batchCount,
+              activePerm: batchActivePerm,
+              spilled,
+              spilledOverflowEntries: overflowEntries,
+              fPrevArr: batchFPrev,
+              roundStartSeats,
+              logitParams: serializedLogit,
+              maxCandidates: MAX_CANDIDATES_PER_COHORT,
+              outputs: roundOutputs,
+            });
           } else {
-            if (fNew === 0n) {
-              totalRecaptureAbandonment += activeDemand;
-              fPrevArr[cIdx] = 0;
+            sliceResults = [
+              evaluateRecaptureRoundSlice({
+                sliceIndex: 0,
+                pStart: 0,
+                pEnd: batchCount,
+                poolShared,
+                cohortsShared: cohortsSharedView,
+                round,
+                activePerm: batchActivePerm,
+                spilled,
+                spilledOverflowMap: spilledOverflow,
+                fPrevArr: batchFPrev,
+                roundStartSeats,
+                logitParams: serializedLogit,
+                maxCandidates: MAX_CANDIDATES_PER_COHORT,
+                outputs: roundOutputs,
+                scratch: localScratch,
+              }),
+            ];
+          }
+
+          let overflowDropMap: Map<number, bigint> | null = null;
+          const overflowVarBySlice: (Map<number, bigint> | null)[] = new Array<
+            Map<number, bigint> | null
+          >(sliceResults.length).fill(null);
+          for (let s = 0; s < sliceResults.length; s += 1) {
+            const sr = sliceResults[s];
+            if (!sr) continue;
+            if (sr.overflowDrops.length > 0) {
+              if (!overflowDropMap) overflowDropMap = new Map();
+              for (const [pos, dec] of sr.overflowDrops) {
+                overflowDropMap.set(pos, BigInt(dec));
+              }
+            }
+            if (sr.overflowVarProposed.length > 0) {
+              const m = new Map<number, bigint>();
+              for (const [slabOff, dec] of sr.overflowVarProposed) {
+                m.set(slabOff, BigInt(dec));
+              }
+              overflowVarBySlice[s] = m;
+            }
+          }
+
+          for (let pos = 0; pos < batchCount; pos += 1) {
+            const cIdx = activePerm[bStart + pos] ?? 0;
+            const kind = outKind[pos] ?? ROUND_OUTCOME_EMPTY;
+
+            if (kind === ROUND_OUTCOME_INVARIANT_ERROR) {
+              const activeDemand = getSpilledBig(cIdx);
+              throw new Error(
+                `Recapture invariant violation: packed cohort #${String(cIdx)} has Fprev=0 with positive spill=${activeDemand.toString()}`,
+              );
+            }
+
+            const rawDrop = outDropLo[pos] ?? 0;
+            const dropBig =
+              rawDrop === PACKED_DEMAND_OVERFLOW_SENTINEL
+                ? (overflowDropMap?.get(pos) ?? 0n)
+                : BigInt(rawDrop);
+
+            if (kind === ROUND_OUTCOME_EMPTY) {
+              if (round === 1) {
+                totalInitialOutside += dropBig;
+              } else {
+                totalCapacityUnserved += dropBig;
+              }
               setSpilledBig(cIdx, 0n);
               continue;
             }
-            const prevF = asWeightFixed(BigInt(Math.trunc(prevFNum)));
-            const retention = computeConditionalRetentionWeight(fNew, prevF, activeDemand);
-            const abandonWeight = WEIGHT_SCALE_BIGINT - retention;
-            const retSplit = allocateLargestRemainder(activeDemand, [
-              { id: '0_retain', weight: retention },
-              { id: '1_abandon', weight: abandonWeight },
-            ]);
-            retainedFlyers = retSplit[0]?.allocated ?? 0n;
-            const abandonCount = retSplit[1]?.allocated ?? 0n;
-            totalRecaptureAbandonment += abandonCount;
-            fPrevArr[cIdx] = Number(fNew);
-          }
 
-          if (retainedFlyers <= 0n) {
-            setSpilledBig(cIdx, 0n);
-            continue;
-          }
-
-          const groupSplit =
-            nl.tieGroups.length === 1
-              ? [{ allocated: retainedFlyers }]
-              : allocateLargestRemainder(
-                  retainedFlyers,
-                  nl.tieGroups.map((grp) => ({
-                    id: grp.id,
-                    weight: grp.conditionalFlyWeight18,
-                  })),
-                );
-
-          let nextSpill = 0n;
-
-          for (let gIdx = 0; gIdx < nl.tieGroups.length; gIdx += 1) {
-            const grp = nl.tieGroups[gIdx];
-            const proposedGroupSeats = groupSplit[gIdx]?.allocated ?? 0n;
-            if (!grp || proposedGroupSeats <= 0n) {
+            if (kind === ROUND_OUTCOME_ZERO_FLY) {
+              if (round === 1) {
+                totalInitialOutside += dropBig;
+              } else {
+                totalRecaptureAbandonment += dropBig;
+              }
+              setSpilledBig(cIdx, 0n);
               continue;
             }
 
-            let memberAllocations: {
-              readonly alt: PackedCohortCandidateAlternative;
-              readonly proposed: bigint;
-            }[];
-
-            if (grp.members.length === 1) {
-              const single = grp.members[0];
-              memberAllocations = single ? [{ alt: single, proposed: proposedGroupSeats }] : [];
-            } else if (enableEqualCostCapacitySplit) {
-              const memberCaps = grp.members.map((m) => ({
-                alt: m,
-                cap: getBottleneckDense(m.legOccDenseIndices),
-              }));
-              const totalCap = memberCaps.reduce((acc, row) => acc + row.cap, 0);
-              if (totalCap <= 0) {
-                nextSpill += proposedGroupSeats;
-                continue;
-              }
-              const byCap = allocateLargestRemainder(
-                proposedGroupSeats,
-                memberCaps.map((row) => ({
-                  id: row.alt.id,
-                  weight: BigInt(row.cap),
-                })),
-              );
-              memberAllocations = memberCaps.map((row, idx) => ({
-                alt: row.alt,
-                proposed: byCap[idx]?.allocated ?? 0n,
-              }));
+            const fNewVal = outFNew[pos] ?? 0;
+            if (round === 1) {
+              totalInitialOutside += dropBig;
             } else {
-              const equalSplit = allocateLargestRemainder(
-                proposedGroupSeats,
-                grp.members.map((m) => ({ id: m.id, weight: 1n })),
-              );
-              memberAllocations = grp.members.map((m, idx) => ({
-                alt: m,
-                proposed: equalSplit[idx]?.allocated ?? 0n,
-              }));
+              totalRecaptureAbandonment += dropBig;
             }
 
-            for (const item of memberAllocations) {
-              if (item.proposed <= 0n) {
-                continue;
-              }
-              const bottleneck = getBottleneckDense(item.alt.legOccDenseIndices);
-              const proposedNum =
-                item.proposed > BigInt(Number.MAX_SAFE_INTEGER)
-                  ? Number.MAX_SAFE_INTEGER
-                  : Number(item.proposed);
-              const accepted = Math.min(proposedNum, bottleneck);
-              const rejected = item.proposed - BigInt(accepted);
+            if (kind === ROUND_OUTCOME_ZERO_RETAINED) {
+              setSpilledBig(cIdx, 0n);
+              continue;
+            }
+
+            if (kind === ROUND_OUTCOME_SINGLE_OFFER) {
+              const oGlobal = outSingleOfferIdx[pos] ?? 0;
+              const proposedNum = outSingleProposed[pos] ?? 0;
+              const bottleneck = getBottleneckGlobalOffer(oGlobal);
+              const accepted = proposedNum < bottleneck ? proposedNum : bottleneck;
+              const rejected = proposedNum - accepted;
 
               if (accepted > 0) {
-                for (let l = 0; l < item.alt.legOccDenseIndices.length; l += 1) {
-                  const denseIdx = item.alt.legOccDenseIndices[l];
-                  if (denseIdx === undefined) continue;
-                  const nextRem = (liveSeats[denseIdx] ?? 0) - accepted;
-                  if (nextRem < 0) {
-                    throw new Error(`Negative seat invariant violation on dense occurrence #${String(denseIdx)}`);
-                  }
-                  liveSeats[denseIdx] = nextRem;
-                }
-
-                const resKey = `${String(cIdx)}|${item.alt.id}`;
-                const existingRes = reservationMap.get(resKey);
-                if (existingRes) {
-                  existingRes.count += accepted;
-                } else {
-                  reservationMap.set(resKey, {
-                    cohortIdx: cIdx,
-                    offer: item.alt.offer,
-                    count: accepted,
-                  });
-                }
-
+                decrementGlobalOfferSeats(oGlobal, accepted);
+                recordAcceptedOfferBooking(
+                  cIdx,
+                  oGlobal,
+                  accepted,
+                  round === 1 && rejected === 0,
+                );
                 totalBooked += BigInt(accepted);
                 roundReservedPassengers += accepted;
               }
 
-              nextSpill += rejected;
+              if (rejected > 0) {
+                setSpilledBig(cIdx, BigInt(rejected));
+                recordSpilledCohort(cIdx, fNewVal);
+              } else {
+                setSpilledBig(cIdx, 0n);
+              }
+              continue;
+            }
+
+            // ROUND_OUTCOME_MULTI_SLAB
+            const sIdx = outSliceIdx[pos] ?? 0;
+            const sliceRes = sliceResults[sIdx];
+            if (!sliceRes) {
+              setSpilledBig(cIdx, 0n);
+              continue;
+            }
+            const slab = sliceRes.varSlab;
+            const ovVarMap = overflowVarBySlice[sIdx] ?? null;
+            let cursor = outVarOffset[pos] ?? 0;
+            const numGroups = slab[cursor] ?? 0;
+            cursor += 1;
+
+            let nextSpill = 0n;
+
+            for (let g = 0; g < numGroups; g += 1) {
+              const memberCount = slab[cursor] ?? 0;
+              const rawProp = slab[cursor + 1] ?? 0;
+              const proposedGroupSeats =
+                rawProp === -1 ? (ovVarMap?.get(cursor + 1) ?? 0n) : BigInt(rawProp);
+              const membersOffset = cursor + 2;
+              cursor = membersOffset + memberCount;
+
+              if (proposedGroupSeats <= 0n || memberCount <= 0) {
+                continue;
+              }
+
+              if (memberCount === 1) {
+                const oGlobal = slab[membersOffset] ?? 0;
+                const bottleneck = getBottleneckGlobalOffer(oGlobal);
+                const proposedNum =
+                  proposedGroupSeats > BigInt(Number.MAX_SAFE_INTEGER)
+                    ? Number.MAX_SAFE_INTEGER
+                    : Number(proposedGroupSeats);
+                const accepted = Math.min(proposedNum, bottleneck);
+                const rejected = proposedGroupSeats - BigInt(accepted);
+
+                if (accepted > 0) {
+                  decrementGlobalOfferSeats(oGlobal, accepted);
+                  recordAcceptedOfferBooking(cIdx, oGlobal, accepted, false);
+                  totalBooked += BigInt(accepted);
+                  roundReservedPassengers += accepted;
+                }
+                nextSpill += rejected;
+                continue;
+              }
+
+              let memberAllocations: { readonly oGlobal: number; readonly proposed: bigint }[];
+              if (enableEqualCostCapacitySplit) {
+                const memberCaps: { readonly oGlobal: number; readonly id: string; readonly cap: number }[] = [];
+                let totalCap = 0;
+                for (let m = 0; m < memberCount; m += 1) {
+                  const oGlobal = slab[membersOffset + m] ?? 0;
+                  const cap = getBottleneckGlobalOffer(oGlobal);
+                  totalCap += cap;
+                  memberCaps.push({
+                    oGlobal,
+                    id: offersByGlobalIdx[oGlobal]?.id ?? String(oGlobal),
+                    cap,
+                  });
+                }
+                if (totalCap <= 0) {
+                  nextSpill += proposedGroupSeats;
+                  continue;
+                }
+                const byCap = allocateLargestRemainder(
+                  proposedGroupSeats,
+                  memberCaps.map((row) => ({ id: row.id, weight: BigInt(row.cap) })),
+                );
+                memberAllocations = memberCaps.map((row, idx) => ({
+                  oGlobal: row.oGlobal,
+                  proposed: byCap[idx]?.allocated ?? 0n,
+                }));
+              } else {
+                const memberIds: { readonly oGlobal: number; readonly id: string }[] = [];
+                for (let m = 0; m < memberCount; m += 1) {
+                  const oGlobal = slab[membersOffset + m] ?? 0;
+                  memberIds.push({
+                    oGlobal,
+                    id: offersByGlobalIdx[oGlobal]?.id ?? String(oGlobal),
+                  });
+                }
+                const equalSplit = allocateLargestRemainder(
+                  proposedGroupSeats,
+                  memberIds.map((row) => ({ id: row.id, weight: 1n })),
+                );
+                memberAllocations = memberIds.map((row, idx) => ({
+                  oGlobal: row.oGlobal,
+                  proposed: equalSplit[idx]?.allocated ?? 0n,
+                }));
+              }
+
+              for (const item of memberAllocations) {
+                if (item.proposed <= 0n) continue;
+                const bottleneck = getBottleneckGlobalOffer(item.oGlobal);
+                const proposedNum =
+                  item.proposed > BigInt(Number.MAX_SAFE_INTEGER)
+                    ? Number.MAX_SAFE_INTEGER
+                    : Number(item.proposed);
+                const accepted = Math.min(proposedNum, bottleneck);
+                const rejected = item.proposed - BigInt(accepted);
+
+                if (accepted > 0) {
+                  decrementGlobalOfferSeats(item.oGlobal, accepted);
+                  recordAcceptedOfferBooking(cIdx, item.oGlobal, accepted, false);
+                  totalBooked += BigInt(accepted);
+                  roundReservedPassengers += accepted;
+                }
+                nextSpill += rejected;
+              }
+            }
+
+            if (nextSpill > 0n) {
+              setSpilledBig(cIdx, nextSpill);
+              recordSpilledCohort(cIdx, fNewVal);
+            } else {
+              setSpilledBig(cIdx, 0n);
             }
           }
-
-          setSpilledBig(cIdx, nextSpill);
         }
+
+        activeCount = nextActiveCount;
 
         if (roundReservedPassengers === 0) {
           break;
         }
       }
 
-      for (let i = 0; i < N; i += 1) {
-        if ((spilled[i] ?? 0) > 0) {
-          totalCapacityUnserved += getSpilledBig(i);
+      // Any residual spill remaining in `activePerm[0..activeCount-1]` becomes `capacityUnserved`.
+      for (let pos = 0; pos < activeCount; pos += 1) {
+        const cIdx = activePerm[pos] ?? 0;
+        if ((spilled[cIdx] ?? 0) > 0) {
+          totalCapacityUnserved += getSpilledBig(cIdx);
         }
       }
 
@@ -1073,13 +1773,43 @@ export function allocateBookingEpoch(params: {
         );
       }
 
-      // Pack sorted reservations into compact parallel arrays so `reservationMap` (~250 MB on Tier L) is freed immediately!
-      const sortedEntries = [...reservationMap.values()].sort((a, b) =>
+      if (coalesceManifests && deferredProrationCounts && deferredProrationCounts.size > 0) {
+        for (const [key, totalPax] of deferredProrationCounts.entries()) {
+          const oGlobal = Number(key & 0xffff_ffffn);
+          accumulateImmediateProration(oGlobal, totalPax);
+        }
+        deferredProrationCounts.clear();
+      }
+
+      if (coalesceManifests && coalescedPaxByOffer && coalescedSegPaxByOffer) {
+        stopRecapture?.();
+        return {
+          coalesced: true as const,
+          coalescedPaxByOffer,
+          coalescedSegPaxByOffer,
+          coalescedProratedRevs,
+          nextWatermarkMinute: packed.nextWatermarkMinute,
+          generatedCohortCount: N,
+          roundsExecuted,
+          liveSeats,
+          totals: {
+            potentialDemand: packed.totalPotentialDemand,
+            unreachable: packed.unreachableDemand,
+            initialOutside: totalInitialOutside,
+            recaptureAbandonment: totalRecaptureAbandonment,
+            capacityUnserved: totalCapacityUnserved,
+            booked: totalBooked,
+          },
+        };
+      }
+
+      // Pack sorted uncoalesced reservations into compact parallel arrays so `reservationMap` is freed immediately!
+      const sortedEntries = [...(reservationMap?.values() ?? [])].sort((a, b) =>
         a.cohortIdx !== b.cohortIdx
           ? a.cohortIdx - b.cohortIdx
           : compareCodepoint(a.offer.id, b.offer.id),
       );
-      reservationMap.clear();
+      reservationMap?.clear();
 
       const resLen = sortedEntries.length;
       const resCohortIndices = new Uint32Array(resLen);
@@ -1095,6 +1825,7 @@ export function allocateBookingEpoch(params: {
 
       stopRecapture?.();
       return {
+        coalesced: false as const,
         resLen,
         resCohortIndices,
         resCounts,
@@ -1102,7 +1833,7 @@ export function allocateBookingEpoch(params: {
         originIndices: packed.originIndices,
         destIndices: packed.destIndices,
         segAndSlots: packed.segAndSlots,
-        localWeeks: packed.localWeeks,
+        utcAnchors: packed.utcAnchors,
         nextWatermarkMinute: packed.nextWatermarkMinute,
         generatedCohortCount: N,
         roundsExecuted,
@@ -1156,112 +1887,173 @@ export function allocateBookingEpoch(params: {
 
     const nextBookings: Record<string, BookingManifestState> = { ...materializedState.bookings };
     const newBookings: BookingManifestState[] = [];
-    const sortedAirports = catalog.sortedAirports;
-    let lastCachedCohortIdx = -1;
-    let lastCachedCohortId: CohortId | null = null;
-    let lastCachedSegment: PassengerSegment = 'leisure';
 
-    // Share immutable `PassengerItineraryState` & `prorateInputs` across all cohorts booking the same offer!
-    const offerTemplateCache = new Map<
-      CandidateItineraryOffer,
-      {
-        readonly itinerary: ReturnType<typeof toPassengerItineraryState>;
-        readonly prorateInputs: readonly {
-          readonly occurrenceId: OccurrenceId;
-          readonly standaloneFareCents: bigint;
-          readonly distanceMeters: ReturnType<CatalogIndex['getPairDistanceMeters']>;
-        }[];
-      }
-    >();
+    if (recaptureOut.coalesced) {
+      const { coalescedPaxByOffer, coalescedSegPaxByOffer, coalescedProratedRevs } = recaptureOut;
+      for (let oGlobal = 0; oGlobal < totalOffers; oGlobal += 1) {
+        const totalPax = coalescedPaxByOffer[oGlobal] ?? 0;
+        if (totalPax <= 0) continue;
+        const offer = offersByGlobalIdx[oGlobal];
+        if (!offer) continue;
 
-    for (let r = 0; r < recaptureOut.resLen; r += 1) {
-      const cIdx = recaptureOut.resCohortIndices[r] ?? 0;
-      const paxCount = recaptureOut.resCounts[r] ?? 0;
-      const offer = recaptureOut.resOffers[r];
-      if (!offer || paxCount <= 0) continue;
+        const meta = getFastProrateMeta(oGlobal);
+        let legRevenueCents: readonly bigint[];
+        if (meta.mode === 0) {
+          legRevenueCents = [meta.fare0 * BigInt(totalPax)];
+        } else if (meta.mode === 1) {
+          const paxBig = BigInt(totalPax);
+          legRevenueCents = [meta.fare0 * paxBig, meta.fare1 * paxBig];
+        } else {
+          legRevenueCents =
+            coalescedProratedRevs?.get(oGlobal) ??
+            new Array<bigint>(offer.legOccurrenceIds.length).fill(0n);
+        }
 
-      let cohortId: CohortId;
-      let segment: PassengerSegment;
-      if (cIdx === lastCachedCohortIdx && lastCachedCohortId !== null) {
-        cohortId = lastCachedCohortId;
-        segment = lastCachedSegment;
-      } else {
-        const oIdx = recaptureOut.originIndices[cIdx] ?? 0;
-        const dIdx = recaptureOut.destIndices[cIdx] ?? 0;
-        const origApt = sortedAirports[oIdx];
-        const destApt = sortedAirports[dIdx];
-        if (!origApt || !destApt) continue;
-        const segSlot = recaptureOut.segAndSlots[cIdx] ?? 0;
-        const segCode = segSlot < 84 ? 0 : segSlot < 168 ? 1 : 2;
-        const slotIdx = segSlot - segCode * 84;
-        segment = decodeSegmentCode(segCode);
-        const winIdx = slotIdx >>> 1;
-        const anchorIdx = (slotIdx & 1) as 0 | 1;
-        cohortId = deriveCohortId({
-          originId: origApt.id,
-          destinationId: destApt.id,
-          segment,
-          localWeekIndex: recaptureOut.localWeeks[cIdx] ?? 0,
-          windowIndex: winIdx,
-          anchorIndex: anchorIdx,
-        });
-        lastCachedCohortIdx = cIdx;
-        lastCachedCohortId = cohortId;
-        lastCachedSegment = segment;
-      }
+        const pLeisure = coalescedSegPaxByOffer[oGlobal * 3] ?? 0;
+        const pBusiness = coalescedSegPaxByOffer[oGlobal * 3 + 1] ?? 0;
+        const pPremium = coalescedSegPaxByOffer[oGlobal * 3 + 2] ?? 0;
+        const dominantSegment: PassengerSegment =
+          pLeisure >= pBusiness && pLeisure >= pPremium
+            ? 'leisure'
+            : pBusiness >= pPremium
+              ? 'business'
+              : 'premium';
 
-      let tpl = offerTemplateCache.get(offer);
-      if (!tpl) {
-        const prorateInputs = offer.legOccurrenceIds.map((occId, idx) => {
-          const occ = nextOccurrences[occId];
-          const svcId = offer.legServiceIds[idx];
-          const svc = svcId ? materializedState.services[svcId] : undefined;
-          if (!occ || !svc) {
-            throw new Error(`Missing occurrence "${occId}" or service for revenue proration`);
-          }
-          return {
-            occurrenceId: occId,
-            standaloneFareCents: svc.fareCents,
-            distanceMeters: catalog.getPairDistanceMeters(occ.originId, occ.destinationId),
-          };
-        });
-        tpl = {
-          itinerary: toPassengerItineraryState(offer),
-          prorateInputs,
-        };
-        offerTemplateCache.set(offer, tpl);
-      }
-
-      const legRevenueCents = computeLockedItineraryLegRevenuesCents({
-        totalFareCents: offer.totalFareCents,
-        passengerCount: paxCount,
-        legs: tpl.prorateInputs,
-        ticketUnits: offer.ticketUnits,
-      });
-
-      const bookingId = deriveBookingId(bookingEpochMinute, cohortId, offer.id);
-      if (nextBookings[bookingId] !== undefined) {
-        throw new Error(
-          `Duplicate bookingId "${bookingId}" generated in epoch ${String(bookingEpochMinute)}`,
+        const bookingId = deriveCoalescedBookingId(bookingEpochMinute, offer.id);
+        if (nextBookings[bookingId] !== undefined) {
+          throw new Error(
+            `Duplicate coalesced bookingId "${bookingId}" generated in epoch ${String(bookingEpochMinute)}`,
+          );
+        }
+        const cohortId = asCohortId(
+          `coalesced:e${String(bookingEpochMinute)}:${offer.originId}:${offer.destinationId}`,
         );
+
+        const manifest: BookingManifestState = {
+          id: bookingId,
+          cohortId,
+          itinerary: toPassengerItineraryState(offer),
+          passengerCount: totalPax,
+          segment: dominantSegment,
+          legRevenueCents,
+          settledLegOccurrenceIds: EMPTY_SETTLED_LEGS,
+          status: 'booked',
+        };
+
+        nextBookings[bookingId] = manifest;
+        newBookings.push(manifest);
       }
+    } else {
+      const sortedAirports = catalog.sortedAirports;
+      let lastCachedCohortIdx = -1;
+      let lastCachedCohortId: CohortId | null = null;
+      let lastCachedSegment: PassengerSegment = 'leisure';
 
-      const manifest: BookingManifestState = {
-        id: bookingId,
-        cohortId,
-        itinerary: tpl.itinerary,
-        passengerCount: paxCount,
-        segment,
-        legRevenueCents,
-        settledLegOccurrenceIds: EMPTY_SETTLED_LEGS,
-        status: 'booked',
-      };
+      const offerTemplateCache = new Map<
+        CandidateItineraryOffer,
+        {
+          readonly itinerary: ReturnType<typeof toPassengerItineraryState>;
+          readonly prorateInputs: readonly ProrateLegInput[];
+        }
+      >();
 
-      nextBookings[bookingId] = manifest;
-      newBookings.push(manifest);
+      for (let r = 0; r < recaptureOut.resLen; r += 1) {
+        const cIdx = recaptureOut.resCohortIndices[r] ?? 0;
+        const paxCount = recaptureOut.resCounts[r] ?? 0;
+        const offer = recaptureOut.resOffers[r];
+        if (!offer || paxCount <= 0) continue;
+
+        let cohortId: CohortId;
+        let segment: PassengerSegment;
+        if (cIdx === lastCachedCohortIdx && lastCachedCohortId !== null) {
+          cohortId = lastCachedCohortId;
+          segment = lastCachedSegment;
+        } else {
+          const oIdx = recaptureOut.originIndices[cIdx] ?? 0;
+          const dIdx = recaptureOut.destIndices[cIdx] ?? 0;
+          const origApt = sortedAirports[oIdx];
+          const destApt = sortedAirports[dIdx];
+          if (!origApt || !destApt) continue;
+          const segSlot = recaptureOut.segAndSlots[cIdx] ?? 0;
+          const segCode = segSlot < 84 ? 0 : segSlot < 168 ? 1 : 2;
+          const slotIdx = segSlot - segCode * 84;
+          segment = decodeSegmentCode(segCode);
+          const winIdx = slotIdx >>> 1;
+          const anchorIdx = (slotIdx & 1) as 0 | 1;
+          const localWeekIndex = floorDiv(
+            (recaptureOut.utcAnchors[cIdx] ?? 0) + origApt.utcOffsetMinutes,
+            MINUTES_PER_WEEK,
+          );
+          cohortId = deriveCohortId({
+            originId: origApt.id,
+            destinationId: destApt.id,
+            segment,
+            localWeekIndex,
+            windowIndex: winIdx,
+            anchorIndex: anchorIdx,
+          });
+          lastCachedCohortIdx = cIdx;
+          lastCachedCohortId = cohortId;
+          lastCachedSegment = segment;
+        }
+
+        let tpl = offerTemplateCache.get(offer);
+        if (!tpl) {
+          const prorateInputs = offer.legOccurrenceIds.map((occId, idx) => {
+            const occ = nextOccurrences[occId];
+            const svcId = offer.legServiceIds[idx];
+            const svc = svcId ? materializedState.services[svcId] : undefined;
+            if (!occ || !svc) {
+              throw new Error(`Missing occurrence "${occId}" or service for revenue proration`);
+            }
+            return {
+              occurrenceId: occId,
+              standaloneFareCents: svc.fareCents,
+              distanceMeters: catalog.getPairDistanceMeters(occ.originId, occ.destinationId),
+            };
+          });
+          tpl = {
+            itinerary: toPassengerItineraryState(offer),
+            prorateInputs,
+          };
+          offerTemplateCache.set(offer, tpl);
+        }
+
+        const legRevenueCents = computeLockedItineraryLegRevenuesCents({
+          totalFareCents: offer.totalFareCents,
+          passengerCount: paxCount,
+          legs: tpl.prorateInputs,
+          ticketUnits: offer.ticketUnits,
+        });
+
+        const bookingId = deriveBookingId(bookingEpochMinute, cohortId, offer.id);
+        if (nextBookings[bookingId] !== undefined) {
+          throw new Error(
+            `Duplicate bookingId "${bookingId}" generated in epoch ${String(bookingEpochMinute)}`,
+          );
+        }
+
+        const manifest: BookingManifestState = {
+          id: bookingId,
+          cohortId,
+          itinerary: tpl.itinerary,
+          passengerCount: paxCount,
+          segment,
+          legRevenueCents,
+          settledLegOccurrenceIds: EMPTY_SETTLED_LEGS,
+          status: 'booked',
+        };
+
+        nextBookings[bookingId] = manifest;
+        newBookings.push(manifest);
+      }
     }
     stopManifests?.();
     profiler?.recordCounter?.('newBookings', newBookings.length);
+
+    if (!effectiveUsePoolCache) {
+      clearPackedEpochPoolCache();
+    }
 
     const nextState: WorldState = {
       ...materializedState,
@@ -1283,6 +2075,10 @@ export function allocateBookingEpoch(params: {
       },
     };
   }
+
+  const scopedReachableOdKeys = onlyOdKeys
+    ? new Set([...pool.reachableOdPairKeys].filter((k) => onlyOdKeys.has(k)))
+    : pool.reachableOdPairKeys;
 
   const stopCohorts = profiler?.startStage('cohortGeneration');
   const generated = generateCohortsForBookingEpoch({

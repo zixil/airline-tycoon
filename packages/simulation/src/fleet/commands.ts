@@ -56,6 +56,7 @@ import {
 } from './feasibility.js';
 import {
   collectRetainedFrozenOccurrences,
+  getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   materializeAircraftOccurrences,
   validateAircraftTimelineTransitions,
@@ -350,8 +351,7 @@ export function applySellAircraft(params: {
     };
   }
 
-  for (const occ of Object.values(state.occurrences)) {
-    if (occ.aircraftId !== aircraftId) continue;
+  for (const occ of getOccurrencesForAircraft(state.occurrences, aircraftId)) {
     const hasFutureOrFrozenCommitment =
       occ.departureMinute >= nextBoundaryMinute ||
       occ.arrivalMinute > nextBoundaryMinute ||
@@ -1042,8 +1042,7 @@ export function executeAircraftRetirementEvent(params: {
     };
   }
 
-  for (const occ of Object.values(state.occurrences)) {
-    if (occ.aircraftId !== aircraft.id) continue;
+  for (const occ of getOccurrencesForAircraft(state.occurrences, aircraft.id)) {
     if (occ.arrivalMinute > event.simMinute || occ.departureMinute >= event.simMinute) {
       return {
         ok: false,
@@ -1310,6 +1309,7 @@ export function applyCommandBatch(params: {
   const retirementEvents: AircraftRetirementEvent[] = [];
   const touchedAircraftIds = new Set<AircraftId>();
   const upsertedThroughServiceIds = new Set<ThroughServiceId>();
+  let hasServiceCancellation = false;
 
   let nextEventSeq = workingState.eventQueue.reduce(
     (max, ev) => (ev.sequence > max ? ev.sequence : max),
@@ -1491,6 +1491,7 @@ export function applyCommandBatch(params: {
       }
 
       case 'CancelService': {
+        hasServiceCancellation = true;
         nextEventSeq += 1;
         const res = applyCancelService({
           state: workingState,
@@ -1511,6 +1512,7 @@ export function applyCommandBatch(params: {
       }
 
       case 'CancelThroughService': {
+        hasServiceCancellation = true;
         nextEventSeq += 1;
         const res = applyCancelThroughService({
           state: workingState,
@@ -1625,13 +1627,15 @@ export function applyCommandBatch(params: {
   }
 
   // 2. Validate effective-dated service & through-service discontinuations across ALL revisions (including intermediate).
-  const discCheck = validateAllServiceDiscontinuations({
-    state: workingState,
-    nextBoundaryMinute,
-    catalog,
-  });
-  if (!discCheck.ok) {
-    return { ok: false, error: discCheck.error };
+  if (hasServiceCancellation || touchedAircraftIds.size > 0) {
+    const discCheck = validateAllServiceDiscontinuations({
+      state: workingState,
+      nextBoundaryMinute,
+      catalog,
+    });
+    if (!discCheck.ok) {
+      return { ok: false, error: discCheck.error };
+    }
   }
 
   // 3. Validate that any upserted active through-services match at least one contiguous same-aircraft sequence.
@@ -1651,17 +1655,54 @@ export function applyCommandBatch(params: {
   }
 
   // 4. Global rolling 60/15-minute airport slot validation across all airlines, transitions, and steady-state rings.
-  const slotCheck = validateGlobalAirportSlots({
-    state: workingState,
-    nextBoundaryMinute,
-    catalog,
-  });
-  if (!slotCheck.ok) {
-    return { ok: false, error: slotCheck.error };
+  //    Only airports visited by `touchedAircraftIds` (before or after the batch) can have modified movement counts.
+  if (touchedAircraftIds.size > 0) {
+    const touchedAirports = new Set<AirportId>();
+    const collectAirportsForTouchedTails = (st: WorldState): void => {
+      for (const acId of touchedAircraftIds) {
+        const ac = st.fleet[acId];
+        if (ac) {
+          touchedAirports.add(ac.maintenanceBaseId);
+          touchedAirports.add(ac.currentAirportId);
+        }
+        const revs = getOrderedAircraftRevisions(st.schedules[acId]);
+        for (const rev of revs) {
+          for (const rot of rev.rotations) {
+            for (const leg of rot.legs) {
+              const svc = st.services[leg.serviceId] ?? workingState.services[leg.serviceId];
+              if (svc) {
+                touchedAirports.add(svc.originId);
+                touchedAirports.add(svc.destinationId);
+              }
+            }
+          }
+        }
+      }
+      for (const acId of touchedAircraftIds) {
+        for (const occ of getOccurrencesForAircraft(st.occurrences, acId)) {
+          touchedAirports.add(occ.originId);
+          touchedAirports.add(occ.destinationId);
+        }
+      }
+    };
+    collectAirportsForTouchedTails(state);
+    collectAirportsForTouchedTails(workingState);
+
+    const slotCheck = validateGlobalAirportSlots({
+      state: workingState,
+      nextBoundaryMinute,
+      catalog,
+      onlyAirportIds: touchedAirports,
+      baselineState: state,
+      touchedAircraftIds,
+    });
+    if (!slotCheck.ok) {
+      return { ok: false, error: slotCheck.error };
+    }
   }
 
   // 5. Refresh materialized uncommitted occurrences while preserving all frozen occurrences verbatim.
-  if (shouldMaterialize) {
+  if (shouldMaterialize && (touchedAircraftIds.size > 0 || hasServiceCancellation)) {
     workingState = refreshMaterializedOccurrences({
       state: workingState,
       catalog,

@@ -197,6 +197,9 @@ function verifyTailRingAndMaintenance(params: {
   return maxBaseIdle >= MIN_BASE_MAINTENANCE_MINUTES;
 }
 
+let ringSlotScratch = new Int32Array(2_048);
+let ringAddedScratch = new Int32Array(64);
+
 function checkRingMovementsWithinAirportCapacity(
   airport: AirportFixture,
   baseMovements: readonly number[],
@@ -209,27 +212,98 @@ function checkRingMovementsWithinAirportCapacity(
   ) {
     return false;
   }
-  const merged = [...baseMovements, ...addedMovements].sort((a, b) => a - b);
-  if (merged.length === 0) {
+
+  const baseLen = baseMovements.length;
+  const addLen = addedMovements.length;
+  const totalLen = baseLen + addLen;
+  if (totalLen === 0) {
     return true;
   }
 
-  const doubled = [...merged, ...merged.map((t) => t + MINUTES_PER_WEEK)];
+  if (ringSlotScratch.length < totalLen * 2) {
+    ringSlotScratch = new Int32Array(Math.max(totalLen * 4, 4_096));
+  }
+  if (ringAddedScratch.length < addLen) {
+    ringAddedScratch = new Int32Array(Math.max(addLen * 2, 128));
+  }
+
+  // Insertion-sort tiny `addedMovements` (1..14 elements) in-place in scratch buffer.
+  for (let i = 0; i < addLen; i += 1) {
+    const val = addedMovements[i] ?? 0;
+    let j = i - 1;
+    while (j >= 0 && (ringAddedScratch[j] ?? 0) > val) {
+      ringAddedScratch[j + 1] = ringAddedScratch[j] ?? 0;
+      j -= 1;
+    }
+    ringAddedScratch[j + 1] = val;
+  }
+
+  // Verify baseMovements is sorted ascending (always true from collectBackgroundAirportRingMovements).
+  let baseSorted = true;
+  for (let i = 1; i < baseLen; i += 1) {
+    if ((baseMovements[i] ?? 0) < (baseMovements[i - 1] ?? 0)) {
+      baseSorted = false;
+      break;
+    }
+  }
+
+  const doubled = ringSlotScratch;
+  if (baseSorted) {
+    let ib = 0;
+    let ia = 0;
+    let out = 0;
+    while (ib < baseLen && ia < addLen) {
+      const vb = baseMovements[ib] ?? 0;
+      const va = ringAddedScratch[ia] ?? 0;
+      if (vb <= va) {
+        doubled[out] = vb;
+        doubled[totalLen + out] = vb + MINUTES_PER_WEEK;
+        ib += 1;
+      } else {
+        doubled[out] = va;
+        doubled[totalLen + out] = va + MINUTES_PER_WEEK;
+        ia += 1;
+      }
+      out += 1;
+    }
+    while (ib < baseLen) {
+      const vb = baseMovements[ib] ?? 0;
+      doubled[out] = vb;
+      doubled[totalLen + out] = vb + MINUTES_PER_WEEK;
+      ib += 1;
+      out += 1;
+    }
+    while (ia < addLen) {
+      const va = ringAddedScratch[ia] ?? 0;
+      doubled[out] = va;
+      doubled[totalLen + out] = va + MINUTES_PER_WEEK;
+      ia += 1;
+      out += 1;
+    }
+  } else {
+    const merged = [...baseMovements, ...addedMovements].sort((a, b) => a - b);
+    for (let i = 0; i < totalLen; i += 1) {
+      const v = merged[i] ?? 0;
+      doubled[i] = v;
+      doubled[totalLen + i] = v + MINUTES_PER_WEEK;
+    }
+  }
+
+  const doubledLen = totalLen * 2;
   let r60 = 0;
   let r15 = 0;
 
-  for (let left = 0; left < merged.length; left += 1) {
-    const start = doubled[left];
-    if (start === undefined) continue;
+  for (let left = 0; left < totalLen; left += 1) {
+    const start = doubled[left] ?? 0;
 
-    while (r60 < doubled.length && (doubled[r60] ?? 0) < start + SLOT_WINDOW_60_MINUTES) {
+    while (r60 < doubledLen && (doubled[r60] ?? 0) < start + SLOT_WINDOW_60_MINUTES) {
       r60 += 1;
     }
     if (r60 - left > airport.movementsPerHour) {
       return false;
     }
 
-    while (r15 < doubled.length && (doubled[r15] ?? 0) < start + SLOT_WINDOW_15_MINUTES) {
+    while (r15 < doubledLen && (doubled[r15] ?? 0) < start + SLOT_WINDOW_15_MINUTES) {
       r15 += 1;
     }
     if (r15 - left > airport.movementsPer15Minutes) {
@@ -240,32 +314,41 @@ function checkRingMovementsWithinAirportCapacity(
   return true;
 }
 
-/**
- * Collects existing steady-state weekly ring movements (`[0, 10080)`) and transition-week frozen
- * movements at `touchedAirports` across all active non-sold aircraft in `state`, optionally excluding
- * `excludedAircraftId` (when rebuilding or augmenting that aircraft's own schedule).
- */
-export function collectBackgroundAirportRingMovements(params: {
-  readonly state: WorldState;
-  readonly catalog: CatalogIndex;
-  readonly touchedAirports: ReadonlySet<AirportId>;
-  readonly nextBoundaryMinute: SimMinute;
-  readonly excludedAircraftId?: AircraftId;
-}): Map<AirportId, number[]> {
-  const { state, catalog, touchedAirports, nextBoundaryMinute, excludedAircraftId } = params;
-  const map = new Map<AirportId, number[]>();
-  for (const aptId of touchedAirports) {
-    map.set(aptId, []);
+interface IndexedAirportMovement {
+  readonly aircraftId: AircraftId;
+  readonly minuteOfWeek: number;
+}
+
+const ringMovementIndexCache = new WeakMap<
+  WorldState,
+  Map<string, ReadonlyMap<AirportId, readonly IndexedAirportMovement[]>>
+>();
+
+function getOrBuildWorldRingMovementIndex(
+  state: WorldState,
+  catalog: CatalogIndex,
+  nextBoundaryMinute: SimMinute,
+): ReadonlyMap<AirportId, readonly IndexedAirportMovement[]> {
+  const key = `${catalog.cacheKey}|${String(nextBoundaryMinute)}`;
+  let byKey = ringMovementIndexCache.get(state);
+  const hit = byKey?.get(key);
+  if (hit) {
+    return hit;
   }
+
+  const map = new Map<AirportId, IndexedAirportMovement[]>();
+  const pushMov = (aptId: AirportId, aircraftId: AircraftId, minuteOfWeek: number): void => {
+    let list = map.get(aptId);
+    if (!list) {
+      list = [];
+      map.set(aptId, list);
+    }
+    list.push({ aircraftId, minuteOfWeek });
+  };
 
   for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
     const ac = state.fleet[acId];
-    if (
-      !ac ||
-      ac.id === excludedAircraftId ||
-      ac.lifecycle !== 'active' ||
-      ac.retirementEffectiveMinute !== null
-    ) {
+    if (!ac || ac.lifecycle !== 'active' || ac.retirementEffectiveMinute !== null) {
       continue;
     }
     const acType = catalog.aircraftTypes.get(ac.typeId);
@@ -282,48 +365,70 @@ export function collectBackgroundAirportRingMovements(params: {
         if (!svc) continue;
         const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
         const blockMinutes = computeLegBlockMinutes(dist, acType.cruiseKmh);
-        const depRing = floorMod(cursor, MINUTES_PER_WEEK);
-        const arrRing = floorMod(cursor + blockMinutes, MINUTES_PER_WEEK);
-
-        if (touchedAirports.has(svc.originId)) {
-          map.get(svc.originId)?.push(depRing);
-        }
-        if (touchedAirports.has(svc.destinationId)) {
-          map.get(svc.destinationId)?.push(arrRing);
-        }
+        pushMov(svc.originId, ac.id, floorMod(cursor, MINUTES_PER_WEEK));
+        pushMov(svc.destinationId, ac.id, floorMod(cursor + blockMinutes, MINUTES_PER_WEEK));
         cursor += blockMinutes + leg.dwellAfterArrivalMinutes;
       }
     }
   }
 
-  // Also ensure we respect any carry-in / frozen occurrences on retiring or transitioning tails in the opening week.
   const weekStart = Number(nextBoundaryMinute);
   const weekEnd = weekStart + MINUTES_PER_WEEK;
   for (const occ of Object.values(state.occurrences)) {
-    if (occ.aircraftId === excludedAircraftId) continue;
     const ac = state.fleet[occ.aircraftId];
     if (!ac || (ac.lifecycle === 'active' && ac.retirementEffectiveMinute === null)) {
-      // Steady-state active aircraft are already represented above.
       continue;
     }
-    if (
-      Number(occ.departureMinute) >= weekStart &&
-      Number(occ.departureMinute) < weekEnd &&
-      touchedAirports.has(occ.originId)
-    ) {
-      map.get(occ.originId)?.push(floorMod(Number(occ.departureMinute), MINUTES_PER_WEEK));
+    if (Number(occ.departureMinute) >= weekStart && Number(occ.departureMinute) < weekEnd) {
+      pushMov(occ.originId, occ.aircraftId, floorMod(Number(occ.departureMinute), MINUTES_PER_WEEK));
     }
-    if (
-      Number(occ.arrivalMinute) >= weekStart &&
-      Number(occ.arrivalMinute) < weekEnd &&
-      touchedAirports.has(occ.destinationId)
-    ) {
-      map.get(occ.destinationId)?.push(floorMod(Number(occ.arrivalMinute), MINUTES_PER_WEEK));
+    if (Number(occ.arrivalMinute) >= weekStart && Number(occ.arrivalMinute) < weekEnd) {
+      pushMov(occ.destinationId, occ.aircraftId, floorMod(Number(occ.arrivalMinute), MINUTES_PER_WEEK));
     }
   }
 
-  for (const arr of map.values()) {
-    arr.sort((a, b) => a - b);
+  for (const list of map.values()) {
+    list.sort((a, b) => a.minuteOfWeek - b.minuteOfWeek);
+  }
+
+  if (!byKey) {
+    byKey = new Map();
+    ringMovementIndexCache.set(state, byKey);
+  }
+  byKey.set(key, map);
+  return map;
+}
+
+/**
+ * Collects existing steady-state weekly ring movements (`[0, 10080)`) and transition-week frozen
+ * movements at `touchedAirports` across all active non-sold aircraft in `state`, optionally excluding
+ * `excludedAircraftId` (when rebuilding or augmenting that aircraft's own schedule).
+ */
+export function collectBackgroundAirportRingMovements(params: {
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+  readonly touchedAirports: ReadonlySet<AirportId>;
+  readonly nextBoundaryMinute: SimMinute;
+  readonly excludedAircraftId?: AircraftId;
+}): Map<AirportId, number[]> {
+  const { state, catalog, touchedAirports, nextBoundaryMinute, excludedAircraftId } = params;
+  const worldIndex = getOrBuildWorldRingMovementIndex(state, catalog, nextBoundaryMinute);
+  const map = new Map<AirportId, number[]>();
+
+  for (const aptId of touchedAirports) {
+    const entries = worldIndex.get(aptId);
+    if (!entries || entries.length === 0) {
+      map.set(aptId, []);
+      continue;
+    }
+    const times: number[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry && entry.aircraftId !== excludedAircraftId) {
+        times.push(entry.minuteOfWeek);
+      }
+    }
+    map.set(aptId, times);
   }
   return map;
 }

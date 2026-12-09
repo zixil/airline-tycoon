@@ -6,7 +6,11 @@ import {
   type CostFixed,
   type Difficulty,
 } from '@airline-tycoon/shared';
-import type { CatalogIndex, SimulationEconomicConfig } from '@airline-tycoon/simulation';
+import {
+  refreshMaterializedOccurrences,
+  type CatalogIndex,
+  type SimulationEconomicConfig,
+} from '@airline-tycoon/simulation';
 import {
   generateAiCandidatePlans,
   type AiCandidatePlan,
@@ -445,7 +449,14 @@ export function planRivalAirlineWeek(
       currentWeekIndex: snapshot.weekIndex,
       partnershipCooldownMemory: workingPartnershipCooldownMemory,
     });
-    workingState = winner.forecast.postBatchState;
+    workingState =
+      roundIndex < maxActions
+        ? refreshMaterializedOccurrences({
+            state: winner.forecast.postBatchState,
+            catalog,
+            nextBoundaryMinute: snapshot.nextBoundaryMinute,
+          })
+        : winner.forecast.postBatchState;
     workingEstimatedOperatingCostCents = winner.forecast.postPlanRecurringWeeklyOperatingCostCents;
 
     const stampedExpectedVersion = params.batchExpectedVersion ?? snapshot.currentVersion;

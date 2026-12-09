@@ -116,11 +116,22 @@ export interface WorldServiceOptions {
   readonly coordinator?: FencedWorldAdvanceCoordinator;
 }
 
+interface VerifiedWorldReadCacheEntry {
+  readonly version: number;
+  readonly eventCursor: string;
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+}
+
+const MAX_VERIFIED_WORLD_READ_CACHE = 16;
+
 export class WorldService {
   private readonly persistence: Persistence;
   private readonly localActorId: string;
   private readonly coordinator: FencedWorldAdvanceCoordinator;
   private readonly inFlightJobs = new Set<Promise<void>>();
+  private readonly catalogIndexCache = new Map<string, CatalogIndex>();
+  private readonly verifiedReadCache = new Map<WorldId, VerifiedWorldReadCacheEntry>();
   private defaultCatalogCache: { readonly bundle: CatalogBundle; readonly contentHash: string } | null;
 
   public constructor(options: WorldServiceOptions) {
@@ -153,6 +164,34 @@ export class WorldService {
     };
   }
 
+  private getOrCreateCatalogIndex(bundle: CatalogBundle): CatalogIndex {
+    const key = `${bundle.catalogId}@${bundle.version}`;
+    const existing = this.catalogIndexCache.get(key);
+    if (existing) {
+      return existing;
+    }
+    const created = createCatalogIndex(bundle);
+    this.catalogIndexCache.set(key, created);
+    return created;
+  }
+
+  private rememberVerifiedWorldState(
+    worldId: WorldId,
+    version: number,
+    eventCursor: string,
+    state: WorldState,
+    catalog: CatalogIndex,
+  ): void {
+    this.verifiedReadCache.delete(worldId);
+    if (this.verifiedReadCache.size >= MAX_VERIFIED_WORLD_READ_CACHE) {
+      const oldest = this.verifiedReadCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.verifiedReadCache.delete(oldest);
+      }
+    }
+    this.verifiedReadCache.set(worldId, { version, eventCursor, state, catalog });
+  }
+
   private async ensureCatalogAvailable(
     requestedCatalogId?: CatalogId,
   ): Promise<{ readonly bundle: CatalogBundle; readonly catalogIndex: CatalogIndex }> {
@@ -160,12 +199,15 @@ export class WorldService {
       const existing = await this.persistence.worlds.getCatalogBundle(requestedCatalogId);
       if (existing) {
         this.coordinator.registerCatalogBundle(existing.bundle);
-        return { bundle: existing.bundle, catalogIndex: createCatalogIndex(existing.bundle) };
+        return {
+          bundle: existing.bundle,
+          catalogIndex: this.getOrCreateCatalogIndex(existing.bundle),
+        };
       }
       const def = this.getDefaultCatalog();
       if (def.bundle.catalogId === requestedCatalogId) {
         await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
-        return { bundle: def.bundle, catalogIndex: createCatalogIndex(def.bundle) };
+        return { bundle: def.bundle, catalogIndex: this.getOrCreateCatalogIndex(def.bundle) };
       }
       throw new ApiHttpError({
         statusCode: 404,
@@ -181,7 +223,7 @@ export class WorldService {
       await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
     }
     this.coordinator.registerCatalogBundle(def.bundle);
-    return { bundle: def.bundle, catalogIndex: createCatalogIndex(def.bundle) };
+    return { bundle: def.bundle, catalogIndex: this.getOrCreateCatalogIndex(def.bundle) };
   }
 
   private findPlayerAirline(state: WorldState): AirlineState {
@@ -196,7 +238,7 @@ export class WorldService {
     return human;
   }
 
-  private async loadOwnedWorld(worldId: WorldId) {
+  private async assertOwnedWorldRecord(worldId: WorldId) {
     const world = await this.persistence.worlds.getWorld(worldId);
     if (!world) {
       throw new ApiHttpError({
@@ -214,10 +256,57 @@ export class WorldService {
         details: { worldId },
       });
     }
+    return world;
+  }
+
+  private async resolveCatalogForWorldRecord(catalogId: CatalogId): Promise<CatalogIndex> {
+    const def = this.defaultCatalogCache;
+    if (def && def.bundle.catalogId === catalogId) {
+      return this.getOrCreateCatalogIndex(def.bundle);
+    }
+    const persisted = await this.persistence.worlds.getCatalogBundle(catalogId);
+    if (!persisted) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Catalog "${catalogId}" not found`,
+        details: { catalogId },
+      });
+    }
+    this.coordinator.registerCatalogBundle(persisted.bundle);
+    return this.getOrCreateCatalogIndex(persisted.bundle);
+  }
+
+  private async loadOwnedWorld(worldId: WorldId) {
+    const world = await this.assertOwnedWorldRecord(worldId);
+    const cached = this.verifiedReadCache.get(worldId);
+    if (
+      cached &&
+      cached.version === world.currentVersion &&
+      cached.eventCursor === world.eventCursor
+    ) {
+      const playerAirline = this.findPlayerAirline(cached.state);
+      return {
+        world,
+        state: cached.state,
+        catalog: cached.catalog,
+        playerAirline,
+      };
+    }
+
+    const catalog = await this.resolveCatalogForWorldRecord(world.catalogId);
     const recovered = await recoverAuthoritativeWorldState({
       repo: this.persistence.worlds,
       worldId,
+      catalog,
     });
+    this.rememberVerifiedWorldState(
+      worldId,
+      recovered.world.currentVersion,
+      recovered.world.eventCursor,
+      recovered.state,
+      recovered.catalog,
+    );
     const playerAirline = this.findPlayerAirline(recovered.state);
     return {
       world: recovered.world,
@@ -493,6 +582,14 @@ export class WorldService {
       },
     });
 
+    this.rememberVerifiedWorldState(
+      worldId,
+      created.world.currentVersion,
+      created.world.eventCursor,
+      created.state,
+      catalogIndex,
+    );
+
     return this.buildWorldSummaryResponse(worldId, created.state, created.world);
   }
 
@@ -523,7 +620,8 @@ export class WorldService {
     worldId: WorldId,
     query: ListAirportsQuery,
   ): Promise<ListAirportsResponse> {
-    const { world, catalog } = await this.loadOwnedWorld(worldId);
+    const world = await this.assertOwnedWorldRecord(worldId);
+    const catalog = await this.resolveCatalogForWorldRecord(world.catalogId);
     let filtered = [...catalog.sortedAirports];
 
     if (query.region) {
@@ -656,30 +754,77 @@ export class WorldService {
     const toMin = fromMin + MINUTES_PER_WEEK;
     const occurrencesView: PublicScheduledLegView[] = [];
 
+    // Pre-index aircraft IDs that already have frozen/materialized occurrences touching `pagedServiceIds`
+    // so we skip `materializeAircraftOccurrences` on unrelated aircraft (vital on 1,772..9,380-aircraft Tier M/L worlds!).
+    const aircraftWithPagedExistingOcc = new Set<string>();
+    if (pagedServiceIds.size > 0) {
+      for (const occ of Object.values(state.occurrences)) {
+        if (
+          occ.departureMinute >= fromMin &&
+          occ.departureMinute < toMin &&
+          pagedServiceIds.has(occ.serviceId)
+        ) {
+          aircraftWithPagedExistingOcc.add(occ.aircraftId);
+        }
+      }
+    }
+
     for (const ac of Object.values(state.fleet)) {
       if (ac.lifecycle === 'sold') continue;
       if (targetAirlineId && ac.ownerAirlineId !== targetAirlineId) continue;
+      if (pagedServiceIds.size === 0) break;
 
       const isOwn = ac.ownerAirlineId === playerAirline.id;
       const sched = state.schedules[ac.id];
       if (!sched) continue;
 
+      const visiblePending = isOwn
+        ? sched.pendingRevisions
+        : sched.pendingRevisions.filter((r) => r.effectiveFromMinute <= state.clock.simMinute);
+
+      let referencesPagedService = aircraftWithPagedExistingOcc.has(ac.id);
+      if (!referencesPagedService) {
+        const checkRev = (rev: typeof sched.activeRevision) => {
+          if (!rev) return false;
+          for (const rot of rev.rotations) {
+            for (const leg of rot.legs) {
+              if (pagedServiceIds.has(leg.serviceId)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+        if (checkRev(sched.activeRevision)) {
+          referencesPagedService = true;
+        } else {
+          for (const rev of visiblePending) {
+            if (checkRev(rev)) {
+              referencesPagedService = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!referencesPagedService) {
+        continue;
+      }
+
       // For rival aircraft, strip unactivated pending revisions (effectiveFromMinute > clock.simMinute)
       // so rival future plans are never leaked!
-      const stateForMat: WorldState = isOwn
-        ? state
-        : {
-            ...state,
-            schedules: {
-              ...state.schedules,
-              [ac.id]: {
-                ...sched,
-                pendingRevisions: sched.pendingRevisions.filter(
-                  (r) => r.effectiveFromMinute <= state.clock.simMinute,
-                ),
+      const stateForMat: WorldState =
+        isOwn || visiblePending.length === sched.pendingRevisions.length
+          ? state
+          : {
+              ...state,
+              schedules: {
+                ...state.schedules,
+                [ac.id]: {
+                  ...sched,
+                  pendingRevisions: visiblePending,
+                },
               },
-            },
-          };
+            };
 
       const legs = materializeAircraftOccurrences({
         state: stateForMat,
@@ -1100,7 +1245,7 @@ export class WorldService {
   }
 
   public async getJob(worldId: WorldId, jobId: JobId): Promise<GetJobResponse> {
-    await this.loadOwnedWorld(worldId);
+    await this.assertOwnedWorldRecord(worldId);
     const job = await this.persistence.worlds.getJob(worldId, jobId);
     if (!job) {
       throw new ApiHttpError({
@@ -1274,6 +1419,14 @@ export class WorldService {
         newWorldId,
         ownerId: this.localActorId,
       });
+      const importedCatalog = await this.resolveCatalogForWorldRecord(imported.world.catalogId);
+      this.rememberVerifiedWorldState(
+        imported.world.id,
+        imported.world.currentVersion,
+        imported.world.eventCursor,
+        imported.state,
+        importedCatalog,
+      );
       return await this.buildWorldSummaryResponse(imported.world.id, imported.state, imported.world);
     } catch (err) {
       if (err instanceof SaveImportValidationError) {

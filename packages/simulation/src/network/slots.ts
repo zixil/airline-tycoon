@@ -2,6 +2,7 @@ import {
   MINUTES_PER_WEEK,
   compareCodepoint,
   floorMod,
+  type AircraftId,
   type AirportFixture,
   type AirportId,
   type SimMinute,
@@ -12,10 +13,11 @@ import {
   type ValidationResult,
 } from '../fleet/feasibility.js';
 import {
+  getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   materializeAircraftOccurrences,
 } from '../fleet/schedule.js';
-import type { WorldState } from '../world/index.js';
+import type { ScheduledLegState, WorldState } from '../world/index.js';
 import type { CatalogIndex } from './catalog.js';
 
 export const SLOT_WINDOW_60_MINUTES = 60;
@@ -141,29 +143,209 @@ function checkRollingWindowsOnSortedMovements(params: {
   return null;
 }
 
-function estimateMaxRotationDuration(state: WorldState, catalog: CatalogIndex): number {
+function computeSingleAircraftMaxRotationDuration(
+  state: WorldState,
+  aircraftId: AircraftId,
+  catalog: CatalogIndex,
+): number {
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft || aircraft.lifecycle === 'sold') return 0;
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!aircraftType) return 0;
   let maxDuration = 0;
-  for (const aircraft of Object.values(state.fleet)) {
-    if (aircraft.lifecycle === 'sold') continue;
-    const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
-    if (!aircraftType) continue;
-    const revisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
-    for (const rev of revisions) {
-      for (const rot of rev.rotations) {
-        let dur = 0;
-        for (const leg of rot.legs) {
-          const svc = state.services[leg.serviceId];
-          if (!svc) continue;
-          const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-          dur += computeLegBlockMinutes(dist, aircraftType.cruiseKmh) + leg.dwellAfterArrivalMinutes;
-        }
-        if (dur > maxDuration) {
-          maxDuration = dur;
-        }
+  const revisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
+  for (const rev of revisions) {
+    for (const rot of rev.rotations) {
+      let dur = 0;
+      for (const leg of rot.legs) {
+        const svc = state.services[leg.serviceId];
+        if (!svc) continue;
+        const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+        dur += computeLegBlockMinutes(dist, aircraftType.cruiseKmh) + leg.dwellAfterArrivalMinutes;
+      }
+      if (dur > maxDuration) {
+        maxDuration = dur;
       }
     }
   }
   return maxDuration;
+}
+
+function estimateMaxRotationDuration(state: WorldState, catalog: CatalogIndex): number {
+  let maxDuration = 0;
+  for (const aircraft of Object.values(state.fleet)) {
+    const dur = computeSingleAircraftMaxRotationDuration(state, aircraft.id, catalog);
+    if (dur > maxDuration) {
+      maxDuration = dur;
+    }
+  }
+  return maxDuration;
+}
+
+interface RingLegMovementPair {
+  readonly originId: AirportId;
+  readonly depRing: number;
+  readonly destinationId: AirportId;
+  readonly arrRing: number;
+}
+
+interface BaselineAnchorEntry {
+  readonly aircraftId: AircraftId;
+  readonly minute: number;
+  readonly addToAnchors: boolean;
+}
+
+interface CachedBaselineSlotIndex {
+  readonly sortedDurationsDesc: readonly { readonly aircraftId: AircraftId; readonly duration: number }[];
+  readonly anchorEntries: readonly BaselineAnchorEntry[];
+  readonly aircraftIdsByAirport: ReadonlyMap<AirportId, readonly AircraftId[]>;
+  readonly intervalOccurrencesByKey: Map<string, Map<AircraftId, readonly ScheduledLegState[]>>;
+  readonly ringLegsByAircraft: Map<AircraftId, readonly RingLegMovementPair[]>;
+}
+
+const baselineSlotIndexCache = new WeakMap<
+  WorldState,
+  Map<string, CachedBaselineSlotIndex>
+>();
+
+function getOrBuildBaselineSlotIndex(
+  baselineState: WorldState,
+  catalog: CatalogIndex,
+  nextBoundaryMinute: SimMinute,
+): CachedBaselineSlotIndex {
+  const cacheKey = `${catalog.cacheKey}|${String(nextBoundaryMinute)}`;
+  let byKey = baselineSlotIndexCache.get(baselineState);
+  const hit = byKey?.get(cacheKey);
+  if (hit) {
+    return hit;
+  }
+
+  const horizonStart = Math.max(0, Number(nextBoundaryMinute) - SLOT_WINDOW_60_MINUTES);
+  const durations: { readonly aircraftId: AircraftId; readonly duration: number }[] = [];
+  const anchorEntries: BaselineAnchorEntry[] = [];
+  const airportAcSets = new Map<AirportId, Set<AircraftId>>();
+
+  const recordAirportTouch = (airportId: AirportId, aircraftId: AircraftId): void => {
+    let set = airportAcSets.get(airportId);
+    if (!set) {
+      set = new Set<AircraftId>();
+      airportAcSets.set(airportId, set);
+    }
+    set.add(aircraftId);
+  };
+
+  for (const acIdStr of Object.keys(baselineState.fleet).sort(compareCodepoint)) {
+    const ac = baselineState.fleet[acIdStr];
+    if (!ac || ac.lifecycle === 'sold') continue;
+    const acId = ac.id;
+
+    recordAirportTouch(ac.maintenanceBaseId, acId);
+    recordAirportTouch(ac.currentAirportId, acId);
+
+    const dur = computeSingleAircraftMaxRotationDuration(baselineState, acId, catalog);
+    if (dur > 0) {
+      durations.push({ aircraftId: acId, duration: dur });
+    }
+
+    if (ac.retirementEffectiveMinute !== null) {
+      anchorEntries.push({
+        aircraftId: acId,
+        minute: ac.retirementEffectiveMinute,
+        addToAnchors: true,
+      });
+    }
+
+    const revisions = getOrderedAircraftRevisions(baselineState.schedules[acId]);
+    for (const rev of revisions) {
+      if (rev.effectiveFromMinute >= nextBoundaryMinute || rev.effectiveFromMinute > Number(nextBoundaryMinute)) {
+        anchorEntries.push({
+          aircraftId: acId,
+          minute: rev.effectiveFromMinute,
+          addToAnchors: rev.effectiveFromMinute >= nextBoundaryMinute,
+        });
+      }
+      for (const rot of rev.rotations) {
+        for (const leg of rot.legs) {
+          const svc = baselineState.services[leg.serviceId];
+          if (svc) {
+            recordAirportTouch(svc.originId, acId);
+            recordAirportTouch(svc.destinationId, acId);
+          }
+        }
+      }
+    }
+  }
+
+  for (const occ of Object.values(baselineState.occurrences)) {
+    recordAirportTouch(occ.originId, occ.aircraftId);
+    recordAirportTouch(occ.destinationId, occ.aircraftId);
+    if ((occ.frozen || occ.reservedSeats > 0) && occ.arrivalMinute >= horizonStart) {
+      anchorEntries.push({
+        aircraftId: occ.aircraftId,
+        minute: occ.arrivalMinute,
+        addToAnchors: true,
+      });
+    }
+  }
+
+  durations.sort((a, b) =>
+    b.duration !== a.duration ? b.duration - a.duration : compareCodepoint(a.aircraftId, b.aircraftId),
+  );
+
+  const aircraftIdsByAirport = new Map<AirportId, readonly AircraftId[]>();
+  for (const [aptId, set] of airportAcSets.entries()) {
+    aircraftIdsByAirport.set(aptId, [...set].sort(compareCodepoint));
+  }
+
+  const built: CachedBaselineSlotIndex = {
+    sortedDurationsDesc: durations,
+    anchorEntries,
+    aircraftIdsByAirport,
+    intervalOccurrencesByKey: new Map<string, Map<AircraftId, readonly ScheduledLegState[]>>(),
+    ringLegsByAircraft: new Map<AircraftId, readonly RingLegMovementPair[]>(),
+  };
+  if (!byKey) {
+    byKey = new Map<string, CachedBaselineSlotIndex>();
+    baselineSlotIndexCache.set(baselineState, byKey);
+  }
+  byKey.set(cacheKey, built);
+  return built;
+}
+
+function computeSingleAircraftRingLegs(
+  state: WorldState,
+  aircraftId: AircraftId,
+  catalog: CatalogIndex,
+): readonly RingLegMovementPair[] {
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft || aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
+    return [];
+  }
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!aircraftType) return [];
+  const orderedRevisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
+  const finalRev = orderedRevisions[orderedRevisions.length - 1];
+  if (!finalRev || finalRev.rotations.length === 0) {
+    return [];
+  }
+  const out: RingLegMovementPair[] = [];
+  for (const rot of finalRev.rotations) {
+    let cursor = rot.departureMinuteOfWeek;
+    for (const leg of rot.legs) {
+      const svc = state.services[leg.serviceId];
+      if (!svc) continue;
+      const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+      const blockMinutes = computeLegBlockMinutes(dist, aircraftType.cruiseKmh);
+      out.push({
+        originId: svc.originId,
+        depRing: floorMod(cursor, MINUTES_PER_WEEK),
+        destinationId: svc.destinationId,
+        arrRing: floorMod(cursor + blockMinutes, MINUTES_PER_WEEK),
+      });
+      cursor += blockMinutes + leg.dwellAfterArrivalMinutes;
+    }
+  }
+  return out;
 }
 
 /**
@@ -182,40 +364,123 @@ export function validateGlobalAirportSlots(params: {
   readonly nextBoundaryMinute: SimMinute;
   readonly catalog: CatalogIndex;
   readonly forceFullExpansion?: boolean;
+  /**
+   * Optional subset of airports whose movement timelines could have changed (e.g., all airports
+   * touched by `touchedAircraftIds` before and after an atomic `CommandBatch`).
+   * When omitted (`validateWorldStateInvariants`), validates every airport in the world.
+   */
+  readonly onlyAirportIds?: ReadonlySet<AirportId>;
+  /**
+   * Optional pre-batch `WorldState` + `touchedAircraftIds` delta hint from `applyCommandBatch`.
+   * Allows memoizing background movement timelines of untouched aircraft across candidate evaluations.
+   */
+  readonly baselineState?: WorldState;
+  readonly touchedAircraftIds?: ReadonlySet<AircraftId>;
 }): ValidationResult<SlotValidationSummary> {
-  const { state, nextBoundaryMinute, catalog } = params;
+  const { state, nextBoundaryMinute, catalog, onlyAirportIds, baselineState, touchedAircraftIds } =
+    params;
+  if (onlyAirportIds && onlyAirportIds.size === 0) {
+    return {
+      ok: true,
+      value: {
+        checkedIntervals: [],
+        totalTransitionMovements: 0,
+        totalSteadyStateRingMovements: 0,
+      },
+    };
+  }
   const forceFullExpansion = params.forceFullExpansion ?? false;
-
   const horizonStart = Math.max(0, Number(nextBoundaryMinute) - SLOT_WINDOW_60_MINUTES);
-  const maxRotationDuration = estimateMaxRotationDuration(state, catalog);
 
+  const baseIdx =
+    baselineState && touchedAircraftIds && onlyAirportIds
+      ? getOrBuildBaselineSlotIndex(baselineState, catalog, nextBoundaryMinute)
+      : null;
+
+  let maxRotationDuration = 0;
   const anchorMinutes = new Set<number>([Number(nextBoundaryMinute)]);
   let maxPendingEffectiveMinute = Number(nextBoundaryMinute);
 
-  for (const aircraft of Object.values(state.fleet)) {
-    if (aircraft.lifecycle === 'sold') continue;
-    if (aircraft.retirementEffectiveMinute !== null) {
-      anchorMinutes.add(aircraft.retirementEffectiveMinute);
-      if (aircraft.retirementEffectiveMinute > maxPendingEffectiveMinute) {
-        maxPendingEffectiveMinute = aircraft.retirementEffectiveMinute;
+  if (baseIdx && touchedAircraftIds) {
+    for (const item of baseIdx.sortedDurationsDesc) {
+      if (!touchedAircraftIds.has(item.aircraftId)) {
+        maxRotationDuration = item.duration;
+        break;
       }
     }
-    const revisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
-    for (const rev of revisions) {
-      if (rev.effectiveFromMinute >= nextBoundaryMinute) {
-        anchorMinutes.add(rev.effectiveFromMinute);
-      }
-      if (rev.effectiveFromMinute > maxPendingEffectiveMinute) {
-        maxPendingEffectiveMinute = rev.effectiveFromMinute;
+    for (const acId of touchedAircraftIds) {
+      const dur = computeSingleAircraftMaxRotationDuration(state, acId, catalog);
+      if (dur > maxRotationDuration) {
+        maxRotationDuration = dur;
       }
     }
-  }
 
-  for (const occ of Object.values(state.occurrences)) {
-    if ((occ.frozen || occ.reservedSeats > 0) && occ.arrivalMinute >= horizonStart) {
-      anchorMinutes.add(occ.arrivalMinute);
-      if (occ.arrivalMinute > maxPendingEffectiveMinute) {
-        maxPendingEffectiveMinute = occ.arrivalMinute;
+    for (const entry of baseIdx.anchorEntries) {
+      if (touchedAircraftIds.has(entry.aircraftId)) continue;
+      if (entry.addToAnchors) {
+        anchorMinutes.add(entry.minute);
+      }
+      if (entry.minute > maxPendingEffectiveMinute) {
+        maxPendingEffectiveMinute = entry.minute;
+      }
+    }
+
+    for (const acId of touchedAircraftIds) {
+      const aircraft = state.fleet[acId];
+      if (aircraft && aircraft.lifecycle !== 'sold') {
+        if (aircraft.retirementEffectiveMinute !== null) {
+          anchorMinutes.add(aircraft.retirementEffectiveMinute);
+          if (aircraft.retirementEffectiveMinute > maxPendingEffectiveMinute) {
+            maxPendingEffectiveMinute = aircraft.retirementEffectiveMinute;
+          }
+        }
+        const revisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
+        for (const rev of revisions) {
+          if (rev.effectiveFromMinute >= nextBoundaryMinute) {
+            anchorMinutes.add(rev.effectiveFromMinute);
+          }
+          if (rev.effectiveFromMinute > maxPendingEffectiveMinute) {
+            maxPendingEffectiveMinute = rev.effectiveFromMinute;
+          }
+        }
+      }
+      for (const occ of getOccurrencesForAircraft(state.occurrences, acId)) {
+        if ((occ.frozen || occ.reservedSeats > 0) && occ.arrivalMinute >= horizonStart) {
+          anchorMinutes.add(occ.arrivalMinute);
+          if (occ.arrivalMinute > maxPendingEffectiveMinute) {
+            maxPendingEffectiveMinute = occ.arrivalMinute;
+          }
+        }
+      }
+    }
+  } else {
+    maxRotationDuration = estimateMaxRotationDuration(state, catalog);
+
+    for (const aircraft of Object.values(state.fleet)) {
+      if (aircraft.lifecycle === 'sold') continue;
+      if (aircraft.retirementEffectiveMinute !== null) {
+        anchorMinutes.add(aircraft.retirementEffectiveMinute);
+        if (aircraft.retirementEffectiveMinute > maxPendingEffectiveMinute) {
+          maxPendingEffectiveMinute = aircraft.retirementEffectiveMinute;
+        }
+      }
+      const revisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
+      for (const rev of revisions) {
+        if (rev.effectiveFromMinute >= nextBoundaryMinute) {
+          anchorMinutes.add(rev.effectiveFromMinute);
+        }
+        if (rev.effectiveFromMinute > maxPendingEffectiveMinute) {
+          maxPendingEffectiveMinute = rev.effectiveFromMinute;
+        }
+      }
+    }
+
+    for (const occ of Object.values(state.occurrences)) {
+      if ((occ.frozen || occ.reservedSeats > 0) && occ.arrivalMinute >= horizonStart) {
+        anchorMinutes.add(occ.arrivalMinute);
+        if (occ.arrivalMinute > maxPendingEffectiveMinute) {
+          maxPendingEffectiveMinute = occ.arrivalMinute;
+        }
       }
     }
   }
@@ -239,35 +504,131 @@ export function validateGlobalAirportSlots(params: {
     checkedIntervals = mergeIntervals(rawWindows);
   }
 
-  const fleetIds = Object.keys(state.fleet).sort(compareCodepoint);
+  let fleetIds: string[];
+  if (baseIdx && touchedAircraftIds && onlyAirportIds) {
+    const relevantAcSet = new Set<string>();
+    for (const aptId of onlyAirportIds) {
+      const list = baseIdx.aircraftIdsByAirport.get(aptId);
+      if (list) {
+        for (const acId of list) {
+          if (!touchedAircraftIds.has(acId)) {
+            relevantAcSet.add(acId);
+          }
+        }
+      }
+    }
+    for (const acId of touchedAircraftIds) {
+      if (state.fleet[acId] !== undefined) {
+        relevantAcSet.add(acId);
+      }
+    }
+    fleetIds = [...relevantAcSet].sort(compareCodepoint);
+  } else {
+    fleetIds = Object.keys(state.fleet).sort(compareCodepoint);
+    if (onlyAirportIds) {
+      const relevantAcSet = new Set<string>();
+      for (const occ of Object.values(state.occurrences)) {
+        if (onlyAirportIds.has(occ.originId) || onlyAirportIds.has(occ.destinationId)) {
+          relevantAcSet.add(occ.aircraftId);
+        }
+      }
+      for (const rawAircraftId of fleetIds) {
+        if (relevantAcSet.has(rawAircraftId)) continue;
+        const ac = state.fleet[rawAircraftId];
+        if (!ac || ac.lifecycle === 'sold') continue;
+        if (onlyAirportIds.has(ac.maintenanceBaseId) || onlyAirportIds.has(ac.currentAirportId)) {
+          relevantAcSet.add(rawAircraftId);
+          continue;
+        }
+        const revs = getOrderedAircraftRevisions(state.schedules[rawAircraftId]);
+        let touches = false;
+        for (const rev of revs) {
+          for (const rot of rev.rotations) {
+            for (const leg of rot.legs) {
+              const svc = state.services[leg.serviceId];
+              if (svc && (onlyAirportIds.has(svc.originId) || onlyAirportIds.has(svc.destinationId))) {
+                touches = true;
+                break;
+              }
+            }
+            if (touches) break;
+          }
+          if (touches) break;
+        }
+        if (touches) {
+          relevantAcSet.add(rawAircraftId);
+        }
+      }
+      fleetIds = fleetIds.filter((id) => relevantAcSet.has(id));
+    }
+  }
+
   let totalTransitionMovements = 0;
 
   // 1. Validate each materialized transition interval across all carriers.
   for (const interval of checkedIntervals) {
     const movementsByAirport = new Map<AirportId, number[]>();
+    const intervalKey = `${String(interval.startMinute)}:${String(interval.endMinute)}`;
+    let cachedIntervalByAc = baseIdx?.intervalOccurrencesByKey.get(intervalKey);
+    if (baseIdx && !cachedIntervalByAc) {
+      cachedIntervalByAc = new Map<AircraftId, readonly ScheduledLegState[]>();
+      baseIdx.intervalOccurrencesByKey.set(intervalKey, cachedIntervalByAc);
+    }
 
     for (const rawAircraftId of fleetIds) {
       const aircraft = state.fleet[rawAircraftId];
       if (!aircraft) continue;
+      const acId = aircraft.id;
+      const isUntouched = Boolean(
+        baseIdx && baselineState && touchedAircraftIds && !touchedAircraftIds.has(acId),
+      );
 
-      const occurrences = materializeAircraftOccurrences({
-        state,
-        aircraftId: aircraft.id,
-        catalog,
-        fromMinute: interval.startMinute,
-        toMinute: interval.endMinute,
-        includeCarryIn: true,
-        committedBeforeMinute: nextBoundaryMinute,
-      });
+      let occurrences: readonly ScheduledLegState[];
+      if (isUntouched && baselineState && cachedIntervalByAc) {
+        const hit = cachedIntervalByAc.get(acId);
+        if (hit) {
+          occurrences = hit;
+        } else {
+          const computed = materializeAircraftOccurrences({
+            state: baselineState,
+            aircraftId: acId,
+            catalog,
+            fromMinute: interval.startMinute,
+            toMinute: interval.endMinute,
+            includeCarryIn: true,
+            committedBeforeMinute: nextBoundaryMinute,
+          });
+          cachedIntervalByAc.set(acId, computed);
+          occurrences = computed;
+        }
+      } else {
+        occurrences = materializeAircraftOccurrences({
+          state,
+          aircraftId: acId,
+          catalog,
+          fromMinute: interval.startMinute,
+          toMinute: interval.endMinute,
+          includeCarryIn: true,
+          committedBeforeMinute: nextBoundaryMinute,
+        });
+      }
 
       for (const occ of occurrences) {
-        if (occ.departureMinute >= interval.startMinute && occ.departureMinute < interval.endMinute) {
+        if (
+          occ.departureMinute >= interval.startMinute &&
+          occ.departureMinute < interval.endMinute &&
+          (!onlyAirportIds || onlyAirportIds.has(occ.originId))
+        ) {
           const depList = movementsByAirport.get(occ.originId) ?? [];
           depList.push(occ.departureMinute);
           movementsByAirport.set(occ.originId, depList);
           totalTransitionMovements += 1;
         }
-        if (occ.arrivalMinute >= interval.startMinute && occ.arrivalMinute < interval.endMinute) {
+        if (
+          occ.arrivalMinute >= interval.startMinute &&
+          occ.arrivalMinute < interval.endMinute &&
+          (!onlyAirportIds || onlyAirportIds.has(occ.destinationId))
+        ) {
           const arrList = movementsByAirport.get(occ.destinationId) ?? [];
           arrList.push(occ.arrivalMinute);
           movementsByAirport.set(occ.destinationId, arrList);
@@ -310,38 +671,38 @@ export function validateGlobalAirportSlots(params: {
 
   for (const rawAircraftId of fleetIds) {
     const aircraft = state.fleet[rawAircraftId];
-    if (!aircraft || aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
-      continue;
+    if (!aircraft) continue;
+    const acId = aircraft.id;
+    const isUntouched = Boolean(
+      baseIdx && baselineState && touchedAircraftIds && !touchedAircraftIds.has(acId),
+    );
+
+    let ringLegs: readonly RingLegMovementPair[];
+    if (isUntouched && baseIdx && baselineState) {
+      const hit = baseIdx.ringLegsByAircraft.get(acId);
+      if (hit) {
+        ringLegs = hit;
+      } else {
+        const computed = computeSingleAircraftRingLegs(baselineState, acId, catalog);
+        baseIdx.ringLegsByAircraft.set(acId, computed);
+        ringLegs = computed;
+      }
+    } else {
+      ringLegs = computeSingleAircraftRingLegs(state, acId, catalog);
     }
-    const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
-    if (!aircraftType) continue;
 
-    const orderedRevisions = getOrderedAircraftRevisions(state.schedules[aircraft.id]);
-    const finalRev = orderedRevisions[orderedRevisions.length - 1];
-    if (!finalRev || finalRev.rotations.length === 0) {
-      continue;
-    }
-
-    for (const rot of finalRev.rotations) {
-      let cursor = rot.departureMinuteOfWeek;
-      for (const leg of rot.legs) {
-        const svc = state.services[leg.serviceId];
-        if (!svc) continue;
-        const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-        const blockMinutes = computeLegBlockMinutes(dist, aircraftType.cruiseKmh);
-        const depRing = floorMod(cursor, MINUTES_PER_WEEK);
-        const arrRing = floorMod(cursor + blockMinutes, MINUTES_PER_WEEK);
-
-        const depList = ringMovementsByAirport.get(svc.originId) ?? [];
-        depList.push(depRing);
-        ringMovementsByAirport.set(svc.originId, depList);
-
-        const arrList = ringMovementsByAirport.get(svc.destinationId) ?? [];
-        arrList.push(arrRing);
-        ringMovementsByAirport.set(svc.destinationId, arrList);
-
-        totalSteadyStateRingMovements += 2;
-        cursor += blockMinutes + leg.dwellAfterArrivalMinutes;
+    for (const pair of ringLegs) {
+      if (!onlyAirportIds || onlyAirportIds.has(pair.originId)) {
+        const depList = ringMovementsByAirport.get(pair.originId) ?? [];
+        depList.push(pair.depRing);
+        ringMovementsByAirport.set(pair.originId, depList);
+        totalSteadyStateRingMovements += 1;
+      }
+      if (!onlyAirportIds || onlyAirportIds.has(pair.destinationId)) {
+        const arrList = ringMovementsByAirport.get(pair.destinationId) ?? [];
+        arrList.push(pair.arrRing);
+        ringMovementsByAirport.set(pair.destinationId, arrList);
+        totalSteadyStateRingMovements += 1;
       }
     }
   }

@@ -590,6 +590,12 @@ export interface GenerateScaleBenchmarkFixtureParams {
   readonly tier: ScaleBenchmarkTierId;
   readonly seed?: string;
   readonly pruneCompletedBookings?: boolean;
+  readonly coalesceEpochManifests?: boolean;
+  /** Optional prebuilt catalog & `SharedArrayBuffer`-backed `CatalogIndex` to avoid duplicate 36 MB distance matrix allocation at Tier L. */
+  readonly prebuiltCatalog?: {
+    readonly catalogFixture: CatalogBundle;
+    readonly catalog: CatalogIndex;
+  };
   /** Runs full `validateWorldStateInvariants` check after construction (defaults to `true`). */
   readonly verifyInvariants?: boolean;
 }
@@ -646,11 +652,13 @@ export function generateScaleBenchmarkFixture(
 ): GeneratedScaleBenchmarkFixture {
   const spec = SCALE_BENCHMARK_TIERS[params.tier];
   const worldSeed = params.seed ?? `m5-scale-world-${params.tier}-v1`;
-  const catalogFixture = generateSyntheticScaleCatalog({
-    tier: params.tier,
-    seed: `${worldSeed}:catalog`,
-  });
-  const catalog = createCatalogIndex(catalogFixture);
+  const catalogFixture =
+    params.prebuiltCatalog?.catalogFixture ??
+    generateSyntheticScaleCatalog({
+      tier: params.tier,
+      seed: `${worldSeed}:catalog`,
+    });
+  const catalog = params.prebuiltCatalog?.catalog ?? createCatalogIndex(catalogFixture);
 
   const rng = createSeededRng(`${worldSeed}:network`);
   const hubPoolCount = Math.max(spec.airlineCount * 2, Math.ceil(spec.airportCount * 0.1));
@@ -1127,13 +1135,13 @@ export function generateScaleBenchmarkFixture(
       throw new Error('Catalog has no airports');
     }
     const fleetCost = fleetCostByAirline.get(airlineId) ?? 0n;
-    // Fund fleet purchase cost + $150m cash cushion so all carriers operate solvently from balanced equity.
+    // Fund fleet purchase cost + $5B cash cushion so all carriers operate solvently across 35+ static benchmark steps.
     return {
       id: airlineId,
       name: idx === 0 ? 'Player Scale Carrier' : `Synthetic Rival ${String(idx + 1).padStart(3, '0')}`,
       isHuman: idx === 0,
       homeAirportId: homeApt.id,
-      startingCashCents: fleetCost + 15_000_000_000n,
+      startingCashCents: fleetCost + 500_000_000_000n,
     };
   });
 
@@ -1148,6 +1156,9 @@ export function generateScaleBenchmarkFixture(
     difficulty: 'normal',
     ...(params.pruneCompletedBookings !== undefined
       ? { pruneCompletedBookings: params.pruneCompletedBookings }
+      : {}),
+    ...(params.coalesceEpochManifests !== undefined
+      ? { coalesceEpochManifests: params.coalesceEpochManifests }
       : {}),
     airlines: airlineSeeds,
   });

@@ -139,6 +139,8 @@ export default defineConfig(
                 { to: { element: { type: 'benchmarks' } } },
                 { to: { element: { type: 'simulation' } } },
                 { to: { element: { type: 'ai' } } },
+                { to: { element: { type: 'database' } } },
+                { to: { element: { type: 'server' } } },
                 { to: { element: { type: 'shared' } } },
               ],
             },

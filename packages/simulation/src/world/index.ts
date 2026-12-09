@@ -52,6 +52,13 @@ export interface WorldSettings {
    * Omitted on M1–M4 worlds so canonical replay hashes remain bit-identical.
    */
   readonly pruneCompletedBookings?: boolean;
+  /**
+   * Optional Milestone 5 scale flag: when `true`, coalesces accepted bookings in each booking epoch
+   * into at most one `BookingManifestState` per active `(bookingEpochMinute, itineraryId)`,
+   * summing `passengerCount` and exact per-cohort largest-remainder `legRevenueCents[k]`.
+   * Omitted on M1–M4 worlds so canonical replay hashes remain bit-identical.
+   */
+  readonly coalesceEpochManifests?: boolean;
 }
 
 export interface SimulationClockCursor {
@@ -331,6 +338,7 @@ export interface CreateInitialWorldStateInput {
   readonly maxPartnersPerAirline?: number;
   readonly difficulty?: Difficulty;
   readonly pruneCompletedBookings?: boolean;
+  readonly coalesceEpochManifests?: boolean;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -396,6 +404,9 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       ...(input.difficulty !== undefined ? { difficulty: input.difficulty } : {}),
       ...(input.pruneCompletedBookings !== undefined
         ? { pruneCompletedBookings: input.pruneCompletedBookings }
+        : {}),
+      ...(input.coalesceEpochManifests !== undefined
+        ? { coalesceEpochManifests: input.coalesceEpochManifests }
         : {}),
     },
     cohortGenerationWatermarkMinute: asSimMinute(0),

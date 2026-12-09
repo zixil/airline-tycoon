@@ -60,60 +60,99 @@ export interface BilateralPartnershipSynergyReport {
 /** Minimum incremental weekly connecting passengers per carrier to consider a bilateral partnership mutually worthwhile. */
 export const MIN_PARTNER_MUTUAL_WEEKLY_PAX = 12n;
 
+interface CarrierPublicWeeklyLegsData {
+  readonly legs: readonly PublicWeeklyLeg[];
+  readonly nonstopOds: ReadonlySet<string>;
+}
+
+const EMPTY_CARRIER_PUBLIC_LEGS: CarrierPublicWeeklyLegsData = {
+  legs: [],
+  nonstopOds: new Set<string>(),
+};
+
+const carrierPublicWeeklyLegsCache = new WeakMap<
+  WorldState,
+  Map<string, ReadonlyMap<AirlineId, CarrierPublicWeeklyLegsData>>
+>();
+
 function extractCarrierPublicWeeklyLegs(
   state: WorldState,
   airlineId: AirlineId,
   catalog: CatalogIndex,
-): {
-  readonly legs: readonly PublicWeeklyLeg[];
-  readonly nonstopOds: ReadonlySet<string>;
-} {
-  const legs: PublicWeeklyLeg[] = [];
-  const nonstopOds = new Set<string>();
+): CarrierPublicWeeklyLegsData {
+  let byCatalog = carrierPublicWeeklyLegsCache.get(state);
+  let byAirline = byCatalog?.get(catalog.cacheKey);
 
-  for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
-    const ac = state.fleet[acId];
-    if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') {
-      continue;
-    }
-    const acType = catalog.aircraftTypes.get(ac.typeId);
-    if (!acType) continue;
+  if (!byAirline) {
+    const legsMap = new Map<AirlineId, PublicWeeklyLeg[]>();
+    const odsMap = new Map<AirlineId, Set<string>>();
 
-    // On sandboxState, other carriers only expose public `activeRevision`; actor exposes its latest revision.
-    const orderedRevs = getOrderedAircraftRevisions(state.schedules[acId]);
-    const rev = orderedRevs[orderedRevs.length - 1];
-    if (!rev) continue;
+    for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
+      const ac = state.fleet[acId];
+      if (!ac || ac.lifecycle === 'sold') {
+        continue;
+      }
+      const acType = catalog.aircraftTypes.get(ac.typeId);
+      if (!acType) continue;
 
-    for (const rot of rev.rotations) {
-      let cursor = rot.departureMinuteOfWeek;
-      for (const leg of rot.legs) {
-        const svc = state.services[leg.serviceId];
-        if (!svc || svc.lifecycle === 'discontinued') {
-          cursor += leg.dwellAfterArrivalMinutes;
-          continue;
+      const orderedRevs = getOrderedAircraftRevisions(state.schedules[acId]);
+      const rev = orderedRevs[orderedRevs.length - 1];
+      if (!rev || rev.rotations.length === 0) continue;
+
+      let carrierLegs = legsMap.get(ac.ownerAirlineId);
+      let carrierOds = odsMap.get(ac.ownerAirlineId);
+      if (!carrierLegs || !carrierOds) {
+        carrierLegs = [];
+        carrierOds = new Set<string>();
+        legsMap.set(ac.ownerAirlineId, carrierLegs);
+        odsMap.set(ac.ownerAirlineId, carrierOds);
+      }
+
+      for (const rot of rev.rotations) {
+        let cursor = rot.departureMinuteOfWeek;
+        for (const leg of rot.legs) {
+          const svc = state.services[leg.serviceId];
+          if (!svc || svc.lifecycle === 'discontinued') {
+            cursor += leg.dwellAfterArrivalMinutes;
+            continue;
+          }
+          const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+          const block = computeLegBlockMinutes(dist, acType.cruiseKmh);
+          const depMod = floorMod(cursor, MINUTES_PER_WEEK);
+          const arrMod = floorMod(cursor + block, MINUTES_PER_WEEK);
+          carrierLegs.push({
+            airlineId: ac.ownerAirlineId,
+            originId: svc.originId,
+            destinationId: svc.destinationId,
+            depModWeek: depMod,
+            arrModWeek: arrMod,
+            blockMinutes: block,
+            fareCents: svc.fareCents,
+            capacity: acType.economySeats,
+            distanceMeters: Number(dist),
+          });
+          carrierOds.add(`${svc.originId}:${svc.destinationId}`);
+          cursor += block + leg.dwellAfterArrivalMinutes;
         }
-        const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-        const block = computeLegBlockMinutes(dist, acType.cruiseKmh);
-        const depMod = floorMod(cursor, MINUTES_PER_WEEK);
-        const arrMod = floorMod(cursor + block, MINUTES_PER_WEEK);
-        legs.push({
-          airlineId,
-          originId: svc.originId,
-          destinationId: svc.destinationId,
-          depModWeek: depMod,
-          arrModWeek: arrMod,
-          blockMinutes: block,
-          fareCents: svc.fareCents,
-          capacity: acType.economySeats,
-          distanceMeters: Number(dist),
-        });
-        nonstopOds.add(`${svc.originId}:${svc.destinationId}`);
-        cursor += block + leg.dwellAfterArrivalMinutes;
       }
     }
+
+    const built = new Map<AirlineId, CarrierPublicWeeklyLegsData>();
+    for (const [aid, legs] of legsMap.entries()) {
+      built.set(aid, {
+        legs,
+        nonstopOds: odsMap.get(aid) ?? EMPTY_CARRIER_PUBLIC_LEGS.nonstopOds,
+      });
+    }
+    if (!byCatalog) {
+      byCatalog = new Map<string, ReadonlyMap<AirlineId, CarrierPublicWeeklyLegsData>>();
+      carrierPublicWeeklyLegsCache.set(state, byCatalog);
+    }
+    byCatalog.set(catalog.cacheKey, built);
+    byAirline = built;
   }
 
-  return { legs, nonstopOds };
+  return byAirline.get(airlineId) ?? EMPTY_CARRIER_PUBLIC_LEGS;
 }
 
 function circularForwardGap(arrModWeek: number, depModWeek: number): number {

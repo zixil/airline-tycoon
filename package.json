@@ -16,7 +16,8 @@
     "test:e2e": "playwright test",
     "test:e2e:globe": "playwright test apps/web/e2e/globe-prototype.spec.ts",
     "test:e2e:gameplay": "playwright test apps/web/e2e/gameplay-bilingual.spec.ts",
-    "bench:scale": "tsx --tsconfig benchmarks/tsconfig.json benchmarks/runScaleProfile.ts",
+    "bench:scale": "tsx --expose-gc --tsconfig benchmarks/tsconfig.json benchmarks/runScaleProfile.ts",
+    "bench:m5": "tsx --expose-gc --max-old-space-size=1184 --tsconfig benchmarks/tsconfig.json benchmarks/runM5BenchmarkSuite.ts",
     "build": "pnpm -r --if-present build",
     "db:generate": "pnpm --filter @airline-tycoon/database db:generate"
   },

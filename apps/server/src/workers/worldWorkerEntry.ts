@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parentPort } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
 import type { HostToWorkerMessage } from './protocol.js';
 
 // When spawned directly from TypeScript source (Vitest / unbuilt CI checkout), install a minimal
@@ -52,9 +52,20 @@ if (!port) {
 }
 
 const { WorldComputeWorkerEngine } = await import('./worldWorkerCore.js');
-const engine = new WorldComputeWorkerEngine();
+const rawWorkerData = workerData as { readonly computePoolSize?: number } | null | undefined;
+const engine = new WorldComputeWorkerEngine({
+  ...(typeof rawWorkerData?.computePoolSize === 'number'
+    ? { computePoolSize: rawWorkerData.computePoolSize }
+    : {}),
+});
 
 port.on('message', (msg: HostToWorkerMessage) => {
   const response = engine.handleMessage(msg);
+  if (msg.kind === 'Shutdown') {
+    void engine.close().finally(() => {
+      port.postMessage(response);
+    });
+    return;
+  }
   port.postMessage(response);
 });

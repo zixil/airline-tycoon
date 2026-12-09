@@ -22,11 +22,164 @@ import {
 const INT32_MAX = 2_147_483_647;
 const INT32_OVERFLOW_SENTINEL = -1;
 
-interface OverflowDemandCell {
+export interface OverflowDemandCell {
+  readonly cellIndex: number;
   readonly weekly: bigint;
   readonly leisure: bigint;
   readonly business: bigint;
   readonly premium: bigint;
+}
+
+export interface PrebuiltStaticOdDemandBuffers {
+  readonly weeklyDemandMatrix: Int32Array;
+  readonly leisureDemandMatrix: Int32Array;
+  readonly businessDemandMatrix: Int32Array;
+  readonly premiumDemandMatrix: Int32Array;
+  readonly totalCatalogWeeklyPotentialDemand: bigint;
+  readonly overflowCells?: readonly OverflowDemandCell[];
+}
+
+/**
+ * Partitions upper-triangle rows `0..airportCount-1` into `sliceCount` balanced contiguous row ranges
+ * `[rowStart, rowEnd)` so each worker evaluates approximately `(A * (A - 1) / 2) / sliceCount` pairs.
+ */
+export function partitionUpperTriangleRowRanges(
+  airportCount: number,
+  sliceCount: number,
+): readonly { readonly rowStart: number; readonly rowEnd: number }[] {
+  const A = Math.max(0, Math.trunc(airportCount));
+  if (A <= 1) {
+    return A === 1 ? [{ rowStart: 0, rowEnd: 1 }] : [];
+  }
+  const W = Math.max(1, Math.min(A - 1, Math.trunc(sliceCount)));
+  if (W === 1) {
+    return [{ rowStart: 0, rowEnd: A }];
+  }
+  const totalPairs = (A * (A - 1)) / 2;
+  const ranges: { readonly rowStart: number; readonly rowEnd: number }[] = [];
+  let rowStart = 0;
+  let cumulativePairs = 0;
+  let nextSlice = 1;
+
+  for (let i = 0; i < A - 1; i += 1) {
+    cumulativePairs += A - 1 - i;
+    const targetPairs = (totalPairs * nextSlice) / W;
+    if (nextSlice < W && cumulativePairs >= targetPairs) {
+      ranges.push({ rowStart, rowEnd: i + 1 });
+      rowStart = i + 1;
+      nextSlice += 1;
+    }
+  }
+  if (rowStart < A) {
+    ranges.push({ rowStart, rowEnd: A });
+  }
+  return ranges;
+}
+
+/**
+ * Pure row-range kernel populating `weekly/leisure/business/premiumDemandMatrix` for upper-triangle
+ * rows `rowStart <= i < rowEnd` (`j > i`) and their symmetric `(j, i)` cells. Disjoint row ranges touch
+ * strictly disjoint matrix indices (`{i, j}` unordered pairs are unique), enabling lock-free
+ * `SharedArrayBuffer` parallel construction across `worker_threads`.
+ */
+export function computeStaticOdDemandRowRange(params: {
+  readonly catalog: CatalogIndex;
+  readonly rowStart: number;
+  readonly rowEnd: number;
+  readonly weeklyDemandMatrix: Int32Array;
+  readonly leisureDemandMatrix: Int32Array;
+  readonly businessDemandMatrix: Int32Array;
+  readonly premiumDemandMatrix: Int32Array;
+}): {
+  readonly partialTotalWeeklyDemand: bigint;
+  readonly overflowCells: readonly OverflowDemandCell[];
+} {
+  const {
+    catalog,
+    rowStart,
+    rowEnd,
+    weeklyDemandMatrix,
+    leisureDemandMatrix,
+    businessDemandMatrix,
+    premiumDemandMatrix,
+  } = params;
+  const A = catalog.airportCount;
+  const sortedAirports = catalog.sortedAirports;
+  const clampedStart = Math.max(0, Math.min(A, Math.trunc(rowStart)));
+  const clampedEnd = Math.max(clampedStart, Math.min(A, Math.trunc(rowEnd)));
+  const overflowCells: OverflowDemandCell[] = [];
+  let partialTotalWeeklyDemand = 0n;
+
+  const storeCell = (
+    cellIdx: number,
+    weekly: bigint,
+    leisure: bigint,
+    business: bigint,
+    premium: bigint,
+  ): void => {
+    if (weekly <= BigInt(INT32_MAX)) {
+      weeklyDemandMatrix[cellIdx] = Number(weekly);
+      leisureDemandMatrix[cellIdx] = Number(leisure);
+      businessDemandMatrix[cellIdx] = Number(business);
+      premiumDemandMatrix[cellIdx] = Number(premium);
+    } else {
+      weeklyDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
+      leisureDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
+      businessDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
+      premiumDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
+      overflowCells.push({ cellIndex: cellIdx, weekly, leisure, business, premium });
+    }
+  };
+
+  for (let i = clampedStart; i < clampedEnd; i += 1) {
+    const origin = sortedAirports[i];
+    if (!origin || origin.populationCatchment <= 0 || origin.incomeIndexBps <= 0) {
+      continue;
+    }
+
+    for (let j = i + 1; j < A; j += 1) {
+      const dest = sortedAirports[j];
+      if (!dest || dest.populationCatchment <= 0 || dest.incomeIndexBps <= 0) {
+        continue;
+      }
+
+      const distIJ = catalog.getPairDistanceByIndex(i, j);
+      const distJI = catalog.getPairDistanceByIndex(j, i);
+
+      const weeklyIJ = computeWeeklyOdDemand({
+        origin,
+        destination: dest,
+        distanceMeters: distIJ,
+      });
+
+      if (weeklyIJ > 0n) {
+        const splitIJ = splitDemandBySegment(weeklyIJ);
+        storeCell(i * A + j, weeklyIJ, splitIJ.leisure, splitIJ.business, splitIJ.premium);
+        partialTotalWeeklyDemand += weeklyIJ;
+
+        if (distJI === distIJ) {
+          storeCell(j * A + i, weeklyIJ, splitIJ.leisure, splitIJ.business, splitIJ.premium);
+          partialTotalWeeklyDemand += weeklyIJ;
+          continue;
+        }
+      } else if (distJI === distIJ) {
+        continue;
+      }
+
+      const weeklyJI = computeWeeklyOdDemand({
+        origin: dest,
+        destination: origin,
+        distanceMeters: distJI,
+      });
+      if (weeklyJI > 0n) {
+        const splitJI = splitDemandBySegment(weeklyJI);
+        storeCell(j * A + i, weeklyJI, splitJI.leisure, splitJI.business, splitJI.premium);
+        partialTotalWeeklyDemand += weeklyJI;
+      }
+    }
+  }
+
+  return { partialTotalWeeklyDemand, overflowCells };
 }
 
 export interface CachedOdBaseDemandEntry {
@@ -137,14 +290,20 @@ function buildSlotHitCountsForOffsetAndSegment(
   return { slotHits, coversAll84Once, totalHits };
 }
 
-/**
- * Returns (and memoizes by `(catalog.cacheKey, rulesVersion)`) the static baseline weekly OD
- * gravity demand and segment splits for `catalog` using dense integer airport indices `0..A-1`
- * and flat `Int32Array(A * A)` storage (`144 MB` total at `A = 3,000`, zero per-OD heap objects)
- * per ARCHITECTURE.md §7.
- */
-export function getStaticCatalogOdDemandTable(
+export function peekStaticCatalogOdDemandTable(
   catalog: CatalogIndex,
+  rulesVersion: string = RULES_VERSION,
+): StaticCatalogOdDemandTable | undefined {
+  return staticDemandTableCache.get(`${catalog.cacheKey}::${rulesVersion}`);
+}
+
+/**
+ * Materializes and memoizes a `StaticCatalogOdDemandTable` from precomputed buffers
+ * (used both by single-threaded `getStaticCatalogOdDemandTable` and `SharedArrayBuffer` parallel worker pools).
+ */
+export function registerPrebuiltStaticCatalogOdDemandTable(
+  catalog: CatalogIndex,
+  prebuilt: PrebuiltStaticOdDemandBuffers,
   rulesVersion: string = RULES_VERSION,
 ): StaticCatalogOdDemandTable {
   const compositeKey = `${catalog.cacheKey}::${rulesVersion}`;
@@ -155,11 +314,28 @@ export function getStaticCatalogOdDemandTable(
 
   const A = catalog.airportCount;
   const totalCells = A * A;
-  const weeklyDemandMatrix = new Int32Array(totalCells);
-  const leisureDemandMatrix = new Int32Array(totalCells);
-  const businessDemandMatrix = new Int32Array(totalCells);
-  const premiumDemandMatrix = new Int32Array(totalCells);
+  if (
+    prebuilt.weeklyDemandMatrix.length !== totalCells ||
+    prebuilt.leisureDemandMatrix.length !== totalCells ||
+    prebuilt.businessDemandMatrix.length !== totalCells ||
+    prebuilt.premiumDemandMatrix.length !== totalCells
+  ) {
+    throw new RangeError(`Prebuilt OD demand matrix length mismatch for A=${String(A)}`);
+  }
+
+  const {
+    weeklyDemandMatrix,
+    leisureDemandMatrix,
+    businessDemandMatrix,
+    premiumDemandMatrix,
+    totalCatalogWeeklyPotentialDemand,
+  } = prebuilt;
   const overflowByCell = new Map<number, OverflowDemandCell>();
+  if (prebuilt.overflowCells) {
+    for (const cell of prebuilt.overflowCells) {
+      overflowByCell.set(cell.cellIndex, cell);
+    }
+  }
 
   const sortedAirports = catalog.sortedAirports;
   const originOffsets = new Int32Array(A);
@@ -168,78 +344,6 @@ export function getStaticCatalogOdDemandTable(
     const off = sortedAirports[i]?.utcOffsetMinutes ?? 0;
     originOffsets[i] = off;
     distinctOffsets.add(off);
-  }
-
-  let totalCatalogWeeklyPotentialDemand = 0n;
-
-  const storeCell = (
-    cellIdx: number,
-    weekly: bigint,
-    leisure: bigint,
-    business: bigint,
-    premium: bigint,
-  ): void => {
-    if (weekly <= BigInt(INT32_MAX)) {
-      weeklyDemandMatrix[cellIdx] = Number(weekly);
-      leisureDemandMatrix[cellIdx] = Number(leisure);
-      businessDemandMatrix[cellIdx] = Number(business);
-      premiumDemandMatrix[cellIdx] = Number(premium);
-    } else {
-      weeklyDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
-      leisureDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
-      businessDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
-      premiumDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
-      overflowByCell.set(cellIdx, { weekly, leisure, business, premium });
-    }
-  };
-
-  // Compute upper triangle i < j and mirror whenever d(i, j) === d(j, i) (halving Haversine + isqrtBigInt work!).
-  for (let i = 0; i < A; i += 1) {
-    const origin = sortedAirports[i];
-    if (!origin || origin.populationCatchment <= 0 || origin.incomeIndexBps <= 0) {
-      continue;
-    }
-
-    for (let j = i + 1; j < A; j += 1) {
-      const dest = sortedAirports[j];
-      if (!dest || dest.populationCatchment <= 0 || dest.incomeIndexBps <= 0) {
-        continue;
-      }
-
-      const distIJ = catalog.getPairDistanceByIndex(i, j);
-      const distJI = catalog.getPairDistanceByIndex(j, i);
-
-      const weeklyIJ = computeWeeklyOdDemand({
-        origin,
-        destination: dest,
-        distanceMeters: distIJ,
-      });
-
-      if (weeklyIJ > 0n) {
-        const splitIJ = splitDemandBySegment(weeklyIJ);
-        storeCell(i * A + j, weeklyIJ, splitIJ.leisure, splitIJ.business, splitIJ.premium);
-        totalCatalogWeeklyPotentialDemand += weeklyIJ;
-
-        if (distJI === distIJ) {
-          storeCell(j * A + i, weeklyIJ, splitIJ.leisure, splitIJ.business, splitIJ.premium);
-          totalCatalogWeeklyPotentialDemand += weeklyIJ;
-          continue;
-        }
-      } else if (distJI === distIJ) {
-        continue;
-      }
-
-      const weeklyJI = computeWeeklyOdDemand({
-        origin: dest,
-        destination: origin,
-        distanceMeters: distJI,
-      });
-      if (weeklyJI > 0n) {
-        const splitJI = splitDemandBySegment(weeklyJI);
-        storeCell(j * A + i, weeklyJI, splitJI.leisure, splitJI.business, splitJI.premium);
-        totalCatalogWeeklyPotentialDemand += weeklyJI;
-      }
-    }
   }
 
   // Bounded LRU/memo cache of 84-anchor splits keyed by `(segment, segmentWeeklyDemand)`.
@@ -370,8 +474,6 @@ export function getStaticCatalogOdDemandTable(
       return cachedEpochTotal;
     }
 
-    // Check whether every distinct origin UTC offset in this catalog covers all 84 weekly slots bijectively
-    // (guaranteed true for every steady-state week bookingEpochMinute >= initialEpochMinute + 10080!).
     const plansByOffset = new Map<
       number,
       Record<
@@ -423,8 +525,6 @@ export function getStaticCatalogOdDemandTable(
       return totalCatalogWeeklyPotentialDemand;
     }
 
-    // Boundary epoch (e.g. Week 0 with initialEpoch = 0): exact zero-allocation TypedArray scan
-    // memoized per (offset, segment, segTotal) and cached in `epochTotalCache`.
     let total = 0n;
     const evalSegContribution = (
       segPlan: {
@@ -530,6 +630,53 @@ export function getStaticCatalogOdDemandTable(
   }
   staticDemandTableCache.set(compositeKey, table);
   return table;
+}
+
+/**
+ * Returns (and memoizes by `(catalog.cacheKey, rulesVersion)`) the static baseline weekly OD
+ * gravity demand and segment splits for `catalog` using dense integer airport indices `0..A-1`
+ * and flat `Int32Array(A * A)` storage (`144 MB` total at `A = 3,000`, zero per-OD heap objects)
+ * per ARCHITECTURE.md §7.
+ */
+export function getStaticCatalogOdDemandTable(
+  catalog: CatalogIndex,
+  rulesVersion: string = RULES_VERSION,
+): StaticCatalogOdDemandTable {
+  const compositeKey = `${catalog.cacheKey}::${rulesVersion}`;
+  const existing = staticDemandTableCache.get(compositeKey);
+  if (existing) {
+    return existing;
+  }
+
+  const A = catalog.airportCount;
+  const totalCells = A * A;
+  const weeklyDemandMatrix = new Int32Array(totalCells);
+  const leisureDemandMatrix = new Int32Array(totalCells);
+  const businessDemandMatrix = new Int32Array(totalCells);
+  const premiumDemandMatrix = new Int32Array(totalCells);
+
+  const computed = computeStaticOdDemandRowRange({
+    catalog,
+    rowStart: 0,
+    rowEnd: A,
+    weeklyDemandMatrix,
+    leisureDemandMatrix,
+    businessDemandMatrix,
+    premiumDemandMatrix,
+  });
+
+  return registerPrebuiltStaticCatalogOdDemandTable(
+    catalog,
+    {
+      weeklyDemandMatrix,
+      leisureDemandMatrix,
+      businessDemandMatrix,
+      premiumDemandMatrix,
+      totalCatalogWeeklyPotentialDemand: computed.partialTotalWeeklyDemand,
+      overflowCells: computed.overflowCells,
+    },
+    rulesVersion,
+  );
 }
 
 export function clearStaticCatalogDemandCacheForTesting(): void {

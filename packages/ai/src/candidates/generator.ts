@@ -34,6 +34,7 @@ import {
   computeLegBlockMinutes,
   computeReferenceFareCents,
   countActivePartnershipsForAirline,
+  getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   getStaticCatalogOdDemandTable,
   isPartnershipOccupyingSlotAt,
@@ -42,6 +43,7 @@ import {
   type AircraftState,
   type CatalogIndex,
   type CommercialServiceState,
+  type ThroughServiceState,
   type WorldState,
 } from '@airline-tycoon/simulation';
 import {
@@ -154,7 +156,10 @@ function makeBatchFromCommands(params: {
 }
 
 function resolveOrDraftServiceForPair(params: {
-  readonly state: WorldState;
+  readonly stateServices: Readonly<Record<string, CommercialServiceState>>;
+  readonly ownActiveServiceByOd: ReadonlyMap<string, CommercialServiceState>;
+  readonly draftServicesByOd: ReadonlyMap<string, CommercialServiceState>;
+  readonly draftServicesById: ReadonlyMap<string, CommercialServiceState>;
   readonly airlineId: AirlineId;
   readonly originId: AirportId;
   readonly destinationId: AirportId;
@@ -165,20 +170,30 @@ function resolveOrDraftServiceForPair(params: {
   readonly fareCents: number;
   readonly needsUpsert: boolean;
 } {
-  const { state, airlineId, originId, destinationId, defaultFareCents, weekIndex } = params;
+  const {
+    stateServices,
+    ownActiveServiceByOd,
+    draftServicesByOd,
+    draftServicesById,
+    airlineId,
+    originId,
+    destinationId,
+    defaultFareCents,
+    weekIndex,
+  } = params;
+
+  const odKey = `${originId}:${destinationId}`;
+  const existingDraft = draftServicesByOd.get(odKey);
+  if (existingDraft) {
+    return {
+      serviceId: existingDraft.id,
+      fareCents: Number(existingDraft.fareCents),
+      needsUpsert: false,
+    };
+  }
 
   // Reuse active owned service on exact (originId, destinationId) if available.
-  const existingActive = Object.values(state.services)
-    .filter(
-      (s) =>
-        s.airlineId === airlineId &&
-        s.originId === originId &&
-        s.destinationId === destinationId &&
-        s.lifecycle === 'active' &&
-        s.discontinueEffectiveMinute === null,
-    )
-    .sort((a, b) => compareCodepoint(a.id, b.id))[0];
-
+  const existingActive = ownActiveServiceByOd.get(odKey);
   if (existingActive) {
     return {
       serviceId: existingActive.id,
@@ -189,10 +204,10 @@ function resolveOrDraftServiceForPair(params: {
 
   const baseId = sanitizeIdToken(`svc:${airlineId}:${originId}:${destinationId}`);
   let candidateId = baseId;
-  if (state.services[candidateId] !== undefined) {
+  if (stateServices[candidateId] !== undefined || draftServicesById.has(candidateId)) {
     let suffix = weekIndex;
     candidateId = `${baseId}:w${String(suffix)}`;
-    while (state.services[candidateId] !== undefined) {
+    while (stateServices[candidateId] !== undefined || draftServicesById.has(candidateId)) {
       suffix += 1;
       candidateId = `${baseId}:w${String(suffix)}`;
     }
@@ -206,7 +221,8 @@ function resolveOrDraftServiceForPair(params: {
 }
 
 function resolveOrDraftThroughServiceForLegs(params: {
-  readonly state: WorldState;
+  readonly stateThroughServices: Readonly<Record<string, ThroughServiceState>>;
+  readonly ownActiveThroughByLegs: ReadonlyMap<string, ThroughServiceState>;
   readonly airlineId: AirlineId;
   readonly legServiceIds: readonly [ServiceId, ServiceId];
   readonly originId: AirportId;
@@ -219,7 +235,8 @@ function resolveOrDraftThroughServiceForLegs(params: {
   readonly needsUpsert: boolean;
 } {
   const {
-    state,
+    stateThroughServices,
+    ownActiveThroughByLegs,
     airlineId,
     legServiceIds,
     originId,
@@ -228,18 +245,8 @@ function resolveOrDraftThroughServiceForLegs(params: {
     weekIndex,
   } = params;
 
-  const existingActive = Object.values(state.throughServices)
-    .filter(
-      (ts) =>
-        ts.airlineId === airlineId &&
-        ts.lifecycle === 'active' &&
-        ts.discontinueEffectiveMinute === null &&
-        ts.legServiceIds.length === 2 &&
-        ts.legServiceIds[0] === legServiceIds[0] &&
-        ts.legServiceIds[1] === legServiceIds[1],
-    )
-    .sort((a, b) => compareCodepoint(a.id, b.id))[0];
-
+  const legPairKey = `${legServiceIds[0]}>${legServiceIds[1]}`;
+  const existingActive = ownActiveThroughByLegs.get(legPairKey);
   if (existingActive) {
     return {
       throughServiceId: existingActive.id,
@@ -250,10 +257,10 @@ function resolveOrDraftThroughServiceForLegs(params: {
 
   const baseId = sanitizeIdToken(`tsvc:${airlineId}:${originId}:${destinationId}`);
   let candidateId = baseId;
-  if (state.throughServices[candidateId] !== undefined) {
+  if (stateThroughServices[candidateId] !== undefined) {
     let suffix = weekIndex;
     candidateId = `${baseId}:w${String(suffix)}`;
-    while (state.throughServices[candidateId] !== undefined) {
+    while (stateThroughServices[candidateId] !== undefined) {
       suffix += 1;
       candidateId = `${baseId}:w${String(suffix)}`;
     }
@@ -311,6 +318,14 @@ interface RawDraftCandidate {
   readonly hubWaveTargetLayoverMinutes?: number;
 }
 
+const publicMarketIndexCache = new WeakMap<
+  WorldState,
+  {
+    readonly publicSeatsByOd: ReadonlyMap<string, bigint>;
+    readonly minFareByOd: ReadonlyMap<string, bigint>;
+  }
+>();
+
 function buildPublicSeatsAndMinFareIndex(
   state: WorldState,
   catalog: CatalogIndex,
@@ -318,6 +333,10 @@ function buildPublicSeatsAndMinFareIndex(
   readonly publicSeatsByOd: ReadonlyMap<string, bigint>;
   readonly minFareByOd: ReadonlyMap<string, bigint>;
 } {
+  const hit = publicMarketIndexCache.get(state);
+  if (hit) {
+    return hit;
+  }
   const seatsByOd = new Map<string, bigint>();
   const minFareByOd = new Map<string, bigint>();
 
@@ -347,7 +366,9 @@ function buildPublicSeatsAndMinFareIndex(
     }
   }
 
-  return { publicSeatsByOd: seatsByOd, minFareByOd };
+  const built = { publicSeatsByOd: seatsByOd, minFareByOd };
+  publicMarketIndexCache.set(state, built);
+  return built;
 }
 
 function rankAircraftTypesForRoute(params: {
@@ -482,8 +503,29 @@ export function generateAiCandidatePlans(
   const { publicSeatsByOd, minFareByOd } = buildPublicSeatsAndMinFareIndex(workingState, catalog);
   const staticDemand = getStaticCatalogOdDemandTable(catalog, workingState.rulesVersion);
 
-  const fareDrafts: RawDraftCandidate[] = [];
-  const downsizeAndExitDrafts: RawDraftCandidate[] = [];
+  interface LazyDraftCandidate {
+    readonly candidateId: string;
+    build(): RawDraftCandidate;
+  }
+
+  const makeLazyDraft = (
+    candidateId: string,
+    factory: () => RawDraftCandidate,
+  ): LazyDraftCandidate => {
+    let cached: RawDraftCandidate | null = null;
+    return {
+      candidateId,
+      build(): RawDraftCandidate {
+        if (!cached) {
+          cached = factory();
+        }
+        return cached;
+      },
+    };
+  };
+
+  const fareDrafts: LazyDraftCandidate[] = [];
+  const downsizeAndExitDrafts: LazyDraftCandidate[] = [];
   const existingScheduleAddDrafts: RawDraftCandidate[] = [];
   const investmentDrafts: RawDraftCandidate[] = [];
   const partnershipDrafts: RawDraftCandidate[] = [];
@@ -523,18 +565,53 @@ export function generateAiCandidatePlans(
     }
   }
 
+  // Index active owned services & 2-leg through-services once per round (zero O(|Services|) scan per draft).
+  const ownActiveServiceByOd = new Map<string, CommercialServiceState>();
+  const allOwnActiveServices: CommercialServiceState[] = [];
+  for (const s of Object.values(workingState.services)) {
+    if (
+      s.airlineId === airlineId &&
+      s.lifecycle === 'active' &&
+      s.discontinueEffectiveMinute === null
+    ) {
+      allOwnActiveServices.push(s);
+    }
+  }
+  allOwnActiveServices.sort((a, b) => compareCodepoint(a.id, b.id));
+  for (const s of allOwnActiveServices) {
+    const odKey = `${s.originId}:${s.destinationId}`;
+    if (!ownActiveServiceByOd.has(odKey)) {
+      ownActiveServiceByOd.set(odKey, s);
+    }
+  }
+
+  const ownActiveThroughByLegs = new Map<string, ThroughServiceState>();
+  const allOwnActiveThroughServices: ThroughServiceState[] = [];
+  for (const ts of Object.values(workingState.throughServices)) {
+    if (
+      ts.airlineId === airlineId &&
+      ts.lifecycle === 'active' &&
+      ts.discontinueEffectiveMinute === null
+    ) {
+      allOwnActiveThroughServices.push(ts);
+    }
+  }
+  allOwnActiveThroughServices.sort((a, b) => compareCodepoint(a.id, b.id));
+  for (const ts of allOwnActiveThroughServices) {
+    if (ts.legServiceIds.length === 2) {
+      const legPairKey = `${ts.legServiceIds[0] ?? ''}>${ts.legServiceIds[1] ?? ''}`;
+      if (!ownActiveThroughByLegs.has(legPairKey)) {
+        ownActiveThroughByLegs.set(legPairKey, ts);
+      }
+    }
+  }
+
   // -------------------------------------------------------------------------
   // 1. Fare Changes (+10% and -10% on active standalone & through-services)
   // -------------------------------------------------------------------------
-  const activeOwnServices = Object.values(workingState.services)
-    .filter(
-      (s) =>
-        s.airlineId === airlineId &&
-        s.lifecycle === 'active' &&
-        s.discontinueEffectiveMinute === null &&
-        activeScheduledServiceIds.has(s.id),
-    )
-    .sort((a, b) => compareCodepoint(a.id, b.id));
+  const activeOwnServices = allOwnActiveServices.filter((s) =>
+    activeScheduledServiceIds.has(s.id),
+  );
 
   for (const svc of activeOwnServices) {
     const odKey = `${svc.originId}:${svc.destinationId}`;
@@ -547,42 +624,36 @@ export function generateAiCandidatePlans(
       if (BigInt(nextFare) === svc.fareCents) continue;
 
       const candId = `fare:svc:${svc.id}:${tag}:r${String(roundIndex)}`;
-      const batch = makeBatchFromCommands({
-        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:fsvc:${svc.id}:${tag}`,
-        worldId: workingState.worldId,
-        airlineId,
-        expectedVersion: workingState.currentVersion,
-        commands: [
-          {
-            kind: 'UpsertService',
-            serviceId: svc.id,
-            originId: svc.originId,
-            destinationId: svc.destinationId,
-            fareCents: nextFare,
-          },
-        ],
-      });
-
-      fareDrafts.push({
-        candidateId: candId,
-        kind: 'fare_adjustment',
-        description: `Adjust standalone fare ${tag === 'plus10' ? '+10%' : '-10%'} on ${svc.id} (${odKey}) to ${String(nextFare)}c`,
-        batch,
-        touchedOdMarkets: [odKey],
-        effectiveFromMinute: nextBoundaryNum,
-      });
+      fareDrafts.push(
+        makeLazyDraft(candId, () => ({
+          candidateId: candId,
+          kind: 'fare_adjustment',
+          description: `Adjust standalone fare ${tag === 'plus10' ? '+10%' : '-10%'} on ${svc.id} (${odKey}) to ${String(nextFare)}c`,
+          batch: makeBatchFromCommands({
+            batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:fsvc:${svc.id}:${tag}`,
+            worldId: workingState.worldId,
+            airlineId,
+            expectedVersion: workingState.currentVersion,
+            commands: [
+              {
+                kind: 'UpsertService',
+                serviceId: svc.id,
+                originId: svc.originId,
+                destinationId: svc.destinationId,
+                fareCents: nextFare,
+              },
+            ],
+          }),
+          touchedOdMarkets: [odKey],
+          effectiveFromMinute: nextBoundaryNum,
+        })),
+      );
     }
   }
 
-  const activeOwnThroughServices = Object.values(workingState.throughServices)
-    .filter(
-      (ts) =>
-        ts.airlineId === airlineId &&
-        ts.lifecycle === 'active' &&
-        ts.discontinueEffectiveMinute === null &&
-        ts.legServiceIds.every((id) => activeScheduledServiceIds.has(id)),
-    )
-    .sort((a, b) => compareCodepoint(a.id, b.id));
+  const activeOwnThroughServices = allOwnActiveThroughServices.filter((ts) =>
+    ts.legServiceIds.every((id) => activeScheduledServiceIds.has(id)),
+  );
 
   for (const ts of activeOwnThroughServices) {
     const firstSvc = workingState.services[ts.legServiceIds[0] ?? ''];
@@ -599,29 +670,29 @@ export function generateAiCandidatePlans(
       if (BigInt(nextFare) === ts.fareCents) continue;
 
       const candId = `fare:tsvc:${ts.id}:${tag}:r${String(roundIndex)}`;
-      const batch = makeBatchFromCommands({
-        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:ftsvc:${ts.id}:${tag}`,
-        worldId: workingState.worldId,
-        airlineId,
-        expectedVersion: workingState.currentVersion,
-        commands: [
-          {
-            kind: 'UpsertThroughService',
-            throughServiceId: ts.id,
-            legServiceIds: [...ts.legServiceIds],
-            fareCents: nextFare,
-          },
-        ],
-      });
-
-      fareDrafts.push({
-        candidateId: candId,
-        kind: 'fare_adjustment',
-        description: `Adjust through-service fare ${tag === 'plus10' ? '+10%' : '-10%'} on ${ts.id} (${odKey}) to ${String(nextFare)}c`,
-        batch,
-        touchedOdMarkets: [odKey],
-        effectiveFromMinute: nextBoundaryNum,
-      });
+      fareDrafts.push(
+        makeLazyDraft(candId, () => ({
+          candidateId: candId,
+          kind: 'fare_adjustment',
+          description: `Adjust through-service fare ${tag === 'plus10' ? '+10%' : '-10%'} on ${ts.id} (${odKey}) to ${String(nextFare)}c`,
+          batch: makeBatchFromCommands({
+            batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:ftsvc:${ts.id}:${tag}`,
+            worldId: workingState.worldId,
+            airlineId,
+            expectedVersion: workingState.currentVersion,
+            commands: [
+              {
+                kind: 'UpsertThroughService',
+                throughServiceId: ts.id,
+                legServiceIds: [...ts.legServiceIds],
+                fareCents: nextFare,
+              },
+            ],
+          }),
+          touchedOdMarkets: [odKey],
+          effectiveFromMinute: nextBoundaryNum,
+        })),
+      );
     }
   }
 
@@ -638,11 +709,10 @@ export function generateAiCandidatePlans(
 
     if (!hasAssignedRotations) {
       // Unassigned tail: immediate SellAircraft if idle at maintenanceBase, else future-effective RetireAircraft.
-      const hasCommitments = Object.values(workingState.occurrences).some(
+      const hasCommitments = getOccurrencesForAircraft(workingState.occurrences, ac.id).some(
         (occ) =>
-          occ.aircraftId === ac.id &&
-          (Number(occ.departureMinute) >= nextBoundaryNum ||
-            Number(occ.arrivalMinute) > nextBoundaryNum),
+          Number(occ.departureMinute) >= nextBoundaryNum ||
+          Number(occ.arrivalMinute) > nextBoundaryNum,
       );
       if (
         !hasCommitments &&
@@ -650,21 +720,73 @@ export function generateAiCandidatePlans(
         Number(ac.groundOccupancyUntilMinute) <= nextBoundaryNum
       ) {
         const candId = `downsize:sell:${ac.id}:r${String(roundIndex)}`;
-        downsizeAndExitDrafts.push({
-          candidateId: candId,
-          kind: 'fleet_downsize',
-          description: `Immediately sell idle unassigned aircraft ${ac.id} at base ${ac.maintenanceBaseId}`,
-          batch: makeBatchFromCommands({
-            batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:sell:${ac.id}`,
-            worldId: workingState.worldId,
-            airlineId,
-            expectedVersion: workingState.currentVersion,
-            commands: [{ kind: 'SellAircraft', aircraftId: ac.id }],
-          }),
-          touchedOdMarkets: [],
-          effectiveFromMinute: nextBoundaryNum,
-        });
+        downsizeAndExitDrafts.push(
+          makeLazyDraft(candId, () => ({
+            candidateId: candId,
+            kind: 'fleet_downsize',
+            description: `Immediately sell idle unassigned aircraft ${ac.id} at base ${ac.maintenanceBaseId}`,
+            batch: makeBatchFromCommands({
+              batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:sell:${ac.id}`,
+              worldId: workingState.worldId,
+              airlineId,
+              expectedVersion: workingState.currentVersion,
+              commands: [{ kind: 'SellAircraft', aircraftId: ac.id }],
+            }),
+            touchedOdMarkets: [],
+            effectiveFromMinute: nextBoundaryNum,
+          })),
+        );
       } else {
+        const candId = `downsize:retire:${ac.id}:r${String(roundIndex)}`;
+        downsizeAndExitDrafts.push(
+          makeLazyDraft(candId, () => {
+            const safeRetire = computeEarliestUnfrozenTransitionMinute({
+              state: workingState,
+              aircraftId: ac.id,
+              nextBoundaryMinute,
+              catalog,
+              proposedRotations: [],
+            });
+            const effMin = Math.max(nextBoundaryNum, Number(safeRetire.earliestEffectiveMinute));
+            return {
+              candidateId: candId,
+              kind: 'fleet_downsize',
+              description: `Stage future-effective RetireAircraft on ${ac.id} effective minute ${String(effMin)}`,
+              batch: makeBatchFromCommands({
+                batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:retire:${ac.id}`,
+                worldId: workingState.worldId,
+                airlineId,
+                expectedVersion: workingState.currentVersion,
+                commands: [
+                  {
+                    kind: 'RetireAircraft',
+                    aircraftId: ac.id,
+                    effectiveFromMinute: effMin,
+                  },
+                ],
+              }),
+              touchedOdMarkets: [],
+              effectiveFromMinute: effMin,
+            };
+          }),
+        );
+      }
+      continue;
+    }
+
+    // Active scheduled tail:
+    // (a) Future-effective RetireAircraft candidate after safe base return (evaluated lazily on quota selection)
+    const touchedByTail = new Set<string>();
+    for (const rot of finalRev?.rotations ?? []) {
+      for (const leg of rot.legs) {
+        const svc = workingState.services[leg.serviceId];
+        if (svc) touchedByTail.add(`${svc.originId}:${svc.destinationId}`);
+      }
+    }
+    const sortedTouchedByTail = [...touchedByTail].sort(compareCodepoint);
+    const retireCandId = `downsize:retire:${ac.id}:r${String(roundIndex)}`;
+    downsizeAndExitDrafts.push(
+      makeLazyDraft(retireCandId, () => {
         const safeRetire = computeEarliestUnfrozenTransitionMinute({
           state: workingState,
           aircraftId: ac.id,
@@ -672,12 +794,11 @@ export function generateAiCandidatePlans(
           catalog,
           proposedRotations: [],
         });
-        const effMin = Math.max(nextBoundaryNum, Number(safeRetire.earliestEffectiveMinute));
-        const candId = `downsize:retire:${ac.id}:r${String(roundIndex)}`;
-        downsizeAndExitDrafts.push({
-          candidateId: candId,
+        const retireEffMin = Math.max(nextBoundaryNum, Number(safeRetire.earliestEffectiveMinute));
+        return {
+          candidateId: retireCandId,
           kind: 'fleet_downsize',
-          description: `Stage future-effective RetireAircraft on ${ac.id} effective minute ${String(effMin)}`,
+          description: `Retire scheduled aircraft ${ac.id} after safe base return at minute ${String(retireEffMin)}`,
           batch: makeBatchFromCommands({
             batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:retire:${ac.id}`,
             worldId: workingState.worldId,
@@ -687,54 +808,15 @@ export function generateAiCandidatePlans(
               {
                 kind: 'RetireAircraft',
                 aircraftId: ac.id,
-                effectiveFromMinute: effMin,
+                effectiveFromMinute: retireEffMin,
               },
             ],
           }),
-          touchedOdMarkets: [],
-          effectiveFromMinute: effMin,
-        });
-      }
-      continue;
-    }
-
-    // Active scheduled tail:
-    // (a) Future-effective RetireAircraft candidate after safe base return
-    const safeRetire = computeEarliestUnfrozenTransitionMinute({
-      state: workingState,
-      aircraftId: ac.id,
-      nextBoundaryMinute,
-      catalog,
-      proposedRotations: [],
-    });
-    const retireEffMin = Math.max(nextBoundaryNum, Number(safeRetire.earliestEffectiveMinute));
-    const touchedByTail = new Set<string>();
-    for (const rot of finalRev?.rotations ?? []) {
-      for (const leg of rot.legs) {
-        const svc = workingState.services[leg.serviceId];
-        if (svc) touchedByTail.add(`${svc.originId}:${svc.destinationId}`);
-      }
-    }
-    downsizeAndExitDrafts.push({
-      candidateId: `downsize:retire:${ac.id}:r${String(roundIndex)}`,
-      kind: 'fleet_downsize',
-      description: `Retire scheduled aircraft ${ac.id} after safe base return at minute ${String(retireEffMin)}`,
-      batch: makeBatchFromCommands({
-        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:retire:${ac.id}`,
-        worldId: workingState.worldId,
-        airlineId,
-        expectedVersion: workingState.currentVersion,
-        commands: [
-          {
-            kind: 'RetireAircraft',
-            aircraftId: ac.id,
-            effectiveFromMinute: retireEffMin,
-          },
-        ],
+          touchedOdMarkets: sortedTouchedByTail,
+          effectiveFromMinute: retireEffMin,
+        };
       }),
-      touchedOdMarkets: [...touchedByTail].sort(compareCodepoint),
-      effectiveFromMinute: retireEffMin,
-    });
+    );
 
     // (b) Timetable frequency reduction (thin self-contained Base -> ... -> Base loops when >= 4 exist)
     const allBaseClosed =
@@ -751,43 +833,49 @@ export function generateAiCandidatePlans(
     if (finalRev && allBaseClosed) {
       const reducedRotations = finalRev.rotations.filter((_, idx) => idx % 2 === 0);
       if (reducedRotations.length > 0 && reducedRotations.length < finalRev.rotations.length) {
-        const safeReduce = computeEarliestUnfrozenTransitionMinute({
-          state: workingState,
-          aircraftId: ac.id,
-          nextBoundaryMinute,
-          catalog,
-          proposedRotations: reducedRotations,
-        });
-        const effMin = Math.max(nextBoundaryNum, Number(safeReduce.earliestEffectiveMinute));
-        const revId = allocateUniqueRevisionId(
-          workingState,
-          ac.id,
-          `rev:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:trim:${ac.id}`,
-        );
-        downsizeAndExitDrafts.push({
-          candidateId: `sched:trim:${ac.id}:r${String(roundIndex)}`,
-          kind: 'schedule_removal',
-          description: `Reduce weekly frequency on ${ac.id} from ${String(finalRev.rotations.length)} to ${String(reducedRotations.length)} rotations effective ${String(effMin)}`,
-          batch: makeBatchFromCommands({
-            batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:trim:${ac.id}`,
-            worldId: workingState.worldId,
-            airlineId,
-            expectedVersion: workingState.currentVersion,
-            commands: [
-              {
-                kind: 'SetAircraftSchedule',
-                aircraft: { aircraftId: ac.id },
-                revision: {
-                  revisionId: revId,
-                  effectiveFromMinute: effMin,
-                  rotations: reducedRotations,
-                },
-              },
-            ],
+        const trimCandId = `sched:trim:${ac.id}:r${String(roundIndex)}`;
+        const origRotLen = finalRev.rotations.length;
+        downsizeAndExitDrafts.push(
+          makeLazyDraft(trimCandId, () => {
+            const safeReduce = computeEarliestUnfrozenTransitionMinute({
+              state: workingState,
+              aircraftId: ac.id,
+              nextBoundaryMinute,
+              catalog,
+              proposedRotations: reducedRotations,
+            });
+            const effMin = Math.max(nextBoundaryNum, Number(safeReduce.earliestEffectiveMinute));
+            const revId = allocateUniqueRevisionId(
+              workingState,
+              ac.id,
+              `rev:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:trim:${ac.id}`,
+            );
+            return {
+              candidateId: trimCandId,
+              kind: 'schedule_removal',
+              description: `Reduce weekly frequency on ${ac.id} from ${String(origRotLen)} to ${String(reducedRotations.length)} rotations effective ${String(effMin)}`,
+              batch: makeBatchFromCommands({
+                batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:trim:${ac.id}`,
+                worldId: workingState.worldId,
+                airlineId,
+                expectedVersion: workingState.currentVersion,
+                commands: [
+                  {
+                    kind: 'SetAircraftSchedule',
+                    aircraft: { aircraftId: ac.id },
+                    revision: {
+                      revisionId: revId,
+                      effectiveFromMinute: effMin,
+                      rotations: reducedRotations,
+                    },
+                  },
+                ],
+              }),
+              touchedOdMarkets: sortedTouchedByTail,
+              effectiveFromMinute: effMin,
+            };
           }),
-          touchedOdMarkets: [...touchedByTail].sort(compareCodepoint),
-          effectiveFromMinute: effMin,
-        });
+        );
       }
     }
   }
@@ -824,82 +912,62 @@ export function generateAiCandidatePlans(
     }
   }
 
+  // Pre-index own active fleet rotations and services used by newly bought aircraft this week
+  // so routeLoopGroups checks run in O(|ownRotations|) instead of O(|routeLoops| * |worldFleet|).
+  const ownActiveRotationServiceLists: (readonly ServiceId[])[] = [];
+  const servicesUsedByNewThisWeek = new Set<ServiceId>();
+  for (const ac of Object.values(workingState.fleet)) {
+    if (ac.ownerAirlineId !== airlineId) continue;
+    const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
+    if (!preExistingOwnAircraftIds.has(ac.id)) {
+      for (const rev of revs) {
+        for (const rot of rev.rotations) {
+          for (const leg of rot.legs) {
+            servicesUsedByNewThisWeek.add(leg.serviceId);
+          }
+        }
+      }
+    }
+    if (ac.lifecycle === 'active' && ac.retirementEffectiveMinute === null) {
+      const finalRev = revs[revs.length - 1];
+      if (finalRev) {
+        for (const rot of finalRev.rotations) {
+          ownActiveRotationServiceLists.push(rot.legs.map((l) => l.serviceId));
+        }
+      }
+    }
+  }
+
   for (const [sig, group] of [...routeLoopGroups.entries()].sort((a, b) =>
     compareCodepoint(a[0], b[0]),
   )) {
     // Only cancel services that will no longer be referenced by any OTHER kept rotation across own fleet.
     const removedSvcSet = group.serviceIds;
-    const stillUsedElsewhere = new Set<ServiceId>();
-    for (const ac of Object.values(workingState.fleet)) {
-      if (
-        ac.ownerAirlineId !== airlineId ||
-        ac.lifecycle !== 'active' ||
-        ac.retirementEffectiveMinute !== null
-      ) {
-        continue;
-      }
-      const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
-      const finalRev = revs[revs.length - 1];
-      if (!finalRev) continue;
-      for (const rot of finalRev.rotations) {
-        const usesGroup = rot.legs.some((l) => removedSvcSet.has(l.serviceId));
-        if (!usesGroup) {
-          for (const leg of rot.legs) {
-            stillUsedElsewhere.add(leg.serviceId);
-          }
-        }
-      }
-    }
-
-    // If non-pre-existing newly bought aircraft in this same week use this service, skip exiting it now.
     let usedByNewThisWeek = false;
-    for (const ac of Object.values(workingState.fleet)) {
-      if (ac.ownerAirlineId !== airlineId || preExistingOwnAircraftIds.has(ac.id)) continue;
-      const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
-      for (const rev of revs) {
-        if (rev.rotations.some((rot) => rot.legs.some((l) => removedSvcSet.has(l.serviceId)))) {
-          usedByNewThisWeek = true;
-        }
+    for (const svcId of removedSvcSet) {
+      if (servicesUsedByNewThisWeek.has(svcId)) {
+        usedByNewThisWeek = true;
+        break;
       }
     }
     if (usedByNewThisWeek) continue;
 
-    const scheduleCommands: Command[] = [];
-    let maxCutoffMinute = nextBoundaryNum;
-
-    for (const acId of [...group.touchedAircraftIds].sort(compareCodepoint)) {
-      const revs = getOrderedAircraftRevisions(workingState.schedules[acId]);
-      const finalRev = revs[revs.length - 1];
-      if (!finalRev) continue;
-      const remainingRotations = finalRev.rotations.filter(
-        (rot) => !rot.legs.some((l) => removedSvcSet.has(l.serviceId)),
-      );
-      const safeInfo = computeEarliestUnfrozenTransitionMinute({
-        state: workingState,
-        aircraftId: acId,
-        nextBoundaryMinute,
-        catalog,
-        proposedRotations: remainingRotations,
-      });
-      const effMin = Math.max(nextBoundaryNum, Number(safeInfo.earliestEffectiveMinute));
-      if (effMin > maxCutoffMinute) {
-        maxCutoffMinute = effMin;
+    const stillUsedElsewhere = new Set<ServiceId>();
+    for (const rotSvcs of ownActiveRotationServiceLists) {
+      const usesGroup = rotSvcs.some((svcId) => removedSvcSet.has(svcId));
+      if (!usesGroup) {
+        for (const svcId of rotSvcs) {
+          stillUsedElsewhere.add(svcId);
+        }
       }
-      const revId = allocateUniqueRevisionId(
-        workingState,
-        acId,
-        `rev:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:exit:${acId}:${sig.slice(0, 24)}`,
-      );
-      scheduleCommands.push({
-        kind: 'SetAircraftSchedule',
-        aircraft: { aircraftId: acId },
-        revision: {
-          revisionId: revId,
-          effectiveFromMinute: effMin,
-          rotations: remainingRotations,
-        },
-      });
     }
+
+    const sortedTouchedAircraftIds = [...group.touchedAircraftIds]
+      .filter((acId) => {
+        const revs = getOrderedAircraftRevisions(workingState.schedules[acId]);
+        return revs.length > 0;
+      })
+      .sort(compareCodepoint);
 
     const servicesToCancel = [...removedSvcSet]
       .filter((svcId) => {
@@ -912,65 +980,106 @@ export function generateAiCandidatePlans(
       .sort(compareCodepoint);
 
     const cancelSvcSet = new Set(servicesToCancel);
-    const dependentThroughToCancel = Object.values(workingState.throughServices)
-      .filter(
-        (ts) =>
-          ts.airlineId === airlineId &&
-          ts.lifecycle === 'active' &&
-          ts.discontinueEffectiveMinute === null &&
-          ts.legServiceIds.some((legId) => cancelSvcSet.has(legId)),
-      )
-      .map((ts) => ts.id)
-      .sort(compareCodepoint);
+    const dependentThroughToCancel = allOwnActiveThroughServices
+      .filter((ts) => ts.legServiceIds.some((legId) => cancelSvcSet.has(legId)))
+      .map((ts) => ts.id);
 
-    const exitCommands: Command[] = [
-      ...scheduleCommands,
-      ...dependentThroughToCancel.map(
-        (throughServiceId): Command => ({
-          kind: 'CancelThroughService',
-          throughServiceId,
-          effectiveFromMinute: maxCutoffMinute,
-        }),
-      ),
-      ...servicesToCancel.map(
-        (serviceId): Command => ({
-          kind: 'CancelService',
-          serviceId,
-          effectiveFromMinute: maxCutoffMinute,
-        }),
-      ),
-    ];
-
-    if (exitCommands.length === 0) continue;
-
-    const touchedOds = new Set<string>();
-    for (const svcId of removedSvcSet) {
-      const svc = workingState.services[svcId];
-      if (svc) touchedOds.add(`${svc.originId}:${svc.destinationId}`);
-    }
-    for (const tsId of dependentThroughToCancel) {
-      const ts = workingState.throughServices[tsId];
-      if (!ts) continue;
-      const f = workingState.services[ts.legServiceIds[0] ?? ''];
-      const l = workingState.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
-      if (f && l) touchedOds.add(`${f.originId}:${l.destinationId}`);
+    if (
+      sortedTouchedAircraftIds.length === 0 &&
+      dependentThroughToCancel.length === 0 &&
+      servicesToCancel.length === 0
+    ) {
+      continue;
     }
 
     const slug = sanitizeIdToken(sig).slice(0, 36);
-    downsizeAndExitDrafts.push({
-      candidateId: `exit:${slug}:r${String(roundIndex)}`,
-      kind: 'route_exit',
-      description: `Exit route loop [${[...touchedOds].join(', ')}] effective minute ${String(maxCutoffMinute)}`,
-      batch: makeBatchFromCommands({
-        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:exit:${slug}`,
-        worldId: workingState.worldId,
-        airlineId,
-        expectedVersion: workingState.currentVersion,
-        commands: exitCommands,
+    const exitCandId = `exit:${slug}:r${String(roundIndex)}`;
+    downsizeAndExitDrafts.push(
+      makeLazyDraft(exitCandId, () => {
+        const scheduleCommands: Command[] = [];
+        let maxCutoffMinute = nextBoundaryNum;
+
+        for (const acId of sortedTouchedAircraftIds) {
+          const revs = getOrderedAircraftRevisions(workingState.schedules[acId]);
+          const finalRev = revs[revs.length - 1];
+          if (!finalRev) continue;
+          const remainingRotations = finalRev.rotations.filter(
+            (rot) => !rot.legs.some((l) => removedSvcSet.has(l.serviceId)),
+          );
+          const safeInfo = computeEarliestUnfrozenTransitionMinute({
+            state: workingState,
+            aircraftId: acId,
+            nextBoundaryMinute,
+            catalog,
+            proposedRotations: remainingRotations,
+          });
+          const effMin = Math.max(nextBoundaryNum, Number(safeInfo.earliestEffectiveMinute));
+          if (effMin > maxCutoffMinute) {
+            maxCutoffMinute = effMin;
+          }
+          const revId = allocateUniqueRevisionId(
+            workingState,
+            acId,
+            `rev:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:exit:${acId}:${sig.slice(0, 24)}`,
+          );
+          scheduleCommands.push({
+            kind: 'SetAircraftSchedule',
+            aircraft: { aircraftId: acId },
+            revision: {
+              revisionId: revId,
+              effectiveFromMinute: effMin,
+              rotations: remainingRotations,
+            },
+          });
+        }
+
+        const exitCommands: Command[] = [
+          ...scheduleCommands,
+          ...dependentThroughToCancel.map(
+            (throughServiceId): Command => ({
+              kind: 'CancelThroughService',
+              throughServiceId,
+              effectiveFromMinute: maxCutoffMinute,
+            }),
+          ),
+          ...servicesToCancel.map(
+            (serviceId): Command => ({
+              kind: 'CancelService',
+              serviceId,
+              effectiveFromMinute: maxCutoffMinute,
+            }),
+          ),
+        ];
+
+        const touchedOds = new Set<string>();
+        for (const svcId of removedSvcSet) {
+          const svc = workingState.services[svcId];
+          if (svc) touchedOds.add(`${svc.originId}:${svc.destinationId}`);
+        }
+        for (const tsId of dependentThroughToCancel) {
+          const ts = workingState.throughServices[tsId];
+          if (!ts) continue;
+          const f = workingState.services[ts.legServiceIds[0] ?? ''];
+          const l = workingState.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+          if (f && l) touchedOds.add(`${f.originId}:${l.destinationId}`);
+        }
+
+        return {
+          candidateId: exitCandId,
+          kind: 'route_exit',
+          description: `Exit route loop [${[...touchedOds].join(', ')}] effective minute ${String(maxCutoffMinute)}`,
+          batch: makeBatchFromCommands({
+            batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:exit:${slug}`,
+            worldId: workingState.worldId,
+            airlineId,
+            expectedVersion: workingState.currentVersion,
+            commands: exitCommands,
+          }),
+          touchedOdMarkets: [...touchedOds].sort(compareCodepoint),
+          effectiveFromMinute: maxCutoffMinute,
+        };
       }),
-      touchedOdMarkets: [...touchedOds].sort(compareCodepoint),
-      effectiveFromMinute: maxCutoffMinute,
-    });
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -1325,10 +1434,9 @@ export function generateAiCandidatePlans(
       });
     }
 
-    // Draft or reuse standalone physical services.
-    const servicesWithDrafts: Record<string, CommercialServiceState> = {
-      ...workingState.services,
-    };
+    // Draft or reuse standalone physical services without cloning the 30,000-entry world services map.
+    const draftServicesByOd = new Map<string, CommercialServiceState>();
+    const draftServicesById = new Map<string, CommercialServiceState>();
     const draftedLegServices: ServiceId[] = [];
     const touchedOds = new Set<string>();
     const upsertedServiceIds = new Set<string>();
@@ -1344,7 +1452,10 @@ export function generateAiCandidatePlans(
         publicCompetitorMinFareCents: minFareByOd.get(odKey) ?? null,
       });
       const resolved = resolveOrDraftServiceForPair({
-        state: { ...workingState, services: servicesWithDrafts },
+        stateServices: workingState.services,
+        ownActiveServiceByOd,
+        draftServicesByOd,
+        draftServicesById,
         airlineId,
         originId: orig,
         destinationId: dest,
@@ -1362,7 +1473,7 @@ export function generateAiCandidatePlans(
           destinationId: dest,
           fareCents: resolved.fareCents,
         });
-        servicesWithDrafts[resolved.serviceId] = {
+        const draftSvc: CommercialServiceState = {
           id: resolved.serviceId,
           airlineId,
           originId: orig,
@@ -1372,6 +1483,8 @@ export function generateAiCandidatePlans(
           lifecycle: 'active',
           discontinueEffectiveMinute: null,
         };
+        draftServicesByOd.set(odKey, draftSvc);
+        draftServicesById.set(resolved.serviceId, draftSvc);
       }
     }
 
@@ -1411,7 +1524,8 @@ export function generateAiCandidatePlans(
           publicCompetitorMinFareCents: minFareByOd.get(thruOd) ?? null,
         });
         const tsDraft = resolveOrDraftThroughServiceForLegs({
-          state: workingState,
+          stateThroughServices: workingState.throughServices,
+          ownActiveThroughByLegs,
           airlineId,
           legServiceIds: [leg0Svc, leg1Svc],
           originId: thruOrig,
@@ -1449,7 +1563,8 @@ export function generateAiCandidatePlans(
           publicCompetitorMinFareCents: minFareByOd.get(thruOd) ?? null,
         });
         const tsDraft = resolveOrDraftThroughServiceForLegs({
-          state: workingState,
+          stateThroughServices: workingState.throughServices,
+          ownActiveThroughByLegs,
           airlineId,
           legServiceIds: [leg1Svc, leg2Svc],
           originId: thruOrig,
@@ -1467,6 +1582,13 @@ export function generateAiCandidatePlans(
         }
       }
     }
+
+    const servicesForExistingRotations =
+      opts.targetAircraft.mode === 'existing' &&
+      opts.targetAircraft.existingRotations.length > 0 &&
+      draftServicesById.size > 0
+        ? { ...workingState.services, ...Object.fromEntries(draftServicesById) }
+        : workingState.services;
 
     const proposedLegSpecs: ProposedPhysicalLegSpec[] = opts.legPairs.map(([orig, dest], idx) => {
       const svcId = draftedLegServices[idx];
@@ -1503,7 +1625,7 @@ export function generateAiCandidatePlans(
           : {}),
         aircraftType,
         maintenanceBaseId: baseId,
-        servicesWithDrafts,
+        servicesWithDrafts: servicesForExistingRotations,
         existingKeptRotations:
           opts.targetAircraft.mode === 'existing' ? opts.targetAircraft.existingRotations : [],
         proposedLegSpecs,
@@ -2007,6 +2129,17 @@ export function generateAiCandidatePlans(
     }
   };
 
+  const takeUpToLazy = (pool: readonly LazyDraftCandidate[], limit: number) => {
+    let taken = 0;
+    for (const item of pool) {
+      if (taken >= limit || selectedRaw.length >= maxTotal) break;
+      if (seenIds.has(item.candidateId)) continue;
+      seenIds.add(item.candidateId);
+      selectedRaw.push(item.build());
+      taken += 1;
+    }
+  };
+
   if (activeOwnPreExistingFleet.length === 0) {
     // Zero existing fleet: dedicate full budget to atomic investment plans (interleaving triangles & out-and-back).
     const triInvest = investmentDrafts.filter((c) => c.topology === 'triangle');
@@ -2019,10 +2152,10 @@ export function generateAiCandidatePlans(
     takeUpTo(triInvest, maxTotal - selectedRaw.length);
   } else if (isDistressed) {
     // Distressed airline: prioritize downsizing, route exits, and fare adjustments first.
-    takeUpTo(downsizeAndExitDrafts, Math.ceil(maxTotal * 0.6));
-    takeUpTo(fareDrafts, Math.ceil(maxTotal * 0.3));
+    takeUpToLazy(downsizeAndExitDrafts, Math.ceil(maxTotal * 0.6));
+    takeUpToLazy(fareDrafts, Math.ceil(maxTotal * 0.3));
     takeUpTo(existingScheduleAddDrafts, maxTotal - selectedRaw.length);
-    takeUpTo(downsizeAndExitDrafts, maxTotal - selectedRaw.length);
+    takeUpToLazy(downsizeAndExitDrafts, maxTotal - selectedRaw.length);
   } else {
     const partnerQuota = Math.min(2, partnershipDrafts.length);
     const downQuota = Math.min(4, Math.max(2, Math.floor(maxTotal * 0.2)));
@@ -2051,8 +2184,8 @@ export function generateAiCandidatePlans(
         : downsizeAndExitDrafts;
 
     takeUpTo(partnershipDrafts, partnerQuota);
-    takeUpTo(rotatedDownsizes, downQuota);
-    takeUpTo(rotatedFares, fareQuota);
+    takeUpToLazy(rotatedDownsizes, downQuota);
+    takeUpToLazy(rotatedFares, fareQuota);
     const waveAdds = existingScheduleAddDrafts.filter((c) => c.topology === 'hub_wave');
     const otherAdds = existingScheduleAddDrafts.filter((c) => c.topology !== 'hub_wave');
     if (personality.id === 'hub_connector' && waveAdds.length > 0) {
@@ -2083,8 +2216,8 @@ export function generateAiCandidatePlans(
     // Roll over any remaining budget into expansion/schedule plans first, capping extra fare/downsize probes.
     takeUpTo(investmentDrafts, maxTotal - selectedRaw.length);
     takeUpTo(existingScheduleAddDrafts, maxTotal - selectedRaw.length);
-    takeUpTo(rotatedFares, Math.min(fareQuota, maxTotal - selectedRaw.length));
-    takeUpTo(rotatedDownsizes, Math.min(2, maxTotal - selectedRaw.length));
+    takeUpToLazy(rotatedFares, Math.min(fareQuota, maxTotal - selectedRaw.length));
+    takeUpToLazy(rotatedDownsizes, Math.min(2, maxTotal - selectedRaw.length));
   }
 
   // Sort canonically by candidateId and assign deterministic seeded tie-break draws.
