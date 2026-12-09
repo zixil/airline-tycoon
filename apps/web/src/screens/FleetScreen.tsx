@@ -40,6 +40,7 @@ function createFleetSuffix(version: number): string {
 export function FleetScreen({ world, locale }: FleetScreenProps) {
   const { t } = useTranslation('common');
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const routeDraftStops = useAppStore((s) => s.routeEditorDraft.stopAirportIds);
   const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
   const setLastError = useAppStore((s) => s.setLastError);
 
@@ -329,10 +330,15 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                           <button
                             type="button"
                             onClick={() => {
+                              const nextStops = [...routeDraftStops];
+                              nextStops[0] = ac.maintenanceBaseId;
+                              if (nextStops.length < 2 || nextStops[1] === ac.maintenanceBaseId) {
+                                nextStops[1] = ac.maintenanceBaseId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC';
+                              }
                               patchRouteEditorDraft({
                                 assignmentMode: 'existing',
                                 aircraftId: ac.id,
-                                originId: ac.maintenanceBaseId,
+                                stopAirportIds: nextStops,
                               });
                               setActiveScreen('routes');
                             }}

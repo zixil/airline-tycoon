@@ -462,7 +462,20 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
   test('Vite dev server: verifies offline MapLibre worker loading in development mode', async ({
     page,
   }) => {
-    const devPort = 4179;
+    const portProbe = http.createServer();
+    await new Promise<void>((resolve) => {
+      portProbe.listen(0, '127.0.0.1', () => {
+        resolve();
+      });
+    });
+    const probeAddr = portProbe.address();
+    const devPort = probeAddr && typeof probeAddr !== 'string' ? probeAddr.port : 4179;
+    await new Promise<void>((resolve) => {
+      portProbe.close(() => {
+        resolve();
+      });
+    });
+
     const viteBin = path.resolve(WORKSPACE_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
     const child: ChildProcess = spawn(
       process.execPath,
@@ -480,10 +493,10 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
     });
 
     try {
-      // Wait for Vite dev server to accept connections
+      // Wait for Vite dev server to accept connections (up to 30s for cold CI starts)
       const devUrl = `http://127.0.0.1:${String(devPort)}`;
       let ready = false;
-      for (let attempt = 0; attempt < 60; attempt += 1) {
+      for (let attempt = 0; attempt < 120; attempt += 1) {
         try {
           const resp = await fetch(devUrl);
           if (resp.ok) {

@@ -1,17 +1,38 @@
 import {
   MINUTES_PER_DAY,
   MINUTES_PER_WEEK,
+  asAircraftTypeId,
+  asBatchId,
+  asCommandId,
+  asRevisionId,
   asRotationId,
   asServiceId,
+  asThroughServiceId,
   floorMod,
   type AircraftRef,
   type AircraftTypeFixture,
+  type AirlineId,
+  type CommandBatch,
+  type CommandEnvelope,
   type PublicAirportView,
   type RotationTemplate,
+  type RouteServiceView,
+  type RouteThroughServiceView,
+  type WorldId,
 } from '@airline-tycoon/shared';
-import type { DayPatternKind, TimeLockMode } from '../state/useAppStore.js';
+import type {
+  CustomDraftLeg,
+  DayPatternKind,
+  RouteLoopPattern,
+  ServiceDraftOverride,
+  ThroughDraftOverride,
+  TimeLockMode,
+} from '../state/useAppStore.js';
 
 export const MIN_MAINTENANCE_WINDOW_MINUTES = 420;
+export const MAX_THROUGH_DWELL_MINUTES = 180;
+export const MAX_THROUGH_DETOUR_NUMERATOR = 25n;
+export const MAX_THROUGH_DETOUR_DENOMINATOR = 10n;
 
 const EARTH_RADIUS_METERS = 6_371_000;
 const DEG_TO_RAD = Math.PI / 180;
@@ -84,8 +105,434 @@ export function computeUtcDepartureMinuteFromLock(params: {
   return floorMod(utcArrivalMinuteOfWeek - params.blockMinutes, MINUTES_PER_WEEK);
 }
 
+export interface ExpandedRotationLeg {
+  readonly legIndex: number;
+  readonly legId: string;
+  readonly originId: string;
+  readonly destinationId: string;
+  readonly dwellAfterArrivalMinutes: number;
+  readonly pairKey: string;
+}
+
+export function makeAirportPairKey(originId: string, destinationId: string): string {
+  return `${originId}->${destinationId}`;
+}
+
 /**
- * Builds circular out-and-back RotationTemplates for the selected day pattern and local time lock.
+ * Expands an ordered 2..5 airport stop chain `[Base, A, B, ...]` into a closed-loop physical leg list:
+ * - `out_and_back`: `Base -> A -> B -> A -> Base` (or `Base -> A -> Base` for 2 stops)
+ * - `circular`: `Base -> A -> B -> Base` (for 2 stops, identical to `Base -> A -> Base`)
+ */
+export function expandStopChainToLegs(
+  stopAirportIds: readonly string[],
+  loopPattern: RouteLoopPattern,
+  defaultDwellMinutes: number,
+): readonly ExpandedRotationLeg[] {
+  const stops = stopAirportIds.filter((id) => id.trim().length > 0);
+  if (stops.length < 2) {
+    return [];
+  }
+
+  const sequence: string[] = [...stops];
+  if (loopPattern === 'out_and_back') {
+    for (let i = stops.length - 2; i >= 0; i -= 1) {
+      const stop = stops[i];
+      if (stop !== undefined) {
+        sequence.push(stop);
+      }
+    }
+  } else {
+    // circular / triangle loop closes directly from last stop back to stops[0]
+    const first = stops[0];
+    if (first !== undefined) {
+      sequence.push(first);
+    }
+  }
+
+  const legs: ExpandedRotationLeg[] = [];
+  for (let i = 0; i + 1 < sequence.length; i += 1) {
+    const originId = sequence[i];
+    const destinationId = sequence[i + 1];
+    if (!originId || !destinationId || originId === destinationId) continue;
+    legs.push({
+      legIndex: legs.length,
+      legId: `L${String(legs.length + 1)}`,
+      originId,
+      destinationId,
+      dwellAfterArrivalMinutes: defaultDwellMinutes,
+      pairKey: makeAirportPairKey(originId, destinationId),
+    });
+  }
+  return legs;
+}
+
+export function expandCustomLegs(
+  customLegs: readonly CustomDraftLeg[],
+  minTurnaroundMinutes: number,
+): readonly ExpandedRotationLeg[] {
+  const result: ExpandedRotationLeg[] = [];
+  for (const leg of customLegs) {
+    if (!leg.originId || !leg.destinationId || leg.originId === leg.destinationId) continue;
+    result.push({
+      legIndex: result.length,
+      legId: `L${String(result.length + 1)}`,
+      originId: leg.originId,
+      destinationId: leg.destinationId,
+      dwellAfterArrivalMinutes: Math.max(minTurnaroundMinutes, leg.dwellMinutes),
+      pairKey: makeAirportPairKey(leg.originId, leg.destinationId),
+    });
+  }
+  return result;
+}
+
+export interface LegCompatibilityIssue {
+  readonly kind: 'RANGE_EXCEEDED' | 'RUNWAY_TOO_SHORT' | 'ZERO_SLOTS' | 'DISCONTINUOUS';
+  readonly airportCode?: string;
+}
+
+export interface ResolvedDraftService {
+  readonly pairKey: string;
+  readonly originId: string;
+  readonly destinationId: string;
+  readonly originIata: string;
+  readonly destinationIata: string;
+  readonly serviceId: string;
+  readonly reusedExisting: boolean;
+  readonly fareDollars: string;
+  readonly fareCents: number;
+  readonly referenceFareCents: number;
+  readonly distanceMeters: number;
+  readonly blockMinutes: number;
+  readonly issues: readonly LegCompatibilityIssue[];
+}
+
+export function validateLegPhysicalCompatibility(params: {
+  readonly origin: PublicAirportView;
+  readonly destination: PublicAirportView;
+  readonly aircraftType: AircraftTypeFixture | null;
+  readonly distanceMeters: number;
+}): readonly LegCompatibilityIssue[] {
+  const issues: LegCompatibilityIssue[] = [];
+  const { origin, destination, aircraftType, distanceMeters } = params;
+
+  if (origin.movementsPerHour <= 0 || origin.runwayCount <= 0) {
+    issues.push({ kind: 'ZERO_SLOTS', airportCode: origin.iataCode });
+  }
+  if (destination.movementsPerHour <= 0 || destination.runwayCount <= 0) {
+    issues.push({ kind: 'ZERO_SLOTS', airportCode: destination.iataCode });
+  }
+
+  if (aircraftType) {
+    if (distanceMeters > aircraftType.rangeMeters) {
+      issues.push({ kind: 'RANGE_EXCEEDED' });
+    }
+    if (origin.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
+      issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: origin.iataCode });
+    }
+    if (destination.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
+      issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: destination.iataCode });
+    }
+  }
+  return issues;
+}
+
+/**
+ * Deduplicates every physical leg in `legs` into unique directed `(originId, destinationId)` services,
+ * reusing an existing active owned service if present or auto-generating `SVC_<ORIG>_<DEST>` + reference fare.
+ */
+export function derivePhysicalServicesForLegs(params: {
+  readonly legs: readonly ExpandedRotationLeg[];
+  readonly existingOwnServices: readonly RouteServiceView[];
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly aircraftType: AircraftTypeFixture | null;
+  readonly overrides: Readonly<Record<string, ServiceDraftOverride>>;
+}): readonly ResolvedDraftService[] {
+  const existingByPair = new Map<string, RouteServiceView>();
+  for (const svc of params.existingOwnServices) {
+    if (svc.lifecycle !== 'active') continue;
+    const key = makeAirportPairKey(svc.originId, svc.destinationId);
+    if (!existingByPair.has(key)) {
+      existingByPair.set(key, svc);
+    }
+  }
+
+  const seenPairs = new Set<string>();
+  const resolved: ResolvedDraftService[] = [];
+
+  for (const leg of params.legs) {
+    if (seenPairs.has(leg.pairKey)) continue;
+    seenPairs.add(leg.pairKey);
+
+    const origin = params.airportById.get(leg.originId);
+    const dest = params.airportById.get(leg.destinationId);
+    if (!origin || !dest) continue;
+
+    const dist = estimateDistanceMeters(origin, dest);
+    const block = estimateBlockMinutes(dist, params.aircraftType?.cruiseKmh ?? 820);
+    const refFareCents = estimateReferenceFareCents(dist);
+    const existing = existingByPair.get(leg.pairKey);
+    const override = params.overrides[leg.pairKey];
+
+    const defaultServiceId = existing
+      ? existing.id
+      : `SVC_${origin.iataCode}_${dest.iataCode}`;
+    const defaultFareDollars = existing
+      ? String(Math.max(1, Math.round(Number(existing.fareCents) / 100)))
+      : String(Math.max(10, Math.round(refFareCents / 100)));
+
+    const serviceId =
+      override?.serviceId !== undefined && override.serviceId.trim().length > 0
+        ? override.serviceId.trim()
+        : defaultServiceId;
+    const fareDollars =
+      override?.fareDollars !== undefined && override.fareDollars.trim().length > 0
+        ? override.fareDollars
+        : defaultFareDollars;
+    const parsedFare = Number(fareDollars);
+    const fareCents =
+      Number.isFinite(parsedFare) && parsedFare > 0
+        ? Math.round(parsedFare * 100)
+        : refFareCents;
+
+    const issues = validateLegPhysicalCompatibility({
+      origin,
+      destination: dest,
+      aircraftType: params.aircraftType,
+      distanceMeters: dist,
+    });
+
+    resolved.push({
+      pairKey: leg.pairKey,
+      originId: origin.id,
+      destinationId: dest.id,
+      originIata: origin.iataCode,
+      destinationIata: dest.iataCode,
+      serviceId,
+      reusedExisting: Boolean(existing && serviceId === existing.id),
+      fareDollars,
+      fareCents,
+      referenceFareCents: refFareCents,
+      distanceMeters: dist,
+      blockMinutes: block,
+      issues,
+    });
+  }
+
+  return resolved;
+}
+
+export interface ResolvedDraftThroughOffer {
+  readonly chainKey: string;
+  readonly throughServiceId: string;
+  readonly reusedExisting: boolean;
+  readonly originId: string;
+  readonly destinationId: string;
+  readonly originIata: string;
+  readonly destinationIata: string;
+  readonly viaIatas: readonly string[];
+  readonly legServiceIds: readonly string[];
+  readonly fareDollars: string;
+  readonly fareCents: number;
+  readonly referenceFareCents: number;
+  readonly totalPathMeters: number;
+  readonly directMeters: number;
+  readonly detourRatio: number;
+  readonly detourValid: boolean;
+  readonly dwellExceedsMax: boolean;
+  readonly enabled: boolean;
+}
+
+/**
+ * Enumerates every contiguous 2+ leg sub-sequence along `legs` with zero repeated airports
+ * (matching `packages/simulation` `applyUpsertThroughService`), checking detour ratio <= 2.5x
+ * and intermediate dwell <= 180 minutes, and initializing each offer to its direct OD reference fare.
+ */
+export function deriveThroughOffersForLegs(params: {
+  readonly legs: readonly ExpandedRotationLeg[];
+  readonly resolvedServices: readonly ResolvedDraftService[];
+  readonly existingThroughServices: readonly RouteThroughServiceView[];
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly overrides: Readonly<Record<string, ThroughDraftOverride>>;
+}): readonly ResolvedDraftThroughOffer[] {
+  const serviceByPair = new Map<string, ResolvedDraftService>();
+  for (const svc of params.resolvedServices) {
+    serviceByPair.set(svc.pairKey, svc);
+  }
+
+  const existingByLegChain = new Map<string, RouteThroughServiceView>();
+  for (const ts of params.existingThroughServices) {
+    if (ts.lifecycle !== 'active') continue;
+    existingByLegChain.set(ts.legServiceIds.join('|'), ts);
+  }
+
+  const seenChainKeys = new Set<string>();
+  const offers: ResolvedDraftThroughOffer[] = [];
+
+  for (let start = 0; start < params.legs.length; start += 1) {
+    const firstLeg = params.legs[start];
+    if (!firstLeg) continue;
+    const visited = new Set<string>([firstLeg.originId, firstLeg.destinationId]);
+    const airportsSeq: string[] = [firstLeg.originId, firstLeg.destinationId];
+    const legSeq: ExpandedRotationLeg[] = [firstLeg];
+
+    for (let end = start + 1; end < params.legs.length; end += 1) {
+      const nextLeg = params.legs[end];
+      const prevLeg = legSeq[legSeq.length - 1];
+      if (!nextLeg || !prevLeg) break;
+      // Must be airport-contiguous
+      if (prevLeg.destinationId !== nextLeg.originId) break;
+      // Zero repeated airports in a through-service
+      if (visited.has(nextLeg.destinationId)) break;
+
+      visited.add(nextLeg.destinationId);
+      airportsSeq.push(nextLeg.destinationId);
+      legSeq.push(nextLeg);
+
+      const chainKey = airportsSeq.join('->');
+      if (seenChainKeys.has(chainKey)) continue;
+      seenChainKeys.add(chainKey);
+
+      const legServices: ResolvedDraftService[] = [];
+      let allResolved = true;
+      for (const l of legSeq) {
+        const s = serviceByPair.get(l.pairKey);
+        if (!s) {
+          allResolved = false;
+          break;
+        }
+        legServices.push(s);
+      }
+      if (!allResolved || legServices.length < 2) continue;
+
+      const origAirport = params.airportById.get(airportsSeq[0] ?? '');
+      const destAirport = params.airportById.get(airportsSeq[airportsSeq.length - 1] ?? '');
+      if (!origAirport || !destAirport) continue;
+
+      const viaIatas: string[] = [];
+      for (let k = 1; k + 1 < airportsSeq.length; k += 1) {
+        const via = params.airportById.get(airportsSeq[k] ?? '');
+        viaIatas.push(via?.iataCode ?? airportsSeq[k] ?? '');
+      }
+
+      const legServiceIds = legServices.map((s) => s.serviceId);
+      const totalPathMeters = legServices.reduce((acc, s) => acc + s.distanceMeters, 0);
+      const directMeters = estimateDistanceMeters(origAirport, destAirport);
+      const detourValid =
+        BigInt(totalPathMeters) * MAX_THROUGH_DETOUR_DENOMINATOR <=
+        BigInt(directMeters) * MAX_THROUGH_DETOUR_NUMERATOR;
+      const detourRatio = directMeters > 0 ? totalPathMeters / directMeters : 99;
+
+      // Intermediate dwell is the dwell after arrival of legs 0..(len-2)
+      const dwellExceedsMax = legSeq
+        .slice(0, -1)
+        .some((l) => l.dwellAfterArrivalMinutes > MAX_THROUGH_DWELL_MINUTES);
+
+      const refFareCents = estimateReferenceFareCents(directMeters);
+      const existing = existingByLegChain.get(legServiceIds.join('|'));
+      const override = params.overrides[chainKey];
+
+      const defaultThroughId = existing
+        ? existing.id
+        : `THRU_${origAirport.iataCode}_${viaIatas.join('_')}_${destAirport.iataCode}`;
+      const defaultFareDollars = existing
+        ? String(Math.max(1, Math.round(Number(existing.fareCents) / 100)))
+        : String(Math.max(10, Math.round(refFareCents / 100)));
+
+      const throughServiceId =
+        override?.throughServiceId !== undefined && override.throughServiceId.trim().length > 0
+          ? override.throughServiceId.trim()
+          : defaultThroughId;
+      const fareDollars =
+        override?.fareDollars !== undefined && override.fareDollars.trim().length > 0
+          ? override.fareDollars
+          : defaultFareDollars;
+      const parsedFare = Number(fareDollars);
+      const fareCents =
+        Number.isFinite(parsedFare) && parsedFare > 0
+          ? Math.round(parsedFare * 100)
+          : refFareCents;
+
+      const enabled =
+        override?.enabled !== undefined ? override.enabled && detourValid : detourValid;
+
+      offers.push({
+        chainKey,
+        throughServiceId,
+        reusedExisting: Boolean(existing && throughServiceId === existing.id),
+        originId: origAirport.id,
+        destinationId: destAirport.id,
+        originIata: origAirport.iataCode,
+        destinationIata: destAirport.iataCode,
+        viaIatas,
+        legServiceIds,
+        fareDollars,
+        fareCents,
+        referenceFareCents: refFareCents,
+        totalPathMeters,
+        directMeters,
+        detourRatio,
+        detourValid,
+        dwellExceedsMax,
+        enabled,
+      });
+    }
+  }
+
+  return offers;
+}
+
+/**
+ * Builds circular multi-leg RotationTemplates for the selected day pattern and local time lock.
+ * When `lockMode === 'arrival'`, locks the arrival of Leg 1 at `legs[0].destinationId`.
+ */
+export function buildMultiLegRotations(params: {
+  readonly aircraftRef: AircraftRef;
+  readonly legs: readonly ExpandedRotationLeg[];
+  readonly serviceIdByPair: ReadonlyMap<string, string>;
+  readonly daysOfWeek: readonly number[];
+  readonly lockedLocalHour: number;
+  readonly lockedLocalMinute: number;
+  readonly lockMode: TimeLockMode;
+  readonly firstLegOriginUtcOffsetMinutes: number;
+  readonly firstLegDestUtcOffsetMinutes: number;
+  readonly firstLegBlockMinutes: number;
+  readonly rotationPrefix?: string;
+}): readonly RotationTemplate[] {
+  if (params.legs.length === 0) return [];
+  const prefix = params.rotationPrefix ?? 'ROT';
+  const seenUtcStarts = new Set<number>();
+  const rotations: RotationTemplate[] = [];
+
+  for (const day of params.daysOfWeek) {
+    const depUtc = computeUtcDepartureMinuteFromLock({
+      localDayIndex: day,
+      lockedLocalHour: params.lockedLocalHour,
+      lockedLocalMinute: params.lockedLocalMinute,
+      lockMode: params.lockMode,
+      originUtcOffsetMinutes: params.firstLegOriginUtcOffsetMinutes,
+      destinationUtcOffsetMinutes: params.firstLegDestUtcOffsetMinutes,
+      blockMinutes: params.firstLegBlockMinutes,
+    });
+    if (seenUtcStarts.has(depUtc)) continue;
+    seenUtcStarts.add(depUtc);
+
+    rotations.push({
+      rotationId: asRotationId(`${prefix}_D${String(day + 1)}`),
+      aircraft: params.aircraftRef,
+      departureMinuteOfWeek: depUtc,
+      legs: params.legs.map((leg) => ({
+        legId: leg.legId,
+        serviceId: asServiceId(params.serviceIdByPair.get(leg.pairKey) ?? leg.pairKey),
+        dwellAfterArrivalMinutes: leg.dwellAfterArrivalMinutes,
+      })),
+    });
+  }
+
+  return rotations.sort((a, b) => a.departureMinuteOfWeek - b.departureMinuteOfWeek);
+}
+
+/**
+ * Backwards-compatible wrapper for 2-leg out-and-back schedules.
  */
 export function buildRoundTripRotations(params: {
   readonly aircraftRef: AircraftRef;
@@ -101,43 +548,135 @@ export function buildRoundTripRotations(params: {
   readonly dwellMinutes: number;
   readonly rotationPrefix?: string;
 }): readonly RotationTemplate[] {
-  const prefix = params.rotationPrefix ?? 'ROT';
-  const seenUtcStarts = new Set<number>();
-  const rotations: RotationTemplate[] = [];
+  const legs: ExpandedRotationLeg[] = [
+    {
+      legIndex: 0,
+      legId: 'L1',
+      originId: 'O',
+      destinationId: 'D',
+      dwellAfterArrivalMinutes: params.dwellMinutes,
+      pairKey: 'O->D',
+    },
+    {
+      legIndex: 1,
+      legId: 'L2',
+      originId: 'D',
+      destinationId: 'O',
+      dwellAfterArrivalMinutes: params.dwellMinutes,
+      pairKey: 'D->O',
+    },
+  ];
+  return buildMultiLegRotations({
+    aircraftRef: params.aircraftRef,
+    legs,
+    serviceIdByPair: new Map([
+      ['O->D', params.outboundServiceId],
+      ['D->O', params.returnServiceId],
+    ]),
+    daysOfWeek: params.daysOfWeek,
+    lockedLocalHour: params.lockedLocalHour,
+    lockedLocalMinute: params.lockedLocalMinute,
+    lockMode: params.lockMode,
+    firstLegOriginUtcOffsetMinutes: params.originUtcOffsetMinutes,
+    firstLegDestUtcOffsetMinutes: params.destinationUtcOffsetMinutes,
+    firstLegBlockMinutes: params.blockMinutes,
+    ...(params.rotationPrefix !== undefined ? { rotationPrefix: params.rotationPrefix } : {}),
+  });
+}
 
-  for (const day of params.daysOfWeek) {
-    const depUtc = computeUtcDepartureMinuteFromLock({
-      localDayIndex: day,
-      lockedLocalHour: params.lockedLocalHour,
-      lockedLocalMinute: params.lockedLocalMinute,
-      lockMode: params.lockMode,
-      originUtcOffsetMinutes: params.originUtcOffsetMinutes,
-      destinationUtcOffsetMinutes: params.destinationUtcOffsetMinutes,
-      blockMinutes: params.blockMinutes,
-    });
-    if (seenUtcStarts.has(depUtc)) continue;
-    seenUtcStarts.add(depUtc);
+/**
+ * Compiles one atomic `CommandBatch` in authoritative order:
+ * `[BuyAircraft?] -> UpsertService[] -> enabled UpsertThroughService[] -> SetAircraftSchedule`.
+ */
+export function compileAtomicMultiStopBatch(params: {
+  readonly batchTag: string;
+  readonly worldId: WorldId;
+  readonly airlineId: AirlineId;
+  readonly expectedVersion: number;
+  readonly aircraftRef: AircraftRef;
+  readonly buyAircraft?: {
+    readonly ref: string;
+    readonly typeId: string;
+    readonly baseId: string;
+  };
+  readonly resolvedServices: readonly ResolvedDraftService[];
+  readonly throughOffers: readonly ResolvedDraftThroughOffer[];
+  readonly rotations: readonly RotationTemplate[];
+  readonly effectiveFromMinute: number;
+}): CommandBatch {
+  const commands: CommandEnvelope[] = [];
 
-    rotations.push({
-      rotationId: asRotationId(`${prefix}_D${String(day + 1)}`),
-      aircraft: params.aircraftRef,
-      departureMinuteOfWeek: depUtc,
-      legs: [
-        {
-          legId: 'L1',
-          serviceId: asServiceId(params.outboundServiceId),
-          dwellAfterArrivalMinutes: params.dwellMinutes,
-        },
-        {
-          legId: 'L2',
-          serviceId: asServiceId(params.returnServiceId),
-          dwellAfterArrivalMinutes: params.dwellMinutes,
-        },
-      ],
+  if (params.buyAircraft) {
+    commands.push({
+      id: asCommandId(`cmd-${params.batchTag}-buy`),
+      worldId: params.worldId,
+      airlineId: params.airlineId,
+      expectedVersion: params.expectedVersion,
+      command: {
+        kind: 'BuyAircraft',
+        ref: params.buyAircraft.ref,
+        typeId: asAircraftTypeId(params.buyAircraft.typeId),
+        baseId: params.buyAircraft.baseId as PublicAirportView['id'],
+      },
     });
   }
 
-  return rotations.sort((a, b) => a.departureMinuteOfWeek - b.departureMinuteOfWeek);
+  for (let i = 0; i < params.resolvedServices.length; i += 1) {
+    const svc = params.resolvedServices[i];
+    if (!svc) continue;
+    commands.push({
+      id: asCommandId(`cmd-${params.batchTag}-svc-${String(i + 1)}`),
+      worldId: params.worldId,
+      airlineId: params.airlineId,
+      expectedVersion: params.expectedVersion,
+      command: {
+        kind: 'UpsertService',
+        serviceId: asServiceId(svc.serviceId),
+        originId: svc.originId as PublicAirportView['id'],
+        destinationId: svc.destinationId as PublicAirportView['id'],
+        fareCents: svc.fareCents,
+      },
+    });
+  }
+
+  const enabledThrough = params.throughOffers.filter((o) => o.enabled && o.detourValid);
+  for (let i = 0; i < enabledThrough.length; i += 1) {
+    const offer = enabledThrough[i];
+    if (!offer) continue;
+    commands.push({
+      id: asCommandId(`cmd-${params.batchTag}-thru-${String(i + 1)}`),
+      worldId: params.worldId,
+      airlineId: params.airlineId,
+      expectedVersion: params.expectedVersion,
+      command: {
+        kind: 'UpsertThroughService',
+        throughServiceId: asThroughServiceId(offer.throughServiceId),
+        legServiceIds: offer.legServiceIds.map((id) => asServiceId(id)),
+        fareCents: offer.fareCents,
+      },
+    });
+  }
+
+  commands.push({
+    id: asCommandId(`cmd-${params.batchTag}-sched`),
+    worldId: params.worldId,
+    airlineId: params.airlineId,
+    expectedVersion: params.expectedVersion,
+    command: {
+      kind: 'SetAircraftSchedule',
+      aircraft: params.aircraftRef,
+      revision: {
+        revisionId: asRevisionId(`rev-${params.batchTag}`),
+        effectiveFromMinute: params.effectiveFromMinute,
+        rotations: [...params.rotations],
+      },
+    },
+  });
+
+  return {
+    id: asBatchId(`batch-${params.batchTag}`),
+    commands,
+  };
 }
 
 export interface GanttBarSegment {
@@ -285,7 +824,6 @@ export function computeGanttLayout(params: {
 
   let maxGap = MINUTES_PER_WEEK;
   if (occupiedIntervals.length > 0) {
-    // Merge overlapping intervals to measure idle gaps cleanly
     const merged: { start: number; end: number }[] = [];
     for (const iv of occupiedIntervals) {
       const last = merged[merged.length - 1];
@@ -330,26 +868,21 @@ export interface AutoSpaceProposal {
 }
 
 /**
- * Non-destructive Auto-Space / Auto-Slot Proposal Helper:
+ * Non-destructive Auto-Space / Auto-Slot Proposal Helper supporting arbitrary N-leg rotations.
  * Proposes an explicit departure time and weekly frequency that avoids overlapping existing
  * rotations and guarantees a >= 420-minute contiguous base maintenance window.
  * Never mutates or shifts existing rotations automatically.
  */
-export function proposeAutoSpacedSchedule(params: {
+export function proposeAutoSpacedMultiLegSchedule(params: {
   readonly existingRotations: readonly RotationTemplate[];
   readonly aircraftRef: AircraftRef;
-  readonly aircraftType: AircraftTypeFixture;
-  readonly origin: PublicAirportView;
-  readonly destination: PublicAirportView;
-  readonly outboundServiceId: string;
-  readonly returnServiceId: string;
-  readonly dwellMinutes: number;
-  readonly blockMinutesByServiceId: ReadonlyMap<string, number>;
+  readonly minTurnaroundMinutes: number;
+  readonly legs: readonly ExpandedRotationLeg[];
+  readonly resolvedServices: readonly ResolvedDraftService[];
+  readonly firstLegOriginUtcOffsetMinutes: number;
+  readonly firstLegDestUtcOffsetMinutes: number;
+  readonly existingBlockMinutesByServiceId?: ReadonlyMap<string, number>;
 }): AutoSpaceProposal {
-  const dist = estimateDistanceMeters(params.origin, params.destination);
-  const block = estimateBlockMinutes(dist, params.aircraftType.cruiseKmh);
-  const dwell = Math.max(params.aircraftType.turnaroundMinutes, params.dwellMinutes);
-
   const candidateHours = [7, 8, 9, 10, 12, 14, 16, 18];
   const candidatePatterns: readonly {
     readonly kind: DayPatternKind;
@@ -362,24 +895,30 @@ export function proposeAutoSpacedSchedule(params: {
     { kind: 'custom', days: [0] },
   ];
 
-  const blockMap = new Map(params.blockMinutesByServiceId);
-  blockMap.set(params.outboundServiceId, block);
-  blockMap.set(params.returnServiceId, block);
+  const serviceIdByPair = new Map<string, string>();
+  const blockMap = new Map<string, number>(params.existingBlockMinutesByServiceId ?? []);
+  for (const svc of params.resolvedServices) {
+    serviceIdByPair.set(svc.pairKey, svc.serviceId);
+    blockMap.set(svc.serviceId, svc.blockMinutes);
+  }
+  const firstLeg = params.legs[0];
+  const firstBlock = firstLeg
+    ? (blockMap.get(serviceIdByPair.get(firstLeg.pairKey) ?? '') ?? 120)
+    : 120;
 
   for (const pat of candidatePatterns) {
     for (const hour of candidateHours) {
-      const candidateRots = buildRoundTripRotations({
+      const candidateRots = buildMultiLegRotations({
         aircraftRef: params.aircraftRef,
-        outboundServiceId: params.outboundServiceId,
-        returnServiceId: params.returnServiceId,
+        legs: params.legs,
+        serviceIdByPair,
         daysOfWeek: pat.days,
         lockedLocalHour: hour,
         lockedLocalMinute: 0,
         lockMode: 'departure',
-        originUtcOffsetMinutes: params.origin.utcOffsetMinutes,
-        destinationUtcOffsetMinutes: params.destination.utcOffsetMinutes,
-        blockMinutes: block,
-        dwellMinutes: dwell,
+        firstLegOriginUtcOffsetMinutes: params.firstLegOriginUtcOffsetMinutes,
+        firstLegDestUtcOffsetMinutes: params.firstLegDestUtcOffsetMinutes,
+        firstLegBlockMinutes: firstBlock,
         rotationPrefix: 'PROP',
       });
       const combined = [...params.existingRotations, ...candidateRots];
@@ -387,8 +926,8 @@ export function proposeAutoSpacedSchedule(params: {
         rotations: combined,
         blockMinutesByServiceId: blockMap,
         labelByServiceId: new Map(),
-        fallbackBlockMinutes: block,
-        minTurnaroundMinutes: params.aircraftType.turnaroundMinutes,
+        fallbackBlockMinutes: firstBlock,
+        minTurnaroundMinutes: params.minTurnaroundMinutes,
       });
       if (layout.meetsMaintenanceRequirement) {
         const flags: [boolean, boolean, boolean, boolean, boolean, boolean, boolean] = [
@@ -425,4 +964,50 @@ export function proposeAutoSpacedSchedule(params: {
     maxBaseMaintenanceGapMinutes: 0,
     meetsMaintenanceRequirement: false,
   };
+}
+
+/**
+ * Backwards-compatible wrapper for 2-airport auto-space proposals.
+ */
+export function proposeAutoSpacedSchedule(params: {
+  readonly existingRotations: readonly RotationTemplate[];
+  readonly aircraftRef: AircraftRef;
+  readonly aircraftType: AircraftTypeFixture;
+  readonly origin: PublicAirportView;
+  readonly destination: PublicAirportView;
+  readonly outboundServiceId: string;
+  readonly returnServiceId: string;
+  readonly dwellMinutes: number;
+  readonly blockMinutesByServiceId: ReadonlyMap<string, number>;
+}): AutoSpaceProposal {
+  const dwell = Math.max(params.aircraftType.turnaroundMinutes, params.dwellMinutes);
+  const legs = expandStopChainToLegs([params.origin.id, params.destination.id], 'out_and_back', dwell);
+  const airportById = new Map<string, PublicAirportView>([
+    [params.origin.id, params.origin],
+    [params.destination.id, params.destination],
+  ]);
+  const resolvedServices = derivePhysicalServicesForLegs({
+    legs,
+    existingOwnServices: [],
+    airportById,
+    aircraftType: params.aircraftType,
+    overrides: {
+      [makeAirportPairKey(params.origin.id, params.destination.id)]: {
+        serviceId: params.outboundServiceId,
+      },
+      [makeAirportPairKey(params.destination.id, params.origin.id)]: {
+        serviceId: params.returnServiceId,
+      },
+    },
+  });
+  return proposeAutoSpacedMultiLegSchedule({
+    existingRotations: params.existingRotations,
+    aircraftRef: params.aircraftRef,
+    minTurnaroundMinutes: params.aircraftType.turnaroundMinutes,
+    legs,
+    resolvedServices,
+    firstLegOriginUtcOffsetMinutes: params.origin.utcOffsetMinutes,
+    firstLegDestUtcOffsetMinutes: params.destination.utcOffsetMinutes,
+    existingBlockMinutesByServiceId: params.blockMinutesByServiceId,
+  });
 }

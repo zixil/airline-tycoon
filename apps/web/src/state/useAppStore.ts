@@ -24,6 +24,8 @@ export type MapRouteFilter = 'all' | 'own' | 'rivals';
 
 export type TimeLockMode = 'departure' | 'arrival';
 export type DayPatternKind = 'daily' | 'weekday' | 'custom';
+export type RouteStructureMode = 'chain' | 'custom';
+export type RouteLoopPattern = 'out_and_back' | 'circular';
 
 export interface SetupDraftState {
   readonly seed: string;
@@ -34,16 +36,39 @@ export interface SetupDraftState {
   readonly maxPartnersPerAirline: number;
 }
 
+export interface CustomDraftLeg {
+  readonly id: string;
+  readonly originId: string;
+  readonly destinationId: string;
+  readonly dwellMinutes: number;
+}
+
+export interface ServiceDraftOverride {
+  readonly serviceId?: string;
+  readonly fareDollars?: string;
+}
+
+export interface ThroughDraftOverride {
+  readonly enabled?: boolean;
+  readonly throughServiceId?: string;
+  readonly fareDollars?: string;
+}
+
 export interface RouteEditorDraftState {
   readonly assignmentMode: 'existing' | 'buy_and_schedule';
   readonly aircraftId: string;
   readonly buyTypeId: string;
   readonly buyBatchRef: string;
-  readonly outboundServiceId: string;
-  readonly returnServiceId: string;
-  readonly originId: string;
-  readonly destinationId: string;
-  readonly fareDollars: string;
+  readonly structureMode: RouteStructureMode;
+  readonly loopPattern: RouteLoopPattern;
+  /** Ordered sequence of 2..5 stops starting from the aircraft base (in chain mode). */
+  readonly stopAirportIds: readonly string[];
+  /** Custom ordered leg list (in custom mode; allows non-base origins & W-patterns). */
+  readonly customLegs: readonly CustomDraftLeg[];
+  /** Per-leg-pair overrides keyed by `${originId}->${destinationId}`. */
+  readonly serviceOverrides: Readonly<Record<string, ServiceDraftOverride>>;
+  /** Per-through-chain overrides keyed by `${originId}->...->${destinationId}`. */
+  readonly throughOverrides: Readonly<Record<string, ThroughDraftOverride>>;
   readonly lockMode: TimeLockMode;
   readonly lockedLocalHour: number;
   readonly lockedLocalMinute: number;
@@ -51,10 +76,6 @@ export interface RouteEditorDraftState {
   readonly customDays: readonly [boolean, boolean, boolean, boolean, boolean, boolean, boolean];
   readonly dwellMinutes: number;
   readonly effectiveFromMinute: string;
-  readonly throughServiceId: string;
-  readonly throughLeg1Id: string;
-  readonly throughLeg2Id: string;
-  readonly throughFareDollars: string;
 }
 
 export interface AppUiState {
@@ -98,22 +119,19 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   aircraftId: '',
   buyTypeId: 'AC_NB_180',
   buyBatchRef: 'new-ac-1',
-  outboundServiceId: 'SVC_OUT_1',
-  returnServiceId: 'SVC_RET_1',
-  originId: 'APT_WST',
-  destinationId: 'APT_PAC',
-  fareDollars: '145',
+  structureMode: 'chain',
+  loopPattern: 'out_and_back',
+  stopAirportIds: ['APT_WST', 'APT_PAC'],
+  customLegs: [],
+  serviceOverrides: {},
+  throughOverrides: {},
   lockMode: 'departure',
   lockedLocalHour: 8,
   lockedLocalMinute: 0,
   dayPattern: 'daily',
   customDays: [true, true, true, true, true, true, true],
-  dwellMinutes: 50,
+  dwellMinutes: 45,
   effectiveFromMinute: '',
-  throughServiceId: 'THRU_1',
-  throughLeg1Id: '',
-  throughLeg2Id: '',
-  throughFareDollars: '260',
 };
 
 export const useAppStore = create<AppUiState>((set) => ({
@@ -163,19 +181,33 @@ export const useAppStore = create<AppUiState>((set) => ({
     set((state) => ({ routeEditorDraft: { ...state.routeEditorDraft, ...patch } }));
   },
   resetForNewWorld: (worldId, homeAirportId) => {
-    set((state) => ({
-      activeWorldId: worldId,
-      activeScreen: 'overview',
-      selectedAirportId: homeAirportId,
-      selectedAircraftId: null,
-      activeJobId: null,
-      lastError: null,
-      staleNoticeVersion: null,
-      routeEditorDraft: {
-        ...state.routeEditorDraft,
-        aircraftId: '',
-        originId: homeAirportId,
-      },
-    }));
+    set((state) => {
+      const nextStops = [...state.routeEditorDraft.stopAirportIds];
+      if (nextStops.length < 2) {
+        nextStops.splice(0, nextStops.length, homeAirportId, homeAirportId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC');
+      } else {
+        nextStops[0] = homeAirportId;
+        if (nextStops[1] === homeAirportId) {
+          nextStops[1] = homeAirportId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC';
+        }
+      }
+      return {
+        activeWorldId: worldId,
+        activeScreen: 'overview',
+        selectedAirportId: homeAirportId,
+        selectedAircraftId: null,
+        activeJobId: null,
+        lastError: null,
+        staleNoticeVersion: null,
+        routeEditorDraft: {
+          ...state.routeEditorDraft,
+          aircraftId: '',
+          stopAirportIds: nextStops,
+          serviceOverrides: {},
+          throughOverrides: {},
+          effectiveFromMinute: '',
+        },
+      };
+    });
   },
 }));

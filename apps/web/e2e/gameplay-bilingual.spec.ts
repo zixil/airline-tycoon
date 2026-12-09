@@ -437,4 +437,148 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('multi-stop & through-service flow: creates 3-airport route (WST -> PAC -> TXH) from scratch in one atomic batch and earns non-base & through revenue', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('setup-screen')).toBeVisible();
+
+      await page.waitForFunction(() => {
+        const sel = document.querySelector('[data-testid="setup-home-airport"]');
+        return sel !== null && sel.querySelectorAll('option').length >= 10;
+      });
+
+      await page.getByTestId('setup-airline-name').fill('TriCity Express');
+      await page.getByTestId('setup-world-name').fill('Multi-Stop Through Sandbox');
+      await page.getByTestId('setup-seed').fill('m2d-multistop-seed-1');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
+
+      // Fetch created worldId from API list for direct read-model verification after week advance
+      const worldsResp = await fetch(`${harness.baseUrl}/api/v1/worlds`);
+      const worldsJson = (await worldsResp.json()) as {
+        readonly worlds: readonly { readonly worldId: string }[];
+      };
+      const worldId = worldsJson.worlds[0]?.worldId ?? '';
+      expect(worldId.length).toBeGreaterThan(0);
+
+      // Go straight to Routes & Gantt with ZERO pre-existing services and ZERO owned aircraft
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+
+      // Use Atomic Buy + Schedule (AC_NB_180)
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await page.getByTestId('route-buy-type').selectOption('AC_NB_180');
+
+      // Build a 3-airport circular triangle loop: APT_WST -> APT_PAC -> APT_TXH -> APT_WST
+      await page.getByTestId('route-loop-pattern').selectOption('circular');
+      await page.getByTestId('route-destination').selectOption('APT_PAC');
+      await page.getByTestId('route-add-stop-btn').click();
+      await page.getByTestId('route-stop-2').selectOption('APT_TXH');
+
+      // Verify >180m dwell warning triggers and then restore 45m eligible dwell
+      await page.getByTestId('route-dwell').fill('200');
+      await expect(page.getByTestId('dwell-through-warning')).toBeVisible();
+      await page.getByTestId('route-dwell').fill('45');
+      await expect(page.getByTestId('dwell-through-warning')).toBeHidden();
+
+      // Verify auto-generated physical leg services (including non-base PAC -> TXH) and contiguous through-services
+      await expect(page.getByTestId('route-subsegment-table')).toContainText('WST → PAC');
+      await expect(page.getByTestId('route-subsegment-table')).toContainText('PAC → TXH');
+      await expect(page.getByTestId('route-subsegment-table')).toContainText('TXH → WST');
+      await expect(page.getByTestId('route-through-table')).toContainText('WST → TXH');
+      await expect(page.getByTestId('through-toggle-WST-TXH')).toBeChecked();
+
+      // Preview non-mutating forecast on the full atomic multi-stop batch
+      await page.getByTestId('route-forecast-btn').click();
+      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByTestId('forecast-conflicts')).toHaveCount(0);
+
+      // Submit ONE atomic CommandBatch (BuyAircraft + 3 UpsertService + 2 UpsertThroughService + SetAircraftSchedule)
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible();
+
+      // Advance 1 week (Week 1 -> Week 2) so the atomic batch executes, books both local & through cohorts, and settles revenue
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 3');
+
+      // Verify active services & through-services persisted in UI
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('existing-services-table')).toContainText('SVC_PAC_TXH');
+      await expect(page.getByTestId('existing-through-list')).toContainText('THRU_WST_PAC_TXH');
+
+      // Verify via API read models that BOTH non-base leg (PAC -> TXH) and WST -> TXH through-service carried passengers and earned revenue
+      const routesResp = await fetch(
+        `${harness.baseUrl}/api/v1/worlds/${encodeURIComponent(worldId)}/routes?scope=own`,
+      );
+      const routesJson = (await routesResp.json()) as {
+        readonly throughServices: readonly { readonly id: string; readonly lifecycle: string }[];
+        readonly occurrences: readonly {
+          readonly serviceId: string;
+          readonly originId: string;
+          readonly destinationId: string;
+          readonly reservedSeats?: number;
+        }[];
+      };
+      expect(
+        routesJson.throughServices.some(
+          (ts) => ts.id === 'THRU_WST_PAC_TXH' && ts.lifecycle === 'active',
+        ),
+      ).toBe(true);
+      const nonBaseLegBooked = routesJson.occurrences
+        .filter((o) => o.originId === 'APT_PAC' && o.destinationId === 'APT_TXH')
+        .reduce((acc, o) => acc + (o.reservedSeats ?? 0), 0);
+      expect(nonBaseLegBooked).toBeGreaterThan(0);
+
+      const reportsResp = await fetch(
+        `${harness.baseUrl}/api/v1/worlds/${encodeURIComponent(worldId)}/reports`,
+      );
+      const reportsJson = (await reportsResp.json()) as {
+        readonly weeklyReports: readonly {
+          readonly metrics: {
+            readonly ticketRevenueCents?: string;
+            readonly throughPassengers?: string;
+            readonly localPassengers?: string;
+          };
+        }[];
+      };
+      const w0Metrics = reportsJson.weeklyReports[0]?.metrics;
+      expect(BigInt(w0Metrics?.ticketRevenueCents ?? '0')).toBeGreaterThan(0n);
+      expect(BigInt(w0Metrics?.localPassengers ?? '0')).toBeGreaterThan(0n);
+      expect(BigInt(w0Metrics?.throughPassengers ?? '0')).toBeGreaterThan(0n);
+
+      // Verify Reports screen reflects positive revenue
+      await page.getByTestId('nav-reports').click();
+      const revText = (await page.getByTestId('ledger-ticket-revenue').textContent()) ?? '';
+      expect(revText).toContain('$');
+      expect(revText.includes('$0.00')).toBe(false);
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });
