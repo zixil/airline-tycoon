@@ -84,6 +84,27 @@ export function computeWeeklyOdDemand(params: ComputeOdDemandParams): bigint {
 
 export type SegmentDemandSplit = Readonly<Record<PassengerSegment, bigint>>;
 
+// Precompute exact largest-remainder splits for r = 0..99 (total weight = 70 + 25 + 5 = 100).
+// For any D = 100*q + r (0 <= r < 100), D * w_s = 100*(q*w_s) + r*w_s, so both integer quotients
+// and remainders/tie-breakers are 100% algebraically identical to allocateLargestRemainder(D).
+const SEGMENT_REM100_LEISURE = new Uint8Array(100);
+const SEGMENT_REM100_BUSINESS = new Uint8Array(100);
+const SEGMENT_REM100_PREMIUM = new Uint8Array(100);
+{
+  for (let r = 1; r < 100; r += 1) {
+    const split = allocateLargestRemainder(BigInt(r), [
+      { id: 'leisure', weight: SEGMENT_SHARE_WEIGHTS.leisure },
+      { id: 'business', weight: SEGMENT_SHARE_WEIGHTS.business },
+      { id: 'premium', weight: SEGMENT_SHARE_WEIGHTS.premium },
+    ]);
+    for (const entry of split) {
+      if (entry.id === 'leisure') SEGMENT_REM100_LEISURE[r] = Number(entry.allocated);
+      else if (entry.id === 'business') SEGMENT_REM100_BUSINESS[r] = Number(entry.allocated);
+      else if (entry.id === 'premium') SEGMENT_REM100_PREMIUM[r] = Number(entry.allocated);
+    }
+  }
+}
+
 /**
  * Splits weekly OD demand D into leisure (70%), business (25%), and premium (5%)
  * via deterministic largest remainder so leisure + business + premium === totalDemand.
@@ -95,19 +116,11 @@ export function splitDemandBySegment(totalDemand: bigint): SegmentDemandSplit {
   if (totalDemand === 0n) {
     return { leisure: 0n, business: 0n, premium: 0n };
   }
-  const allocated = allocateLargestRemainder(totalDemand, [
-    { id: 'leisure', weight: SEGMENT_SHARE_WEIGHTS.leisure },
-    { id: 'business', weight: SEGMENT_SHARE_WEIGHTS.business },
-    { id: 'premium', weight: SEGMENT_SHARE_WEIGHTS.premium },
-  ]);
-
-  let leisure = 0n;
-  let business = 0n;
-  let premium = 0n;
-  for (const entry of allocated) {
-    if (entry.id === 'leisure') leisure = entry.allocated;
-    else if (entry.id === 'business') business = entry.allocated;
-    else if (entry.id === 'premium') premium = entry.allocated;
-  }
-  return { leisure, business, premium };
+  const q = totalDemand / 100n;
+  const r = Number(totalDemand % 100n);
+  return {
+    leisure: q * 70n + BigInt(SEGMENT_REM100_LEISURE[r] ?? 0),
+    business: q * 25n + BigInt(SEGMENT_REM100_BUSINESS[r] ?? 0),
+    premium: q * 5n + BigInt(SEGMENT_REM100_PREMIUM[r] ?? 0),
+  };
 }

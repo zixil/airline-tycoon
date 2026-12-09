@@ -46,6 +46,12 @@ export interface WorldSettings {
   readonly maxPartnersPerAirline: number;
   /** Optional AI difficulty level persisted for checkpoint/import invariance (omitted in M1 worlds). */
   readonly difficulty?: Difficulty;
+  /**
+   * Optional Milestone 5 scale flag: when `true`, prunes settled completed booking manifests
+   * and retired historical leg occurrences at weekly accounting close (`priority 30`).
+   * Omitted on M1–M4 worlds so canonical replay hashes remain bit-identical.
+   */
+  readonly pruneCompletedBookings?: boolean;
 }
 
 export interface SimulationClockCursor {
@@ -324,6 +330,7 @@ export interface CreateInitialWorldStateInput {
   readonly catalogVersion: string;
   readonly maxPartnersPerAirline?: number;
   readonly difficulty?: Difficulty;
+  readonly pruneCompletedBookings?: boolean;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -387,6 +394,9 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
     settings: {
       maxPartnersPerAirline,
       ...(input.difficulty !== undefined ? { difficulty: input.difficulty } : {}),
+      ...(input.pruneCompletedBookings !== undefined
+        ? { pruneCompletedBookings: input.pruneCompletedBookings }
+        : {}),
     },
     cohortGenerationWatermarkMinute: asSimMinute(0),
     airlines,

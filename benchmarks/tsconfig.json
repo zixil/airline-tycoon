@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    "paths": {
+      "@airline-tycoon/shared": ["../packages/shared/src/index.ts"],
+      "@airline-tycoon/simulation": ["../packages/simulation/src/index.ts"],
+      "@airline-tycoon/ai": ["../packages/ai/src/index.ts"]
+    }
+  },
+  "include": ["./**/*.ts"]
+}

@@ -567,6 +567,38 @@ function materializeSingleRotationInstance(params: {
   return result;
 }
 
+const EMPTY_AIRCRAFT_OCCURRENCES: readonly ScheduledLegState[] = [];
+const occurrencesByAircraftCache = new WeakMap<
+  WorldState['occurrences'],
+  ReadonlyMap<AircraftId, readonly ScheduledLegState[]>
+>();
+
+/**
+ * Memoizes a per-aircraft occurrence index on the immutable `WorldState.occurrences` record via
+ * `WeakMap` so multi-aircraft validation, slot checks, and timeline materialization scale in
+ * `O(|fleet| + |occurrences|)` instead of `O(|fleet| * |occurrences|)` at Tier M / Tier L.
+ */
+export function getOccurrencesForAircraft(
+  occurrences: WorldState['occurrences'],
+  aircraftId: AircraftId,
+): readonly ScheduledLegState[] {
+  let byAircraft = occurrencesByAircraftCache.get(occurrences);
+  if (!byAircraft) {
+    const built = new Map<AircraftId, ScheduledLegState[]>();
+    for (const occ of Object.values(occurrences)) {
+      let bucket = built.get(occ.aircraftId);
+      if (!bucket) {
+        bucket = [];
+        built.set(occ.aircraftId, bucket);
+      }
+      bucket.push(occ);
+    }
+    byAircraft = built;
+    occurrencesByAircraftCache.set(occurrences, byAircraft);
+  }
+  return byAircraft.get(aircraftId) ?? EMPTY_AIRCRAFT_OCCURRENCES;
+}
+
 /**
  * Collects all rotation instances on an aircraft that are frozen/committed
  * (any leg frozen, reservedSeats > 0, or already departed before committedBeforeMinute).
@@ -588,10 +620,7 @@ export function collectRetainedFrozenOccurrences(params: {
   const frozenRotationKeys = new Set<string>();
   const groupedExisting = new Map<string, ScheduledLegState[]>();
 
-  for (const occ of Object.values(state.occurrences)) {
-    if (occ.aircraftId !== aircraftId) {
-      continue;
-    }
+  for (const occ of getOccurrencesForAircraft(state.occurrences, aircraftId)) {
     const key = makeRotationInstanceKey(occ.revisionId, occ.rotationId, occ.absoluteRotationStartWeek);
     const bucket = groupedExisting.get(key) ?? [];
     bucket.push(occ);
@@ -879,8 +908,8 @@ export function validateAircraftTimelineTransitions(params: {
   const firstLeg = legs[0];
   if (firstLeg && firstLeg.departureMinute >= nextBoundaryMinute) {
     let latestPriorOcc: ScheduledLegState | null = null;
-    for (const occ of Object.values(state.occurrences)) {
-      if (occ.aircraftId === aircraftId && occ.departureMinute < firstLeg.departureMinute) {
+    for (const occ of getOccurrencesForAircraft(state.occurrences, aircraftId)) {
+      if (occ.departureMinute < firstLeg.departureMinute) {
         if (!latestPriorOcc || occ.arrivalMinute > latestPriorOcc.arrivalMinute) {
           latestPriorOcc = occ;
         }
@@ -1040,8 +1069,8 @@ export function validateAircraftTimelineTransitions(params: {
   } else {
     const first = legs[0];
     if (first) {
-      const hasEarlierStoredLeg = Object.values(state.occurrences).some(
-        (occ) => occ.aircraftId === aircraftId && occ.departureMinute < first.departureMinute,
+      const hasEarlierStoredLeg = getOccurrencesForAircraft(state.occurrences, aircraftId).some(
+        (occ) => occ.departureMinute < first.departureMinute,
       );
       if (!hasEarlierStoredLeg) {
         const preStart = Math.max(scanStart, aircraft.groundOccupancyUntilMinute);

@@ -5,7 +5,10 @@ import {
   assertValidEventEnqueue,
 } from '../clock/index.js';
 import { validateAirportAircraftCompatibility } from '../fleet/feasibility.js';
-import { validateAircraftTimelineTransitions } from '../fleet/schedule.js';
+import {
+  getOccurrencesForAircraft,
+  validateAircraftTimelineTransitions,
+} from '../fleet/schedule.js';
 import { verifyAccountingEquation } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import {
@@ -191,9 +194,9 @@ export function validateWorldStateInvariants(params: {
           );
         }
       } else {
-        const acOccurrences = Object.values(state.occurrences)
-          .filter((o) => o.aircraftId === aircraft.id)
-          .sort((a, b) => a.departureMinute - b.departureMinute);
+        const acOccurrences = [...getOccurrencesForAircraft(state.occurrences, aircraft.id)].sort(
+          (a, b) => a.departureMinute - b.departureMinute,
+        );
         const settledLegs = acOccurrences.filter((o) => settledSet.has(`leg-settle:${o.id}`));
         const lastSettled = settledLegs[settledLegs.length - 1];
         if (lastSettled && aircraft.currentAirportId !== lastSettled.destinationId) {

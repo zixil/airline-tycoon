@@ -88,6 +88,7 @@ export default defineConfig(
         { type: 'database', pattern: 'packages/database/*' },
         { type: 'server', pattern: 'apps/server/*' },
         { type: 'web', pattern: 'apps/web/*' },
+        { type: 'benchmarks', pattern: 'benchmarks/*' },
       ],
       'boundaries/dependency-nodes': ['import', 'require', 'dynamic-import'],
       'import-x/resolver': {
@@ -131,6 +132,15 @@ export default defineConfig(
             {
               from: { element: { type: 'web' } },
               allow: [{ to: { element: { type: 'web' } } }, { to: { element: { type: 'shared' } } }],
+            },
+            {
+              from: { element: { type: 'benchmarks' } },
+              allow: [
+                { to: { element: { type: 'benchmarks' } } },
+                { to: { element: { type: 'simulation' } } },
+                { to: { element: { type: 'ai' } } },
+                { to: { element: { type: 'shared' } } },
+              ],
             },
           ],
         },
@@ -259,6 +269,12 @@ export default defineConfig(
           ],
         },
       ],
+    },
+  },
+  {
+    files: ['benchmarks/**/*.ts'],
+    languageOptions: {
+      globals: { ...globals.node },
     },
   },
   {

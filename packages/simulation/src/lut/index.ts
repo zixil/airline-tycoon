@@ -182,6 +182,27 @@ export function expNegWeight(xCost: CostFixed): WeightFixed {
 }
 
 /**
+ * Exact bit length of a positive bigint (`floor(log2(n)) + 1`), identical to `n.toString(2).length`
+ * with zero string allocations on hot simulation paths.
+ */
+export function bitLengthBigInt(n: bigint): number {
+  if (n <= 0n) {
+    return 0;
+  }
+  let tmp = n;
+  let bits = 0;
+  while (tmp >= 0x1_0000_0000_0000_0000n) {
+    tmp >>= 64n;
+    bits += 64;
+  }
+  if (tmp >= 0x1_0000_0000n) {
+    tmp >>= 32n;
+    bits += 32;
+  }
+  return bits + (32 - Math.clz32(Number(tmp)));
+}
+
+/**
  * Evaluates ln(value / inputScale) using integer power-of-two reduction and normalized
  * mantissa [1, 2] linear interpolation. Returns signed bigint at 10^12 scale.
  * Rejects value <= 0 or inputScale <= 0.
@@ -195,7 +216,7 @@ export function lnScaled12(value: bigint, inputScale: bigint = COST_SCALE_BIGINT
   }
 
   // O(1) power-of-two reduction via binary bit length: value / inputScale = (num / den) * 2^k, 1 <= num/den < 2.
-  const shift = BigInt(value.toString(2).length - inputScale.toString(2).length);
+  const shift = BigInt(bitLengthBigInt(value) - bitLengthBigInt(inputScale));
   let num = shift < 0n ? value << -shift : value;
   let den = shift > 0n ? inputScale << shift : inputScale;
   let k = shift;
@@ -283,8 +304,8 @@ export function isqrtBigInt(n: bigint): bigint {
   if (n < 2n) {
     return n;
   }
-  // Initial estimate strictly >= floor(sqrt(n)) using bit length
-  const bitLen = BigInt(n.toString(2).length);
+  // Initial estimate strictly >= floor(sqrt(n)) using zero-allocation bit length
+  const bitLen = BigInt(bitLengthBigInt(n));
   let x = 1n << ((bitLen + 1n) >> 1n);
   let next = (x + n / x) >> 1n;
   while (next < x) {

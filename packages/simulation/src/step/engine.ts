@@ -42,8 +42,10 @@ import {
   type SimulationLedgerEntry,
 } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
+import { SLOT_WINDOW_60_MINUTES } from '../network/slots.js';
 import type {
   AircraftRetirementEvent,
+  AircraftScheduleState,
   AircraftState,
   AirlineState,
   AirlineStatus,
@@ -51,7 +53,10 @@ import type {
   CommercialServiceState,
   QueuedEventKind,
   QueuedSimulationEvent,
+  ScheduledLegState,
   ThroughServiceState,
+  WeeklyAirlineMetricsBucket,
+  WeeklyMetricsAccumulator,
   WorldState,
 } from '../world/index.js';
 import {
@@ -59,11 +64,13 @@ import {
   buildWeekReport,
   computeLegOperatingCost,
   createEmptyWeekAccumulator,
+  createEmptyWeeklyBucket,
   getOrCreateWeekAccumulator,
   updateAirlineWeekBucket,
   type SimulationEconomicConfig,
   type WeekReport,
 } from './economics.js';
+import type { SimulationProfiler } from './profiler.js';
 
 export interface CommandBatchStepOutcome {
   readonly batchId: BatchId;
@@ -106,6 +113,17 @@ export interface AdvanceToParams {
   readonly aiPlanningHook?: AiPlanningHook;
   /** Defaults to `true` (M4 1-transfer connections enabled); `false` runs M1 nonstop/through-only mode. */
   readonly allowTransfers?: boolean;
+  /**
+   * When `true` (or when `state.settings.pruneCompletedBookings === true`), prunes settled
+   * completed booking manifests and retired historical leg occurrences at weekly accounting close.
+   */
+  readonly pruneCompletedBookings?: boolean;
+  /** Defaults to `true`; set `false` in differential equivalence tests to bypass itinerary pool caching. */
+  readonly useItineraryPoolCache?: boolean;
+  /** Optional minimum baseline weekly OD demand threshold (`0` = lossless default). */
+  readonly minOdWeeklyDemandThreshold?: number;
+  /** Optional wall-clock-free dependency-inverted stage profiler outside canonical `WorldState`. */
+  readonly profiler?: SimulationProfiler;
 }
 
 export interface AdvanceToResult {
@@ -130,6 +148,10 @@ export interface AdvanceWeekParams {
   readonly aiPlanningHook?: AiPlanningHook;
   /** Defaults to `true` (M4 1-transfer connections enabled); `false` runs M1 nonstop/through-only mode. */
   readonly allowTransfers?: boolean;
+  readonly pruneCompletedBookings?: boolean;
+  readonly useItineraryPoolCache?: boolean;
+  readonly minOdWeeklyDemandThreshold?: number;
+  readonly profiler?: SimulationProfiler;
 }
 
 export interface AdvanceWeekResult extends AdvanceToResult {
@@ -203,9 +225,120 @@ function getEffectiveEconomicConfig(
   };
 }
 
+interface MutableWeeklyAirlineBucket {
+  offeredSeats: bigint;
+  boardedSeats: bigint;
+  rpkMeters: bigint;
+  askMeters: bigint;
+  legRevenueCents: bigint;
+  legOperatingCostCents: bigint;
+  disposalGainOrLossCents: bigint;
+  blockMinutesFlown: number;
+  flightsCompleted: number;
+  baseReturns: number;
+  localPassengers: bigint;
+  throughPassengers: bigint;
+  transferPassengers: bigint;
+  completedOdTrips: bigint;
+  departuresByAirport: Record<string, number>;
+  completedOdTripsByMarket: Record<string, bigint>;
+}
+
+interface MutableWeeklyAccumulator {
+  weekIndex: number;
+  byAirline: Record<string, MutableWeeklyAirlineBucket>;
+}
+
+function toMutableWeeklyAccumulator(
+  acc: WeeklyMetricsAccumulator | undefined,
+  defaultWeekIndex: number,
+): MutableWeeklyAccumulator {
+  if (!acc) {
+    return { weekIndex: defaultWeekIndex, byAirline: {} };
+  }
+  const byAirline: Record<string, MutableWeeklyAirlineBucket> = {};
+  for (const [airlineId, b] of Object.entries(acc.byAirline)) {
+    byAirline[airlineId] = {
+      offeredSeats: b.offeredSeats,
+      boardedSeats: b.boardedSeats,
+      rpkMeters: b.rpkMeters,
+      askMeters: b.askMeters,
+      legRevenueCents: b.legRevenueCents,
+      legOperatingCostCents: b.legOperatingCostCents,
+      disposalGainOrLossCents: b.disposalGainOrLossCents,
+      blockMinutesFlown: b.blockMinutesFlown,
+      flightsCompleted: b.flightsCompleted,
+      baseReturns: b.baseReturns,
+      localPassengers: b.localPassengers,
+      throughPassengers: b.throughPassengers,
+      transferPassengers: b.transferPassengers,
+      completedOdTrips: b.completedOdTrips,
+      departuresByAirport: { ...b.departuresByAirport },
+      completedOdTripsByMarket: { ...b.completedOdTripsByMarket },
+    };
+  }
+  return { weekIndex: acc.weekIndex, byAirline };
+}
+
+function getOrCreateMutableAirlineBucket(
+  acc: MutableWeeklyAccumulator,
+  airlineId: string,
+): MutableWeeklyAirlineBucket {
+  let b = acc.byAirline[airlineId];
+  if (!b) {
+    const empty = createEmptyWeeklyBucket();
+    b = {
+      offeredSeats: empty.offeredSeats,
+      boardedSeats: empty.boardedSeats,
+      rpkMeters: empty.rpkMeters,
+      askMeters: empty.askMeters,
+      legRevenueCents: empty.legRevenueCents,
+      legOperatingCostCents: empty.legOperatingCostCents,
+      disposalGainOrLossCents: empty.disposalGainOrLossCents,
+      blockMinutesFlown: empty.blockMinutesFlown,
+      flightsCompleted: empty.flightsCompleted,
+      baseReturns: empty.baseReturns,
+      localPassengers: empty.localPassengers,
+      throughPassengers: empty.throughPassengers,
+      transferPassengers: empty.transferPassengers,
+      completedOdTrips: empty.completedOdTrips,
+      departuresByAirport: {},
+      completedOdTripsByMarket: {},
+    };
+    acc.byAirline[airlineId] = b;
+  }
+  return b;
+}
+
+function freezeMutableWeeklyAccumulator(acc: MutableWeeklyAccumulator): WeeklyMetricsAccumulator {
+  const byAirline: Record<string, WeeklyAirlineMetricsBucket> = {};
+  for (const [airlineId, b] of Object.entries(acc.byAirline)) {
+    byAirline[airlineId] = {
+      offeredSeats: b.offeredSeats,
+      boardedSeats: b.boardedSeats,
+      rpkMeters: b.rpkMeters,
+      askMeters: b.askMeters,
+      legRevenueCents: b.legRevenueCents,
+      legOperatingCostCents: b.legOperatingCostCents,
+      disposalGainOrLossCents: b.disposalGainOrLossCents,
+      blockMinutesFlown: b.blockMinutesFlown,
+      flightsCompleted: b.flightsCompleted,
+      baseReturns: b.baseReturns,
+      localPassengers: b.localPassengers,
+      throughPassengers: b.throughPassengers,
+      transferPassengers: b.transferPassengers,
+      completedOdTrips: b.completedOdTrips,
+      departuresByAirport: { ...b.departuresByAirport },
+      completedOdTripsByMarket: { ...b.completedOdTripsByMarket },
+    };
+  }
+  return { weekIndex: acc.weekIndex, byAirline };
+}
+
 function handleDepartureEvent(params: {
   readonly state: WorldState;
   readonly event: QueuedSimulationEvent;
+  readonly workingFleet: Record<string, AircraftState>;
   readonly workingBookings: Record<string, BookingManifestState>;
   readonly bookingsByOccurrence: ReadonlyMap<OccurrenceId, readonly string[]>;
   readonly pushEvent: (
@@ -215,8 +348,8 @@ function handleDepartureEvent(params: {
     priority: EventPriorityCode,
     payload: Readonly<Record<string, unknown>>,
   ) => void;
-}): WorldState {
-  const { state, event, workingBookings, bookingsByOccurrence, pushEvent } = params;
+}): void {
+  const { state, event, workingFleet, workingBookings, bookingsByOccurrence, pushEvent } = params;
   const occurrenceId = event.payload.occurrenceId as OccurrenceId | undefined;
   if (!occurrenceId) {
     throw new RangeError(`Departure event "${event.id}" missing occurrenceId`);
@@ -225,10 +358,10 @@ function handleDepartureEvent(params: {
   const occ = state.occurrences[occurrenceId];
   if (!occ) {
     // Occurrence was superseded by an unfrozen schedule revision before departure.
-    return state;
+    return;
   }
 
-  const aircraft = state.fleet[occ.aircraftId];
+  const aircraft = workingFleet[occ.aircraftId];
   if (!aircraft || aircraft.lifecycle === 'sold') {
     throw new Error(
       `Departure invariant failed: aircraft "${occ.aircraftId}" is missing or sold for occurrence "${occ.id}"`,
@@ -267,7 +400,7 @@ function handleDepartureEvent(params: {
     }
   }
 
-  const updatedAircraft: AircraftState = {
+  workingFleet[aircraft.id] = {
     ...aircraft,
     inFlightOccurrenceId: occ.id,
   };
@@ -279,14 +412,6 @@ function handleDepartureEvent(params: {
     EVENT_PRIORITY.ARRIVALS_AND_GROUND_OCCUPANCY,
     { occurrenceId: occ.id },
   );
-
-  return {
-    ...state,
-    fleet: {
-      ...state.fleet,
-      [aircraft.id]: updatedAircraft,
-    },
-  };
 }
 
 function handleArrivalEvent(params: {
@@ -294,19 +419,22 @@ function handleArrivalEvent(params: {
   readonly event: QueuedSimulationEvent;
   readonly catalog: CatalogIndex;
   readonly economicConfig: SimulationEconomicConfig;
+  readonly workingAirlines: Record<string, AirlineState>;
+  readonly workingFleet: Record<string, AircraftState>;
+  readonly getWorkingAccumulator: (weekIndex: number) => MutableWeeklyAccumulator;
   readonly workingBookings: Record<string, BookingManifestState>;
   readonly bookingsByOccurrence: ReadonlyMap<OccurrenceId, readonly string[]>;
   readonly workingSettledIds: string[];
   readonly workingSettledSet: Set<string>;
-}): {
-  readonly state: WorldState;
-  readonly ledgerEntries: readonly SimulationLedgerEntry[];
-} {
+}): readonly SimulationLedgerEntry[] {
   const {
     state,
     event,
     catalog,
     economicConfig,
+    workingAirlines,
+    workingFleet,
+    getWorkingAccumulator,
     workingBookings,
     bookingsByOccurrence,
     workingSettledIds,
@@ -325,17 +453,17 @@ function handleArrivalEvent(params: {
   const settlementId = `leg-settle:${occ.id}`;
   if (workingSettledSet.has(settlementId)) {
     // Idempotent duplicate protection: leg already settled.
-    return { state, ledgerEntries: [] };
+    return [];
   }
 
-  const aircraft = state.fleet[occ.aircraftId];
+  const aircraft = workingFleet[occ.aircraftId];
   if (!aircraft) {
     throw new Error(`Arrival invariant failed: missing aircraft "${occ.aircraftId}"`);
   }
   const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
   const origin = catalog.airports.get(occ.originId);
   const destination = catalog.airports.get(occ.destinationId);
-  const operatingAirline = state.airlines[occ.operatingAirlineId];
+  const operatingAirline = workingAirlines[occ.operatingAirlineId];
   if (!aircraftType || !origin || !destination || !operatingAirline) {
     throw new Error(`Arrival invariant failed: missing catalog/airline entities for "${occ.id}"`);
   }
@@ -445,45 +573,40 @@ function handleArrivalEvent(params: {
   workingSettledSet.add(settlementId);
 
   const weekIndex = resolveAccountingWeekIndex(event.simMinute, event.priority);
-  let nextAccumulator = getOrCreateWeekAccumulator(state, weekIndex);
+  const workingAcc = getWorkingAccumulator(weekIndex);
 
   const offeredSeatsBig = BigInt(occ.capacity);
   const boardedSeatsBig = BigInt(occ.reservedSeats);
   const distBig = BigInt(distanceMeters);
   const isBaseReturn = occ.destinationId === aircraft.maintenanceBaseId;
 
-  nextAccumulator = updateAirlineWeekBucket(nextAccumulator, operatingAirline.id, (prev) => ({
-    ...prev,
-    offeredSeats: prev.offeredSeats + offeredSeatsBig,
-    boardedSeats: prev.boardedSeats + boardedSeatsBig,
-    rpkMeters: prev.rpkMeters + boardedSeatsBig * distBig,
-    askMeters: prev.askMeters + offeredSeatsBig * distBig,
-    legRevenueCents: prev.legRevenueCents + totalLegRevenueCents,
-    legOperatingCostCents: prev.legOperatingCostCents + costBreakdown.totalOperatingCostCents,
-    blockMinutesFlown: prev.blockMinutesFlown + blockMinutes,
-    flightsCompleted: prev.flightsCompleted + 1,
-    baseReturns: prev.baseReturns + (isBaseReturn ? 1 : 0),
-    departuresByAirport: {
-      ...prev.departuresByAirport,
-      [occ.originId]: (prev.departuresByAirport[occ.originId] ?? 0) + 1,
-    },
-  }));
+  const opBucket = getOrCreateMutableAirlineBucket(workingAcc, operatingAirline.id);
+  opBucket.offeredSeats += offeredSeatsBig;
+  opBucket.boardedSeats += boardedSeatsBig;
+  opBucket.rpkMeters += boardedSeatsBig * distBig;
+  opBucket.askMeters += offeredSeatsBig * distBig;
+  opBucket.legRevenueCents += totalLegRevenueCents;
+  opBucket.legOperatingCostCents += costBreakdown.totalOperatingCostCents;
+  opBucket.blockMinutesFlown += blockMinutes;
+  opBucket.flightsCompleted += 1;
+  if (isBaseReturn) {
+    opBucket.baseReturns += 1;
+  }
+  opBucket.departuresByAirport[occ.originId] =
+    (opBucket.departuresByAirport[occ.originId] ?? 0) + 1;
 
   for (const trip of completedTrips) {
-    nextAccumulator = updateAirlineWeekBucket(nextAccumulator, trip.nestOwnerAirlineId, (prev) => ({
-      ...prev,
-      completedOdTrips: prev.completedOdTrips + trip.passengerCount,
-      localPassengers:
-        prev.localPassengers + (trip.tripKind === 'local' ? trip.passengerCount : 0n),
-      throughPassengers:
-        prev.throughPassengers + (trip.tripKind === 'through' ? trip.passengerCount : 0n),
-      transferPassengers:
-        prev.transferPassengers + (trip.tripKind === 'transfer' ? trip.passengerCount : 0n),
-      completedOdTripsByMarket: {
-        ...prev.completedOdTripsByMarket,
-        [trip.odKey]: (prev.completedOdTripsByMarket[trip.odKey] ?? 0n) + trip.passengerCount,
-      },
-    }));
+    const nestBucket = getOrCreateMutableAirlineBucket(workingAcc, trip.nestOwnerAirlineId);
+    nestBucket.completedOdTrips += trip.passengerCount;
+    if (trip.tripKind === 'local') {
+      nestBucket.localPassengers += trip.passengerCount;
+    } else if (trip.tripKind === 'through') {
+      nestBucket.throughPassengers += trip.passengerCount;
+    } else {
+      nestBucket.transferPassengers += trip.passengerCount;
+    }
+    nestBucket.completedOdTripsByMarket[trip.odKey] =
+      (nestBucket.completedOdTripsByMarket[trip.odKey] ?? 0n) + trip.passengerCount;
   }
 
   const requiredDwell = Math.max(
@@ -492,31 +615,18 @@ function handleArrivalEvent(params: {
   );
   const groundOccupancyUntilMinute = asSimMinute(occ.arrivalMinute + requiredDwell);
 
-  const updatedAircraft: AircraftState = {
+  workingAirlines[operatingAirline.id] = {
+    ...operatingAirline,
+    ledger: settled.balances,
+  };
+  workingFleet[aircraft.id] = {
     ...aircraft,
     currentAirportId: occ.destinationId,
     groundOccupancyUntilMinute,
     inFlightOccurrenceId: null,
   };
 
-  return {
-    state: {
-      ...state,
-      airlines: {
-        ...state.airlines,
-        [operatingAirline.id]: {
-          ...operatingAirline,
-          ledger: settled.balances,
-        },
-      },
-      fleet: {
-        ...state.fleet,
-        [aircraft.id]: updatedAircraft,
-      },
-      weekAccumulator: nextAccumulator,
-    },
-    ledgerEntries: settled.entries,
-  };
+  return settled.entries;
 }
 
 function handleServiceDiscontinuationEvent(
@@ -634,12 +744,281 @@ function handleAircraftRetirementEvent(params: {
   };
 }
 
+export interface PruneCompletedBookingsResult {
+  readonly state: WorldState;
+  readonly prunedBookingsCount: number;
+  readonly prunedOccurrencesCount: number;
+}
+
+/**
+ * Deterministically prunes settled completed booking manifests, retired historical leg occurrences,
+ * retired `leg-settle:*` markers, and unreferenced archived revisions at weekly accounting close
+ * (`priority 30`), while preserving 100% of `validateWorldStateInvariants` guarantees:
+ * 1. Retains every occurrence within `[closeMinuteNum - 60, +inf)` (rolling 60m slot lookback),
+ *    every unsettled or airborne occurrence, and the latest settled rotation instance per non-sold
+ *    aircraft (preserving physical location continuity & boundary-straddling maintenance lookback).
+ * 2. Computes the exact fixed-point closure over whole rotation instances
+ *    `(aircraftId, revisionId, rotationId, absoluteRotationStartWeek)` and `BookingManifestState`s
+ *    (seeded with all `status !== 'completed'` bookings) so `occ.reservedSeats === sum(manifestSeats)`
+ *    and all constituent `legOccurrenceIds` remain exact on every retained entity.
+ */
+export function pruneSettledCompletedBookingsAndOccurrences(
+  state: WorldState,
+  closeMinuteNum: number,
+): PruneCompletedBookingsResult {
+  const occEntries = Object.entries(state.occurrences);
+  const bookingEntries = Object.entries(state.bookings);
+  if (occEntries.length === 0 && bookingEntries.length === 0) {
+    return { state, prunedBookingsCount: 0, prunedOccurrencesCount: 0 };
+  }
+
+  const retentionCutoffMinute = Math.max(0, closeMinuteNum - SLOT_WINDOW_60_MINUTES);
+  const settledSet = new Set<string>(state.settledIds);
+
+  const makeRotationClosureKey = (occ: ScheduledLegState): string =>
+    `${occ.aircraftId}|${occ.revisionId}|${occ.rotationId}|${String(occ.absoluteRotationStartWeek)}`;
+
+  const occIdsByRotationKey = new Map<string, string[]>();
+  const latestSettledOccByAircraft = new Map<string, ScheduledLegState>();
+  const retainedOccIds = new Set<string>();
+  const occQueue: string[] = [];
+
+  const retainOcc = (occId: string): void => {
+    if (!retainedOccIds.has(occId) && state.occurrences[occId] !== undefined) {
+      retainedOccIds.add(occId);
+      occQueue.push(occId);
+    }
+  };
+
+  for (const [occId, occ] of occEntries) {
+    const rotKey = makeRotationClosureKey(occ);
+    let rotGroup = occIdsByRotationKey.get(rotKey);
+    if (!rotGroup) {
+      rotGroup = [];
+      occIdsByRotationKey.set(rotKey, rotGroup);
+    }
+    rotGroup.push(occId);
+
+    const isSettled = settledSet.has(`leg-settle:${occId}`);
+    if (isSettled) {
+      const ac = state.fleet[occ.aircraftId];
+      if (ac && ac.lifecycle !== 'sold') {
+        const prevLatest = latestSettledOccByAircraft.get(occ.aircraftId);
+        if (
+          !prevLatest ||
+          occ.departureMinute > prevLatest.departureMinute ||
+          (occ.departureMinute === prevLatest.departureMinute &&
+            (occ.arrivalMinute > prevLatest.arrivalMinute ||
+              (occ.arrivalMinute === prevLatest.arrivalMinute &&
+                compareCodepoint(occ.id, prevLatest.id) > 0)))
+        ) {
+          latestSettledOccByAircraft.set(occ.aircraftId, occ);
+        }
+      }
+    }
+
+    if (
+      !isSettled ||
+      Number(occ.departureMinute) >= retentionCutoffMinute ||
+      Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes > retentionCutoffMinute
+    ) {
+      retainOcc(occId);
+    }
+  }
+
+  for (const ac of Object.values(state.fleet)) {
+    if (ac.inFlightOccurrenceId !== undefined && ac.inFlightOccurrenceId !== null) {
+      retainOcc(ac.inFlightOccurrenceId);
+    }
+  }
+
+  const bookingsByOccId = new Map<string, string[]>();
+  const retainedBookingIds = new Set<string>();
+  const bookingQueue: string[] = [];
+
+  for (const [bookingId, booking] of bookingEntries) {
+    for (const occId of booking.itinerary.legOccurrenceIds) {
+      let list = bookingsByOccId.get(occId);
+      if (!list) {
+        list = [];
+        bookingsByOccId.set(occId, list);
+      }
+      list.push(bookingId);
+    }
+    if (booking.status !== 'completed') {
+      retainedBookingIds.add(bookingId);
+      bookingQueue.push(bookingId);
+    }
+  }
+
+  const expandedRotationKeys = new Set<string>();
+  let occHead = 0;
+  let bkgHead = 0;
+
+  const propagateClosure = (): void => {
+    while (occHead < occQueue.length || bkgHead < bookingQueue.length) {
+      while (occHead < occQueue.length) {
+        const occId = occQueue[occHead];
+        occHead += 1;
+        if (occId === undefined) continue;
+
+        const occ = state.occurrences[occId];
+        if (occ) {
+          const rotKey = makeRotationClosureKey(occ);
+          if (!expandedRotationKeys.has(rotKey)) {
+            expandedRotationKeys.add(rotKey);
+            const siblings = occIdsByRotationKey.get(rotKey);
+            if (siblings) {
+              for (const sibId of siblings) {
+                retainOcc(sibId);
+              }
+            }
+          }
+        }
+
+        const touchingBookings = bookingsByOccId.get(occId);
+        if (touchingBookings) {
+          for (const bId of touchingBookings) {
+            if (!retainedBookingIds.has(bId)) {
+              retainedBookingIds.add(bId);
+              bookingQueue.push(bId);
+            }
+          }
+        }
+      }
+
+      while (bkgHead < bookingQueue.length) {
+        const bId = bookingQueue[bkgHead];
+        bkgHead += 1;
+        if (bId === undefined) continue;
+
+        const bkg = state.bookings[bId];
+        if (bkg) {
+          for (const legOccId of bkg.itinerary.legOccurrenceIds) {
+            retainOcc(legOccId);
+          }
+        }
+      }
+    }
+  };
+
+  propagateClosure();
+
+  // Repair location continuity ONLY if an aircraft ended up with a partial subset of settled occurrences
+  // whose latest retained settled leg landed somewhere other than `ac.currentAirportId` (`invariants.ts:199`).
+  // Avoiding unconditional retention of every aircraft's Sunday legs prevents backward percolation across
+  // the 1-transfer hub graph while preserving 100% invariant compliance!
+  for (;;) {
+    const latestRetainedSettledByAircraft = new Map<string, ScheduledLegState>();
+    for (const occId of retainedOccIds) {
+      if (!settledSet.has(`leg-settle:${occId}`)) continue;
+      const occ = state.occurrences[occId];
+      if (!occ) continue;
+      const prev = latestRetainedSettledByAircraft.get(occ.aircraftId);
+      if (!prev || occ.departureMinute > prev.departureMinute) {
+        latestRetainedSettledByAircraft.set(occ.aircraftId, occ);
+      }
+    }
+
+    let repairedAny = false;
+    for (const [acId, lastRetained] of latestRetainedSettledByAircraft.entries()) {
+      const ac = state.fleet[acId];
+      if (!ac || ac.lifecycle === 'sold') continue;
+      if (ac.inFlightOccurrenceId !== undefined && ac.inFlightOccurrenceId !== null) continue;
+      if (lastRetained.destinationId !== ac.currentAirportId) {
+        const trueLatest = latestSettledOccByAircraft.get(acId);
+        if (trueLatest && !retainedOccIds.has(trueLatest.id)) {
+          retainOcc(trueLatest.id);
+          repairedAny = true;
+        }
+      }
+    }
+
+    if (!repairedAny) {
+      break;
+    }
+    propagateClosure();
+  }
+
+  const prunedOccurrencesCount = occEntries.length - retainedOccIds.size;
+  const prunedBookingsCount = bookingEntries.length - retainedBookingIds.size;
+  if (prunedOccurrencesCount === 0 && prunedBookingsCount === 0) {
+    return { state, prunedBookingsCount: 0, prunedOccurrencesCount: 0 };
+  }
+
+  const nextOccurrences: Record<string, ScheduledLegState> = {};
+  const retainedRevisionIdsByAircraft = new Map<string, Set<string>>();
+  const prunedSettleIds = new Set<string>();
+
+  for (const [occId, occ] of occEntries) {
+    if (retainedOccIds.has(occId)) {
+      nextOccurrences[occId] = occ;
+      let revSet = retainedRevisionIdsByAircraft.get(occ.aircraftId);
+      if (!revSet) {
+        revSet = new Set<string>();
+        retainedRevisionIdsByAircraft.set(occ.aircraftId, revSet);
+      }
+      revSet.add(occ.revisionId);
+    } else {
+      prunedSettleIds.add(`leg-settle:${occId}`);
+    }
+  }
+
+  const nextBookings: Record<string, BookingManifestState> = {};
+  for (const [bookingId, booking] of bookingEntries) {
+    if (retainedBookingIds.has(bookingId)) {
+      nextBookings[bookingId] = booking;
+    }
+  }
+
+  const nextSettledIds =
+    prunedSettleIds.size > 0
+      ? state.settledIds.filter((sid) => !prunedSettleIds.has(sid))
+      : state.settledIds;
+
+  let schedulesChanged = false;
+  const nextSchedules: Record<string, AircraftScheduleState> = {};
+  for (const [acId, sched] of Object.entries(state.schedules)) {
+    if (!sched.archivedRevisions || sched.archivedRevisions.length === 0) {
+      nextSchedules[acId] = sched;
+      continue;
+    }
+    const keptRevIds = retainedRevisionIdsByAircraft.get(acId);
+    const filteredArchived = sched.archivedRevisions.filter((r) => keptRevIds?.has(r.revisionId));
+    if (filteredArchived.length === sched.archivedRevisions.length) {
+      nextSchedules[acId] = sched;
+    } else {
+      schedulesChanged = true;
+      nextSchedules[acId] = {
+        aircraftId: sched.aircraftId,
+        activeRevision: sched.activeRevision,
+        pendingRevisions: sched.pendingRevisions,
+        ...(filteredArchived.length > 0 ? { archivedRevisions: filteredArchived } : {}),
+      };
+    }
+  }
+
+  return {
+    state: {
+      ...state,
+      occurrences: nextOccurrences,
+      bookings: nextBookings,
+      settledIds: nextSettledIds,
+      ...(schedulesChanged ? { schedules: nextSchedules } : {}),
+    },
+    prunedBookingsCount,
+    prunedOccurrencesCount,
+  };
+}
+
 function handleAccountingCloseEvent(params: {
   readonly state: WorldState;
   readonly event: QueuedSimulationEvent;
   readonly catalog: CatalogIndex;
   readonly economicConfig: SimulationEconomicConfig;
   readonly aiPlanningHook?: AiPlanningHook;
+  readonly pruneCompletedBookings?: boolean;
+  readonly profiler?: SimulationProfiler;
   readonly pushEvent: (
     kind: QueuedEventKind,
     id: EventId,
@@ -651,8 +1030,19 @@ function handleAccountingCloseEvent(params: {
   readonly state: WorldState;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
   readonly weekReport: WeekReport;
+  readonly pruned: boolean;
 } {
-  const { state, event, catalog, economicConfig, aiPlanningHook, pushEvent } = params;
+  const {
+    state,
+    event,
+    catalog,
+    economicConfig,
+    aiPlanningHook,
+    pruneCompletedBookings,
+    profiler,
+    pushEvent,
+  } = params;
+  const stopCloseTimer = profiler?.startStage('accountingClose');
   const closeMinuteNum = Number(event.simMinute);
   if (closeMinuteNum <= 0 || closeMinuteNum % MINUTES_PER_WEEK !== 0) {
     throw new RangeError(
@@ -675,6 +1065,17 @@ function handleAccountingCloseEvent(params: {
 
   const sortedAirlineIds = Object.keys(state.airlines).sort(compareCodepoint);
   const sortedFleetIds = Object.keys(state.fleet).sort(compareCodepoint);
+  const fleetIdsByAirline = new Map<string, string[]>();
+  for (const rawAcId of sortedFleetIds) {
+    const ac = nextFleet[rawAcId];
+    if (!ac || ac.lifecycle === 'sold') continue;
+    let list = fleetIdsByAirline.get(ac.ownerAirlineId);
+    if (!list) {
+      list = [];
+      fleetIdsByAirline.set(ac.ownerAirlineId, list);
+    }
+    list.push(rawAcId);
+  }
 
   for (const rawAirlineId of sortedAirlineIds) {
     const airline = nextAirlines[rawAirlineId];
@@ -702,9 +1103,10 @@ function handleAccountingCloseEvent(params: {
 
     // 2. Straight-line weekly depreciation & deterministic aircraft age progression
     let airlineDeprTotal = 0n;
-    for (const rawAcId of sortedFleetIds) {
+    const ownedFleetIds = fleetIdsByAirline.get(airline.id) ?? [];
+    for (const rawAcId of ownedFleetIds) {
       const ac = nextFleet[rawAcId];
-      if (!ac || ac.ownerAirlineId !== airline.id || ac.lifecycle === 'sold') {
+      if (!ac || ac.lifecycle === 'sold') {
         continue;
       }
       if (Number(ac.purchasedAtMinute) >= closeMinuteNum) {
@@ -777,17 +1179,32 @@ function handleAccountingCloseEvent(params: {
     overheadByAirlineCents,
     depreciationByAirlineCents,
   });
+  stopCloseTimer?.();
+
+  let pruned = false;
+  const shouldPrune = pruneCompletedBookings ?? Boolean(closedState.settings.pruneCompletedBookings);
+  if (shouldPrune) {
+    const stopPruneTimer = profiler?.startStage('bookingPruning');
+    const pruneRes = pruneSettledCompletedBookingsAndOccurrences(closedState, closeMinuteNum);
+    closedState = pruneRes.state;
+    pruned = pruneRes.prunedBookingsCount > 0 || pruneRes.prunedOccurrencesCount > 0;
+    profiler?.recordCounter?.('prunedBookings', pruneRes.prunedBookingsCount);
+    profiler?.recordCounter?.('prunedOccurrences', pruneRes.prunedOccurrencesCount);
+    stopPruneTimer?.();
+  }
 
   // Optional M3 AI planning hook at priority 30 right after weekly accounting close.
   // Evaluates against the committed post-close snapshot and enqueues accepted AI batches
   // for priority 40 revalidation at the same UTC week boundary.
   if (aiPlanningHook && !humanBankrupt) {
+    const stopAiTimer = profiler?.startStage('aiPlanning');
     const rawOutput = aiPlanningHook({
       state: closedState,
       catalog,
       weekIndex: closingWeekIndex,
       weekReport,
     });
+    stopAiTimer?.();
     const isHookOutput = (
       val: readonly CommandBatch[] | AiPlanningHookOutput,
     ): val is AiPlanningHookOutput => 'commandBatches' in val;
@@ -839,6 +1256,7 @@ function handleAccountingCloseEvent(params: {
     state: closedState,
     ledgerEntries,
     weekReport,
+    pruned,
   };
 }
 
@@ -856,6 +1274,10 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     nestedLogitParams,
     aiPlanningHook,
     allowTransfers,
+    pruneCompletedBookings,
+    useItineraryPoolCache,
+    minOdWeeklyDemandThreshold,
+    profiler,
   } = params;
   const targetPhase = params.targetPhase ?? EVENT_PRIORITY.DEPARTURES;
   const economicConfig = getEffectiveEconomicConfig(params.economicConfig);
@@ -959,9 +1381,47 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
   let stoppedByMaxEvents = false;
   let stoppedByBankruptcy = Boolean(workingState.pausedForBankruptcy);
 
-  // Private mutable working copies for O(1) departure/arrival booking updates and settledId tracking
+  // Private mutable working copies for O(1) departure/arrival updates and settledId tracking
   // (never mutates caller `params.state`; exact canonical bookingId order preserved per occurrence).
-  const workingBookings: Record<string, BookingManifestState> = { ...workingState.bookings };
+  let workingAirlines: Record<string, AirlineState> = { ...workingState.airlines };
+  let workingFleet: Record<string, AircraftState> = { ...workingState.fleet };
+  let workingAccumulator: MutableWeeklyAccumulator | undefined = workingState.weekAccumulator
+    ? toMutableWeeklyAccumulator(workingState.weekAccumulator, workingState.weekAccumulator.weekIndex)
+    : undefined;
+  let flightStateDirty = false;
+
+  const getWorkingAccumulator = (weekIndex: number): MutableWeeklyAccumulator => {
+    if (!workingAccumulator || workingAccumulator.weekIndex !== weekIndex) {
+      workingAccumulator = { weekIndex, byAirline: {} };
+    }
+    return workingAccumulator;
+  };
+
+  const flushWorkingFlightState = (): void => {
+    if (!flightStateDirty) {
+      return;
+    }
+    workingState = {
+      ...workingState,
+      airlines: { ...workingAirlines },
+      fleet: { ...workingFleet },
+      ...(workingAccumulator !== undefined
+        ? { weekAccumulator: freezeMutableWeeklyAccumulator(workingAccumulator) }
+        : {}),
+    };
+    flightStateDirty = false;
+  };
+
+  const reloadWorkingFlightState = (): void => {
+    workingAirlines = { ...workingState.airlines };
+    workingFleet = { ...workingState.fleet };
+    workingAccumulator = workingState.weekAccumulator
+      ? toMutableWeeklyAccumulator(workingState.weekAccumulator, workingState.weekAccumulator.weekIndex)
+      : undefined;
+    flightStateDirty = false;
+  };
+
+  let workingBookings: Record<string, BookingManifestState> = { ...workingState.bookings };
   const bookingsByOccurrence = new Map<OccurrenceId, string[]>();
   const indexBookings = (manifests: Iterable<BookingManifestState>): void => {
     const touchedOccs = new Set<OccurrenceId>();
@@ -1041,43 +1501,60 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
 
     switch (ev.kind) {
       case 'departure': {
-        workingState = handleDepartureEvent({
+        const stopTimer = profiler?.startStage('flightDeparturesAndArrivals');
+        handleDepartureEvent({
           state: workingState,
           event: ev,
+          workingFleet,
           workingBookings,
           bookingsByOccurrence,
           pushEvent,
         });
+        flightStateDirty = true;
+        stopTimer?.();
         break;
       }
 
       case 'arrival': {
-        const res = handleArrivalEvent({
+        const stopTimer = profiler?.startStage('flightDeparturesAndArrivals');
+        const entries = handleArrivalEvent({
           state: workingState,
           event: ev,
           catalog,
           economicConfig,
+          workingAirlines,
+          workingFleet,
+          getWorkingAccumulator,
           workingBookings,
           bookingsByOccurrence,
           workingSettledIds,
           workingSettledSet,
         });
-        workingState = res.state;
-        ledgerEntries.push(...res.ledgerEntries);
+        flightStateDirty = true;
+        ledgerEntries.push(...entries);
+        stopTimer?.();
         break;
       }
 
       case 'revision_activation': {
+        const stopTimer = profiler?.startStage('lifecycleAndCommands');
+        flushWorkingFlightState();
         workingState = activateDueScheduleRevisions(workingState, ev.simMinute);
+        stopTimer?.();
         break;
       }
 
       case 'service_discontinuation': {
+        const stopTimer = profiler?.startStage('lifecycleAndCommands');
+        flushWorkingFlightState();
         workingState = handleServiceDiscontinuationEvent(workingState, ev);
+        stopTimer?.();
         break;
       }
 
       case 'aircraft_retirement': {
+        const stopTimer = profiler?.startStage('lifecycleAndCommands');
+        flushWorkingFlightState();
         // Sync queue, bookings, and settledIds before calling executeAircraftRetirementEvent.
         const syncedState: WorldState = {
           ...workingState,
@@ -1090,12 +1567,15 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           event: ev,
         });
         workingState = res.state;
+        reloadWorkingFlightState();
         syncSettledFromState(workingState.settledIds);
         ledgerEntries.push(...res.ledgerEntries);
+        stopTimer?.();
         break;
       }
 
       case 'accounting_close': {
+        flushWorkingFlightState();
         const syncedState: WorldState = {
           ...workingState,
           bookings: workingBookings,
@@ -1108,10 +1588,25 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           catalog,
           economicConfig,
           ...(aiPlanningHook ? { aiPlanningHook } : {}),
+          ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
+          ...(profiler ? { profiler } : {}),
           pushEvent,
         });
         workingState = res.state;
-        syncSettledFromState(workingState.settledIds);
+        reloadWorkingFlightState();
+        if (res.pruned) {
+          workingBookings = { ...workingState.bookings };
+          bookingsByOccurrence.clear();
+          indexBookings(Object.values(workingBookings));
+          workingSettledIds.length = 0;
+          workingSettledSet.clear();
+          for (const sid of workingState.settledIds) {
+            workingSettledIds.push(sid);
+            workingSettledSet.add(sid);
+          }
+        } else {
+          syncSettledFromState(workingState.settledIds);
+        }
         ledgerEntries.push(...res.ledgerEntries);
         weekReports.push(res.weekReport);
         if (workingState.pausedForBankruptcy) {
@@ -1126,6 +1621,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
       }
 
       case 'command_batch': {
+        const stopBatchTimer = profiler?.startStage('lifecycleAndCommands');
+        flushWorkingFlightState();
         const batch = ev.payload.batch as CommandBatch | undefined;
         if (!batch) {
           throw new RangeError(`command_batch event "${ev.id}" missing batch payload`);
@@ -1207,6 +1704,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           }
 
           workingState = committedState;
+          reloadWorkingFlightState();
           syncSettledFromState(workingState.settledIds);
           ledgerEntries.push(...batchRes.ledgerEntries);
 
@@ -1228,10 +1726,12 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
             ok: true,
           });
         }
+        stopBatchTimer?.();
         break;
       }
 
       case 'demand_refresh': {
+        flushWorkingFlightState();
         const bookingEpochMinute = ev.simMinute;
         const allocRes = allocateBookingEpoch({
           state: {
@@ -1243,8 +1743,12 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           bookingEpochMinute,
           ...(nestedLogitParams ? { nestedLogitParams } : {}),
           ...(allowTransfers !== undefined ? { allowTransfers } : {}),
+          ...(useItineraryPoolCache !== undefined ? { useItineraryPoolCache } : {}),
+          ...(minOdWeeklyDemandThreshold !== undefined ? { minOdWeeklyDemandThreshold } : {}),
+          ...(profiler ? { profiler } : {}),
         });
         workingState = allocRes.state;
+        reloadWorkingFlightState();
         for (const newBkg of allocRes.newBookings) {
           workingBookings[newBkg.id] = newBkg;
         }
@@ -1305,6 +1809,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
 
   const reachedTarget = !moreDueBeforeTarget && !stoppedByMaxEvents && !stoppedByBankruptcy;
 
+  flushWorkingFlightState();
+
   const finalClock =
     reachedTarget && compareClockPositions(targetPos, workingState.clock) > 0
       ? {
@@ -1351,6 +1857,10 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     nestedLogitParams,
     aiPlanningHook,
     allowTransfers,
+    pruneCompletedBookings,
+    useItineraryPoolCache,
+    minOdWeeklyDemandThreshold,
+    profiler,
   } = params;
 
   const currentMin = Number(state.clock.simMinute);
@@ -1374,6 +1884,10 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     ...(nestedLogitParams ? { nestedLogitParams } : {}),
     ...(aiPlanningHook ? { aiPlanningHook } : {}),
     ...(allowTransfers !== undefined ? { allowTransfers } : {}),
+    ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
+    ...(useItineraryPoolCache !== undefined ? { useItineraryPoolCache } : {}),
+    ...(minOdWeeklyDemandThreshold !== undefined ? { minOdWeeklyDemandThreshold } : {}),
+    ...(profiler ? { profiler } : {}),
   });
 
   const lastReport = res.weekReports[res.weekReports.length - 1] ?? null;
