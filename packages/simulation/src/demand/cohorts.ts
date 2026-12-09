@@ -129,9 +129,20 @@ export function generateCohortsForBookingEpoch(params: {
   readonly reachableOdPairKeys: ReadonlySet<string>;
   readonly initialEpochMinute?: SimMinute;
   readonly rulesVersion?: string;
+  /**
+   * Optional OD pair filter (`"originId:destinationId"`). When provided (e.g. by read-only
+   * AI candidate forecasts), only those OD pairs are scanned instead of all `O(A^2)` pairs.
+   * Authoritative simulation ticks MUST omit this field.
+   */
+  readonly onlyOdKeys?: ReadonlySet<string>;
 }): EpochCohortGenerationResult {
-  const { catalog, bookingEpochMinute, cohortGenerationWatermarkMinute, reachableOdPairKeys } =
-    params;
+  const {
+    catalog,
+    bookingEpochMinute,
+    cohortGenerationWatermarkMinute,
+    reachableOdPairKeys,
+    onlyOdKeys,
+  } = params;
   const initialEpoch = params.initialEpochMinute ?? asSimMinute(0);
   const rulesVersion = params.rulesVersion ?? RULES_VERSION;
 
@@ -246,7 +257,20 @@ export function generateCohortsForBookingEpoch(params: {
   let reachablePotentialDemand = 0n;
   let unreachableDemand = 0n;
 
-  for (const pairEntry of staticDemand.activePairs) {
+  const pairsToScan = onlyOdKeys
+    ? [...onlyOdKeys]
+        .sort(compareCodepoint)
+        .map((pairKey) => {
+          const sep = pairKey.indexOf(':');
+          if (sep <= 0) return undefined;
+          const orig = pairKey.slice(0, sep) as AirportId;
+          const dest = pairKey.slice(sep + 1) as AirportId;
+          return staticDemand.getPairBaseDemand(orig, dest);
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
+    : staticDemand.activePairs;
+
+  for (const pairEntry of pairsToScan) {
     const isReachable = reachableOdPairKeys.has(pairEntry.pairKey);
 
     for (const segment of PASSENGER_SEGMENTS) {

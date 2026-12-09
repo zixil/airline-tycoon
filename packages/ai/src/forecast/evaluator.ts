@@ -56,7 +56,14 @@ export interface AiRoundBaselineCache {
   readonly currentWeeklyOperatingCostCents: bigint;
   readonly baselineSpokeCountFromHome: number;
   readonly baselineActiveThroughOdCount: number;
+  readonly baselineTotalWeeklyPassengers: bigint;
+  readonly publicSeatsBefore: ReadonlyMap<string, bigint>;
   getBaselineWeekMetrics(weekOffset: number): AiSingleWeekMetrics;
+  getScopedBaselineWeekMetrics(
+    weekOffset: number,
+    scopeKey: string,
+    onlyOdKeys: ReadonlySet<string>,
+  ): AiSingleWeekMetrics;
 }
 
 function resolveEffectiveEconomicConfig(
@@ -195,6 +202,7 @@ function evaluateSingleEpochForAirline(params: {
   readonly epochMinute: SimMinute;
   readonly baseNextBoundaryMinute: SimMinute;
   readonly economicConfig: SimulationEconomicConfig;
+  readonly onlyOdKeys?: ReadonlySet<string>;
 }): AiSingleWeekMetrics {
   const {
     state,
@@ -203,6 +211,7 @@ function evaluateSingleEpochForAirline(params: {
     epochMinute,
     baseNextBoundaryMinute,
     economicConfig,
+    onlyOdKeys,
   } = params;
 
   const epochNum = Number(epochMinute);
@@ -250,6 +259,7 @@ function evaluateSingleEpochForAirline(params: {
     state: prepared,
     catalog,
     bookingEpochMinute: epochMinute,
+    ...(onlyOdKeys ? { onlyOdKeys } : {}),
   });
 
   const revenueByOcc = new Map<OccurrenceId, bigint>();
@@ -321,7 +331,7 @@ function evaluateSingleEpochForAirline(params: {
   }
 
   const depreciationCents = computeFleetDepreciationForWeek({
-    state: allocated.state,
+    state: prepared,
     airlineId,
     weekStartMinute: epochNum,
     weekEndMinute: weekEndNum,
@@ -371,24 +381,106 @@ export function createAiRoundBaselineCache(params: {
     airline.homeAirportId,
   );
   const weekCache = new Map<number, AiSingleWeekMetrics>();
+  const scopedWeekCache = new Map<string, AiSingleWeekMetrics>();
+
+  // Precompute public seats by OD once per round (shared across all candidates in the round).
+  const publicSeatsBefore = new Map<string, bigint>();
+  const ownActiveOdKeys = new Set<string>();
+  const ownActiveSvcIds = new Set<string>();
+  for (const ac of Object.values(state.fleet)) {
+    if (ac.lifecycle !== 'active' || ac.retirementEffectiveMinute !== null) continue;
+    const acType = catalog.aircraftTypes.get(ac.typeId);
+    if (!acType) continue;
+    const revs = getOrderedAircraftRevisions(state.schedules[ac.id]);
+    const finalRev = revs[revs.length - 1];
+    if (!finalRev) continue;
+    for (const rot of finalRev.rotations) {
+      for (const leg of rot.legs) {
+        const svc = state.services[leg.serviceId];
+        if (!svc || svc.lifecycle === 'discontinued') continue;
+        const odKey = `${svc.originId}:${svc.destinationId}`;
+        publicSeatsBefore.set(
+          odKey,
+          (publicSeatsBefore.get(odKey) ?? 0n) + BigInt(acType.economySeats),
+        );
+        if (ac.ownerAirlineId === airlineId) {
+          ownActiveOdKeys.add(odKey);
+          ownActiveSvcIds.add(svc.id);
+        }
+      }
+    }
+  }
+  for (const ts of Object.values(state.throughServices)) {
+    if (ts.airlineId === airlineId && ts.lifecycle !== 'discontinued') {
+      const f = state.services[ts.legServiceIds[0] ?? ''];
+      const l = state.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+      if (f && l && ts.legServiceIds.some((id) => ownActiveSvcIds.has(id))) {
+        ownActiveOdKeys.add(`${f.originId}:${l.destinationId}`);
+      }
+    }
+  }
+
+  const nextBoundaryNum = Number(nextBoundaryMinute);
+  // Prune already-completed historical bookings & finished prior-week occurrences from the isolated
+  // planning baseline ONCE per round so multi-candidate evaluation stays O(1) across 52+ week campaigns.
+  const activeOccurrences: Record<string, (typeof state.occurrences)[string]> = {};
+  for (const [occId, occ] of Object.entries(state.occurrences)) {
+    if (Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes > nextBoundaryNum) {
+      activeOccurrences[occId] = occ;
+    }
+  }
+  const activeBookings: Record<string, (typeof state.bookings)[string]> = {};
+  for (const [bId, b] of Object.entries(state.bookings)) {
+    if (b.status !== 'completed') {
+      activeBookings[bId] = b;
+    }
+  }
+  const prunedState: WorldState = {
+    ...state,
+    occurrences: activeOccurrences,
+    bookings: activeBookings,
+  };
 
   const getBaselineWeekMetrics = (weekOffset: number): AiSingleWeekMetrics => {
     const existing = weekCache.get(weekOffset);
     if (existing) return existing;
-    const epochMin = asSimMinute(Number(nextBoundaryMinute) + weekOffset * MINUTES_PER_WEEK);
+    const epochMin = asSimMinute(nextBoundaryNum + weekOffset * MINUTES_PER_WEEK);
     const computed = evaluateSingleEpochForAirline({
-      state,
+      state: prunedState,
       airlineId,
       catalog,
       epochMinute: epochMin,
       baseNextBoundaryMinute: nextBoundaryMinute,
       economicConfig,
+      onlyOdKeys: ownActiveOdKeys,
     });
     weekCache.set(weekOffset, computed);
     return computed;
   };
 
-  // Prime offset 0 and refine currentWeeklyOperatingCostCents with actual allocated recurring burn (excluding disposal).
+  const getScopedBaselineWeekMetrics = (
+    weekOffset: number,
+    scopeKey: string,
+    onlyOdKeys: ReadonlySet<string>,
+  ): AiSingleWeekMetrics => {
+    const cacheKey = `${String(weekOffset)}|${scopeKey}`;
+    const existing = scopedWeekCache.get(cacheKey);
+    if (existing) return existing;
+    const epochMin = asSimMinute(nextBoundaryNum + weekOffset * MINUTES_PER_WEEK);
+    const computed = evaluateSingleEpochForAirline({
+      state: prunedState,
+      airlineId,
+      catalog,
+      epochMinute: epochMin,
+      baseNextBoundaryMinute: nextBoundaryMinute,
+      economicConfig,
+      onlyOdKeys,
+    });
+    scopedWeekCache.set(cacheKey, computed);
+    return computed;
+  };
+
+  // Prime offset 0 on own active markets to refine currentWeeklyOperatingCostCents & baselineTotalWeeklyPassengers.
   const week0 = getBaselineWeekMetrics(0);
   const allocatedRecurringCost = week0.legOperatingCostCents + week0.weeklyOverheadCents;
   const currentWeeklyOperatingCostCents =
@@ -398,14 +490,73 @@ export function createAiRoundBaselineCache(params: {
 
   return {
     airlineId,
-    baselineState: state,
+    baselineState: prunedState,
     nextBoundaryMinute,
     catalog,
     economicConfig,
     currentWeeklyOperatingCostCents,
     baselineSpokeCountFromHome: netCounts.homeSpokeCount,
     baselineActiveThroughOdCount: netCounts.activeThroughOdCount,
+    baselineTotalWeeklyPassengers: week0.boardedPassengers,
+    publicSeatsBefore,
     getBaselineWeekMetrics,
+    getScopedBaselineWeekMetrics,
+  };
+}
+
+/**
+ * Computes the exact connected component of OD markets sharing physical legs with
+ * `candidate.touchedOdMarkets` across both `baselineState` and `postBatchState`.
+ * Because unrelated OD markets have disjoint physical legs and zero fare/schedule changes,
+ * evaluating `(candidate - baseline)` strictly on this closure is exact and 50-100x faster.
+ */
+function computeAffectedOdClosure(
+  baselineState: WorldState,
+  postBatchState: WorldState,
+  candidate: AiCandidatePlan,
+): { readonly affectedOdKeys: ReadonlySet<string>; readonly scopeKey: string } {
+  const odSet = new Set<string>(candidate.touchedOdMarkets);
+
+  const states = [baselineState, postBatchState];
+  let grew = true;
+  while (grew) {
+    grew = false;
+    const svcIds = new Set<string>();
+    for (const st of states) {
+      for (const svc of Object.values(st.services)) {
+        if (odSet.has(`${svc.originId}:${svc.destinationId}`)) {
+          svcIds.add(svc.id);
+        }
+      }
+      for (const ts of Object.values(st.throughServices)) {
+        const firstSvc = st.services[ts.legServiceIds[0] ?? ''];
+        const lastSvc = st.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+        if (!firstSvc || !lastSvc) continue;
+        const tsOd = `${firstSvc.originId}:${lastSvc.destinationId}`;
+        const touches = odSet.has(tsOd) || ts.legServiceIds.some((id) => svcIds.has(id));
+        if (!touches) continue;
+        if (!odSet.has(tsOd)) {
+          odSet.add(tsOd);
+          grew = true;
+        }
+        for (const legSvcId of ts.legServiceIds) {
+          const legSvc = st.services[legSvcId];
+          if (legSvc) {
+            const legOd = `${legSvc.originId}:${legSvc.destinationId}`;
+            if (!odSet.has(legOd)) {
+              odSet.add(legOd);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const sorted = [...odSet].sort(compareCodepoint);
+  return {
+    affectedOdKeys: odSet,
+    scopeKey: sorted.join(','),
   };
 }
 
@@ -466,12 +617,22 @@ export function evaluateAiCandidateForecast(params: {
     })),
   };
 
+  const hasScheduleOrFleetMutation = normalizedBatch.commands.some(
+    (env) =>
+      env.command.kind === 'SetAircraftSchedule' ||
+      env.command.kind === 'BuyAircraft' ||
+      env.command.kind === 'SellAircraft' ||
+      env.command.kind === 'RetireAircraft' ||
+      env.command.kind === 'CancelService' ||
+      env.command.kind === 'CancelThroughService',
+  );
+
   const batchRes = applyCommandBatch({
     state: baselineState,
     batch: normalizedBatch,
     catalog,
     nextBoundaryMinute,
-    materializeOccurrences: true,
+    materializeOccurrences: hasScheduleOrFleetMutation,
   });
 
   if (!batchRes.ok) {
@@ -600,20 +761,76 @@ export function evaluateAiCandidateForecast(params: {
       : Math.floor((diffFromBoundary + MINUTES_PER_WEEK - 1) / MINUTES_PER_WEEK);
   const horizonWeeks = Math.max(minHorizonWeeks, steadyOffset + 1);
 
+  const { affectedOdKeys, scopeKey } = computeAffectedOdClosure(
+    baselineState,
+    postBatchState,
+    candidate,
+  );
+
+  // If the batch has no immediate commands (no BuyAircraft/SellAircraft/UpsertService/UpsertThroughService),
+  // any epoch strictly before the earliest effective minute of any command in the batch is mathematically
+  // identical to baseline (zero delta) and can be skipped without calling allocateBookingEpoch.
+  let hasImmediateCommand = false;
+  let earliestCommandEffectiveMinute = Number.POSITIVE_INFINITY;
+  for (const env of normalizedBatch.commands) {
+    const cmd = env.command;
+    switch (cmd.kind) {
+      case 'BuyAircraft':
+      case 'SellAircraft':
+      case 'UpsertService':
+      case 'UpsertThroughService':
+        hasImmediateCommand = true;
+        earliestCommandEffectiveMinute = nextBoundaryNum;
+        break;
+      case 'SetAircraftSchedule':
+        if (cmd.revision.effectiveFromMinute < earliestCommandEffectiveMinute) {
+          earliestCommandEffectiveMinute = cmd.revision.effectiveFromMinute;
+        }
+        break;
+      case 'RetireAircraft':
+      case 'CancelService':
+      case 'CancelThroughService':
+        if (cmd.effectiveFromMinute < earliestCommandEffectiveMinute) {
+          earliestCommandEffectiveMinute = cmd.effectiveFromMinute;
+        }
+        break;
+      case 'OfferPartnership':
+      case 'AcceptPartnership':
+      case 'EndPartnership':
+      case 'SetPartnerLimit':
+        hasImmediateCommand = true;
+        earliestCommandEffectiveMinute = nextBoundaryNum;
+        break;
+    }
+  }
+  for (const retEv of batchRes.retirementEvents) {
+    const retMin = Number(retEv.simMinute);
+    if (retMin < earliestCommandEffectiveMinute) {
+      earliestCommandEffectiveMinute = retMin;
+    }
+  }
+
   let sumRevDelta = 0n;
   let sumOpCostDelta = 0n;
   let sumDeprDelta = 0n;
   let sumProfitDelta = 0n;
   let sumPaxDelta = 0n;
   let sumThroughPaxDelta = 0n;
-  let sumBasePax = 0n;
-  let steadyCandidateMetrics: AiSingleWeekMetrics | null = null;
+  let steadyOpCostDelta = 0n;
 
   for (let offset = 0; offset <= steadyOffset; offset += 1) {
     const weightWeeks = offset < steadyOffset ? 1n : BigInt(horizonWeeks - steadyOffset);
-    const epochMin = asSimMinute(nextBoundaryNum + offset * MINUTES_PER_WEEK);
+    const epochNum = nextBoundaryNum + offset * MINUTES_PER_WEEK;
+    if (
+      offset < steadyOffset &&
+      !hasImmediateCommand &&
+      epochNum + MINUTES_PER_WEEK <= earliestCommandEffectiveMinute
+    ) {
+      continue;
+    }
+    const epochMin = asSimMinute(epochNum);
 
-    const baseWeek = baseline.getBaselineWeekMetrics(offset);
+    const baseWeek = baseline.getScopedBaselineWeekMetrics(offset, scopeKey, affectedOdKeys);
     const candWeek = evaluateSingleEpochForAirline({
       state: postBatchState,
       airlineId,
@@ -621,10 +838,11 @@ export function evaluateAiCandidateForecast(params: {
       epochMinute: epochMin,
       baseNextBoundaryMinute: nextBoundaryMinute,
       economicConfig,
+      onlyOdKeys: affectedOdKeys,
     });
 
     if (offset === steadyOffset) {
-      steadyCandidateMetrics = candWeek;
+      steadyOpCostDelta = candWeek.legOperatingCostCents - baseWeek.legOperatingCostCents;
     }
 
     sumRevDelta += (candWeek.revenueCents - baseWeek.revenueCents) * weightWeeks;
@@ -636,7 +854,6 @@ export function evaluateAiCandidateForecast(params: {
     sumPaxDelta += (candWeek.boardedPassengers - baseWeek.boardedPassengers) * weightWeeks;
     sumThroughPaxDelta +=
       (candWeek.throughPassengers - baseWeek.throughPassengers) * weightWeeks;
-    sumBasePax += baseWeek.boardedPassengers * weightWeeks;
   }
 
   const horizonBig = BigInt(horizonWeeks);
@@ -655,44 +872,25 @@ export function evaluateAiCandidateForecast(params: {
     sumThroughPaxDelta,
     horizonBig,
   );
-  const baselineWeeklyPassengers = divRoundHalfAwayFromZero(sumBasePax, horizonBig);
+  const baselineWeeklyPassengers = baseline.baselineTotalWeeklyPassengers;
 
-  const postPlanRecurringWeeklyOperatingCostCents = steadyCandidateMetrics
-    ? steadyCandidateMetrics.legOperatingCostCents + steadyCandidateMetrics.weeklyOverheadCents
-    : economicConfig.weeklyOverheadCents;
+  const rawPostRecurringCost = baseline.currentWeeklyOperatingCostCents + steadyOpCostDelta;
+  const postPlanRecurringWeeklyOperatingCostCents =
+    rawPostRecurringCost > economicConfig.weeklyOverheadCents
+      ? rawPostRecurringCost
+      : economicConfig.weeklyOverheadCents;
 
   // Compute touched OD potential demand & unserved demand prior to candidate using public static cache & public seats.
   const staticDemand = getStaticCatalogOdDemandTable(catalog, baselineState.rulesVersion);
   let touchedMarketPotentialDemand = 0n;
   let touchedMarketUnservedDemandBefore = 0n;
 
-  const publicSeatsBefore = new Map<string, bigint>();
-  for (const ac of Object.values(baselineState.fleet)) {
-    if (ac.lifecycle !== 'active' || ac.retirementEffectiveMinute !== null) continue;
-    const acType = catalog.aircraftTypes.get(ac.typeId);
-    if (!acType) continue;
-    const revs = getOrderedAircraftRevisions(baselineState.schedules[ac.id]);
-    const finalRev = revs[revs.length - 1];
-    if (!finalRev) continue;
-    for (const rot of finalRev.rotations) {
-      for (const leg of rot.legs) {
-        const svc = baselineState.services[leg.serviceId];
-        if (!svc || svc.lifecycle === 'discontinued') continue;
-        const odKey = `${svc.originId}:${svc.destinationId}`;
-        publicSeatsBefore.set(
-          odKey,
-          (publicSeatsBefore.get(odKey) ?? 0n) + BigInt(acType.economySeats),
-        );
-      }
-    }
-  }
-
   for (const odKey of candidate.touchedOdMarkets) {
     const [orig, dest] = odKey.split(':');
     if (!orig || !dest) continue;
     const entry = staticDemand.getPairBaseDemand(orig as AirportId, dest as AirportId);
     const pot = entry?.weeklyPotentialDemand ?? 0n;
-    const seats = publicSeatsBefore.get(odKey) ?? 0n;
+    const seats = baseline.publicSeatsBefore.get(odKey) ?? 0n;
     touchedMarketPotentialDemand += pot;
     if (pot > seats) {
       touchedMarketUnservedDemandBefore += pot - seats;

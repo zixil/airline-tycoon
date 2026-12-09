@@ -36,6 +36,7 @@ import {
   type WorldId,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
+import { seedInitialRivalNetworks } from '@airline-tycoon/ai';
 import {
   PersistenceConflictError,
   PersistenceNotFoundError,
@@ -69,7 +70,7 @@ import { FencedWorldAdvanceCoordinator } from '../workers/index.js';
 export const DEFAULT_LOCAL_ACTOR_ID = 'local-player';
 export const PLAYER_AIRLINE_ID: AirlineId = asAirlineId('AIRLINE_PLAYER');
 
-const RIVAL_AI_SEEDS: readonly { readonly id: AirlineId; readonly name: string }[] = [
+export const RIVAL_AI_SEEDS: readonly { readonly id: AirlineId; readonly name: string }[] = [
   { id: asAirlineId('AIRLINE_AI_1'), name: 'Meridian Aero' },
   { id: asAirlineId('AIRLINE_AI_2'), name: 'Solaris Jet' },
   { id: asAirlineId('AIRLINE_AI_3'), name: 'Borealis Air' },
@@ -407,7 +408,20 @@ export class WorldService {
         catalogId: bundle.catalogId,
         catalogVersion: bundle.version,
         maxPartnersPerAirline: request.maxPartnersPerAirline,
+        difficulty: request.difficulty,
         airlines,
+      },
+      transformInitialState: (initial) => {
+        const seeded = seedInitialRivalNetworks({
+          state: initial.state,
+          catalog: catalogIndex,
+          playerHomeAirportId: homeAirport.id,
+          difficulty: request.difficulty,
+        });
+        return {
+          state: seeded.state,
+          ledgerEntries: [...initial.ledgerEntries, ...seeded.ledgerEntries],
+        };
       },
     });
 
@@ -514,9 +528,22 @@ export class WorldService {
         originId: svc.originId,
         destinationId: svc.destinationId,
         fareCents: svc.fareCents.toString(10),
-        lifecycle: svc.lifecycle,
+        lifecycle:
+          !isOwn &&
+          svc.lifecycle === 'discontinuing' &&
+          svc.discontinueEffectiveMinute !== null &&
+          svc.discontinueEffectiveMinute > state.clock.simMinute
+            ? 'active'
+            : svc.lifecycle,
         discontinueEffectiveMinute:
-          svc.discontinueEffectiveMinute !== null ? Number(svc.discontinueEffectiveMinute) : null,
+          !isOwn &&
+          svc.lifecycle === 'discontinuing' &&
+          svc.discontinueEffectiveMinute !== null &&
+          svc.discontinueEffectiveMinute > state.clock.simMinute
+            ? null
+            : svc.discontinueEffectiveMinute !== null
+              ? Number(svc.discontinueEffectiveMinute)
+              : null,
         ...(isOwn
           ? {
               fareHistory: svc.fareHistory.map((snap) => ({
@@ -535,15 +562,26 @@ export class WorldService {
         return ts.legServiceIds.some((legId) => pagedServiceIds.has(legId));
       })
       .sort((a, b) => compareCodepoint(a.id, b.id))
-      .map((ts) => ({
-        id: ts.id,
-        airlineId: ts.airlineId,
-        legServiceIds: [...ts.legServiceIds],
-        fareCents: ts.fareCents.toString(10),
-        lifecycle: ts.lifecycle,
-        discontinueEffectiveMinute:
-          ts.discontinueEffectiveMinute !== null ? Number(ts.discontinueEffectiveMinute) : null,
-      }));
+      .map((ts) => {
+        const isOwn = ts.airlineId === playerAirline.id;
+        const hideFutureDiscontinue =
+          !isOwn &&
+          ts.lifecycle === 'discontinuing' &&
+          ts.discontinueEffectiveMinute !== null &&
+          ts.discontinueEffectiveMinute > state.clock.simMinute;
+        return {
+          id: ts.id,
+          airlineId: ts.airlineId,
+          legServiceIds: [...ts.legServiceIds],
+          fareCents: ts.fareCents.toString(10),
+          lifecycle: hideFutureDiscontinue ? 'active' : ts.lifecycle,
+          discontinueEffectiveMinute: hideFutureDiscontinue
+            ? null
+            : ts.discontinueEffectiveMinute !== null
+              ? Number(ts.discontinueEffectiveMinute)
+              : null,
+        };
+      });
 
     // Materialize public/own occurrences for the upcoming week; strictly redact rival unactivated future revisions and rival private loads!
     const fromMin = Number(state.clock.simMinute);
@@ -832,10 +870,9 @@ export class WorldService {
       Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
     );
     let workingState = state;
-    const alreadyPending = await this.persistence.worlds.listPendingCommandBatches(
-      worldId,
-      world.currentVersion,
-    );
+    const alreadyPending = (
+      await this.persistence.worlds.listPendingCommandBatches(worldId, world.currentVersion)
+    ).filter((b) => b.commands[0]?.airlineId === playerAirline.id);
     for (const pending of alreadyPending) {
       const applied = applyCommandBatch({
         state: workingState,

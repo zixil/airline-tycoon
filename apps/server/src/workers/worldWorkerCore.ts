@@ -2,6 +2,7 @@ import {
   MINUTES_PER_WEEK,
   type WorldId,
 } from '@airline-tycoon/shared';
+import { createWorldAiPlanningHook } from '@airline-tycoon/ai';
 import {
   EVENT_PRIORITY,
   advanceTo,
@@ -112,6 +113,7 @@ function mapBatchOutcomes(
 export class WorldComputeWorkerEngine {
   private readonly slots = new Map<WorldId, HotWorldSlot>();
   private readonly catalogs = new Map<string, CatalogIndex>();
+  private readonly aiPlanningHook = createWorldAiPlanningHook();
 
   public handleMessage(msg: HostToWorkerMessage): WorkerToHostMessage {
     switch (msg.kind) {
@@ -218,6 +220,7 @@ export class WorldComputeWorkerEngine {
             ...(msg.commandBatches && msg.commandBatches.length > 0
               ? { commandBatches: msg.commandBatches }
               : {}),
+            aiPlanningHook: this.aiPlanningHook,
           });
 
           const proposedVersion = msg.inputVersion + 1;

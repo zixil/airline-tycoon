@@ -441,7 +441,7 @@ export function projectWorldStateForActor(params: {
   nextSettledIds.sort(compareCodepoint);
 
   const isolatedRng = createSeededRng(
-    `${duePromoted.worldId}:${duePromoted.seed}:public-projection:${actorAirlineId}:${String(simMinuteNum)}`,
+    `${duePromoted.seed}:public-projection:${actorAirlineId}:${String(simMinuteNum)}`,
   ).snapshot();
 
   const preliminaryState: WorldState = {

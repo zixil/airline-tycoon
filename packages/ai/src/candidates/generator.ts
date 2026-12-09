@@ -89,6 +89,8 @@ export interface GenerateAiCandidatesParams {
    */
   readonly preExistingOwnAircraftIds: ReadonlySet<AircraftId>;
   readonly isDistressed: boolean;
+  /** Optional airports to exclude from destination selection (used only during initial world seeding to avoid crowding player's home hub). */
+  readonly excludedAirportIds?: ReadonlySet<AirportId>;
 }
 
 function sanitizeIdToken(raw: string): string {
@@ -116,10 +118,10 @@ function makeBatchFromCommands(params: {
   readonly expectedVersion: number;
   readonly commands: readonly Command[];
 }): CommandBatch {
-  const batchId = asBatchId(sanitizeIdToken(params.batchIdRaw).slice(0, 120));
+  const batchId = asBatchId(compactIdSlug(params.batchIdRaw, 84));
   const envelopes: CommandEnvelope[] = params.commands.map((command, idx) => ({
     id: asCommandId(
-      sanitizeIdToken(`cmd:${batchId}:${String(idx + 1)}`).slice(0, 126),
+      compactIdSlug(`cmd:${batchId}:${String(idx + 1)}`, 112),
     ),
     worldId: params.worldId,
     airlineId: params.airlineId,
@@ -985,7 +987,12 @@ export function generateAiCandidatePlans(
 
   const candidateDestinations: RankedDestination[] = [];
   for (const apt of catalog.sortedAirports) {
-    if (apt.id === homeAirportId || apt.runwayCount <= 0 || apt.movementsPerHour <= 0) {
+    if (
+      apt.id === homeAirportId ||
+      apt.runwayCount <= 0 ||
+      apt.movementsPerHour <= 0 ||
+      params.excludedAirportIds?.has(apt.id)
+    ) {
       continue;
     }
     const outDemand =
@@ -1650,13 +1657,33 @@ export function generateAiCandidatePlans(
     takeUpTo(existingScheduleAddDrafts, maxTotal - selectedRaw.length);
     takeUpTo(downsizeAndExitDrafts, maxTotal - selectedRaw.length);
   } else {
-    const downQuota = Math.max(2, Math.floor(maxTotal * 0.2));
+    const downQuota = Math.min(4, Math.max(2, Math.floor(maxTotal * 0.2)));
     const fareQuota = Math.max(2, Math.floor(maxTotal * 0.25));
     const addQuota = Math.max(2, Math.floor(maxTotal * 0.2));
     const invQuota = Math.max(4, maxTotal - downQuota - fareQuota - addQuota);
 
-    takeUpTo(downsizeAndExitDrafts, downQuota);
-    takeUpTo(fareDrafts, fareQuota);
+    // Rotate fare & downsize candidate lists deterministically by week when lists exceed their quota
+    // so large networks sample different services/aircraft across weeks without flooding each round.
+    const fareOffset =
+      fareDrafts.length > fareQuota ? (weekIndex * 3 + roundIndex - 1) % fareDrafts.length : 0;
+    const rotatedFares =
+      fareOffset > 0
+        ? [...fareDrafts.slice(fareOffset), ...fareDrafts.slice(0, fareOffset)]
+        : fareDrafts;
+    const downOffset =
+      downsizeAndExitDrafts.length > downQuota
+        ? (weekIndex * 2 + roundIndex - 1) % downsizeAndExitDrafts.length
+        : 0;
+    const rotatedDownsizes =
+      downOffset > 0
+        ? [
+            ...downsizeAndExitDrafts.slice(downOffset),
+            ...downsizeAndExitDrafts.slice(0, downOffset),
+          ]
+        : downsizeAndExitDrafts;
+
+    takeUpTo(rotatedDownsizes, downQuota);
+    takeUpTo(rotatedFares, fareQuota);
     takeUpTo(existingScheduleAddDrafts, addQuota);
 
     const triInvest = investmentDrafts.filter((c) => c.topology === 'triangle');
@@ -1665,11 +1692,11 @@ export function generateAiCandidatePlans(
     takeUpTo(triInvest, triSubQuota);
     takeUpTo(oabInvest, invQuota - Math.min(triInvest.length, triSubQuota));
 
-    // Roll over any remaining budget across remaining candidates deterministically.
+    // Roll over any remaining budget into expansion/schedule plans first, capping extra fare/downsize probes.
     takeUpTo(investmentDrafts, maxTotal - selectedRaw.length);
     takeUpTo(existingScheduleAddDrafts, maxTotal - selectedRaw.length);
-    takeUpTo(fareDrafts, maxTotal - selectedRaw.length);
-    takeUpTo(downsizeAndExitDrafts, maxTotal - selectedRaw.length);
+    takeUpTo(rotatedFares, Math.min(fareQuota, maxTotal - selectedRaw.length));
+    takeUpTo(rotatedDownsizes, Math.min(2, maxTotal - selectedRaw.length));
   }
 
   // Sort canonically by candidateId and assign deterministic seeded tie-break draws.

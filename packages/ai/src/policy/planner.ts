@@ -1,6 +1,7 @@
 import {
   createSeededRng,
   type AircraftId,
+  type AirportId,
   type CommandBatch,
   type CostFixed,
   type Difficulty,
@@ -54,6 +55,10 @@ export interface PlanRivalAirlineWeekParams {
    */
   readonly injectedCandidates?: readonly AiCandidatePlan[];
   readonly includeGeneratedCandidates?: boolean;
+  /** Optional fixed expectedVersion stamped onto accepted batch envelopes (e.g. `0` for chunk-size-invariant phase-30 queue events). */
+  readonly batchExpectedVersion?: number;
+  /** Optional airports excluded from destination selection (used only during initial world creation seeding). */
+  readonly excludedAirportIds?: ReadonlySet<AirportId>;
 }
 
 export interface AiWeeklyPlanningResult {
@@ -83,8 +88,10 @@ export function planRivalAirlineWeek(
   const includeGenerated = params.includeGeneratedCandidates ?? true;
 
   const airlineId = snapshot.self.airlineId;
+  // Seed strictly from (seed, airlineId, weekIndex) so AI planning is 100% invariant to
+  // chunk-size (`currentVersion`) and `importWorld` worldId reassignment.
   const rng = createSeededRng(
-    `${snapshot.worldId}:${snapshot.seed}:ai-plan:${airlineId}:w${String(snapshot.weekIndex)}:v${String(snapshot.currentVersion)}`,
+    `${snapshot.seed}:ai-plan:${airlineId}:w${String(snapshot.weekIndex)}`,
   );
 
   let workingState = snapshot.sandboxState;
@@ -179,6 +186,7 @@ export function planRivalAirlineWeek(
           roundIndex,
           preExistingOwnAircraftIds,
           isDistressed: roundIsDistressed,
+          ...(params.excludedAirportIds ? { excludedAirportIds: params.excludedAirportIds } : {}),
         })
       : [];
 
@@ -368,11 +376,12 @@ export function planRivalAirlineWeek(
     workingState = winner.forecast.postBatchState;
     workingEstimatedOperatingCostCents = winner.forecast.postPlanRecurringWeeklyOperatingCostCents;
 
+    const stampedExpectedVersion = params.batchExpectedVersion ?? snapshot.currentVersion;
     const committedBatch: CommandBatch = {
       id: winner.candidate.batch.id,
       commands: winner.candidate.batch.commands.map((env) => ({
         ...env,
-        expectedVersion: snapshot.currentVersion,
+        expectedVersion: stampedExpectedVersion,
       })),
     };
     acceptedBatches.push(committedBatch);

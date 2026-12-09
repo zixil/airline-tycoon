@@ -32,7 +32,7 @@ import { recoverAuthoritativeWorldState } from './recovery.js';
 
 export const SAVE_BUNDLE_FORMAT = 'airline-tycoon-save' as const;
 export const SAVE_BUNDLE_VERSION = 1 as const;
-export const DEFAULT_MAX_SAVE_BUNDLE_BYTES = 32 * 1024 * 1024; // 32 MiB
+export const DEFAULT_MAX_SAVE_BUNDLE_BYTES = 128 * 1024 * 1024; // 128 MiB
 
 export class SaveImportValidationError extends Error {
   public readonly code: ErrorCode;
@@ -386,11 +386,48 @@ export async function importWorld(params: {
   const targetWorldId = params.newWorldId ?? decodedState.worldId;
   const targetOwnerId = params.ownerId ?? decodedState.ownerId;
 
+  // When importing under a new worldId, remap `worldId` inside any queued `command_batch` envelopes
+  // (e.g. pending AI batches sitting between priority 30 and priority 40) so they remain valid.
+  const remappedEventQueue =
+    targetWorldId === decodedState.worldId
+      ? decodedState.eventQueue
+      : decodedState.eventQueue.map((ev) => {
+          if (ev.kind !== 'command_batch') {
+            return ev;
+          }
+          const batchObj = ev.payload.batch as
+            | { readonly id?: unknown; readonly commands?: readonly unknown[] }
+            | undefined;
+          if (!batchObj || !Array.isArray(batchObj.commands)) {
+            return ev;
+          }
+          const remappedCommands = batchObj.commands.map((cmd): unknown => {
+            if (typeof cmd === 'object' && cmd !== null && !Array.isArray(cmd)) {
+              return {
+                ...(cmd as Record<string, unknown>),
+                worldId: targetWorldId,
+              };
+            }
+            return cmd;
+          });
+          return {
+            ...ev,
+            payload: {
+              ...ev.payload,
+              batch: {
+                ...batchObj,
+                commands: remappedCommands,
+              },
+            },
+          };
+        });
+
   const finalState: WorldState = {
     ...decodedState,
     worldId: targetWorldId,
     ownerId: targetOwnerId,
     status: 'READY',
+    eventQueue: remappedEventQueue,
   };
   const finalStateJson = serializeWorldStateToJson(finalState);
   const finalStateHash = computeWorldStateHash(finalState);

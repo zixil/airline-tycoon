@@ -9,6 +9,7 @@ import {
   type CatalogId,
   type CohortId,
   type CommandBatch,
+  type Difficulty,
   type EventId,
   type OccurrenceId,
   type OfferId,
@@ -43,6 +44,8 @@ export const DEFAULT_MAX_PARTNERS_PER_AIRLINE = 3;
 
 export interface WorldSettings {
   readonly maxPartnersPerAirline: number;
+  /** Optional AI difficulty level persisted for checkpoint/import invariance (omitted in M1 worlds). */
+  readonly difficulty?: Difficulty;
 }
 
 export interface SimulationClockCursor {
@@ -320,6 +323,7 @@ export interface CreateInitialWorldStateInput {
   readonly catalogId: CatalogId;
   readonly catalogVersion: string;
   readonly maxPartnersPerAirline?: number;
+  readonly difficulty?: Difficulty;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -380,7 +384,10 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       sequence: 0,
     },
     rng: rng.snapshot(),
-    settings: { maxPartnersPerAirline },
+    settings: {
+      maxPartnersPerAirline,
+      ...(input.difficulty !== undefined ? { difficulty: input.difficulty } : {}),
+    },
     cohortGenerationWatermarkMinute: asSimMinute(0),
     airlines,
     fleet: {},

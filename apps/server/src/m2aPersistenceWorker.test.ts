@@ -21,6 +21,7 @@ import {
   type CommandEnvelope,
   type WorldId,
 } from '@airline-tycoon/shared';
+import { createWorldAiPlanningHook } from '@airline-tycoon/ai';
 import {
   PersistenceConflictError,
   createPersistence,
@@ -311,14 +312,17 @@ function runM2aDriverSuite(
             { id: AIRLINE_B, name: 'Atlantic Rival', isHuman: false, homeAirportId: asAirportId('APT_EST') },
           ],
         });
+        const aiHook = createWorldAiPlanningHook();
         const refW0 = advanceWeek({
           state: refInit.state,
           catalog: catalogIndex,
           commandBatches: w0Batches,
+          aiPlanningHook: aiHook,
         });
         const refW1 = advanceWeek({
           state: refW0.state,
           catalog: catalogIndex,
+          aiPlanningHook: aiHook,
         });
 
         const recovered = await recoverAuthoritativeWorldState({
@@ -466,6 +470,7 @@ function runM2aDriverSuite(
           state: refInit.state,
           catalog: catalogIndex,
           commandBatches: w0Batches,
+          aiPlanningHook: createWorldAiPlanningHook(),
         });
 
         const recovered = await recoverAuthoritativeWorldState({
@@ -659,6 +664,7 @@ function runM2aDriverSuite(
           state: refInit.state,
           catalog: catalogIndex,
           commandBatches: w0Batches,
+          aiPlanningHook: createWorldAiPlanningHook(),
         });
         const recovered = await recoverAuthoritativeWorldState({
           repo: persistence.worlds,

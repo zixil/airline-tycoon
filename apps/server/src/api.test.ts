@@ -261,13 +261,23 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
         expect(forecast.airportSlotCurves.length).toBeGreaterThanOrEqual(3);
         expect(forecast.airportSlotCurves[0]?.hourly).toHaveLength(24);
 
-        // Verify ZERO state mutation after forecast!
+        // Verify ZERO state mutation after forecast! (Player has 0 fleet; seeded AI rivals already own paid starter aircraft.)
         const postForecastRec = await recoverAuthoritativeWorldState({
           repo: persistence.worlds,
           worldId,
         });
         expect(postForecastRec.stateHash).toBe(preForecastRec.stateHash);
-        expect(Object.keys(postForecastRec.state.fleet)).toHaveLength(0);
+        expect(Object.keys(postForecastRec.state.fleet)).toHaveLength(
+          Object.keys(preForecastRec.state.fleet).length,
+        );
+        const playerFleetAtV0 = Object.values(postForecastRec.state.fleet).filter(
+          (ac) => ac.ownerAirlineId === PLAYER_AIRLINE_ID,
+        );
+        const rivalFleetAtV0 = Object.values(postForecastRec.state.fleet).filter(
+          (ac) => ac.ownerAirlineId !== PLAYER_AIRLINE_ID,
+        );
+        expect(playerFleetAtV0).toHaveLength(0);
+        expect(rivalFleetAtV0.length).toBeGreaterThanOrEqual(5);
 
         // Forecast on an invalid batch (insufficient cash) returns valid=false + structured requiredCents/availableCents details
         const tooExpensiveBatch: CommandBatch = {
@@ -645,7 +655,9 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
                 });
                 expect(pubRoutesRes.statusCode).toBe(200);
                 const pubRoutes = ListRoutesResponseSchema.parse(pubRoutesRes.json());
-                expect(pubRoutes.services).toHaveLength(2);
+                expect(pubRoutes.services.length).toBeGreaterThanOrEqual(2);
+                expect(pubRoutes.services.some((s) => s.id === 'SVC_RIVAL_1')).toBe(true);
+                expect(pubRoutes.services.some((s) => s.id === 'SVC_RIVAL_2')).toBe(true);
                 // Rival private fields strictly redacted!
                 for (const svc of pubRoutes.services) {
                   expect(svc.fareHistory).toBeUndefined();

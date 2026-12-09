@@ -19,6 +19,7 @@ import {
   asSimMinute,
   asThroughServiceId,
   asWorldId,
+  type Difficulty,
   type SimMinute,
 } from '@airline-tycoon/shared';
 import { EVENT_PRIORITY, type EventPriorityCode } from '../clock/index.js';
@@ -324,12 +325,26 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
   }
 
   const settingsObj = asObj(root.settings, 'WorldState.settings');
+  const rawDifficulty = settingsObj.difficulty;
+  let difficulty: Difficulty | undefined;
+  if (rawDifficulty !== undefined) {
+    if (rawDifficulty === 'easy' || rawDifficulty === 'normal' || rawDifficulty === 'hard') {
+      difficulty = rawDifficulty;
+    } else {
+      const renderedDifficulty =
+        typeof rawDifficulty === 'string' ? rawDifficulty : typeof rawDifficulty;
+      throw new RangeError(
+        `WorldState.settings.difficulty must be "easy" | "normal" | "hard", received ${renderedDifficulty}`,
+      );
+    }
+  }
   const settings = {
     maxPartnersPerAirline: asSafeInt(
       settingsObj.maxPartnersPerAirline,
       'WorldState.settings.maxPartnersPerAirline',
       0,
     ),
+    ...(difficulty !== undefined ? { difficulty } : {}),
   };
 
   const airlinesObj = asObj(root.airlines, 'WorldState.airlines');

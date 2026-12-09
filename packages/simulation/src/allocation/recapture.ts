@@ -535,8 +535,13 @@ export function allocateBookingEpoch(params: {
   readonly bookingEpochMinute: SimMinute;
   readonly nestedLogitParams?: NestedLogitParams;
   readonly enableEqualCostCapacitySplit?: boolean;
+  /**
+   * Optional OD pair scope (`"originId:destinationId"`) for fast isolated forecasting/AI evaluation.
+   * When omitted, runs full-world booking allocation over all catalog OD pairs.
+   */
+  readonly onlyOdKeys?: ReadonlySet<string>;
 }): AllocateBookingEpochResult {
-  const { state, catalog, bookingEpochMinute } = params;
+  const { state, catalog, bookingEpochMinute, onlyOdKeys } = params;
 
   if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
     throw new RangeError(
@@ -560,8 +565,73 @@ export function allocateBookingEpoch(params: {
   const horizonDurationMinutes =
     MINUTES_PER_WEEK + 2 * maxDisp + MAX_THROUGH_ELAPSED_MINUTES + MINUTES_PER_WEEK;
 
+  // When `onlyOdKeys` is supplied (isolated forecast / AI candidate evaluation), restrict
+  // materialization & itinerary indexing strictly to aircraft/services touching `onlyOdKeys`
+  // (including all competitors on those OD pairs and any shared through-service legs).
+  let stateForMaterialization = state;
+  if (onlyOdKeys) {
+    const relevantServiceIds = new Set<string>();
+    for (const svc of Object.values(state.services)) {
+      if (onlyOdKeys.has(`${svc.originId}:${svc.destinationId}`)) {
+        relevantServiceIds.add(svc.id);
+      }
+    }
+    for (const ts of Object.values(state.throughServices)) {
+      const firstSvc = state.services[ts.legServiceIds[0] ?? ''];
+      const lastSvc = state.services[ts.legServiceIds[ts.legServiceIds.length - 1] ?? ''];
+      if (
+        (firstSvc && lastSvc && onlyOdKeys.has(`${firstSvc.originId}:${lastSvc.destinationId}`)) ||
+        ts.legServiceIds.some((id) => relevantServiceIds.has(id))
+      ) {
+        for (const legId of ts.legServiceIds) {
+          relevantServiceIds.add(legId);
+        }
+      }
+    }
+
+    const relevantFleet: Record<string, (typeof state.fleet)[string]> = {};
+    for (const [acId, ac] of Object.entries(state.fleet)) {
+      if (ac.lifecycle === 'sold') continue;
+      const sched = state.schedules[acId];
+      if (!sched) continue;
+      const revs = [
+        ...(sched.activeRevision ? [sched.activeRevision] : []),
+        ...sched.pendingRevisions,
+      ];
+      let touchesRelevant = false;
+      for (const rev of revs) {
+        for (const rot of rev.rotations) {
+          for (const leg of rot.legs) {
+            if (relevantServiceIds.has(leg.serviceId)) {
+              touchesRelevant = true;
+              break;
+            }
+          }
+          if (touchesRelevant) break;
+        }
+        if (touchesRelevant) break;
+      }
+      if (touchesRelevant) {
+        relevantFleet[acId] = ac;
+      }
+    }
+
+    const relevantOccurrences: Record<string, ScheduledLegState> = {};
+    for (const [occId, occ] of Object.entries(state.occurrences)) {
+      if (relevantServiceIds.has(occ.serviceId) || relevantFleet[occ.aircraftId] !== undefined) {
+        relevantOccurrences[occId] = occ;
+      }
+    }
+
+    stateForMaterialization = {
+      ...state,
+      fleet: relevantFleet,
+      occurrences: relevantOccurrences,
+    };
+  }
+
   const materializedState = refreshMaterializedOccurrences({
-    state,
+    state: stateForMaterialization,
     catalog,
     nextBoundaryMinute: bookingEpochMinute,
     horizonDurationMinutes,
@@ -574,11 +644,16 @@ export function allocateBookingEpoch(params: {
     maxDepartureSearchMinute,
   });
 
+  const scopedReachableOdKeys = onlyOdKeys
+    ? new Set([...pool.reachableOdPairKeys].filter((k) => onlyOdKeys.has(k)))
+    : pool.reachableOdPairKeys;
+
   const generated = generateCohortsForBookingEpoch({
     catalog,
     bookingEpochMinute,
     cohortGenerationWatermarkMinute: materializedState.cohortGenerationWatermarkMinute,
-    reachableOdPairKeys: pool.reachableOdPairKeys,
+    reachableOdPairKeys: scopedReachableOdKeys,
+    ...(onlyOdKeys ? { onlyOdKeys } : {}),
   });
 
   const initialLegCapacities = new Map<OccurrenceId, number>();
@@ -717,6 +792,7 @@ export function allocateBookingEpoch(params: {
 
   const nextState: WorldState = {
     ...materializedState,
+    ...(onlyOdKeys ? { fleet: state.fleet } : {}),
     cohortGenerationWatermarkMinute: generated.nextWatermarkMinute,
     occurrences: nextOccurrences,
     bookings: nextBookings,

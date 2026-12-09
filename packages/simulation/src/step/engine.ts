@@ -82,12 +82,17 @@ export interface ExecutedEventRecord {
   readonly sequence: number;
 }
 
+export interface AiPlanningHookOutput {
+  readonly commandBatches: readonly CommandBatch[];
+  readonly decisionLogs?: readonly unknown[];
+}
+
 export type AiPlanningHook = (context: {
   readonly state: WorldState;
   readonly catalog: CatalogIndex;
   readonly weekIndex: number;
   readonly weekReport: WeekReport;
-}) => readonly CommandBatch[];
+}) => readonly CommandBatch[] | AiPlanningHookOutput;
 
 export interface AdvanceToParams {
   readonly state: WorldState;
@@ -197,6 +202,8 @@ function getEffectiveEconomicConfig(
 function handleDepartureEvent(params: {
   readonly state: WorldState;
   readonly event: QueuedSimulationEvent;
+  readonly workingBookings: Record<string, BookingManifestState>;
+  readonly bookingsByOccurrence: ReadonlyMap<OccurrenceId, readonly string[]>;
   readonly pushEvent: (
     kind: QueuedEventKind,
     id: EventId,
@@ -205,7 +212,7 @@ function handleDepartureEvent(params: {
     payload: Readonly<Record<string, unknown>>,
   ) => void;
 }): WorldState {
-  const { state, event, pushEvent } = params;
+  const { state, event, workingBookings, bookingsByOccurrence, pushEvent } = params;
   const occurrenceId = event.payload.occurrenceId as OccurrenceId | undefined;
   if (!occurrenceId) {
     throw new RangeError(`Departure event "${event.id}" missing occurrenceId`);
@@ -242,19 +249,17 @@ function handleDepartureEvent(params: {
     );
   }
 
-  // Transition bookings referencing this occurrence from 'booked' -> 'inTransit'.
-  let bookingsChanged = false;
-  const nextBookings: Record<string, BookingManifestState> = { ...state.bookings };
-  for (const [bookingId, manifest] of Object.entries(state.bookings)) {
-    if (
-      manifest.status === 'booked' &&
-      manifest.itinerary.legOccurrenceIds.includes(occ.id)
-    ) {
-      nextBookings[bookingId] = {
-        ...manifest,
-        status: 'inTransit',
-      };
-      bookingsChanged = true;
+  // Transition bookings referencing this occurrence from 'booked' -> 'inTransit' in O(k) via occurrence index.
+  const matchingIds = bookingsByOccurrence.get(occ.id);
+  if (matchingIds) {
+    for (const bookingId of matchingIds) {
+      const manifest = workingBookings[bookingId];
+      if (manifest && manifest.status === 'booked') {
+        workingBookings[bookingId] = {
+          ...manifest,
+          status: 'inTransit',
+        };
+      }
     }
   }
 
@@ -277,7 +282,6 @@ function handleDepartureEvent(params: {
       ...state.fleet,
       [aircraft.id]: updatedAircraft,
     },
-    ...(bookingsChanged ? { bookings: nextBookings } : {}),
   };
 }
 
@@ -286,11 +290,24 @@ function handleArrivalEvent(params: {
   readonly event: QueuedSimulationEvent;
   readonly catalog: CatalogIndex;
   readonly economicConfig: SimulationEconomicConfig;
+  readonly workingBookings: Record<string, BookingManifestState>;
+  readonly bookingsByOccurrence: ReadonlyMap<OccurrenceId, readonly string[]>;
+  readonly workingSettledIds: string[];
+  readonly workingSettledSet: Set<string>;
 }): {
   readonly state: WorldState;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
 } {
-  const { state, event, catalog, economicConfig } = params;
+  const {
+    state,
+    event,
+    catalog,
+    economicConfig,
+    workingBookings,
+    bookingsByOccurrence,
+    workingSettledIds,
+    workingSettledSet,
+  } = params;
   const occurrenceId = event.payload.occurrenceId as OccurrenceId | undefined;
   if (!occurrenceId) {
     throw new RangeError(`Arrival event "${event.id}" missing occurrenceId`);
@@ -302,8 +319,7 @@ function handleArrivalEvent(params: {
   }
 
   const settlementId = `leg-settle:${occ.id}`;
-  const settledSet = new Set(state.settledIds);
-  if (settledSet.has(settlementId)) {
+  if (workingSettledSet.has(settlementId)) {
     // Idempotent duplicate protection: leg already settled.
     return { state, ledgerEntries: [] };
   }
@@ -323,9 +339,7 @@ function handleArrivalEvent(params: {
   const distanceMeters = catalog.getPairDistanceMeters(occ.originId, occ.destinationId);
   const blockMinutes = occ.arrivalMinute - occ.departureMinute;
 
-  // Gather locked per-leg revenue and update per-booking settlement markers & completion counts.
-  const nextBookings: Record<string, BookingManifestState> = { ...state.bookings };
-  let bookingsChanged = false;
+  // Gather locked per-leg revenue and update per-booking settlement markers & completion counts in O(k).
   let totalLegRevenueCents = 0n;
   let verifiedBoardedFromManifests = 0;
 
@@ -337,9 +351,9 @@ function handleArrivalEvent(params: {
   }
   const completedTrips: CompletedTripAttribution[] = [];
 
-  const sortedBookingIds = Object.keys(state.bookings).sort(compareCodepoint);
+  const sortedBookingIds = bookingsByOccurrence.get(occ.id) ?? [];
   for (const bookingId of sortedBookingIds) {
-    const manifest = state.bookings[bookingId];
+    const manifest = workingBookings[bookingId];
     if (!manifest) continue;
     const legIdx = manifest.itinerary.legOccurrenceIds.indexOf(occ.id);
     if (legIdx === -1) continue;
@@ -365,12 +379,11 @@ function handleArrivalEvent(params: {
     );
     const nextStatus = allLegsSettled ? 'completed' : 'inTransit';
 
-    nextBookings[bookingId] = {
+    workingBookings[bookingId] = {
       ...manifest,
       settledLegOccurrenceIds: nextSettledLegs,
       status: nextStatus,
     };
-    bookingsChanged = true;
 
     if (allLegsSettled) {
       const firstOccId = manifest.itinerary.legOccurrenceIds[0];
@@ -412,8 +425,10 @@ function handleArrivalEvent(params: {
     revenueCents: totalLegRevenueCents,
     operatingCostCents: costBreakdown.totalOperatingCostCents,
     settlementId,
-    settledIds: settledSet,
+    settledIds: workingSettledSet,
   });
+  workingSettledIds.push(settlementId);
+  workingSettledSet.add(settlementId);
 
   const weekIndex = resolveAccountingWeekIndex(event.simMinute, event.priority);
   let nextAccumulator = getOrCreateWeekAccumulator(state, weekIndex);
@@ -480,8 +495,6 @@ function handleArrivalEvent(params: {
         ...state.fleet,
         [aircraft.id]: updatedAircraft,
       },
-      ...(bookingsChanged ? { bookings: nextBookings } : {}),
-      settledIds: [...state.settledIds, settlementId],
       weekAccumulator: nextAccumulator,
     },
     ledgerEntries: settled.entries,
@@ -728,7 +741,7 @@ function handleAccountingCloseEvent(params: {
     (a) => a.isHuman && a.status === 'bankrupt',
   );
 
-  const closedState: WorldState = {
+  let closedState: WorldState = {
     ...state,
     airlines: nextAirlines,
     fleet: nextFleet,
@@ -748,21 +761,43 @@ function handleAccountingCloseEvent(params: {
   });
 
   // Optional M3 AI planning hook at priority 30 right after weekly accounting close.
+  // Evaluates against the committed post-close snapshot and enqueues accepted AI batches
+  // for priority 40 revalidation at the same UTC week boundary.
   if (aiPlanningHook && !humanBankrupt) {
-    const aiBatches = aiPlanningHook({
+    const rawOutput = aiPlanningHook({
       state: closedState,
       catalog,
       weekIndex: closingWeekIndex,
       weekReport,
     });
+    const isHookOutput = (
+      val: readonly CommandBatch[] | AiPlanningHookOutput,
+    ): val is AiPlanningHookOutput => 'commandBatches' in val;
+    const aiBatches: readonly CommandBatch[] = isHookOutput(rawOutput)
+      ? rawOutput.commandBatches
+      : rawOutput;
+    const aiDecisionLogs = isHookOutput(rawOutput) ? rawOutput.decisionLogs : undefined;
+
     for (const batch of aiBatches) {
+      const frozenAtVersion =
+        batch.commands[0]?.expectedVersion ?? closedState.currentVersion;
       pushEvent(
         'command_batch',
         asEventId(`ai-cmd-batch:${batch.id}:w${String(openingWeekIndex)}`),
         weekEndMinute,
         EVENT_PRIORITY.QUEUED_COMMAND_BATCHES,
-        { batch },
+        { batch, frozenAtVersion },
       );
+    }
+
+    if (aiDecisionLogs !== undefined) {
+      closedState = {
+        ...closedState,
+        operationalMeta: {
+          ...(closedState.operationalMeta ?? {}),
+          lastAiDecisionLogs: aiDecisionLogs,
+        },
+      };
     }
   }
 
@@ -905,6 +940,48 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
   let stoppedByMaxEvents = false;
   let stoppedByBankruptcy = Boolean(workingState.pausedForBankruptcy);
 
+  // Private mutable working copies for O(1) departure/arrival booking updates and settledId tracking
+  // (never mutates caller `params.state`; exact canonical bookingId order preserved per occurrence).
+  const workingBookings: Record<string, BookingManifestState> = { ...workingState.bookings };
+  const bookingsByOccurrence = new Map<OccurrenceId, string[]>();
+  const indexBookings = (manifests: Iterable<BookingManifestState>): void => {
+    const touchedOccs = new Set<OccurrenceId>();
+    for (const manifest of manifests) {
+      // Completed bookings never transition on future departures or arrivals.
+      if (manifest.status === 'completed') {
+        continue;
+      }
+      for (const occId of manifest.itinerary.legOccurrenceIds) {
+        let list = bookingsByOccurrence.get(occId);
+        if (!list) {
+          list = [];
+          bookingsByOccurrence.set(occId, list);
+        }
+        list.push(manifest.id);
+        touchedOccs.add(occId);
+      }
+    }
+    for (const occId of touchedOccs) {
+      const list = bookingsByOccurrence.get(occId);
+      if (list && list.length > 1) {
+        list.sort(compareCodepoint);
+      }
+    }
+  };
+  indexBookings(Object.values(workingBookings));
+
+  const workingSettledIds: string[] = [...workingState.settledIds];
+  const workingSettledSet = new Set<string>(workingSettledIds);
+  const syncSettledFromState = (nextSettled: readonly string[]): void => {
+    for (let i = workingSettledIds.length; i < nextSettled.length; i += 1) {
+      const sid = nextSettled[i];
+      if (sid !== undefined && !workingSettledSet.has(sid)) {
+        workingSettledIds.push(sid);
+        workingSettledSet.add(sid);
+      }
+    }
+  };
+
   while (!heap.isEmpty()) {
     if (workingState.pausedForBankruptcy) {
       stoppedByBankruptcy = true;
@@ -948,6 +1025,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         workingState = handleDepartureEvent({
           state: workingState,
           event: ev,
+          workingBookings,
+          bookingsByOccurrence,
           pushEvent,
         });
         break;
@@ -959,6 +1038,10 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           event: ev,
           catalog,
           economicConfig,
+          workingBookings,
+          bookingsByOccurrence,
+          workingSettledIds,
+          workingSettledSet,
         });
         workingState = res.state;
         ledgerEntries.push(...res.ledgerEntries);
@@ -976,9 +1059,11 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
       }
 
       case 'aircraft_retirement': {
-        // Sync queue before calling executeAircraftRetirementEvent so any queue filtering stays coherent.
+        // Sync queue, bookings, and settledIds before calling executeAircraftRetirementEvent.
         const syncedState: WorldState = {
           ...workingState,
+          bookings: workingBookings,
+          settledIds: workingSettledIds,
           eventQueue: heap.toSortedArray(),
         };
         const res = handleAircraftRetirementEvent({
@@ -986,13 +1071,20 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           event: ev,
         });
         workingState = res.state;
+        syncSettledFromState(workingState.settledIds);
         ledgerEntries.push(...res.ledgerEntries);
         break;
       }
 
       case 'accounting_close': {
+        const syncedState: WorldState = {
+          ...workingState,
+          bookings: workingBookings,
+          settledIds: workingSettledIds,
+          eventQueue: heap.toSortedArray(),
+        };
         const res = handleAccountingCloseEvent({
-          state: workingState,
+          state: syncedState,
           event: ev,
           catalog,
           economicConfig,
@@ -1000,6 +1092,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           pushEvent,
         });
         workingState = res.state;
+        syncSettledFromState(workingState.settledIds);
         ledgerEntries.push(...res.ledgerEntries);
         weekReports.push(res.weekReport);
         if (workingState.pausedForBankruptcy) {
@@ -1026,6 +1119,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         const preFleetSnapshot = workingState.fleet;
         const stateForBatch: WorldState = {
           ...workingState,
+          bookings: workingBookings,
+          settledIds: workingSettledIds,
           currentVersion: frozenAtVersion,
           eventQueue: heap.toSortedArray(),
           eventSequenceCounter: seqCounter,
@@ -1093,6 +1188,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           }
 
           workingState = committedState;
+          syncSettledFromState(workingState.settledIds);
           ledgerEntries.push(...batchRes.ledgerEntries);
 
           // Synchronize heap with any added/superseded events from applyCommandBatch.
@@ -1119,24 +1215,31 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
       case 'demand_refresh': {
         const bookingEpochMinute = ev.simMinute;
         const allocRes = allocateBookingEpoch({
-          state: workingState,
+          state: {
+            ...workingState,
+            bookings: workingBookings,
+            settledIds: workingSettledIds,
+          },
           catalog,
           bookingEpochMinute,
           ...(nestedLogitParams ? { nestedLogitParams } : {}),
         });
         workingState = allocRes.state;
+        for (const newBkg of allocRes.newBookings) {
+          workingBookings[newBkg.id] = newBkg;
+        }
+        indexBookings(allocRes.newBookings);
         bookingSummaries.push(allocRes.summary);
 
         // Schedule departure events (priority 70) for all materialized occurrences departing in
         // [bookingEpochMinute, bookingEpochMinute + MINUTES_PER_WEEK) (including empty flights!).
         const weekEndExclusive = Number(bookingEpochMinute) + MINUTES_PER_WEEK;
-        const settledSet = new Set(workingState.settledIds);
         const weekOccurrences = Object.values(workingState.occurrences)
           .filter(
             (occ) =>
               occ.departureMinute >= bookingEpochMinute &&
               occ.departureMinute < weekEndExclusive &&
-              !settledSet.has(`leg-settle:${occ.id}`),
+              !workingSettledSet.has(`leg-settle:${occ.id}`),
           )
           .sort((a, b) =>
             a.departureMinute !== b.departureMinute
@@ -1193,6 +1296,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
 
   const finalState: WorldState = {
     ...workingState,
+    bookings: { ...workingBookings },
+    settledIds: [...workingSettledIds],
     clock: finalClock,
     eventSequenceCounter: seqCounter,
     eventQueue: heap.toSortedArray(),

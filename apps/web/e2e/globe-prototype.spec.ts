@@ -479,7 +479,7 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
     const viteBin = path.resolve(WORKSPACE_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
     const child: ChildProcess = spawn(
       process.execPath,
-      [viteBin, '--configLoader', 'native', '--host', '127.0.0.1', '--port', String(devPort), '--strictPort'],
+      [viteBin, '--configLoader', 'native', '--bypass-lock', '--host', '127.0.0.1', '--port', String(devPort), '--strictPort'],
       {
         cwd: WEB_ROOT,
         stdio: ['ignore', 'pipe', 'pipe'],

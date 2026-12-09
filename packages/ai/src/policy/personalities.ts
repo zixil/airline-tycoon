@@ -1,11 +1,13 @@
 import {
   asCostFixed,
+  compareCodepoint,
   createSeededRng,
   type AircraftTypeFixture,
   type AirlineId,
   type CostFixed,
   type Difficulty,
 } from '@airline-tycoon/shared';
+import type { WorldState } from '@airline-tycoon/simulation';
 
 export type AircraftSizeCategory = 'regional' | 'narrowbody' | 'widebody';
 
@@ -170,6 +172,33 @@ export function resolveAiPersonality(
   return AI_PERSONALITIES[chosenId];
 }
 
+/**
+ * Deterministically assigns diverse personalities across all non-human AI airlines in a world
+ * from `(state.seed, sortedAiAirlineIds)` so up to 6 rivals each receive a distinct personality
+ * without storing extra mutable state (100% checkpoint- and import-invariant).
+ */
+export function resolveWorldAiPersonality(
+  state: Pick<WorldState, 'seed' | 'airlines'>,
+  airlineId: AirlineId,
+  explicitId?: AiPersonalityId,
+): AiPersonalityProfile {
+  if (explicitId) {
+    return AI_PERSONALITIES[explicitId];
+  }
+  const sortedAiIds = Object.values(state.airlines)
+    .filter((a) => !a.isHuman)
+    .map((a) => a.id)
+    .sort(compareCodepoint);
+  const rank = sortedAiIds.indexOf(airlineId);
+  if (rank < 0) {
+    return resolveAiPersonality(airlineId, state.seed);
+  }
+  const rng = createSeededRng(`${state.seed}:ai-world-personalities`);
+  const shuffled = rng.shuffle(AI_PERSONALITY_IDS);
+  const chosenId = shuffled[rank % shuffled.length] ?? 'balanced';
+  return AI_PERSONALITIES[chosenId];
+}
+
 export interface AiDifficultyBudget {
   readonly difficulty: Difficulty;
   /** Maximum distinct destination markets explored per planning round. */
@@ -200,27 +229,27 @@ export const DIFFICULTY_BUDGETS: Readonly<Record<Difficulty, AiDifficultyBudget>
     maxAnchorsPerPattern: 2,
     maxPatternsPerRoute: 2,
     maxSlotShiftMinutes: 45,
-    maxEvaluatedCandidatesPerRound: 14,
+    maxEvaluatedCandidatesPerRound: 10,
     maxAcceptedActionsPerWeek: MAX_ACCEPTED_ACTIONS_PER_WEEK,
   },
   normal: {
     difficulty: 'normal',
-    maxMarketDestinations: 10,
-    maxTrianglePairs: 4,
-    maxAnchorsPerPattern: 3,
+    maxMarketDestinations: 8,
+    maxTrianglePairs: 3,
+    maxAnchorsPerPattern: 2,
     maxPatternsPerRoute: 2,
     maxSlotShiftMinutes: 90,
-    maxEvaluatedCandidatesPerRound: 26,
+    maxEvaluatedCandidatesPerRound: 14,
     maxAcceptedActionsPerWeek: MAX_ACCEPTED_ACTIONS_PER_WEEK,
   },
   hard: {
     difficulty: 'hard',
-    maxMarketDestinations: 20,
-    maxTrianglePairs: 8,
-    maxAnchorsPerPattern: 5,
+    maxMarketDestinations: 14,
+    maxTrianglePairs: 6,
+    maxAnchorsPerPattern: 4,
     maxPatternsPerRoute: 3,
     maxSlotShiftMinutes: 120,
-    maxEvaluatedCandidatesPerRound: 44,
+    maxEvaluatedCandidatesPerRound: 24,
     maxAcceptedActionsPerWeek: MAX_ACCEPTED_ACTIONS_PER_WEEK,
   },
 } as const;

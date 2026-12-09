@@ -71,21 +71,25 @@ export function normalizeDomainErrorDetails(
 
 /**
  * Builds a redacted public-view clone of WorldState for forecasting:
- * strips rival airlines' unactivated future pending revisions (effectiveFromMinute > clock.simMinute)
+ * - strips rival airlines' unactivated future pending revisions (effectiveFromMinute > clock.simMinute)
+ * - strips rival airlines' unactivated future service/through-service discontinuations and aircraft retirements
+ * - strips rival airlines' queued unexecuted `command_batch` events sitting between (W*10080, 30) and (W*10080, 40)
+ * - strips non-canonical `operationalMeta` (including `lastAiDecisionLogs`)
  * so forecasts never leak hidden rival plans while preserving rival active/public schedules.
  */
 function stripHiddenRivalPendingRevisions(state: WorldState, actorAirlineId: AirlineId): WorldState {
+  const simMin = state.clock.simMinute;
   const nextSchedules: Record<string, (typeof state.schedules)[string]> = {};
-  let changed = false;
+  let schedulesChanged = false;
 
   for (const [acId, sched] of Object.entries(state.schedules)) {
     const ac = state.fleet[acId];
     if (ac && ac.ownerAirlineId !== actorAirlineId && sched.pendingRevisions.length > 0) {
       const visiblePending = sched.pendingRevisions.filter(
-        (rev) => rev.effectiveFromMinute <= state.clock.simMinute,
+        (rev) => rev.effectiveFromMinute <= simMin,
       );
       if (visiblePending.length !== sched.pendingRevisions.length) {
-        changed = true;
+        schedulesChanged = true;
       }
       nextSchedules[acId] = {
         ...sched,
@@ -96,7 +100,98 @@ function stripHiddenRivalPendingRevisions(state: WorldState, actorAirlineId: Air
     }
   }
 
-  return changed ? { ...state, schedules: nextSchedules } : state;
+  const nextFleet: Record<string, (typeof state.fleet)[string]> = {};
+  let fleetChanged = false;
+  for (const [acId, ac] of Object.entries(state.fleet)) {
+    if (
+      ac.ownerAirlineId !== actorAirlineId &&
+      ac.lifecycle === 'retiring' &&
+      ac.retirementEffectiveMinute !== null &&
+      ac.retirementEffectiveMinute > simMin
+    ) {
+      fleetChanged = true;
+      nextFleet[acId] = {
+        ...ac,
+        lifecycle: 'active',
+        retirementEffectiveMinute: null,
+      };
+    } else {
+      nextFleet[acId] = ac;
+    }
+  }
+
+  const nextServices: Record<string, (typeof state.services)[string]> = {};
+  let servicesChanged = false;
+  for (const [svcId, svc] of Object.entries(state.services)) {
+    if (
+      svc.airlineId !== actorAirlineId &&
+      svc.lifecycle === 'discontinuing' &&
+      svc.discontinueEffectiveMinute !== null &&
+      svc.discontinueEffectiveMinute > simMin
+    ) {
+      servicesChanged = true;
+      nextServices[svcId] = {
+        ...svc,
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      };
+    } else {
+      nextServices[svcId] = svc;
+    }
+  }
+
+  const nextThroughServices: Record<string, (typeof state.throughServices)[string]> = {};
+  let throughChanged = false;
+  for (const [tsId, ts] of Object.entries(state.throughServices)) {
+    if (
+      ts.airlineId !== actorAirlineId &&
+      ts.lifecycle === 'discontinuing' &&
+      ts.discontinueEffectiveMinute !== null &&
+      ts.discontinueEffectiveMinute > simMin
+    ) {
+      throughChanged = true;
+      nextThroughServices[tsId] = {
+        ...ts,
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      };
+    } else {
+      nextThroughServices[tsId] = ts;
+    }
+  }
+
+  const filteredQueue = state.eventQueue.filter((ev) => {
+    if (ev.kind !== 'command_batch') {
+      return true;
+    }
+    const batch = ev.payload.batch as { commands?: readonly { airlineId?: string }[] } | undefined;
+    const owner = batch?.commands?.[0]?.airlineId;
+    return owner === actorAirlineId;
+  });
+  const queueChanged = filteredQueue.length !== state.eventQueue.length;
+  const metaChanged = state.operationalMeta !== undefined;
+
+  if (
+    !schedulesChanged &&
+    !fleetChanged &&
+    !servicesChanged &&
+    !throughChanged &&
+    !queueChanged &&
+    !metaChanged
+  ) {
+    return state;
+  }
+
+  const nextState: Record<string, unknown> = {
+    ...state,
+    ...(schedulesChanged ? { schedules: nextSchedules } : {}),
+    ...(fleetChanged ? { fleet: nextFleet } : {}),
+    ...(servicesChanged ? { services: nextServices } : {}),
+    ...(throughChanged ? { throughServices: nextThroughServices } : {}),
+    ...(queueChanged ? { eventQueue: filteredQueue } : {}),
+  };
+  delete nextState.operationalMeta;
+  return nextState as unknown as WorldState;
 }
 
 function collectAirportRingMovements(params: {

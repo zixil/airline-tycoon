@@ -8,6 +8,7 @@ import {
   type CommandEnvelope,
   type WorldId,
 } from '@airline-tycoon/shared';
+import { createWorldAiPlanningHook } from '@airline-tycoon/ai';
 import {
   PersistenceConflictError,
   PersistenceNotFoundError,
@@ -31,8 +32,11 @@ import {
   type CatalogIndex,
   type CreateInitialWorldStateInput,
   type EventPriorityCode,
+  type InitialWorldStateResult,
   type WorldState,
 } from '@airline-tycoon/simulation';
+
+const RECOVERY_AI_PLANNING_HOOK = createWorldAiPlanningHook();
 
 export class CheckpointCorruptionError extends Error {
   public readonly worldId: WorldId;
@@ -57,9 +61,15 @@ export interface PersistedWorldCreationResult {
 export async function createPersistedWorld(params: {
   readonly repo: WorldRepository;
   readonly input: CreateInitialWorldStateInput;
+  readonly transformInitialState?: (
+    initial: InitialWorldStateResult,
+  ) => InitialWorldStateResult;
 }): Promise<PersistedWorldCreationResult> {
-  const { repo, input } = params;
-  const { state, ledgerEntries } = createInitialWorldState(input);
+  const { repo, input, transformInitialState } = params;
+  const baseInitial = createInitialWorldState(input);
+  const { state, ledgerEntries } = transformInitialState
+    ? transformInitialState(baseInitial)
+    : baseInitial;
   const stateJson = serializeWorldStateToJson(state);
   const stateHash = computeWorldStateHash(state);
   const eventCursor = formatEventCursor(state.clock);
@@ -351,6 +361,7 @@ export async function recoverAuthoritativeWorldState(params: {
       targetPhase,
       maxEvents: versionEvents.length,
       ...(versionBatches.length > 0 ? { commandBatches: versionBatches } : {}),
+      aiPlanningHook: RECOVERY_AI_PLANNING_HOOK,
     });
 
     if (step.executedEvents.length !== versionEvents.length) {
