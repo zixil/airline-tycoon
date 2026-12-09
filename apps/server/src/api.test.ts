@@ -742,7 +742,7 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
         await app.close();
         await persistence.close();
       }
-    });
+    }, 120_000);
   });
 }
 

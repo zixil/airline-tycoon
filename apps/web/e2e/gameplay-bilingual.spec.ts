@@ -4,6 +4,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import type { MapDebugBridge } from '../src/map/types.js';
+
+declare global {
+  interface Window {
+    __AIRLINE_TYCOON_MAP_DEBUG__?: MapDebugBridge;
+  }
+}
 
 const WEB_ROOT = path.resolve(import.meta.dirname, '..');
 const WORKSPACE_ROOT = path.resolve(WEB_ROOT, '..', '..');
@@ -303,6 +310,36 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       // Visit Map, Airport Market & Rivals screens to confirm all 9 screens render cleanly
       await page.getByTestId('nav-map').click();
       await expect(page.getByTestId('world-map-screen')).toBeVisible();
+      const mapWaitTimeoutMs = process.env.CI === 'true' ? 60_000 : 25_000;
+      await page.waitForFunction(
+        () => {
+          const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
+          return Boolean(t && t.styleLoaded && t.workerLoaded && t.routeCount > 0);
+        },
+        undefined,
+        { timeout: mapWaitTimeoutMs },
+      );
+      // Allow async icon/SDF atlas & initial MapLibre tile fade-in to finish, then confirm idle
+      let settledFrames = -1;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const before = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+        );
+        await page.waitForTimeout(350);
+        const after = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+        );
+        if (after === before) {
+          settledFrames = after;
+          break;
+        }
+      }
+      expect(settledFrames).toBeGreaterThan(0);
+      await page.waitForTimeout(500);
+      const idleMapFramesAfter = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(idleMapFramesAfter).toBe(settledFrames);
       await page.getByTestId('nav-airports').click();
       await expect(page.getByTestId('airport-market-screen')).toBeVisible();
       await expect(page.getByTestId('airport-detail-panel')).toBeVisible();

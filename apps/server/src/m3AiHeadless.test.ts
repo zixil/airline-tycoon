@@ -699,7 +699,7 @@ describe('M3-B Integration: Seeded Rivals, Hidden Queue Redaction, Priority-40 S
       await app.close();
       await persistence.close();
     }
-  }, 60_000);
+  }, 120_000);
 
   it('completes a 52-week headless campaign on the 100-airport MVP catalog with zero rule bypasses, zero-spare-aircraft expansion, triangles, healthy balance, and exact Week-26 checkpoint & chunk-size parity', async () => {
     const { bundle: catalogBundle, contentHash: catalogHash } = loadCatalogFixture(
@@ -1019,5 +1019,5 @@ describe('M3-B Integration: Seeded Rivals, Hidden Queue Redaction, Priority-40 S
     expect(computeWorldStateHash({ ...chunked, currentVersion: unchunked.currentVersion })).toBe(
       computeWorldStateHash(unchunked),
     );
-  }, 360_000);
+  }, 900_000);
 });

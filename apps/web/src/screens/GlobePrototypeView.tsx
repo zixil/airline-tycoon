@@ -62,7 +62,22 @@ export function GlobePrototypeView() {
   }, [playing, datasetMode]);
 
   const handleTelemetry = useCallback((next: MapRuntimeTelemetry) => {
-    setTelemetry(next);
+    setTelemetry((prev) => {
+      if (
+        prev &&
+        prev.workerLoaded === next.workerLoaded &&
+        prev.webglAntialiasActual === next.webglAntialiasActual &&
+        prev.airportCount === next.airportCount &&
+        prev.routeCount === next.routeCount &&
+        prev.routeSegmentCount === next.routeSegmentCount &&
+        prev.activeFlightCount === next.activeFlightCount &&
+        prev.p50FrameMs === next.p50FrameMs &&
+        prev.p95FrameMs === next.p95FrameMs
+      ) {
+        return prev;
+      }
+      return next;
+    });
   }, []);
 
   const sampleCapital = formatUsdCents(asMoneyCents(10_000_000_000), currentLocale);

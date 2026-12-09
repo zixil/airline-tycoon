@@ -1,11 +1,13 @@
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { useEffect, useRef, useState } from 'react';
+import type { AirportId } from '@airline-tycoon/shared';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MapLibreDeckAdapter, detectWebGL2Support } from './maplibreDeckAdapter.js';
 import type {
   MapDebugBridge,
   MapRendererAdapter,
   MapRendererProps,
+  MapRuntimeTelemetry,
 } from './types.js';
 
 declare global {
@@ -19,25 +21,109 @@ export interface WorldMapCanvasProps extends MapRendererProps {
   readonly adapterFactory?: () => MapRendererAdapter;
 }
 
-export function WorldMapCanvas(props: WorldMapCanvasProps) {
+export function WorldMapCanvas({
+  airports,
+  routes,
+  flights,
+  simMinute,
+  projection,
+  locale,
+  iconOrientationMode,
+  selectedAirportId,
+  initialCamera,
+  onSelectAirport,
+  onTelemetry,
+  heightPx = 520,
+  adapterFactory,
+}: WorldMapCanvasProps) {
   const { t } = useTranslation('common');
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<MapRendererAdapter | null>(null);
-  const latestPropsRef = useRef<WorldMapCanvasProps>(props);
+  const onSelectAirportRef = useRef<MapRendererProps['onSelectAirport']>(onSelectAirport);
+  const onTelemetryRef = useRef<MapRendererProps['onTelemetry']>(onTelemetry);
+  const adapterFactoryRef = useRef<WorldMapCanvasProps['adapterFactory']>(adapterFactory);
+  const initialCameraRef = useRef<MapRendererProps['initialCamera']>(initialCamera);
+  const skipFirstUpdateRef = useRef<boolean>(false);
   const [webgl2Available] = useState<boolean>(() => detectWebGL2Support());
 
+  const hasSelectAirportListener = onSelectAirport !== undefined;
+  const hasTelemetryListener = onTelemetry !== undefined;
+
+  const stableOnSelectAirport = useCallback((airportId: AirportId | null) => {
+    onSelectAirportRef.current?.(airportId);
+  }, []);
+
+  const stableOnTelemetry = useCallback((telemetry: MapRuntimeTelemetry) => {
+    onTelemetryRef.current?.(telemetry);
+  }, []);
+
+  const buildUpdateProps = useCallback(
+    (): MapRendererProps => ({
+      airports,
+      routes,
+      flights,
+      simMinute,
+      projection,
+      locale,
+      ...(iconOrientationMode !== undefined ? { iconOrientationMode } : {}),
+      ...(selectedAirportId !== undefined ? { selectedAirportId } : {}),
+      ...(hasSelectAirportListener ? { onSelectAirport: stableOnSelectAirport } : {}),
+      ...(hasTelemetryListener ? { onTelemetry: stableOnTelemetry } : {}),
+    }),
+    [
+      airports,
+      routes,
+      flights,
+      simMinute,
+      projection,
+      locale,
+      iconOrientationMode,
+      selectedAirportId,
+      hasSelectAirportListener,
+      hasTelemetryListener,
+      stableOnSelectAirport,
+      stableOnTelemetry,
+    ],
+  );
+
+  const latestUpdatePropsRef = useRef<MapRendererProps | null>(null);
+
   useEffect(() => {
-    latestPropsRef.current = props;
-  }, [props]);
+    onSelectAirportRef.current = onSelectAirport;
+  }, [onSelectAirport]);
+
+  useEffect(() => {
+    onTelemetryRef.current = onTelemetry;
+  }, [onTelemetry]);
+
+  useEffect(() => {
+    adapterFactoryRef.current = adapterFactory;
+  }, [adapterFactory]);
+
+  useEffect(() => {
+    initialCameraRef.current = initialCamera;
+  }, [initialCamera]);
+
+  useEffect(() => {
+    latestUpdatePropsRef.current = buildUpdateProps();
+  }, [buildUpdateProps]);
 
   useEffect(() => {
     if (!webgl2Available || !containerRef.current) {
       return;
     }
-    const factory = latestPropsRef.current.adapterFactory ?? (() => new MapLibreDeckAdapter());
+    const factory = adapterFactoryRef.current ?? (() => new MapLibreDeckAdapter());
     const adapter = factory();
     adapterRef.current = adapter;
-    adapter.mount(containerRef.current, latestPropsRef.current);
+    const baseProps = latestUpdatePropsRef.current;
+    if (baseProps) {
+      const mountProps: MapRendererProps =
+        initialCameraRef.current !== undefined
+          ? { ...baseProps, initialCamera: initialCameraRef.current }
+          : baseProps;
+      adapter.mount(containerRef.current, mountProps);
+      skipFirstUpdateRef.current = true;
+    }
 
     window.__AIRLINE_TYCOON_MAP_DEBUG__ = {
       getTelemetry: () => adapterRef.current?.getTelemetry() ?? null,
@@ -55,6 +141,7 @@ export function WorldMapCanvas(props: WorldMapCanvasProps) {
 
     return () => {
       delete window.__AIRLINE_TYCOON_MAP_DEBUG__;
+      skipFirstUpdateRef.current = false;
       adapter.destroy();
       adapterRef.current = null;
     };
@@ -64,21 +151,12 @@ export function WorldMapCanvas(props: WorldMapCanvasProps) {
     if (!webgl2Available || !adapterRef.current) {
       return;
     }
-    adapterRef.current.update(props);
-  }, [
-    webgl2Available,
-    props,
-    props.airports,
-    props.routes,
-    props.flights,
-    props.simMinute,
-    props.projection,
-    props.locale,
-    props.iconOrientationMode,
-    props.selectedAirportId,
-  ]);
-
-  const heightPx = props.heightPx ?? 520;
+    if (skipFirstUpdateRef.current) {
+      skipFirstUpdateRef.current = false;
+      return;
+    }
+    adapterRef.current.update(buildUpdateProps());
+  }, [webgl2Available, buildUpdateProps]);
 
   if (!webgl2Available) {
     return (

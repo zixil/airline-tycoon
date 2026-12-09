@@ -53,6 +53,7 @@ interface LabelDatum {
 }
 
 const MAX_FRAME_SAMPLES = 120;
+const TELEMETRY_THROTTLE_MS = 250;
 const CJK_FALLBACK_FONT_FAMILY =
   '"Noto Sans SC", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif';
 
@@ -238,6 +239,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private readonly errors: string[] = [];
   private lastInterpolatedFlights: readonly InterpolatedFlightPosition[] = [];
   private projection: MapProjectionMode = 'globe';
+  private lastTelemetryEmitMs = -Infinity;
+  private telemetryTimerId: ReturnType<typeof setTimeout> | null = null;
+  private destroyed = false;
 
   private readonly handleMapLoad = (): void => {
     this.styleLoaded = true;
@@ -260,13 +264,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.map.setProjection({ type: this.projection });
     }
     this.syncOverlayLayers();
-    this.emitTelemetry();
+    this.flushTelemetry();
   };
 
   private readonly handleMapError = (evt: { readonly error?: { readonly message?: string } }): void => {
     const msg = evt.error?.message ?? 'Unknown MapLibre error';
     this.errors.push(msg);
-    this.emitTelemetry();
+    this.flushTelemetry();
   };
 
   private readonly handleMapRender = (): void => {
@@ -283,6 +287,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
     this.lastRenderTimestamp = now;
     this.frameCount += 1;
+    this.scheduleTelemetryEmit(false);
   };
 
   private readonly handleCameraChange = (): void => {
@@ -308,13 +313,14 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   public mount(container: HTMLElement, initialProps: MapRendererProps): void {
+    this.destroyed = false;
     this.props = initialProps;
     this.projection = initialProps.projection;
     this.webgl2Supported = detectWebGL2Support();
     this.workerUrl = ensureMapLibreWorkerConfigured();
 
     if (!this.webgl2Supported) {
-      this.emitTelemetry();
+      this.scheduleTelemetryEmit(true);
       return;
     }
 
@@ -361,16 +367,22 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
     this.map = map;
     this.overlay = overlay;
-    this.emitTelemetry();
+    this.scheduleTelemetryEmit(true);
   }
 
   public update(nextProps: MapRendererProps): void {
     const prevProjection = this.projection;
+    const prevAirportCount = this.props?.airports.length ?? 0;
+    const prevRouteCount = this.props?.routes.length ?? 0;
+    const prevRouteSegmentCount = this.cachedRouteSegments.length;
+    const prevActiveFlightCount = this.lastInterpolatedFlights.length;
+    const prevOrientationMode = this.props?.iconOrientationMode ?? 'billboard-projected';
+
     this.props = nextProps;
     this.projection = nextProps.projection;
 
     if (!this.map || !this.webgl2Supported) {
-      this.emitTelemetry();
+      this.scheduleTelemetryEmit(true);
       return;
     }
 
@@ -393,7 +405,19 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     if (this.styleLoaded) {
       this.syncOverlayLayers();
     }
-    this.emitTelemetry();
+
+    const nextOrientationMode = nextProps.iconOrientationMode ?? 'billboard-projected';
+    const structuralChanged =
+      prevProjection !== nextProps.projection ||
+      prevAirportCount !== nextProps.airports.length ||
+      prevRouteCount !== nextProps.routes.length ||
+      prevRouteSegmentCount !== this.cachedRouteSegments.length ||
+      prevActiveFlightCount !== this.lastInterpolatedFlights.length ||
+      prevOrientationMode !== nextOrientationMode;
+
+    if (structuralChanged) {
+      this.scheduleTelemetryEmit(true);
+    }
   }
 
   public setProjection(mode: MapProjectionMode): void {
@@ -406,7 +430,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.syncOverlayLayers();
       this.map.triggerRepaint();
     }
-    this.emitTelemetry();
+    this.scheduleTelemetryEmit(true);
   }
 
   public setCamera(camera: MapCameraView): void {
@@ -500,6 +524,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   }
 
   public destroy(): void {
+    this.destroyed = true;
+    if (this.telemetryTimerId !== null) {
+      clearTimeout(this.telemetryTimerId);
+      this.telemetryTimerId = null;
+    }
     if (this.map) {
       this.map.off('load', this.handleMapLoad);
       this.map.off('error', this.handleMapError);
@@ -706,9 +735,38 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.overlay.setProps({ layers });
   }
 
-  private emitTelemetry(): void {
+  private flushTelemetry(): void {
+    if (this.destroyed) {
+      return;
+    }
+    if (this.telemetryTimerId !== null) {
+      clearTimeout(this.telemetryTimerId);
+      this.telemetryTimerId = null;
+    }
+    this.lastTelemetryEmitMs = performance.now();
     if (this.props?.onTelemetry) {
       this.props.onTelemetry(this.getTelemetry());
     }
+  }
+
+  private scheduleTelemetryEmit(immediate: boolean): void {
+    if (this.destroyed || !this.props?.onTelemetry) {
+      return;
+    }
+    const now = performance.now();
+    const elapsed = now - this.lastTelemetryEmitMs;
+    const delay = immediate ? 0 : Math.max(0, TELEMETRY_THROTTLE_MS - elapsed);
+    if (this.telemetryTimerId !== null) {
+      if (immediate && delay === 0) {
+        clearTimeout(this.telemetryTimerId);
+        this.telemetryTimerId = null;
+      } else {
+        return;
+      }
+    }
+    this.telemetryTimerId = setTimeout(() => {
+      this.telemetryTimerId = null;
+      this.flushTelemetry();
+    }, delay);
   }
 }

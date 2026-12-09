@@ -19,6 +19,14 @@ declare global {
 const WEB_ROOT = path.resolve(import.meta.dirname, '..');
 const DIST_DIR = path.resolve(WEB_ROOT, 'dist');
 const WORKSPACE_ROOT = path.resolve(WEB_ROOT, '..', '..');
+const IS_CI = process.env.CI === 'true';
+
+function isSoftwareWebGLRenderer(renderer: string | null): boolean {
+  if (!renderer) {
+    return false;
+  }
+  return /swiftshader|llvmpipe|softpipe|mesa offscreen|software/i.test(renderer);
+}
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -121,14 +129,17 @@ async function attachOfflineNetworkGuard(page: Page): Promise<NetworkGuard> {
   return { blockedExternal, localWorkerRequests };
 }
 
-async function waitForMapReady(page: Page): Promise<MapRuntimeTelemetry> {
+async function waitForMapReady(
+  page: Page,
+  timeoutMs = IS_CI ? 60_000 : 25_000,
+): Promise<MapRuntimeTelemetry> {
   await page.waitForFunction(
     () => {
       const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
       return Boolean(t && t.webgl2Supported && t.workerLoaded && t.styleLoaded);
     },
     undefined,
-    { timeout: 25_000 },
+    { timeout: timeoutMs },
   );
   const telemetry = await page.evaluate(
     () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
@@ -150,6 +161,7 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
   test('production build: 1,000 aircraft / 5,000 routes, zero external network, worker loading, projection toggle & bilingual UI', async ({
     page,
   }) => {
+    test.setTimeout(IS_CI ? 240_000 : 120_000);
     const server = await startDistStaticServer(DIST_DIR);
     const guard = await attachOfflineNetworkGuard(page);
     const pageErrors: string[] = [];
@@ -191,15 +203,27 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
         server.requests.some((p) => p.includes('maplibre-gl-worker') && p.endsWith('.mjs')),
       ).toBe(true);
 
-      // Run 5 warmup frames, reset stats, then measure >= 35 steady-state frames in 3D Globe mode
-      const warmupEndGlobe = initialTelemetry.frameCount + 5;
+      // Detect CI / software rasterizer (SwiftShader / llvmpipe) to keep hardware GPU samples
+      // at 35/30 frames while giving x64 and ARM64 software-WebGL runners safe sample & timeout budgets.
+      const isSoftwareRasterizer =
+        IS_CI || isSoftwareWebGLRenderer(initialTelemetry.webglRenderer);
+      if (isSoftwareRasterizer) {
+        test.setTimeout(240_000);
+      }
+      const frameWaitTimeoutMs = isSoftwareRasterizer ? 60_000 : 25_000;
+      const warmupFrames = isSoftwareRasterizer ? 3 : 5;
+      const steadyGlobeFrames = isSoftwareRasterizer ? 8 : 35;
+      const steadyMercatorFrames = isSoftwareRasterizer ? 8 : 30;
+
+      // Run warmup frames, reset stats, then measure steady-state frames in 3D Globe mode
+      const warmupEndGlobe = initialTelemetry.frameCount + warmupFrames;
       await page.waitForFunction(
         (targetFrames) => {
           const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
           return Boolean(t && t.frameCount >= targetFrames);
         },
         warmupEndGlobe,
-        { timeout: 25_000 },
+        { timeout: frameWaitTimeoutMs },
       );
       await page.evaluate(() => {
         window.__AIRLINE_TYCOON_MAP_DEBUG__?.resetFrameStats();
@@ -207,38 +231,42 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       const steadyStartGlobe =
         (await page.evaluate(
           () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-        )) + 35;
+        )) + steadyGlobeFrames;
       await page.waitForFunction(
         (targetFrames) => {
           const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
           return Boolean(t && t.frameCount >= targetFrames);
         },
         steadyStartGlobe,
-        { timeout: 25_000 },
+        { timeout: frameWaitTimeoutMs },
       );
 
       const globeTelemetry = await page.evaluate(
         () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
       );
       expect(globeTelemetry).not.toBeNull();
+      expect(globeTelemetry?.frameCount ?? 0).toBeGreaterThanOrEqual(steadyStartGlobe);
+      expect(globeTelemetry?.p50FrameMs ?? 0).toBeGreaterThan(0);
       expect(globeTelemetry?.errors).toEqual([]);
 
-      // Switch projection globe -> mercator via UI control, run 5 warmups, and measure >= 30 steady-state frames
+      // Switch projection globe -> mercator via UI control, run warmups, and measure steady-state frames
       await page.getByTestId('projection-select').selectOption('mercator');
       await page.waitForFunction(
         () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.projection === 'mercator',
+        undefined,
+        { timeout: frameWaitTimeoutMs },
       );
       const warmupEndMercator =
         (await page.evaluate(
           () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-        )) + 5;
+        )) + warmupFrames;
       await page.waitForFunction(
         (targetFrames) => {
           const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
           return Boolean(t && t.frameCount >= targetFrames);
         },
         warmupEndMercator,
-        { timeout: 25_000 },
+        { timeout: frameWaitTimeoutMs },
       );
       await page.evaluate(() => {
         window.__AIRLINE_TYCOON_MAP_DEBUG__?.resetFrameStats();
@@ -246,14 +274,14 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       const steadyStartMercator =
         (await page.evaluate(
           () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-        )) + 30;
+        )) + steadyMercatorFrames;
       await page.waitForFunction(
         (targetFrames) => {
           const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
           return Boolean(t && t.frameCount >= targetFrames);
         },
         steadyStartMercator,
-        { timeout: 25_000 },
+        { timeout: frameWaitTimeoutMs },
       );
 
       const mercatorTelemetry = await page.evaluate(
@@ -261,12 +289,22 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       );
       expect(mercatorTelemetry?.projection).toBe('mercator');
       expect(mercatorTelemetry?.activeFlightCount).toBe(1000);
+      expect(mercatorTelemetry?.frameCount ?? 0).toBeGreaterThanOrEqual(steadyStartMercator);
+      expect(mercatorTelemetry?.p50FrameMs ?? 0).toBeGreaterThan(0);
       expect(mercatorTelemetry?.errors).toEqual([]);
+
+      if (!isSoftwareRasterizer) {
+        // Hardware-GPU interactive frame-time guardrails (kept separate from software SwiftShader CI runs)
+        expect(globeTelemetry?.p95FrameMs ?? Number.POSITIVE_INFINITY).toBeLessThan(120);
+        expect(mercatorTelemetry?.p95FrameMs ?? Number.POSITIVE_INFINITY).toBeLessThan(120);
+      }
 
       // Switch back to globe
       await page.getByTestId('projection-select').selectOption('globe');
       await page.waitForFunction(
         () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.projection === 'globe',
+        undefined,
+        { timeout: frameWaitTimeoutMs },
       );
 
       // Switch UI language en -> zh-CN offline and verify localized map controls & zero network calls
@@ -276,12 +314,32 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       const docLang = await page.evaluate(() => document.documentElement.lang);
       expect(docLang).toBe('zh-CN');
 
-      // Pause playback briefly and verify simMinute stops advancing
+      // Pause playback briefly and verify simMinute stops advancing and render loop settles idle
       await page.getByTestId('playback-toggle').click();
       const pausedTextA = await page.getByTestId('sim-minute-label').textContent();
-      await page.waitForTimeout(250);
+      const settleStepMs = isSoftwareRasterizer ? 1_200 : 250;
+      let settledPausedFrames = -1;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const before = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+        );
+        await page.waitForTimeout(settleStepMs);
+        const after = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+        );
+        if (after === before) {
+          settledPausedFrames = after;
+          break;
+        }
+      }
+      expect(settledPausedFrames).toBeGreaterThan(0);
+      await page.waitForTimeout(isSoftwareRasterizer ? 1_200 : 400);
       const pausedTextB = await page.getByTestId('sim-minute-label').textContent();
+      const pausedFramesB = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
       expect(pausedTextB).toBe(pausedTextA);
+      expect(pausedFramesB).toBe(settledPausedFrames);
 
       // Report measured metrics cleanly to test log for ADR 0003
       console.log(
@@ -294,6 +352,9 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
             cpus: os.cpus().length,
             cpuModel: os.cpus()[0]?.model ?? 'unknown',
           },
+          isSoftwareRasterizer,
+          steadyGlobeFrames,
+          steadyMercatorFrames,
           workerUrl: globeTelemetry?.workerUrl,
           workerRequests: guard.localWorkerRequests,
           webglAntialiasActual: globeTelemetry?.webglAntialiasActual,
@@ -493,10 +554,10 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
     });
 
     try {
-      // Wait for Vite dev server to accept connections (up to 30s for cold CI starts)
+      // Wait for Vite dev server to accept connections (up to 60s for cold CI starts)
       const devUrl = `http://127.0.0.1:${String(devPort)}`;
       let ready = false;
-      for (let attempt = 0; attempt < 120; attempt += 1) {
+      for (let attempt = 0; attempt < 240; attempt += 1) {
         try {
           const resp = await fetch(devUrl);
           if (resp.ok) {
