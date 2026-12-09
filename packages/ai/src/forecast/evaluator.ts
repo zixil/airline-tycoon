@@ -28,6 +28,10 @@ import {
 } from '@airline-tycoon/simulation';
 import type { AiCandidatePlan } from '../candidates/generator.js';
 import {
+  evaluateBilateralPartnershipSynergy,
+  type BilateralPartnershipSynergyReport,
+} from '../candidates/partnerships.js';
+import {
   classifyAircraftCategory,
   type AircraftSizeCategory,
 } from '../policy/personalities.js';
@@ -582,6 +586,8 @@ export interface AiCandidateForecastSuccess {
   readonly purchasedAircraftCategories: readonly AircraftSizeCategory[];
   readonly totalPurchasePriceCents: bigint;
   readonly horizonWeightedSaleProceedsCents: bigint;
+  /** Populated for bilateral partnership diplomacy candidates (`OfferPartnership` / `AcceptPartnership` / `EndPartnership`). */
+  readonly partnershipSynergy?: BilateralPartnershipSynergyReport;
 }
 
 export interface AiCandidateForecastFailure {
@@ -646,6 +652,90 @@ export function evaluateAiCandidateForecast(params: {
   }
 
   const postBatchState = batchRes.state;
+
+  // Fast, exact bilateral partnership diplomacy evaluation (zero expensive full-world reallocation).
+  const firstCmd = normalizedBatch.commands[0]?.command;
+  if (
+    normalizedBatch.commands.length === 1 &&
+    firstCmd &&
+    (firstCmd.kind === 'OfferPartnership' ||
+      firstCmd.kind === 'AcceptPartnership' ||
+      firstCmd.kind === 'EndPartnership')
+  ) {
+    let partnerAirlineId: AirlineId | null = null;
+    if (firstCmd.kind === 'OfferPartnership' || firstCmd.kind === 'EndPartnership') {
+      partnerAirlineId = firstCmd.partnerAirlineId;
+    } else {
+      const offer = baselineState.partnershipOffers[firstCmd.offerId];
+      if (offer) {
+        partnerAirlineId = offer.fromAirlineId;
+      }
+    }
+
+    const synergy =
+      candidate.partnershipSynergy ??
+      (partnerAirlineId
+        ? evaluateBilateralPartnershipSynergy({
+            state: baselineState,
+            catalog,
+            actorAirlineId: airlineId,
+            partnerAirlineId,
+            atMinute: nextBoundaryMinute,
+            passengerServiceCents: economicConfig.passengerServiceCents,
+          })
+        : undefined);
+
+    let expectedRevDelta = 0n;
+    let expectedOpCostDelta = 0n;
+    let expectedProfitDelta = 0n;
+    let expectedPaxDelta = 0n;
+    let expectedThroughPaxDelta = 0n;
+    let activeThroughOdDelta = 0;
+
+    if (synergy) {
+      if (firstCmd.kind === 'EndPartnership') {
+        expectedRevDelta = -synergy.actorIncrementalWeeklyRevenueCents;
+        expectedOpCostDelta =
+          -synergy.actorIncrementalWeeklyPax * economicConfig.passengerServiceCents;
+        expectedProfitDelta = -synergy.actorNetWeeklyProfitDeltaCents;
+        expectedPaxDelta = -synergy.actorIncrementalWeeklyPax;
+        expectedThroughPaxDelta = -synergy.actorIncrementalWeeklyPax;
+        activeThroughOdDelta = -Math.min(4, synergy.complementaryOdPairCount);
+      } else if (synergy.mutuallyBeneficial) {
+        expectedRevDelta = synergy.actorIncrementalWeeklyRevenueCents;
+        expectedOpCostDelta =
+          synergy.actorIncrementalWeeklyPax * economicConfig.passengerServiceCents;
+        expectedProfitDelta = synergy.actorNetWeeklyProfitDeltaCents;
+        expectedPaxDelta = synergy.actorIncrementalWeeklyPax;
+        expectedThroughPaxDelta = synergy.actorIncrementalWeeklyPax;
+        activeThroughOdDelta = Math.min(6, synergy.complementaryOdPairCount);
+      }
+    }
+
+    return {
+      valid: true,
+      postBatchState,
+      horizonWeeks: minHorizonWeeks,
+      distinctWeeksEvaluated: 1,
+      actualEffectiveMinute: nextBoundaryNum,
+      expectedWeeklyRevenueDeltaCents: expectedRevDelta,
+      expectedWeeklyOperatingCostDeltaCents: expectedOpCostDelta,
+      expectedWeeklyDepreciationDeltaCents: 0n,
+      expectedWeeklyProfitDeltaCents: expectedProfitDelta,
+      postPlanRecurringWeeklyOperatingCostCents: baseline.currentWeeklyOperatingCostCents,
+      expectedWeeklyPassengersDelta: expectedPaxDelta,
+      baselineWeeklyPassengers: baseline.baselineTotalWeeklyPassengers,
+      expectedWeeklyThroughPassengersDelta: expectedThroughPaxDelta,
+      touchedMarketPotentialDemand: 0n,
+      touchedMarketUnservedDemandBefore: 0n,
+      homeSpokeDelta: 0,
+      activeThroughOdDelta,
+      purchasedAircraftCategories: [],
+      totalPurchasePriceCents: 0n,
+      horizonWeightedSaleProceedsCents: 0n,
+      ...(synergy ? { partnershipSynergy: synergy } : {}),
+    };
+  }
 
   // Determine actual transition span from effectiveFromMinute, retirementEvents, and frozen occurrences on touched tails.
   let maxTransitionMinute = nextBoundaryNum;

@@ -618,4 +618,99 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('M4-B bilateral partnerships diplomacy, partner cap UI, transfer passenger mix chart & en/zh-CN localization offline', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    try {
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          consoleErrors.push(msg.text());
+        }
+      });
+
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('setup-screen')).toBeVisible();
+
+      await page.waitForFunction(() => {
+        const sel = document.querySelector('[data-testid="setup-home-airport"]');
+        return sel !== null && sel.querySelectorAll('option').length >= 10;
+      });
+
+      // Create world with default partner cap 3
+      await page.getByTestId('setup-world-name').fill('M4B Bilateral World');
+      await page.getByTestId('setup-airline-name').fill('Pacific Connect');
+      await page.getByTestId('setup-seed').fill('e2e-m4b-partners-01');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+
+      // 1. Rivals Screen: verify bilateral partnership panel (0 / 3), zero alliance terminology, and submit OfferPartnership
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('rivals-screen')).toBeVisible();
+      await expect(page.getByTestId('bilateral-partnerships-panel')).toBeVisible();
+      await expect(page.getByTestId('player-partner-cap-badge')).toContainText('0 / 3');
+
+      const enRivalsText = (await page.getByTestId('rivals-screen').textContent()) ?? '';
+      expect(enRivalsText.toLowerCase().includes('alliance')).toBe(false);
+
+      await page.getByTestId('offer-partnership-btn-AIRLINE_AI_1').click();
+      await expect(page.getByTestId('partnerships-notice')).toBeVisible();
+
+      // Advance Week 1 -> Week 2 so OfferPartnership executes and Week 1 report is generated
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+
+      // Confirm pending outgoing offer appears on Rivals screen
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('outgoing-offer-AIRLINE_AI_1')).toBeVisible();
+
+      // 2. Settings Screen: inspect effective partner cap hint and set world cap to 0
+      await page.getByTestId('nav-settings').click();
+      await expect(page.getByTestId('settings-partner-cap-hint')).toContainText('3');
+      await page.getByTestId('settings-partner-limit').fill('0');
+      await page.getByTestId('settings-partner-save').click();
+      await expect(page.getByTestId('settings-notice')).toBeVisible();
+
+      // Advance Week 2 -> Week 3 so SetPartnerLimit(0) takes effect
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
+
+      // Verify Rivals screen now displays 0 / 0 cap and disables offers in English
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('player-partner-cap-badge')).toContainText('0 / 0');
+      await expect(page.getByTestId('rival-row-AIRLINE_AI_2')).toContainText('Cap = 0');
+
+      // 3. Reports Screen: verify Local / Through / Transfer passenger mix ECharts panel & table column
+      await page.getByTestId('nav-reports').click();
+      await expect(page.getByTestId('reports-passenger-mix-chart')).toBeVisible();
+      await expect(page.getByTestId('weekly-mix-w1')).toBeVisible();
+      await expect(page.getByTestId('weekly-kpi-table')).toContainText('Local / Through / Transfer');
+
+      // 4. Live en -> zh-CN switch: verify bilingual partnership & transfer mix labels with zero errors
+      await page.locator('#language-select').selectOption('zh-CN');
+      await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+      await expect(page.getByTestId('weekly-kpi-table')).toContainText('直飞 / 经停 / 中转');
+      await expect(page.getByTestId('reports-passenger-mix-chart')).toBeVisible();
+
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('bilateral-partnerships-panel')).toContainText('双边合作伙伴管理');
+      await expect(page.getByTestId('rival-row-AIRLINE_AI_2')).toContainText('上限为 0');
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

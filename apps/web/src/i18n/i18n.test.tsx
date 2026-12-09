@@ -104,6 +104,24 @@ describe('apps/web i18n resource parity and formatting', () => {
     expect(schedTranslated).toContain('12450');
     expect(schedTranslated).toContain('最早安全切换分钟');
 
+    // Translates PARTNER_LIMIT with BELOW_ACTIVE_PARTNER_DEGREE structured details
+    const partnerLimitTranslated = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'PARTNER_LIMIT',
+        message: 'English fallback',
+        details: {
+          reason: 'BELOW_ACTIVE_PARTNER_DEGREE',
+          requestedLimit: 1,
+          activePartnerships: 2,
+        },
+      },
+      'zh-CN',
+    );
+    expect(partnerLimitTranslated).toContain('1');
+    expect(partnerLimitTranslated).toContain('2');
+    expect(partnerLimitTranslated).toContain('无法将合作上限下调至');
+
     // Missing key falls back to English
     expect(i18n.t('common:nonexistent_fallback_test', { defaultValue: 'fallback' })).toBe('fallback');
   });

@@ -16,9 +16,12 @@ import {
 } from '@airline-tycoon/shared';
 import {
   DEFAULT_ECONOMIC_CONFIG,
+  computeEffectivePartnerCap,
   computeLegOperatingCost,
+  countActivePartnershipsForAirline,
   extractPublicCompletedOdTotals,
   getOrderedAircraftRevisions,
+  isPartnershipActiveAt,
   materializeAircraftOccurrences,
   projectWorldStateForActor,
   resolveNextCommandBoundaryMinute,
@@ -28,6 +31,8 @@ import {
   type AirlineWeekReport,
   type CatalogIndex,
   type CommercialServiceState,
+  type PartnershipOfferState,
+  type PartnershipState,
   type SimulationEconomicConfig,
   type ThroughServiceState,
   type WeekReport,
@@ -35,7 +40,9 @@ import {
   type WorldState,
 } from '@airline-tycoon/simulation';
 import {
+  inferPartnershipCooldownMemory,
   inferRouteCooldownMemory,
+  type AiPartnershipCooldownMemory,
   type AiRouteCooldownMemory,
 } from './cooldowns.js';
 
@@ -86,6 +93,12 @@ export interface AiSelfPrivateSnapshot {
   readonly services: readonly CommercialServiceState[];
   readonly throughServices: readonly ThroughServiceState[];
   readonly cooldownMemory: AiRouteCooldownMemory;
+  readonly partnershipCooldownMemory: AiPartnershipCooldownMemory;
+  readonly effectivePartnerCap: number;
+  readonly activePartnerCount: number;
+  readonly ownPartnerships: readonly PartnershipState[];
+  readonly ownIncomingPendingOffers: readonly PartnershipOfferState[];
+  readonly ownOutgoingPendingOffers: readonly PartnershipOfferState[];
 }
 
 export interface AiPublicMarketSnapshot {
@@ -95,6 +108,7 @@ export interface AiPublicMarketSnapshot {
   readonly routes: readonly PublicMarketRouteSummary[];
   readonly throughRoutes: readonly PublicThroughRouteSummary[];
   readonly completedOdTripsByMarket: Readonly<Record<string, bigint>>;
+  readonly publicActivePartnerships: readonly PartnershipState[];
 }
 
 export interface AiPlanningSnapshot {
@@ -121,6 +135,7 @@ export interface AiPlanningSnapshot {
 export interface BuildAiPlanningSnapshotOptions {
   readonly catalog?: CatalogIndex;
   readonly cooldownMemory?: AiRouteCooldownMemory;
+  readonly partnershipCooldownMemory?: AiPartnershipCooldownMemory;
   readonly recentWeekReports?: readonly WeekReport[];
   readonly recentOwnReports?: readonly AirlineWeekReport[];
   readonly recurringOperatingCostHistoryCents?: readonly bigint[];
@@ -458,6 +473,44 @@ export function buildAiPlanningSnapshot(
     options?.recentWeekReports,
   );
 
+  const ownPartnerships: PartnershipState[] = [];
+  const publicActivePartnerships: PartnershipState[] = [];
+  for (const pId of Object.keys(sandboxState.partnerships).sort(compareCodepoint)) {
+    const p = sandboxState.partnerships[pId];
+    if (!p) continue;
+    if (p.airlineAId === actorAirlineId || p.airlineBId === actorAirlineId) {
+      ownPartnerships.push(p);
+    }
+    if (isPartnershipActiveAt(p, simMinute)) {
+      publicActivePartnerships.push(p);
+    }
+  }
+
+  const ownIncomingPendingOffers: PartnershipOfferState[] = [];
+  const ownOutgoingPendingOffers: PartnershipOfferState[] = [];
+  for (const oId of Object.keys(sandboxState.partnershipOffers).sort(compareCodepoint)) {
+    const offer = sandboxState.partnershipOffers[oId];
+    if (!offer || offer.status !== 'pending') continue;
+    if (offer.toAirlineId === actorAirlineId) {
+      ownIncomingPendingOffers.push(offer);
+    } else if (offer.fromAirlineId === actorAirlineId) {
+      ownOutgoingPendingOffers.push(offer);
+    }
+  }
+
+  const partnershipCooldownMemory = inferPartnershipCooldownMemory({
+    ownPartnerships,
+    ...(options?.partnershipCooldownMemory
+      ? { explicitMemory: options.partnershipCooldownMemory }
+      : {}),
+  });
+  const effectivePartnerCap = computeEffectivePartnerCap(sandboxState);
+  const activePartnerCount = countActivePartnershipsForAirline(
+    sandboxState,
+    actorAirlineId,
+    nextBoundaryMinute,
+  );
+
   const catalogAirports = catalog ? [...catalog.sortedAirports] : [];
   const catalogAircraftTypes = catalog
     ? [...catalog.aircraftTypes.values()].sort((a, b) => compareCodepoint(a.id, b.id))
@@ -488,6 +541,12 @@ export function buildAiPlanningSnapshot(
       services: ownServices,
       throughServices: ownThroughServices,
       cooldownMemory,
+      partnershipCooldownMemory,
+      effectivePartnerCap,
+      activePartnerCount,
+      ownPartnerships,
+      ownIncomingPendingOffers,
+      ownOutgoingPendingOffers,
     },
     publicMarket: {
       catalogAirports,
@@ -496,6 +555,7 @@ export function buildAiPlanningSnapshot(
       routes: publicRoutes,
       throughRoutes: publicThroughRoutes,
       completedOdTripsByMarket,
+      publicActivePartnerships,
     },
     sandboxState,
   };

@@ -9,6 +9,8 @@ import {
   CommandIdSchema,
   JobIdSchema,
   OccurrenceIdSchema,
+  OfferIdSchema,
+  PartnershipIdSchema,
   RevisionIdSchema,
   RotationIdSchema,
   ServiceIdSchema,
@@ -69,6 +71,7 @@ export const PlayerAirlineSummarySchema = z.object({
   fleetCount: z.number().int().min(0),
   activeServiceCount: z.number().int().min(0),
   activeThroughServiceCount: z.number().int().min(0),
+  activePartnerCount: z.number().int().min(0),
 });
 export type PlayerAirlineSummary = z.infer<typeof PlayerAirlineSummarySchema>;
 
@@ -82,8 +85,29 @@ export const PublicRivalSummarySchema = z.object({
   status: AirlineStatusSchema,
   fleetCount: z.number().int().min(0),
   activeServiceCount: z.number().int().min(0),
+  activePartnerCount: z.number().int().min(0),
 });
 export type PublicRivalSummary = z.infer<typeof PublicRivalSummarySchema>;
+
+export const PublicPartnershipViewSchema = z.object({
+  id: PartnershipIdSchema,
+  airlineAId: AirlineIdSchema,
+  airlineBId: AirlineIdSchema,
+  effectiveFromMinute: z.number().int().min(0),
+  effectiveUntilMinute: z.number().int().min(0).nullable(),
+  activeNow: z.boolean(),
+});
+export type PublicPartnershipView = z.infer<typeof PublicPartnershipViewSchema>;
+
+export const OwnPartnershipOfferViewSchema = z.object({
+  id: OfferIdSchema,
+  fromAirlineId: AirlineIdSchema,
+  toAirlineId: AirlineIdSchema,
+  proposedAtMinute: z.number().int().min(0),
+  status: z.enum(['pending', 'accepted', 'rejected', 'withdrawn', 'expired']),
+  direction: z.enum(['incoming', 'outgoing']),
+});
+export type OwnPartnershipOfferView = z.infer<typeof OwnPartnershipOfferViewSchema>;
 
 export const WorldSummaryResponseSchema = z.object({
   worldId: WorldIdSchema,
@@ -100,10 +124,13 @@ export const WorldSummaryResponseSchema = z.object({
   pausedForBankruptcy: z.boolean(),
   settings: z.object({
     maxPartnersPerAirline: z.number().int().min(0),
+    effectivePartnerCap: z.number().int().min(0),
   }),
   playerAirlineId: AirlineIdSchema,
   player: PlayerAirlineSummarySchema,
   rivals: z.array(PublicRivalSummarySchema),
+  partnerships: z.array(PublicPartnershipViewSchema),
+  ownPartnershipOffers: z.array(OwnPartnershipOfferViewSchema),
   recentBatches: z.array(WorldBatchStatusSummarySchema),
 });
 export type WorldSummaryResponse = z.infer<typeof WorldSummaryResponseSchema>;
@@ -472,6 +499,12 @@ export const GetReportsResponseSchema = z.object({
     z.object({
       week: z.number().int().min(0),
       airlineId: AirlineIdSchema,
+      localPassengers: DecimalBigIntStringSchema,
+      throughPassengers: DecimalBigIntStringSchema,
+      transferPassengers: DecimalBigIntStringSchema,
+      localPassengerShareBps: z.number().int().min(0).max(10_000).nullable(),
+      throughPassengerShareBps: z.number().int().min(0).max(10_000).nullable(),
+      transferPassengerShareBps: z.number().int().min(0).max(10_000).nullable(),
       metrics: z.record(z.string(), z.unknown()),
     }),
   ),

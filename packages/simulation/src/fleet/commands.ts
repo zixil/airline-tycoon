@@ -241,7 +241,7 @@ function hasUncompletedBookingsForAircraft(state: WorldState, aircraftId: Aircra
     }
     for (const occId of booking.itinerary.legOccurrenceIds) {
       const occ = state.occurrences[occId];
-      if (occ?.aircraftId === aircraftId) {
+      if (occ?.aircraftId === aircraftId && !booking.settledLegOccurrenceIds.includes(occId)) {
         return true;
       }
     }

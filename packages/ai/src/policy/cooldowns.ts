@@ -2,13 +2,16 @@ import {
   MINUTES_PER_WEEK,
   compareCodepoint,
   floorDiv,
+  type AirlineId,
   type CommandBatch,
 } from '@airline-tycoon/shared';
 import {
+  canonicalizeAirlinePair,
   getOrderedAircraftRevisions,
   type AirlineStatus,
   type CatalogIndex,
   type CommercialServiceState,
+  type PartnershipState,
   type ThroughServiceState,
   type WorldState,
 } from '@airline-tycoon/simulation';
@@ -20,9 +23,188 @@ import {
 export type AiPolicyRejectionCode =
   | 'INSUFFICIENT_CASH_RESERVE'
   | 'COOLDOWN_ROUTE_REVERSAL'
+  | 'COOLDOWN_PARTNERSHIP_REVERSAL'
+  | 'PARTNERSHIP_NO_MUTUAL_SYNERGY'
   | 'SCORE_BELOW_THRESHOLD'
   | 'ACTION_BUDGET_EXHAUSTED'
   | 'AIRLINE_BANKRUPT';
+
+/** Minimum weeks before reversing a bilateral partnership creation or termination (prevents weekly oscillation). */
+export const PARTNERSHIP_REVERSAL_COOLDOWN_WEEKS = 4;
+
+export interface AiPartnershipCooldownMemory {
+  /** Latest week index at which a bilateral partnership pair `A:B` became active. */
+  readonly lastActivatedWeekByPair: Readonly<Record<string, number>>;
+  /** Latest week index at which a bilateral partnership pair `A:B` was ended. */
+  readonly lastEndedWeekByPair: Readonly<Record<string, number>>;
+}
+
+export const EMPTY_PARTNERSHIP_COOLDOWN_MEMORY: AiPartnershipCooldownMemory = {
+  lastActivatedWeekByPair: {},
+  lastEndedWeekByPair: {},
+} as const;
+
+export function makeCanonicalPartnerPairKey(a: AirlineId, b: AirlineId): string {
+  const [first, second] = canonicalizeAirlinePair(a, b);
+  return `${first}:${second}`;
+}
+
+/**
+ * Deterministically infers bilateral partnership reversal cooldown memory strictly from
+ * authoritative `WorldState.partnerships` (100% checkpoint- and chunk-size-invariant).
+ */
+export function inferPartnershipCooldownMemory(params: {
+  readonly ownPartnerships: readonly PartnershipState[];
+  readonly explicitMemory?: AiPartnershipCooldownMemory;
+}): AiPartnershipCooldownMemory {
+  const actMap = new Map<string, number>();
+  const endMap = new Map<string, number>();
+
+  if (params.explicitMemory) {
+    for (const [k, wk] of Object.entries(params.explicitMemory.lastActivatedWeekByPair)) {
+      if (Number.isSafeInteger(wk) && wk >= 0) actMap.set(k, wk);
+    }
+    for (const [k, wk] of Object.entries(params.explicitMemory.lastEndedWeekByPair)) {
+      if (Number.isSafeInteger(wk) && wk >= 0) endMap.set(k, wk);
+    }
+  }
+
+  for (const p of params.ownPartnerships) {
+    const pairKey = makeCanonicalPartnerPairKey(p.airlineAId, p.airlineBId);
+    const actWeek = floorDiv(Number(p.effectiveFromMinute), MINUTES_PER_WEEK);
+    const prevAct = actMap.get(pairKey);
+    if (prevAct === undefined || actWeek > prevAct) {
+      actMap.set(pairKey, actWeek);
+    }
+    if (p.effectiveUntilMinute !== null) {
+      const endWeek = floorDiv(Number(p.effectiveUntilMinute), MINUTES_PER_WEEK);
+      const prevEnd = endMap.get(pairKey);
+      if (prevEnd === undefined || endWeek > prevEnd) {
+        endMap.set(pairKey, endWeek);
+      }
+    }
+  }
+
+  const sortedAct: Record<string, number> = {};
+  for (const k of [...actMap.keys()].sort(compareCodepoint)) {
+    const v = actMap.get(k);
+    if (v !== undefined) sortedAct[k] = v;
+  }
+  const sortedEnd: Record<string, number> = {};
+  for (const k of [...endMap.keys()].sort(compareCodepoint)) {
+    const v = endMap.get(k);
+    if (v !== undefined) sortedEnd[k] = v;
+  }
+
+  return {
+    lastActivatedWeekByPair: sortedAct,
+    lastEndedWeekByPair: sortedEnd,
+  };
+}
+
+export interface PartnershipCooldownCheckResult {
+  readonly allowed: boolean;
+  readonly rejectionCode?: 'COOLDOWN_PARTNERSHIP_REVERSAL';
+  readonly reason?: string;
+  readonly blockedPairKey?: string;
+  readonly elapsedWeeks?: number;
+  readonly cooldownWeeks?: number;
+}
+
+/**
+ * Prevents AI airlines from oscillating bilateral partnerships (offer/accept <-> end) within 4 weeks.
+ */
+export function checkPartnershipCooldown(params: {
+  readonly beforeState: WorldState;
+  readonly batch: CommandBatch;
+  readonly airlineId: AirlineId;
+  readonly currentWeekIndex: number;
+  readonly partnershipCooldownMemory: AiPartnershipCooldownMemory;
+  readonly cooldownWeeks?: number;
+}): PartnershipCooldownCheckResult {
+  const { beforeState, batch, airlineId, currentWeekIndex, partnershipCooldownMemory } = params;
+  const cooldownWeeks = params.cooldownWeeks ?? PARTNERSHIP_REVERSAL_COOLDOWN_WEEKS;
+
+  for (const env of batch.commands) {
+    const cmd = env.command;
+    if (cmd.kind === 'OfferPartnership') {
+      const pairKey = makeCanonicalPartnerPairKey(airlineId, cmd.partnerAirlineId);
+      const lastEnded = partnershipCooldownMemory.lastEndedWeekByPair[pairKey];
+      if (lastEnded !== undefined && currentWeekIndex - lastEnded < cooldownWeeks) {
+        return {
+          allowed: false,
+          rejectionCode: 'COOLDOWN_PARTNERSHIP_REVERSAL',
+          reason: `Cannot offer partnership for "${pairKey}" within ${String(cooldownWeeks)}-week cooldown after end at week ${String(lastEnded)}`,
+          blockedPairKey: pairKey,
+          elapsedWeeks: currentWeekIndex - lastEnded,
+          cooldownWeeks,
+        };
+      }
+    } else if (cmd.kind === 'AcceptPartnership') {
+      const offer = beforeState.partnershipOffers[cmd.offerId];
+      if (offer) {
+        const pairKey = makeCanonicalPartnerPairKey(offer.fromAirlineId, offer.toAirlineId);
+        const lastEnded = partnershipCooldownMemory.lastEndedWeekByPair[pairKey];
+        if (lastEnded !== undefined && currentWeekIndex - lastEnded < cooldownWeeks) {
+          return {
+            allowed: false,
+            rejectionCode: 'COOLDOWN_PARTNERSHIP_REVERSAL',
+            reason: `Cannot accept partnership for "${pairKey}" within ${String(cooldownWeeks)}-week cooldown after end at week ${String(lastEnded)}`,
+            blockedPairKey: pairKey,
+            elapsedWeeks: currentWeekIndex - lastEnded,
+            cooldownWeeks,
+          };
+        }
+      }
+    } else if (cmd.kind === 'EndPartnership') {
+      const pairKey = makeCanonicalPartnerPairKey(airlineId, cmd.partnerAirlineId);
+      const lastActivated = partnershipCooldownMemory.lastActivatedWeekByPair[pairKey];
+      if (lastActivated !== undefined && currentWeekIndex - lastActivated < cooldownWeeks) {
+        return {
+          allowed: false,
+          rejectionCode: 'COOLDOWN_PARTNERSHIP_REVERSAL',
+          reason: `Cannot end partnership "${pairKey}" within ${String(cooldownWeeks)}-week cooldown after activation at week ${String(lastActivated)}`,
+          blockedPairKey: pairKey,
+          elapsedWeeks: currentWeekIndex - lastActivated,
+          cooldownWeeks,
+        };
+      }
+    }
+  }
+
+  return { allowed: true };
+}
+
+export function recordAcceptedBatchInPartnershipCooldownMemory(params: {
+  readonly beforeState: WorldState;
+  readonly batch: CommandBatch;
+  readonly airlineId: AirlineId;
+  readonly currentWeekIndex: number;
+  readonly partnershipCooldownMemory: AiPartnershipCooldownMemory;
+}): AiPartnershipCooldownMemory {
+  const { beforeState, batch, airlineId, currentWeekIndex, partnershipCooldownMemory } = params;
+  const nextAct: Record<string, number> = { ...partnershipCooldownMemory.lastActivatedWeekByPair };
+  const nextEnd: Record<string, number> = { ...partnershipCooldownMemory.lastEndedWeekByPair };
+
+  for (const env of batch.commands) {
+    const cmd = env.command;
+    if (cmd.kind === 'AcceptPartnership') {
+      const offer = beforeState.partnershipOffers[cmd.offerId];
+      if (offer) {
+        const pairKey = makeCanonicalPartnerPairKey(offer.fromAirlineId, offer.toAirlineId);
+        nextAct[pairKey] = currentWeekIndex;
+      }
+    } else if (cmd.kind === 'EndPartnership') {
+      const pairKey = makeCanonicalPartnerPairKey(airlineId, cmd.partnerAirlineId);
+      nextEnd[pairKey] = currentWeekIndex;
+    }
+  }
+
+  return {
+    lastActivatedWeekByPair: nextAct,
+    lastEndedWeekByPair: nextEnd,
+  };
+}
 
 export interface AiRouteCooldownMemory {
   /** Latest week index at which the airline entered `originId:destinationId`. */

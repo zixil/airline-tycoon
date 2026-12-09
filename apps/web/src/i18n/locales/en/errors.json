@@ -12,5 +12,7 @@
   "SCHEDULE_TRANSITION": "Schedule revision conflicts with frozen commitments or transition continuity.",
   "SCHEDULE_TRANSITION_WITH_SAFE_MINUTE": "Schedule revision conflicts with frozen commitments. Earliest safe transition minute: {{earliestSafeMinute}}.",
   "PARTNER_LIMIT": "Partnership limit ({{maxPartners}}) reached.",
+  "PARTNER_LIMIT_BELOW_ACTIVE": "Cannot lower partner limit to {{requestedLimit}}: an airline currently has {{activePartnerships}} active bilateral partnerships.",
+  "PARTNER_LIMIT_ZERO": "Bilateral partnerships are disabled while the world partner limit is set to 0.",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }

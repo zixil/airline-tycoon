@@ -26,6 +26,8 @@ import {
   type ListRoutesQuery,
   type ListRoutesResponse,
   type ListWorldsResponse,
+  type OwnPartnershipOfferView,
+  type PublicPartnershipView,
   type PublicRivalSummary,
   type PublicRivalWeeklySummary,
   type PublicScheduledLegView,
@@ -48,9 +50,12 @@ import {
   DEFAULT_STARTING_CASH_CENTS,
   applyCommandBatch,
   computeEarliestUnfrozenTransitionMinute,
+  computeEffectivePartnerCap,
   computeTotalEquityCents,
+  countActivePartnershipsForAirline,
   createCatalogIndex,
   forecastCommandBatch,
+  isPartnershipActiveAt,
   materializeAircraftOccurrences,
   normalizeDomainErrorDetails,
   type AirlineState,
@@ -261,6 +266,9 @@ export class WorldService {
       );
     }
 
+    const simMin = asSimMinute(worldRecord.simMinute);
+    const effectivePartnerCap = computeEffectivePartnerCap(state);
+
     const rivals: PublicRivalSummary[] = Object.values(state.airlines)
       .filter((a) => !a.isHuman)
       .sort((a, b) => compareCodepoint(a.id, b.id))
@@ -271,7 +279,63 @@ export class WorldService {
         status: r.status,
         fleetCount: fleetCountByAirline.get(r.id) ?? 0,
         activeServiceCount: activeServiceCountByAirline.get(r.id) ?? 0,
+        activePartnerCount: countActivePartnershipsForAirline(state, r.id, simMin),
       }));
+
+    // Public active partnerships + own partnerships (redacting third-party unactivated future partnerships/cutoffs).
+    const partnerships: PublicPartnershipView[] = [];
+    for (const pId of Object.keys(state.partnerships).sort(compareCodepoint)) {
+      const p = state.partnerships[pId];
+      if (!p) continue;
+      const involvesPlayer =
+        p.airlineAId === playerAirline.id || p.airlineBId === playerAirline.id;
+      const activeNow = isPartnershipActiveAt(p, simMin);
+      if (involvesPlayer) {
+        if (
+          p.effectiveUntilMinute !== null &&
+          Number(p.effectiveUntilMinute) <= worldRecord.simMinute
+        ) {
+          continue;
+        }
+        partnerships.push({
+          id: p.id,
+          airlineAId: p.airlineAId,
+          airlineBId: p.airlineBId,
+          effectiveFromMinute: Number(p.effectiveFromMinute),
+          effectiveUntilMinute:
+            p.effectiveUntilMinute !== null ? Number(p.effectiveUntilMinute) : null,
+          activeNow,
+        });
+      } else if (activeNow) {
+        // Strictly hide unactivated future third-party termination cutoffs.
+        partnerships.push({
+          id: p.id,
+          airlineAId: p.airlineAId,
+          airlineBId: p.airlineBId,
+          effectiveFromMinute: Number(p.effectiveFromMinute),
+          effectiveUntilMinute: null,
+          activeNow: true,
+        });
+      }
+    }
+
+    // Strictly expose ONLY pending offers involving the requesting player airline (redact all third-party rival offers).
+    const ownPartnershipOffers: OwnPartnershipOfferView[] = [];
+    for (const oId of Object.keys(state.partnershipOffers).sort(compareCodepoint)) {
+      const offer = state.partnershipOffers[oId];
+      if (!offer || offer.status !== 'pending') continue;
+      if (offer.fromAirlineId !== playerAirline.id && offer.toAirlineId !== playerAirline.id) {
+        continue;
+      }
+      ownPartnershipOffers.push({
+        id: offer.id,
+        fromAirlineId: offer.fromAirlineId,
+        toAirlineId: offer.toAirlineId,
+        proposedAtMinute: Number(offer.proposedAtMinute),
+        status: offer.status,
+        direction: offer.toAirlineId === playerAirline.id ? 'incoming' : 'outgoing',
+      });
+    }
 
     const persistedBatches = await this.persistence.worlds.listCommandBatches(worldId, 25);
 
@@ -290,6 +354,7 @@ export class WorldService {
       pausedForBankruptcy: Boolean(state.pausedForBankruptcy),
       settings: {
         maxPartnersPerAirline: state.settings.maxPartnersPerAirline,
+        effectivePartnerCap,
       },
       playerAirlineId: playerAirline.id,
       player: {
@@ -302,8 +367,11 @@ export class WorldService {
         fleetCount: fleetCountByAirline.get(playerAirline.id) ?? 0,
         activeServiceCount: activeServiceCountByAirline.get(playerAirline.id) ?? 0,
         activeThroughServiceCount: activeThroughCountByAirline.get(playerAirline.id) ?? 0,
+        activePartnerCount: countActivePartnershipsForAirline(state, playerAirline.id, simMin),
       },
       rivals,
+      partnerships,
+      ownPartnershipOffers,
       recentBatches: persistedBatches
         .filter((b) => b.airlineId === playerAirline.id)
         .map((b) => ({
@@ -1071,14 +1139,34 @@ export class WorldService {
 
     const ownReports = allWeeklyReports
       .filter((r) => r.airlineId === playerAirline.id && inWeekRange(r.week))
-      .map((r) => ({
-        week: r.week,
-        airlineId: asAirlineId(r.airlineId),
-        metrics:
+      .map((r) => {
+        const metrics =
           typeof r.metricsJson === 'object' && r.metricsJson !== null && !Array.isArray(r.metricsJson)
             ? (r.metricsJson as Record<string, unknown>)
-            : {},
-      }));
+            : {};
+        return {
+          week: r.week,
+          airlineId: asAirlineId(r.airlineId),
+          localPassengers: typeof metrics.localPassengers === 'string' ? metrics.localPassengers : '0',
+          throughPassengers:
+            typeof metrics.throughPassengers === 'string' ? metrics.throughPassengers : '0',
+          transferPassengers:
+            typeof metrics.transferPassengers === 'string' ? metrics.transferPassengers : '0',
+          localPassengerShareBps:
+            typeof metrics.localPassengerShareBps === 'number'
+              ? metrics.localPassengerShareBps
+              : null,
+          throughPassengerShareBps:
+            typeof metrics.throughPassengerShareBps === 'number'
+              ? metrics.throughPassengerShareBps
+              : null,
+          transferPassengerShareBps:
+            typeof metrics.transferPassengerShareBps === 'number'
+              ? metrics.transferPassengerShareBps
+              : null,
+          metrics,
+        };
+      });
 
     // Strict rival private-finance redaction: expose ONLY public market share / completed trips / fleet & flight counts.
     const rivalPublicReports: PublicRivalWeeklySummary[] = [];

@@ -17,9 +17,11 @@ function rotr32(x: number, n: number): number {
 
 /**
  * Pure UTF-8 encoder (handles BMP and surrogate pairs cleanly without host globals).
+ * Uses a 2-pass exact-length Uint8Array allocation so arbitrarily large inputs never hit
+ * V8's JS Array element cap or incur 8x JS-number-array memory overhead.
  */
 export function encodeUtf8Bytes(input: string): Uint8Array {
-  const bytes: number[] = [];
+  let byteLen = 0;
   for (let i = 0; i < input.length; i += 1) {
     let codePoint = input.charCodeAt(i);
     if (codePoint >= 0xd800 && codePoint <= 0xdbff && i + 1 < input.length) {
@@ -30,56 +32,76 @@ export function encodeUtf8Bytes(input: string): Uint8Array {
       }
     }
     if (codePoint <= 0x7f) {
-      bytes.push(codePoint);
+      byteLen += 1;
     } else if (codePoint <= 0x7ff) {
-      bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f));
+      byteLen += 2;
     } else if (codePoint <= 0xffff) {
-      bytes.push(
-        0xe0 | (codePoint >> 12),
-        0x80 | ((codePoint >> 6) & 0x3f),
-        0x80 | (codePoint & 0x3f),
-      );
+      byteLen += 3;
     } else {
-      bytes.push(
-        0xf0 | (codePoint >> 18),
-        0x80 | ((codePoint >> 12) & 0x3f),
-        0x80 | ((codePoint >> 6) & 0x3f),
-        0x80 | (codePoint & 0x3f),
-      );
+      byteLen += 4;
     }
   }
-  return Uint8Array.from(bytes);
+
+  const out = new Uint8Array(byteLen);
+  let pos = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    let codePoint = input.charCodeAt(i);
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff && i + 1 < input.length) {
+      const low = input.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      }
+    }
+    if (codePoint <= 0x7f) {
+      out[pos] = codePoint;
+      pos += 1;
+    } else if (codePoint <= 0x7ff) {
+      out[pos] = 0xc0 | (codePoint >> 6);
+      out[pos + 1] = 0x80 | (codePoint & 0x3f);
+      pos += 2;
+    } else if (codePoint <= 0xffff) {
+      out[pos] = 0xe0 | (codePoint >> 12);
+      out[pos + 1] = 0x80 | ((codePoint >> 6) & 0x3f);
+      out[pos + 2] = 0x80 | (codePoint & 0x3f);
+      pos += 3;
+    } else {
+      out[pos] = 0xf0 | (codePoint >> 18);
+      out[pos + 1] = 0x80 | ((codePoint >> 12) & 0x3f);
+      out[pos + 2] = 0x80 | ((codePoint >> 6) & 0x3f);
+      out[pos + 3] = 0x80 | (codePoint & 0x3f);
+      pos += 4;
+    }
+  }
+  return out;
 }
 
 /**
- * Pure deterministic FIPS 180-4 SHA-256 over arbitrary bytes.
- * Uses only 32-bit unsigned integer arithmetic with zero Node/WebCrypto imports.
+ * Pure deterministic streaming FIPS 180-4 SHA-256 hasher.
+ * Uses only a fixed 64-byte block buffer and 32-bit unsigned arithmetic with zero Node/WebCrypto imports,
+ * allowing multi-hundred-megabyte canonical states to hash in O(1) memory.
  */
-export function sha256Bytes(data: Uint8Array): string {
-  const bitLenHi = Math.floor(data.length / 0x2000_0000) >>> 0;
-  const bitLenLo = (data.length << 3) >>> 0;
-  const paddedLen = (((data.length + 9 + 63) >> 6) << 6);
-  const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[data.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, bitLenHi, false);
-  view.setUint32(paddedLen - 4, bitLenLo, false);
+class StreamingSha256 {
+  private h0 = 0x6a09e667;
+  private h1 = 0xbb67ae85;
+  private h2 = 0x3c6ef372;
+  private h3 = 0xa54ff53a;
+  private h4 = 0x510e527f;
+  private h5 = 0x9b05688c;
+  private h6 = 0x1f83d9ab;
+  private h7 = 0x5be0cd19;
 
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
+  private readonly block = new Uint8Array(64);
+  private readonly blockView = new DataView(this.block.buffer);
+  private readonly w = new Uint32Array(64);
+  private blockLen = 0;
+  private totalBytes = 0;
 
-  const w = new Uint32Array(64);
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  private compressBlock(): void {
+    const w = this.w;
+    const view = this.blockView;
     for (let i = 0; i < 16; i += 1) {
-      w[i] = view.getUint32(offset + i * 4, false);
+      w[i] = view.getUint32(i * 4, false);
     }
     for (let i = 16; i < 64; i += 1) {
       const w15 = w[i - 15] ?? 0;
@@ -89,14 +111,14 @@ export function sha256Bytes(data: Uint8Array): string {
       w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
     }
 
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
+    let a = this.h0;
+    let b = this.h1;
+    let c = this.h2;
+    let d = this.h3;
+    let e = this.h4;
+    let f = this.h5;
+    let g = this.h6;
+    let h = this.h7;
 
     for (let i = 0; i < 64; i += 1) {
       const S1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) >>> 0;
@@ -116,23 +138,133 @@ export function sha256Bytes(data: Uint8Array): string {
       a = (temp1 + temp2) >>> 0;
     }
 
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
+    this.h0 = (this.h0 + a) >>> 0;
+    this.h1 = (this.h1 + b) >>> 0;
+    this.h2 = (this.h2 + c) >>> 0;
+    this.h3 = (this.h3 + d) >>> 0;
+    this.h4 = (this.h4 + e) >>> 0;
+    this.h5 = (this.h5 + f) >>> 0;
+    this.h6 = (this.h6 + g) >>> 0;
+    this.h7 = (this.h7 + h) >>> 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((word) => word.toString(16).padStart(8, '0'))
-    .join('');
+  public pushByte(byte: number): void {
+    this.block[this.blockLen] = byte;
+    this.blockLen += 1;
+    this.totalBytes += 1;
+    if (this.blockLen === 64) {
+      this.compressBlock();
+      this.blockLen = 0;
+    }
+  }
+
+  public updateBytes(data: Uint8Array): void {
+    let offset = 0;
+    const len = data.length;
+    this.totalBytes += len;
+
+    if (this.blockLen > 0) {
+      const take = Math.min(64 - this.blockLen, len);
+      this.block.set(data.subarray(0, take), this.blockLen);
+      this.blockLen += take;
+      offset += take;
+      if (this.blockLen === 64) {
+        this.compressBlock();
+        this.blockLen = 0;
+      }
+    }
+
+    while (offset + 64 <= len) {
+      this.block.set(data.subarray(offset, offset + 64), 0);
+      this.compressBlock();
+      offset += 64;
+    }
+
+    if (offset < len) {
+      const rem = len - offset;
+      this.block.set(data.subarray(offset), 0);
+      this.blockLen = rem;
+    }
+  }
+
+  public updateUtf8String(input: string): void {
+    const len = input.length;
+    for (let i = 0; i < len; i += 1) {
+      let codePoint = input.charCodeAt(i);
+      if (codePoint <= 0x7f) {
+        this.pushByte(codePoint);
+        continue;
+      }
+      if (codePoint >= 0xd800 && codePoint <= 0xdbff && i + 1 < len) {
+        const low = input.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+          i += 1;
+        }
+      }
+      if (codePoint <= 0x7ff) {
+        this.pushByte(0xc0 | (codePoint >> 6));
+        this.pushByte(0x80 | (codePoint & 0x3f));
+      } else if (codePoint <= 0xffff) {
+        this.pushByte(0xe0 | (codePoint >> 12));
+        this.pushByte(0x80 | ((codePoint >> 6) & 0x3f));
+        this.pushByte(0x80 | (codePoint & 0x3f));
+      } else {
+        this.pushByte(0xf0 | (codePoint >> 18));
+        this.pushByte(0x80 | ((codePoint >> 12) & 0x3f));
+        this.pushByte(0x80 | ((codePoint >> 6) & 0x3f));
+        this.pushByte(0x80 | (codePoint & 0x3f));
+      }
+    }
+  }
+
+  public digestHex(): string {
+    const bitLenHi = Math.floor(this.totalBytes / 0x2000_0000) >>> 0;
+    const bitLenLo = (this.totalBytes << 3) >>> 0;
+
+    this.block[this.blockLen] = 0x80;
+    this.blockLen += 1;
+
+    if (this.blockLen > 56) {
+      this.block.fill(0, this.blockLen, 64);
+      this.compressBlock();
+      this.blockLen = 0;
+    }
+
+    this.block.fill(0, this.blockLen, 56);
+    this.blockView.setUint32(56, bitLenHi, false);
+    this.blockView.setUint32(60, bitLenLo, false);
+    this.compressBlock();
+
+    return [
+      this.h0,
+      this.h1,
+      this.h2,
+      this.h3,
+      this.h4,
+      this.h5,
+      this.h6,
+      this.h7,
+    ]
+      .map((word) => word.toString(16).padStart(8, '0'))
+      .join('');
+  }
+}
+
+/**
+ * Pure deterministic FIPS 180-4 SHA-256 over arbitrary bytes.
+ * Uses only 32-bit unsigned integer arithmetic with zero Node/WebCrypto imports.
+ */
+export function sha256Bytes(data: Uint8Array): string {
+  const hasher = new StreamingSha256();
+  hasher.updateBytes(data);
+  return hasher.digestHex();
 }
 
 export function sha256Hex(text: string): string {
-  return sha256Bytes(encodeUtf8Bytes(text));
+  const hasher = new StreamingSha256();
+  hasher.updateUtf8String(text);
+  return hasher.digestHex();
 }
 
 /**

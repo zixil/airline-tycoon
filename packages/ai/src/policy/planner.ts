@@ -24,9 +24,12 @@ import {
 } from '../score/scorer.js';
 import {
   checkDiscretionaryPurchaseCashReserve,
+  checkPartnershipCooldown,
   checkRouteReversalCooldown,
   isAirlineFinanciallyDistressed,
   recordAcceptedBatchInCooldownMemory,
+  recordAcceptedBatchInPartnershipCooldownMemory,
+  type AiPartnershipCooldownMemory,
   type AiRouteCooldownMemory,
 } from './cooldowns.js';
 import {
@@ -64,6 +67,7 @@ export interface PlanRivalAirlineWeekParams {
 export interface AiWeeklyPlanningResult {
   readonly acceptedBatches: readonly CommandBatch[];
   readonly updatedCooldownMemory: AiRouteCooldownMemory;
+  readonly updatedPartnershipCooldownMemory: AiPartnershipCooldownMemory;
   readonly decisionLog: AiPlanningDecisionLog;
 }
 
@@ -96,6 +100,7 @@ export function planRivalAirlineWeek(
 
   let workingState = snapshot.sandboxState;
   let workingCooldownMemory = snapshot.self.cooldownMemory;
+  let workingPartnershipCooldownMemory = snapshot.self.partnershipCooldownMemory;
   let workingEstimatedOperatingCostCents = snapshot.self.estimatedWeeklyOperatingCostCents;
   const preExistingOwnAircraftIds = new Set<AircraftId>(
     snapshot.self.fleet.map((ac) => ac.id),
@@ -131,6 +136,7 @@ export function planRivalAirlineWeek(
     return {
       acceptedBatches: [],
       updatedCooldownMemory: workingCooldownMemory,
+      updatedPartnershipCooldownMemory: workingPartnershipCooldownMemory,
       decisionLog: {
         airlineId,
         weekIndex: snapshot.weekIndex,
@@ -291,6 +297,65 @@ export function planRivalAirlineWeek(
         continue;
       }
 
+      // 3b. 4-week bilateral partnership reversal cooldown check (prevents offer/end oscillation).
+      const partnershipCooldownCheck = checkPartnershipCooldown({
+        beforeState: workingState,
+        batch: candidate.batch,
+        airlineId,
+        currentWeekIndex: snapshot.weekIndex,
+        partnershipCooldownMemory: workingPartnershipCooldownMemory,
+      });
+
+      if (!partnershipCooldownCheck.allowed) {
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: forecast.actualEffectiveMinute,
+          outcome: 'rejected',
+          rejectionSource: 'policy',
+          rejectionCode: 'COOLDOWN_PARTNERSHIP_REVERSAL',
+          ...(partnershipCooldownCheck.reason
+            ? { rejectionMessage: partnershipCooldownCheck.reason }
+            : {}),
+          horizonWeeks: forecast.horizonWeeks,
+          expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+          expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+          expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+          expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+        });
+        continue;
+      }
+
+      // 3c. Require mutual benefit before offering or accepting a bilateral partnership.
+      const isPartnershipOfferOrAccept = candidate.batch.commands.some(
+        (env) =>
+          env.command.kind === 'OfferPartnership' || env.command.kind === 'AcceptPartnership',
+      );
+      if (isPartnershipOfferOrAccept && !forecast.partnershipSynergy?.mutuallyBeneficial) {
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: forecast.actualEffectiveMinute,
+          outcome: 'rejected',
+          rejectionSource: 'policy',
+          rejectionCode: 'PARTNERSHIP_NO_MUTUAL_SYNERGY',
+          rejectionMessage:
+            'Bilateral partnership offer/acceptance rejected: insufficient mutual connecting synergy for both airlines',
+          horizonWeeks: forecast.horizonWeeks,
+          expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+          expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+          expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+          expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+        });
+        continue;
+      }
+
       // 4. Fixed-point utility scoring & > 0.05 (50,000) threshold filter.
       const score = scoreAiCandidateForecast({
         forecast,
@@ -373,6 +438,13 @@ export function planRivalAirlineWeek(
       currentWeekIndex: snapshot.weekIndex,
       cooldownMemory: workingCooldownMemory,
     });
+    workingPartnershipCooldownMemory = recordAcceptedBatchInPartnershipCooldownMemory({
+      beforeState: workingState,
+      batch: winner.candidate.batch,
+      airlineId,
+      currentWeekIndex: snapshot.weekIndex,
+      partnershipCooldownMemory: workingPartnershipCooldownMemory,
+    });
     workingState = winner.forecast.postBatchState;
     workingEstimatedOperatingCostCents = winner.forecast.postPlanRecurringWeeklyOperatingCostCents;
 
@@ -392,6 +464,7 @@ export function planRivalAirlineWeek(
   return {
     acceptedBatches,
     updatedCooldownMemory: workingCooldownMemory,
+    updatedPartnershipCooldownMemory: workingPartnershipCooldownMemory,
     decisionLog: {
       airlineId,
       weekIndex: snapshot.weekIndex,

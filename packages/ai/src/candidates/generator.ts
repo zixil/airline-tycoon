@@ -1,4 +1,5 @@
 import {
+  MINUTES_PER_DAY,
   asBatchId,
   asCommandId,
   asRevisionId,
@@ -6,6 +7,7 @@ import {
   asThroughServiceId,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  floorMod,
   mulDivRoundHalfAwayFromZero,
   type AircraftId,
   type AircraftRef,
@@ -25,10 +27,16 @@ import {
   MAX_THROUGH_DETOUR_NUMERATOR,
   MAX_THROUGH_DWELL_MINUTES,
   MAX_THROUGH_ELAPSED_MINUTES,
+  areAirlinesPartnersAt,
+  canonicalizeAirlinePair,
   computeEarliestUnfrozenTransitionMinute,
+  computeEffectivePartnerCap,
+  computeLegBlockMinutes,
   computeReferenceFareCents,
+  countActivePartnershipsForAirline,
   getOrderedAircraftRevisions,
   getStaticCatalogOdDemandTable,
+  isPartnershipOccupyingSlotAt,
   validateAirportAircraftCompatibility,
   validatePhysicalLegFeasibility,
   type AircraftState,
@@ -42,6 +50,10 @@ import {
   type AiPersonalityProfile,
 } from '../policy/personalities.js';
 import type { AiPlanningSnapshot } from '../policy/snapshot.js';
+import {
+  evaluateBilateralPartnershipSynergy,
+  type BilateralPartnershipSynergyReport,
+} from './partnerships.js';
 import {
   AI_LOCAL_DEPARTURE_ANCHOR_MINUTES,
   AI_SCHEDULE_PATTERNS,
@@ -58,9 +70,12 @@ export type AiCandidateKind =
   | 'schedule_removal'
   | 'route_exit'
   | 'fleet_downsize'
-  | 'atomic_investment_plan';
+  | 'atomic_investment_plan'
+  | 'partnership_offer'
+  | 'partnership_accept'
+  | 'partnership_end';
 
-export type AiRotationTopology = 'out_and_back' | 'triangle';
+export type AiRotationTopology = 'out_and_back' | 'triangle' | 'hub_wave';
 
 export interface AiCandidatePlan {
   readonly candidateId: string;
@@ -72,6 +87,10 @@ export interface AiCandidatePlan {
   readonly effectiveFromMinute: number;
   /** Deterministic tie-break draw assigned in canonical candidateId order. */
   readonly tieBreakDraw: number;
+  /** Optional bilateral partnership synergy breakdown for partnership diplomacy candidates. */
+  readonly partnershipSynergy?: BilateralPartnershipSynergyReport;
+  /** Target hub-wave bank layover in minutes (typically 90m within 60..150m) for `hub_wave` candidates. */
+  readonly hubWaveTargetLayoverMinutes?: number;
 }
 
 export interface GenerateAiCandidatesParams {
@@ -288,6 +307,8 @@ interface RawDraftCandidate {
   readonly topology?: AiRotationTopology;
   readonly touchedOdMarkets: readonly string[];
   readonly effectiveFromMinute: number;
+  readonly partnershipSynergy?: BilateralPartnershipSynergyReport;
+  readonly hubWaveTargetLayoverMinutes?: number;
 }
 
 function buildPublicSeatsAndMinFareIndex(
@@ -465,6 +486,7 @@ export function generateAiCandidatePlans(
   const downsizeAndExitDrafts: RawDraftCandidate[] = [];
   const existingScheduleAddDrafts: RawDraftCandidate[] = [];
   const investmentDrafts: RawDraftCandidate[] = [];
+  const partnershipDrafts: RawDraftCandidate[] = [];
 
   // Gather active own fleet (restricted to pre-existing tails for per-tail schedule/downsize edits).
   const activeOwnPreExistingFleet: AircraftState[] = Object.keys(workingState.fleet)
@@ -1142,6 +1164,110 @@ export function generateAiCandidatePlans(
     budget.maxPatternsPerRoute,
   );
 
+  // -------------------------------------------------------------------------
+  // 3b. Hub-Wave Bank Anchor Discovery (Targeting 60..150m Protected Transfers at Home Hub)
+  // -------------------------------------------------------------------------
+  const TARGET_HUB_WAVE_LAYOVER_MINUTES = 90;
+  const homeAptForWaves = catalog.airports.get(homeAirportId);
+  const existingHubSpokes = new Set<AirportId>();
+  const existingHubArrivalLocalMinutes: number[] = [];
+  const existingHubDepartureLocalMinutes: number[] = [];
+
+  if (homeAptForWaves) {
+    const arrSet = new Set<number>();
+    const depSet = new Set<number>();
+    for (const ac of activeOwnPreExistingFleet) {
+      const acType = catalog.aircraftTypes.get(ac.typeId);
+      if (!acType) continue;
+      const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
+      const finalRev = revs[revs.length - 1];
+      if (!finalRev) continue;
+      for (const rot of finalRev.rotations) {
+        let cursorUtc = rot.departureMinuteOfWeek;
+        for (const leg of rot.legs) {
+          const svc = workingState.services[leg.serviceId];
+          if (!svc) {
+            cursorUtc += leg.dwellAfterArrivalMinutes;
+            continue;
+          }
+          const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+          const block = computeLegBlockMinutes(dist, acType.cruiseKmh);
+          if (svc.originId === homeAirportId) {
+            existingHubSpokes.add(svc.destinationId);
+            const depLocal = floorMod(
+              cursorUtc + homeAptForWaves.utcOffsetMinutes,
+              MINUTES_PER_DAY,
+            );
+            depSet.add(depLocal);
+          }
+          if (svc.destinationId === homeAirportId) {
+            existingHubSpokes.add(svc.originId);
+            const arrLocal = floorMod(
+              cursorUtc + block + homeAptForWaves.utcOffsetMinutes,
+              MINUTES_PER_DAY,
+            );
+            arrSet.add(arrLocal);
+          }
+          cursorUtc += block + leg.dwellAfterArrivalMinutes;
+        }
+      }
+    }
+    existingHubArrivalLocalMinutes.push(...[...arrSet].sort((a, b) => a - b));
+    existingHubDepartureLocalMinutes.push(...[...depSet].sort((a, b) => a - b));
+  }
+
+  const computeHubWaveAnchorsForSpoke = (
+    destId: AirportId,
+    aircraftType: AircraftTypeFixture,
+  ): readonly { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[] => {
+    if (existingHubSpokes.size === 0 || existingHubSpokes.has(destId)) {
+      return [];
+    }
+    const dOut = catalog.getPairDistanceMeters(homeAirportId, destId);
+    const dRet = catalog.getPairDistanceMeters(destId, homeAirportId);
+    const bOut = computeLegBlockMinutes(dOut, aircraftType.cruiseKmh);
+    const bRet = computeLegBlockMinutes(dRet, aircraftType.cruiseKmh);
+    const roundTripMin = bOut + aircraftType.turnaroundMinutes + bRet;
+
+    const results: { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[] = [];
+    const seen = new Set<number>();
+    const pushIfDaytime = (candMin: number) => {
+      const normalized = floorMod(candMin, MINUTES_PER_DAY);
+      // Prefer 05:30..22:30 local departures to avoid red-eye departure penalties while staying wave-aligned.
+      if (normalized >= 330 && normalized <= 1_350 && !seen.has(normalized)) {
+        seen.add(normalized);
+        results.push({
+          localAnchorMinute: normalized,
+          targetLayoverMinutes: TARGET_HUB_WAVE_LAYOVER_MINUTES,
+        });
+      }
+    };
+
+    // Outbound wave: depart hub 90m after an existing inbound spoke arrival at hub.
+    for (const arrLocal of existingHubArrivalLocalMinutes) {
+      pushIfDaytime(arrLocal + TARGET_HUB_WAVE_LAYOVER_MINUTES);
+      if (results.length >= 2) break;
+    }
+    // Inbound wave: time departure so return leg arrives at hub 90m before an existing outbound hub departure.
+    for (const depLocal of existingHubDepartureLocalMinutes) {
+      pushIfDaytime(depLocal - TARGET_HUB_WAVE_LAYOVER_MINUTES - roundTripMin);
+      if (results.length >= 3) break;
+    }
+
+    return results.slice(0, personality.id === 'hub_connector' ? 2 : 1);
+  };
+
+  const buildCrossSpokeConnectingOds = (destId: AirportId): readonly string[] => {
+    const out: string[] = [];
+    const sortedSpokes = [...existingHubSpokes].sort(compareCodepoint);
+    for (const spoke of sortedSpokes) {
+      if (spoke === destId) continue;
+      out.push(`${spoke}:${destId}`, `${destId}:${spoke}`);
+      if (out.length >= 8) break;
+    }
+    return out;
+  };
+
   // Helper to assemble commands + nearest-slot schedule for either an existing tail or a BuyAircraft batchRef.
   const tryBuildRouteScheduleDraft = (opts: {
     readonly topology: AiRotationTopology;
@@ -1154,6 +1280,8 @@ export function generateAiCandidatePlans(
     readonly pattern: AiSchedulePattern;
     readonly localAnchorMinute: number;
     readonly tagSlug: string;
+    readonly extraTouchedOds?: readonly string[];
+    readonly hubWaveTargetLayoverMinutes?: number;
   }): RawDraftCandidate | null => {
     const aircraftType =
       opts.targetAircraft.mode === 'buy'
@@ -1439,6 +1567,12 @@ export function generateAiCandidatePlans(
     const anchorHH = String(Math.floor(opts.localAnchorMinute / 60)).padStart(2, '0');
     const anchorMM = String(opts.localAnchorMinute % 60).padStart(2, '0');
 
+    if (opts.extraTouchedOds) {
+      for (const extraOd of opts.extraTouchedOds) {
+        touchedOds.add(extraOd);
+      }
+    }
+
     return {
       candidateId: `${isBuy ? 'invest' : 'add'}:${opts.topology}:${opts.tagSlug}:r${String(roundIndex)}`,
       kind: isBuy ? 'atomic_investment_plan' : 'schedule_addition',
@@ -1447,6 +1581,9 @@ export function generateAiCandidatePlans(
       batch,
       touchedOdMarkets: [...touchedOds].sort(compareCodepoint),
       effectiveFromMinute,
+      ...(opts.hubWaveTargetLayoverMinutes !== undefined
+        ? { hubWaveTargetLayoverMinutes: opts.hubWaveTargetLayoverMinutes }
+        : {}),
     };
   };
 
@@ -1468,13 +1605,44 @@ export function generateAiCandidatePlans(
   }
 
   for (const spare of spareExistingTails.slice(0, 2)) {
-    // Out-and-back additions on spare tail
+    const spareAcType = catalog.aircraftTypes.get(spare.aircraft.typeId);
+    // Out-and-back & Hub-Wave Bank additions on spare tail
     for (const dest of selectedDestinations.slice(0, 4)) {
       const legPairs: readonly (readonly [AirportId, AirportId])[] = [
         [homeAirportId, dest.airportId],
         [dest.airportId, homeAirportId],
       ];
       const pattern = spare.existingRotations.length === 0 ? 'daily' : 'three-day';
+
+      if (spareAcType && existingHubSpokes.size >= 1) {
+        const waveAnchors = computeHubWaveAnchorsForSpoke(dest.airportId, spareAcType);
+        const crossOds = buildCrossSpokeConnectingOds(dest.airportId);
+        for (const wave of waveAnchors) {
+          const waveDraft = tryBuildRouteScheduleDraft({
+            topology: 'hub_wave',
+            legPairs,
+            enableThroughBaseToB: false,
+            enableThroughAToBase: false,
+            targetAircraft: {
+              mode: 'existing',
+              aircraft: spare.aircraft,
+              existingRotations: spare.existingRotations,
+            },
+            pattern,
+            localAnchorMinute: wave.localAnchorMinute,
+            tagSlug: sanitizeIdToken(
+              `exwv_${spare.aircraft.id}_${dest.airportId}_${pattern}_${String(wave.localAnchorMinute)}`,
+            ),
+            extraTouchedOds: crossOds,
+            hubWaveTargetLayoverMinutes: wave.targetLayoverMinutes,
+          });
+          if (waveDraft) {
+            existingScheduleAddDrafts.push(waveDraft);
+            break;
+          }
+        }
+      }
+
       for (const anchor of anchorChoices.slice(0, 2)) {
         const draft = tryBuildRouteScheduleDraft({
           topology: 'out_and_back',
@@ -1552,6 +1720,32 @@ export function generateAiCandidatePlans(
       });
 
       for (const acType of rankedTypes.slice(0, 2)) {
+        // Hub-Wave Bank Atomic Investment Plan when carrier already operates >= 1 hub spoke
+        if (existingHubSpokes.size >= 1) {
+          const waveAnchors = computeHubWaveAnchorsForSpoke(dest.airportId, acType);
+          const crossOds = buildCrossSpokeConnectingOds(dest.airportId);
+          for (const wave of waveAnchors) {
+            const waveDraft = tryBuildRouteScheduleDraft({
+              topology: 'hub_wave',
+              legPairs,
+              enableThroughBaseToB: false,
+              enableThroughAToBase: false,
+              targetAircraft: { mode: 'buy', aircraftType: acType },
+              pattern: patternChoices[0] ?? 'daily',
+              localAnchorMinute: wave.localAnchorMinute,
+              tagSlug: sanitizeIdToken(
+                `buywv_${acType.id}_${dest.airportId}_${String(wave.localAnchorMinute)}`,
+              ),
+              extraTouchedOds: crossOds,
+              hubWaveTargetLayoverMinutes: wave.targetLayoverMinutes,
+            });
+            if (waveDraft) {
+              investmentDrafts.push(waveDraft);
+              break;
+            }
+          }
+        }
+
         let addedForType = 0;
         for (const pattern of patternChoices) {
           for (const anchor of anchorChoices) {
@@ -1623,6 +1817,179 @@ export function generateAiCandidatePlans(
   }
 
   // -------------------------------------------------------------------------
+  // 5b. Mutual Bilateral Partnership Diplomacy (Accept / Offer / End)
+  // -------------------------------------------------------------------------
+  const effectivePartnerCap = computeEffectivePartnerCap(workingState);
+  const selfActivePartnerCount = countActivePartnershipsForAirline(
+    workingState,
+    airlineId,
+    nextBoundaryMinute,
+  );
+
+  // Track pairs with a pending offer in either direction (only visible for actor's own offers on sandboxState).
+  const pendingOfferPairs = new Set<string>();
+  const incomingPendingOffers = Object.values(workingState.partnershipOffers)
+    .filter((o) => o.status === 'pending')
+    .sort((a, b) => compareCodepoint(a.id, b.id));
+  for (const offer of incomingPendingOffers) {
+    const [pA, pB] = canonicalizeAirlinePair(offer.fromAirlineId, offer.toAirlineId);
+    pendingOfferPairs.add(`${pA}:${pB}`);
+  }
+
+  // A. Evaluate incoming pending bilateral offers addressed to this AI airline.
+  if (effectivePartnerCap > 0 && selfActivePartnerCount < effectivePartnerCap && !isDistressed) {
+    for (const offer of incomingPendingOffers) {
+      if (offer.toAirlineId !== airlineId) continue;
+      const partnerAirline = workingState.airlines[offer.fromAirlineId];
+      if (!partnerAirline || partnerAirline.status === 'bankrupt') continue;
+      const partnerCount = countActivePartnershipsForAirline(
+        workingState,
+        offer.fromAirlineId,
+        nextBoundaryMinute,
+      );
+      if (partnerCount >= effectivePartnerCap) continue;
+      if (areAirlinesPartnersAt(workingState, airlineId, offer.fromAirlineId, nextBoundaryMinute)) {
+        continue;
+      }
+
+      const synergy = evaluateBilateralPartnershipSynergy({
+        state: workingState,
+        catalog,
+        actorAirlineId: airlineId,
+        partnerAirlineId: offer.fromAirlineId,
+        atMinute: nextBoundaryMinute,
+      });
+
+      if (!synergy.mutuallyBeneficial) continue;
+
+      const batch = makeBatchFromCommands({
+        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:pacc:${offer.id}`,
+        worldId: workingState.worldId,
+        airlineId,
+        expectedVersion: workingState.currentVersion,
+        commands: [{ kind: 'AcceptPartnership', offerId: offer.id }],
+      });
+
+      partnershipDrafts.push({
+        candidateId: `partner:accept:${offer.fromAirlineId}:${offer.id}:r${String(roundIndex)}`,
+        kind: 'partnership_accept',
+        description: `Accept mutual bilateral partnership offer ${offer.id} from ${offer.fromAirlineId} (actor +${synergy.actorIncrementalWeeklyPax.toString()} pax/wk, partner +${synergy.partnerIncrementalWeeklyPax.toString()} pax/wk)`,
+        batch,
+        touchedOdMarkets: [],
+        effectiveFromMinute: nextBoundaryNum,
+        partnershipSynergy: synergy,
+      });
+    }
+  }
+
+  // B. Propose at most 1 highest-synergy new bilateral partnership offer if under cap.
+  const outgoingPendingCount = incomingPendingOffers.filter(
+    (o) => o.fromAirlineId === airlineId,
+  ).length;
+  if (
+    effectivePartnerCap > 0 &&
+    selfActivePartnerCount < effectivePartnerCap &&
+    outgoingPendingCount < effectivePartnerCap &&
+    !isDistressed &&
+    activeOwnPreExistingFleet.length > 0
+  ) {
+    const scoredTargets: {
+      readonly partnerId: AirlineId;
+      readonly synergy: BilateralPartnershipSynergyReport;
+    }[] = [];
+
+    for (const otherId of Object.keys(workingState.airlines).sort(compareCodepoint)) {
+      const other = workingState.airlines[otherId];
+      if (!other || other.id === airlineId || other.status === 'bankrupt') continue;
+      const [pA, pB] = canonicalizeAirlinePair(airlineId, other.id);
+      if (pendingOfferPairs.has(`${pA}:${pB}`)) continue;
+      if (areAirlinesPartnersAt(workingState, airlineId, other.id, nextBoundaryMinute)) continue;
+      if (
+        countActivePartnershipsForAirline(workingState, other.id, nextBoundaryMinute) >=
+        effectivePartnerCap
+      ) {
+        continue;
+      }
+
+      const synergy = evaluateBilateralPartnershipSynergy({
+        state: workingState,
+        catalog,
+        actorAirlineId: airlineId,
+        partnerAirlineId: other.id,
+        atMinute: nextBoundaryMinute,
+      });
+      if (synergy.mutuallyBeneficial) {
+        scoredTargets.push({ partnerId: other.id, synergy });
+      }
+    }
+
+    scoredTargets.sort((a, b) => {
+      const sumA =
+        a.synergy.actorNetWeeklyProfitDeltaCents + a.synergy.partnerNetWeeklyProfitDeltaCents;
+      const sumB =
+        b.synergy.actorNetWeeklyProfitDeltaCents + b.synergy.partnerNetWeeklyProfitDeltaCents;
+      if (sumA !== sumB) return sumA > sumB ? -1 : 1;
+      return compareCodepoint(a.partnerId, b.partnerId);
+    });
+
+    const bestTarget = scoredTargets[0];
+    if (bestTarget) {
+      const batch = makeBatchFromCommands({
+        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:poff:${bestTarget.partnerId}`,
+        worldId: workingState.worldId,
+        airlineId,
+        expectedVersion: workingState.currentVersion,
+        commands: [{ kind: 'OfferPartnership', partnerAirlineId: bestTarget.partnerId }],
+      });
+
+      partnershipDrafts.push({
+        candidateId: `partner:offer:${bestTarget.partnerId}:r${String(roundIndex)}`,
+        kind: 'partnership_offer',
+        description: `Offer mutual bilateral partnership to ${bestTarget.partnerId} (actor +${bestTarget.synergy.actorIncrementalWeeklyPax.toString()} pax/wk, partner +${bestTarget.synergy.partnerIncrementalWeeklyPax.toString()} pax/wk)`,
+        batch,
+        touchedOdMarkets: [],
+        effectiveFromMinute: nextBoundaryNum,
+        partnershipSynergy: bestTarget.synergy,
+      });
+    }
+  }
+
+  // C. Evaluate ending an active bilateral partnership if synergy turned negative/zero.
+  for (const pId of Object.keys(workingState.partnerships).sort(compareCodepoint)) {
+    const p = workingState.partnerships[pId];
+    if (!p || !isPartnershipOccupyingSlotAt(p, nextBoundaryMinute)) continue;
+    if (p.airlineAId !== airlineId && p.airlineBId !== airlineId) continue;
+    const partnerId = p.airlineAId === airlineId ? p.airlineBId : p.airlineAId;
+
+    const synergy = evaluateBilateralPartnershipSynergy({
+      state: workingState,
+      catalog,
+      actorAirlineId: airlineId,
+      partnerAirlineId: partnerId,
+      atMinute: nextBoundaryMinute,
+    });
+
+    if (synergy.actorNetWeeklyProfitDeltaCents < 0n) {
+      const batch = makeBatchFromCommands({
+        batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:pend:${partnerId}`,
+        worldId: workingState.worldId,
+        airlineId,
+        expectedVersion: workingState.currentVersion,
+        commands: [{ kind: 'EndPartnership', partnerAirlineId: partnerId }],
+      });
+      partnershipDrafts.push({
+        candidateId: `partner:end:${partnerId}:r${String(roundIndex)}`,
+        kind: 'partnership_end',
+        description: `End low-synergy bilateral partnership with ${partnerId} (estimated net ${synergy.actorNetWeeklyProfitDeltaCents.toString()}c/wk)`,
+        batch,
+        touchedOdMarkets: [],
+        effectiveFromMinute: nextBoundaryNum,
+        partnershipSynergy: synergy,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // 6. Balanced Family Quota Selection Within Difficulty Evaluation Budget
   // -------------------------------------------------------------------------
   const maxTotal = budget.maxEvaluatedCandidatesPerRound;
@@ -1657,10 +2024,11 @@ export function generateAiCandidatePlans(
     takeUpTo(existingScheduleAddDrafts, maxTotal - selectedRaw.length);
     takeUpTo(downsizeAndExitDrafts, maxTotal - selectedRaw.length);
   } else {
+    const partnerQuota = Math.min(2, partnershipDrafts.length);
     const downQuota = Math.min(4, Math.max(2, Math.floor(maxTotal * 0.2)));
     const fareQuota = Math.max(2, Math.floor(maxTotal * 0.25));
     const addQuota = Math.max(2, Math.floor(maxTotal * 0.2));
-    const invQuota = Math.max(4, maxTotal - downQuota - fareQuota - addQuota);
+    const invQuota = Math.max(3, maxTotal - partnerQuota - downQuota - fareQuota - addQuota);
 
     // Rotate fare & downsize candidate lists deterministically by week when lists exceed their quota
     // so large networks sample different services/aircraft across weeks without flooding each round.
@@ -1682,15 +2050,35 @@ export function generateAiCandidatePlans(
           ]
         : downsizeAndExitDrafts;
 
+    takeUpTo(partnershipDrafts, partnerQuota);
     takeUpTo(rotatedDownsizes, downQuota);
     takeUpTo(rotatedFares, fareQuota);
-    takeUpTo(existingScheduleAddDrafts, addQuota);
+    const waveAdds = existingScheduleAddDrafts.filter((c) => c.topology === 'hub_wave');
+    const otherAdds = existingScheduleAddDrafts.filter((c) => c.topology !== 'hub_wave');
+    if (personality.id === 'hub_connector' && waveAdds.length > 0) {
+      takeUpTo(waveAdds, Math.max(1, Math.ceil(addQuota / 2)));
+    }
+    takeUpTo(otherAdds, addQuota);
+    takeUpTo(waveAdds, addQuota);
 
+    const waveInvest = investmentDrafts.filter((c) => c.topology === 'hub_wave');
     const triInvest = investmentDrafts.filter((c) => c.topology === 'triangle');
-    const oabInvest = investmentDrafts.filter((c) => c.topology !== 'triangle');
-    const triSubQuota = Math.max(1, Math.floor(invQuota / 3));
+    const oabInvest = investmentDrafts.filter(
+      (c) => c.topology !== 'triangle' && c.topology !== 'hub_wave',
+    );
+    const waveSubQuota =
+      waveInvest.length > 0
+        ? personality.id === 'hub_connector'
+          ? Math.max(2, Math.floor(invQuota / 3))
+          : 1
+        : 0;
+    const triSubQuota = Math.max(1, Math.floor((invQuota - waveSubQuota) / 3));
+    takeUpTo(waveInvest, waveSubQuota);
     takeUpTo(triInvest, triSubQuota);
-    takeUpTo(oabInvest, invQuota - Math.min(triInvest.length, triSubQuota));
+    takeUpTo(
+      oabInvest,
+      Math.max(1, invQuota - Math.min(waveInvest.length, waveSubQuota) - Math.min(triInvest.length, triSubQuota)),
+    );
 
     // Roll over any remaining budget into expansion/schedule plans first, capping extra fare/downsize probes.
     takeUpTo(investmentDrafts, maxTotal - selectedRaw.length);

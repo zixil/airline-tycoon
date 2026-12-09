@@ -240,6 +240,16 @@ export function translateApiError(
     merged.maxPartners = maxPartners;
   }
 
+  const activePartnerships = pickParamString(details, params, ['activePartnerships']);
+  if (activePartnerships !== undefined) {
+    merged.activePartnerships = activePartnerships;
+  }
+
+  const requestedLimit = pickParamString(details, params, ['requestedLimit']);
+  if (requestedLimit !== undefined) {
+    merged.requestedLimit = requestedLimit;
+  }
+
   const earliestSafeMinute = pickParamString(details, params, ['earliestSafeMinute']);
   if (earliestSafeMinute !== undefined) {
     merged.earliestSafeMinute = earliestSafeMinute;
@@ -266,8 +276,21 @@ export function translateApiError(
   if (error.code === 'WORLD_BUSY' && !merged.worldId) {
     merged.worldId = '—';
   }
-  if (error.code === 'PARTNER_LIMIT' && !merged.maxPartners) {
-    merged.maxPartners = '3';
+  if (error.code === 'PARTNER_LIMIT') {
+    const reason = typeof details.reason === 'string' ? details.reason : undefined;
+    if (
+      reason === 'BELOW_ACTIVE_PARTNER_DEGREE' &&
+      merged.activePartnerships !== undefined &&
+      merged.requestedLimit !== undefined
+    ) {
+      return t('errors:PARTNER_LIMIT_BELOW_ACTIVE', { ...merged, defaultValue: error.message });
+    }
+    if (reason === 'PARTNER_CAP_ZERO') {
+      return t('errors:PARTNER_LIMIT_ZERO', { ...merged, defaultValue: error.message });
+    }
+    if (!merged.maxPartners) {
+      merged.maxPartners = '3';
+    }
   }
 
   return t(`errors:${error.code}`, {

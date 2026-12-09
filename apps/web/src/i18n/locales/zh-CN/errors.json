@@ -12,5 +12,7 @@
   "SCHEDULE_TRANSITION": "时刻表修订与已冻结航班或衔接连续性冲突。",
   "SCHEDULE_TRANSITION_WITH_SAFE_MINUTE": "时刻表修订与已冻结航班冲突。最早安全切换分钟：{{earliestSafeMinute}}。",
   "PARTNER_LIMIT": "合作伙伴数量已达上限（{{maxPartners}}）。",
+  "PARTNER_LIMIT_BELOW_ACTIVE": "无法将合作上限下调至 {{requestedLimit}}：当前已有航空公司拥有 {{activePartnerships}} 个生效中的双边合作关系。",
+  "PARTNER_LIMIT_ZERO": "当前世界的双边合作上限为 0，双边合作已禁用。",
   "INTERNAL_ERROR": "服务器发生未预期的错误。"
 }

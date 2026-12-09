@@ -109,6 +109,44 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
     };
   }, [t, weekly]);
 
+  const passengerMixChartOption: EChartsCoreOption = useMemo(() => {
+    const weeks = weekly.map((w) => `W${String(w.week + 1)}`);
+    return {
+      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+      legend: { textStyle: { color: '#cbd5e1', fontSize: 11 }, top: 4 },
+      grid: { left: 56, right: 16, top: 34, bottom: 28 },
+      xAxis: { type: 'category', data: weeks, axisLabel: { color: '#94a3b8', fontSize: 11 } },
+      yAxis: {
+        type: 'value',
+        axisLabel: { color: '#94a3b8', fontSize: 10 },
+        splitLine: { lineStyle: { color: '#1e293b' } },
+      },
+      series: [
+        {
+          name: t('reports.mixLocal'),
+          type: 'bar',
+          stack: 'paxMix',
+          itemStyle: { color: '#38bdf8' },
+          data: weekly.map((w) => Number(parseDecimalBigInt(w.localPassengers))),
+        },
+        {
+          name: t('reports.mixThrough'),
+          type: 'bar',
+          stack: 'paxMix',
+          itemStyle: { color: '#a855f7' },
+          data: weekly.map((w) => Number(parseDecimalBigInt(w.throughPassengers))),
+        },
+        {
+          name: t('reports.mixTransfer'),
+          type: 'bar',
+          stack: 'paxMix',
+          itemStyle: { color: '#f59e0b' },
+          data: weekly.map((w) => Number(parseDecimalBigInt(w.transferPassengers))),
+        },
+      ],
+    };
+  }, [t, weekly]);
+
   if (reportsQuery.isLoading) {
     return <p className="text-sm text-slate-400">{t('states.loading')}</p>;
   }
@@ -173,7 +211,7 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
           </p>
         ) : (
           <>
-            <div className="mb-4 grid gap-4 lg:grid-cols-2">
+            <div className="mb-4 grid gap-4 lg:grid-cols-3">
               <div>
                 <h3 className="mb-1 text-xs font-semibold text-slate-300">{t('reports.profitChartTitle')}</h3>
                 <EChartPanel
@@ -190,6 +228,17 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                   heightPx={230}
                   ariaLabel={t('reports.kpiChartTitle')}
                   testId="reports-kpi-chart"
+                />
+              </div>
+              <div>
+                <h3 className="mb-1 text-xs font-semibold text-slate-300">
+                  {t('reports.passengerMixChartTitle')}
+                </h3>
+                <EChartPanel
+                  option={passengerMixChartOption}
+                  heightPx={230}
+                  ariaLabel={t('reports.passengerMixChartTitle')}
+                  testId="reports-passenger-mix-chart"
                 />
               </div>
             </div>
@@ -239,9 +288,17 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                           {formatUnitRateFixed(getStr(m, 'rask'), locale)} /{' '}
                           {formatUnitRateFixed(getStr(m, 'cask'), locale)}
                         </td>
-                        <td className="py-2 pr-3 text-slate-300">
-                          {formatBpsPercent(getNum(m, 'localPassengerShareBps'), locale)} /{' '}
-                          {formatBpsPercent(getNum(m, 'throughPassengerShareBps'), locale)}
+                        <td className="py-2 pr-3 text-slate-300" data-testid={`weekly-mix-w${String(w.week + 1)}`}>
+                          <div>
+                            {formatBpsPercent(w.localPassengerShareBps, locale)} /{' '}
+                            {formatBpsPercent(w.throughPassengerShareBps, locale)} /{' '}
+                            {formatBpsPercent(w.transferPassengerShareBps, locale)}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-400">
+                            {formatIntegerCount(w.localPassengers, locale)} /{' '}
+                            {formatIntegerCount(w.throughPassengers, locale)} /{' '}
+                            {formatIntegerCount(w.transferPassengers, locale)}
+                          </div>
                         </td>
                         <td className="py-2 text-slate-200">
                           {formatBpsPercent(getNum(m, 'aircraftUtilizationBps'), locale)}

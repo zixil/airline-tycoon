@@ -178,6 +178,13 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
               {t('settings.partnerLimitSave')}
             </button>
           </div>
+          <p className="mt-2 text-xs text-slate-400" data-testid="settings-partner-cap-hint">
+            {t('settings.partnerLimitEffectiveHint', {
+              configured: world.settings.maxPartnersPerAirline,
+              effective: world.settings.effectivePartnerCap,
+              active: world.player.activePartnerCount,
+            })}
+          </p>
         </PanelCard>
       </div>
 

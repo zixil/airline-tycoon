@@ -21,6 +21,8 @@ import {
   asAirportId,
   asBatchId,
   asCommandId,
+  asOfferId,
+  asPartnershipId,
   asRevisionId,
   asRotationId,
   asServiceId,
@@ -672,6 +674,189 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
               }
             }
           }
+        }
+
+        // 10b. M4-B Bilateral partnerships API contracts, third-party offer redaction,
+        //      SetPartnerLimit active-degree PARTNER_LIMIT rejection & transfer passenger reports
+        {
+          const recForPartners = await recoverAuthoritativeWorldState({
+            repo: persistence.worlds,
+            worldId,
+          });
+          const ai1 = asAirlineId('AIRLINE_AI_1');
+          const ai2 = asAirlineId('AIRLINE_AI_2');
+          const ai3 = asAirlineId('AIRLINE_AI_3');
+          const ai4 = asAirlineId('AIRLINE_AI_4');
+          const ai5 = asAirlineId('AIRLINE_AI_5');
+          const curSim = asSimMinute(recForPartners.world.simMinute);
+          const futureSim = asSimMinute(recForPartners.world.simMinute + MINUTES_PER_WEEK);
+          const nextVer = recForPartners.world.currentVersion + 1;
+
+          const stateWithPartners: WorldState = {
+            ...recForPartners.state,
+            currentVersion: nextVer,
+            partnerships: {
+              ...recForPartners.state.partnerships,
+              [asPartnershipId('p-pub-ai2-ai3')]: {
+                id: asPartnershipId('p-pub-ai2-ai3'),
+                airlineAId: ai2,
+                airlineBId: ai3,
+                effectiveFromMinute: asSimMinute(0),
+                effectiveUntilMinute: futureSim, // Third-party future cutoff must be redacted to null!
+              },
+              [asPartnershipId('p-hidden-ai4-ai5')]: {
+                id: asPartnershipId('p-hidden-ai4-ai5'),
+                airlineAId: ai4,
+                airlineBId: ai5,
+                effectiveFromMinute: futureSim, // Unactivated future third-party partnership must be hidden!
+                effectiveUntilMinute: null,
+              },
+            },
+            partnershipOffers: {
+              ...recForPartners.state.partnershipOffers,
+              [asOfferId('offer-ai1-to-player')]: {
+                id: asOfferId('offer-ai1-to-player'),
+                fromAirlineId: ai1,
+                toAirlineId: PLAYER_AIRLINE_ID,
+                proposedAtMinute: curSim,
+                status: 'pending',
+              },
+              [asOfferId('offer-hidden-ai1-to-ai2')]: {
+                id: asOfferId('offer-hidden-ai1-to-ai2'),
+                fromAirlineId: ai1,
+                toAirlineId: ai2,
+                proposedAtMinute: curSim,
+                status: 'pending',
+              },
+            },
+          };
+
+          await persistence.worlds.claimWorld({
+            worldId,
+            expectedVersion: recForPartners.world.currentVersion,
+            claimToken: 'test-partner-seed',
+          });
+          await persistence.worlds.commitChunk({
+            worldId,
+            claimToken: 'test-partner-seed',
+            expectedVersion: recForPartners.world.currentVersion,
+            newVersion: nextVer,
+            simMinute: recForPartners.world.simMinute,
+            eventCursor: recForPartners.world.eventCursor,
+            snapshot: {
+              schemaVersion: stateWithPartners.schemaVersion,
+              stateJson: serializeWorldStateToJson(stateWithPartners),
+              stateHash: computeWorldStateHash(stateWithPartners),
+            },
+          });
+
+          const sumWithPartnersRes = await app.inject({
+            method: 'GET',
+            url: `/api/v1/worlds/${worldId}`,
+          });
+          expect(sumWithPartnersRes.statusCode).toBe(200);
+          const sumWithPartners = WorldSummaryResponseSchema.parse(sumWithPartnersRes.json());
+          expect(sumWithPartners.settings.effectivePartnerCap).toBe(3);
+
+          // Third-party private offer `offer-hidden-ai1-to-ai2` MUST be redacted; player sees ONLY `offer-ai1-to-player`!
+          expect(
+            sumWithPartners.ownPartnershipOffers.some((o) => o.id === 'offer-hidden-ai1-to-ai2'),
+          ).toBe(false);
+          const ownIncoming = sumWithPartners.ownPartnershipOffers.find(
+            (o) => o.id === 'offer-ai1-to-player',
+          );
+          expect(ownIncoming).toBeDefined();
+          expect(ownIncoming?.direction).toBe('incoming');
+
+          // Public active third-party partnership is visible with future termination cutoff redacted; unactivated future hidden!
+          const pubP = sumWithPartners.partnerships.find((p) => p.id === 'p-pub-ai2-ai3');
+          expect(pubP).toBeDefined();
+          expect(pubP?.activeNow).toBe(true);
+          expect(pubP?.effectiveUntilMinute).toBeNull();
+          expect(
+            sumWithPartners.partnerships.some((p) => p.id === 'p-hidden-ai4-ai5'),
+          ).toBe(false);
+
+          // SetPartnerLimit below active partnership degree (0 < 1) -> 422 PARTNER_LIMIT with structured details!
+          const badLimitRes = await app.inject({
+            method: 'POST',
+            url: `/api/v1/worlds/${worldId}/commands`,
+            payload: {
+              id: 'BATCH_BAD_PARTNER_LIMIT',
+              commands: [
+                {
+                  id: 'CMD_BAD_PARTNER_LIMIT',
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: nextVer,
+                  command: {
+                    kind: 'SetPartnerLimit',
+                    maxPartnersPerAirline: 0,
+                  },
+                },
+              ],
+            },
+          });
+          expect(badLimitRes.statusCode).toBe(422);
+          const badLimitErr = ApiErrorEnvelopeSchema.parse(badLimitRes.json());
+          expect(badLimitErr.error.code).toBe('PARTNER_LIMIT');
+          expect(
+            (badLimitErr.error.details as Record<string, unknown> | undefined)?.reason,
+          ).toBe('BELOW_ACTIVE_PARTNER_DEGREE');
+
+          // Forecast and submit AcceptPartnership + OfferPartnership cleanly!
+          const acceptBatchPayload = {
+            id: 'BATCH_ACCEPT_AI1',
+            commands: [
+              {
+                id: 'CMD_ACCEPT_AI1',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: nextVer,
+                command: {
+                  kind: 'AcceptPartnership',
+                  offerId: 'offer-ai1-to-player',
+                },
+              },
+              {
+                id: 'CMD_OFFER_AI3',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: nextVer,
+                command: {
+                  kind: 'OfferPartnership',
+                  partnerAirlineId: ai3,
+                },
+              },
+            ],
+          };
+          const forecastPartnerRes = await app.inject({
+            method: 'POST',
+            url: `/api/v1/worlds/${worldId}/forecast`,
+            payload: { batch: acceptBatchPayload },
+          });
+          expect(forecastPartnerRes.statusCode).toBe(200);
+          expect(ForecastResponseSchema.parse(forecastPartnerRes.json()).valid).toBe(true);
+
+          const submitPartnerRes = await app.inject({
+            method: 'POST',
+            url: `/api/v1/worlds/${worldId}/commands`,
+            payload: acceptBatchPayload,
+          });
+          expect(submitPartnerRes.statusCode).toBe(202);
+
+          // Verify GET /reports includes explicit typed local/through/transfer passenger mix fields.
+          const repTransferRes = await app.inject({
+            method: 'GET',
+            url: `/api/v1/worlds/${worldId}/reports`,
+          });
+          expect(repTransferRes.statusCode).toBe(200);
+          const repTransfer = GetReportsResponseSchema.parse(repTransferRes.json());
+          expect(repTransfer.weeklyReports.length).toBeGreaterThanOrEqual(1);
+          const firstWk = repTransfer.weeklyReports[0];
+          expect(firstWk?.localPassengers).toMatch(/^[0-9]+$/);
+          expect(firstWk?.throughPassengers).toMatch(/^[0-9]+$/);
+          expect(firstWk?.transferPassengers).toMatch(/^[0-9]+$/);
         }
 
         // 11. GET /api/v1/worlds/:id/export & POST /api/v1/worlds/import (valid + 400 malformed + 422 tampered)
