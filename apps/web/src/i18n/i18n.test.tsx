@@ -77,6 +77,33 @@ describe('apps/web i18n resource parity and formatting', () => {
     expect(translated).toContain('3');
     expect(translated !== 'diagnostic fallback').toBe(true);
 
+    // Translates structured details.requiredCents / availableCents into formatted USD in zh-CN
+    const cashTranslated = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'INSUFFICIENT_CASH',
+        message: 'English diagnostic only',
+        details: { requiredCents: '8500000000', availableCents: '1000000000' },
+      },
+      'zh-CN',
+    );
+    expect(cashTranslated).toContain('85,000,000.00');
+    expect(cashTranslated).toContain('10,000,000.00');
+    expect(cashTranslated).toContain('可用现金不足');
+
+    // Translates SCHEDULE_TRANSITION with earliestSafeMinute
+    const schedTranslated = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'SCHEDULE_TRANSITION',
+        message: 'English fallback',
+        details: { earliestSafeMinute: 12450 },
+      },
+      'zh-CN',
+    );
+    expect(schedTranslated).toContain('12450');
+    expect(schedTranslated).toContain('最早安全切换分钟');
+
     // Missing key falls back to English
     expect(i18n.t('common:nonexistent_fallback_test', { defaultValue: 'fallback' })).toBe('fallback');
   });

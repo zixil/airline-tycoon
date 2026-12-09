@@ -13,7 +13,9 @@
     "test": "vitest run --configLoader native",
     "test:parity": "vitest run --configLoader native packages/database",
     "test:i18n": "vitest run --configLoader native apps/web",
+    "test:e2e": "playwright test",
     "test:e2e:globe": "playwright test apps/web/e2e/globe-prototype.spec.ts",
+    "test:e2e:gameplay": "playwright test apps/web/e2e/gameplay-bilingual.spec.ts",
     "build": "pnpm -r --if-present build",
     "db:generate": "pnpm --filter @airline-tycoon/database db:generate"
   },

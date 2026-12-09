@@ -1,0 +1,329 @@
+import {
+  asAirportId,
+  asUtcOffsetMinutes,
+  type Difficulty,
+  type WorldId,
+} from '@airline-tycoon/shared';
+import { useMemo, useState, type ChangeEvent, type SyntheticEvent } from 'react';
+import { useTranslation } from 'react-i18next';
+import {
+  ApiClientError,
+  useCreateWorldMutation,
+  useDefaultCatalogQuery,
+  useImportWorldMutation,
+  useWorldsListQuery,
+} from '../api/index.js';
+import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
+import { formatFixedUtcOffset, formatWeekNumber } from '../i18n/format.js';
+import { useAppStore } from '../state/useAppStore.js';
+
+export function SetupScreen() {
+  const { t } = useTranslation('common');
+  const setupDraft = useAppStore((s) => s.setupDraft);
+  const patchSetupDraft = useAppStore((s) => s.patchSetupDraft);
+  const resetForNewWorld = useAppStore((s) => s.resetForNewWorld);
+  const setActiveWorldId = useAppStore((s) => s.setActiveWorldId);
+  const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const setLastError = useAppStore((s) => s.setLastError);
+
+  const [airportSearch, setAirportSearch] = useState('');
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+
+  const catalogQuery = useDefaultCatalogQuery();
+  const worldsQuery = useWorldsListQuery();
+  const createWorldMutation = useCreateWorldMutation();
+  const importWorldMutation = useImportWorldMutation();
+
+  const filteredAirports = useMemo(() => {
+    const all = catalogQuery.data?.airports ?? [];
+    const q = airportSearch.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (ap) =>
+        ap.iataCode.toLowerCase().includes(q) ||
+        ap.name.toLowerCase().includes(q) ||
+        ap.city.toLowerCase().includes(q) ||
+        ap.region.toLowerCase().includes(q) ||
+        ap.id.toLowerCase().includes(q),
+    );
+  }, [catalogQuery.data?.airports, airportSearch]);
+
+  const handleCreateSubmit = async (evt: SyntheticEvent<HTMLFormElement>) => {
+    evt.preventDefault();
+    setLastError(null);
+    setImportNotice(null);
+    try {
+      const created = await createWorldMutation.mutateAsync({
+        seed: setupDraft.seed.trim() || 'skyline-2026',
+        name: setupDraft.name.trim() || 'Airline Sandbox',
+        airlineName: setupDraft.airlineName.trim() || 'Skyline Air',
+        homeAirportId: asAirportId(setupDraft.homeAirportId || 'APT_WST'),
+        difficulty: setupDraft.difficulty,
+        maxPartnersPerAirline: setupDraft.maxPartnersPerAirline,
+      });
+      resetForNewWorld(created.worldId, created.player.homeAirportId);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const handleOpenWorld = (worldId: WorldId) => {
+    setLastError(null);
+    setActiveWorldId(worldId);
+    setActiveScreen('overview');
+  };
+
+  const handleImportFile = async (evt: ChangeEvent<HTMLInputElement>) => {
+    const file = evt.target.files?.[0];
+    if (!file) return;
+    setLastError(null);
+    setImportNotice(null);
+    try {
+      const rawText = await file.text();
+      const parsed: unknown = JSON.parse(rawText);
+      const imported = await importWorldMutation.mutateAsync(parsed);
+      setImportNotice(t('setup.importSuccess', { worldId: imported.worldId }));
+      resetForNewWorld(imported.worldId, imported.player.homeAirportId);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({
+          code: 'INVALID_INPUT',
+          message: err instanceof Error ? err.message : 'Invalid JSON save file',
+        });
+      }
+    } finally {
+      evt.target.value = '';
+    }
+  };
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-2" data-testid="setup-screen">
+      <PanelCard title={t('setup.createSection')}>
+        <form
+          onSubmit={(e) => {
+            void handleCreateSubmit(e);
+          }}
+          className="space-y-3"
+        >
+          <div>
+            <label htmlFor="setup-airline-name" className="block text-xs font-medium text-slate-300">
+              {t('setup.airlineNameLabel')}
+            </label>
+            <input
+              id="setup-airline-name"
+              data-testid="setup-airline-name"
+              type="text"
+              required
+              value={setupDraft.airlineName}
+              onChange={(e) => {
+                patchSetupDraft({ airlineName: e.target.value });
+              }}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="setup-world-name" className="block text-xs font-medium text-slate-300">
+                {t('setup.worldNameLabel')}
+              </label>
+              <input
+                id="setup-world-name"
+                data-testid="setup-world-name"
+                type="text"
+                required
+                value={setupDraft.name}
+                onChange={(e) => {
+                  patchSetupDraft({ name: e.target.value });
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-seed" className="block text-xs font-medium text-slate-300">
+                {t('setup.seedLabel')}
+              </label>
+              <input
+                id="setup-seed"
+                data-testid="setup-seed"
+                type="text"
+                required
+                value={setupDraft.seed}
+                onChange={(e) => {
+                  patchSetupDraft({ seed: e.target.value });
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="setup-airport-search" className="block text-xs font-medium text-slate-300">
+              {t('setup.homeAirportSearchLabel')}
+            </label>
+            <input
+              id="setup-airport-search"
+              data-testid="setup-airport-search"
+              type="search"
+              value={airportSearch}
+              placeholder={t('setup.homeAirportSearchPlaceholder')}
+              onChange={(e) => {
+                setAirportSearch(e.target.value);
+              }}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="setup-home-airport" className="block text-xs font-medium text-slate-300">
+              {t('setup.homeAirportLabel')}
+            </label>
+            <select
+              id="setup-home-airport"
+              data-testid="setup-home-airport"
+              value={setupDraft.homeAirportId}
+              onChange={(e) => {
+                patchSetupDraft({ homeAirportId: e.target.value });
+              }}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+            >
+              {catalogQuery.isLoading && <option value={setupDraft.homeAirportId}>{t('states.loading')}</option>}
+              {filteredAirports.map((ap) => (
+                <option key={ap.id} value={ap.id}>
+                  {ap.iataCode} — {ap.name} ({ap.region}, UTC{formatFixedUtcOffset(asUtcOffsetMinutes(ap.utcOffsetMinutes))})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="setup-difficulty" className="block text-xs font-medium text-slate-300">
+                {t('setup.difficultyLabel')}
+              </label>
+              <select
+                id="setup-difficulty"
+                data-testid="setup-difficulty"
+                value={setupDraft.difficulty}
+                onChange={(e) => {
+                  patchSetupDraft({ difficulty: e.target.value as Difficulty });
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="easy">{t('setup.difficulties.easy')}</option>
+                <option value="normal">{t('setup.difficulties.normal')}</option>
+                <option value="hard">{t('setup.difficulties.hard')}</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="setup-max-partners" className="block text-xs font-medium text-slate-300">
+                {t('setup.maxPartnersLabel')}
+              </label>
+              <input
+                id="setup-max-partners"
+                data-testid="setup-max-partners"
+                type="number"
+                min={0}
+                max={5}
+                value={setupDraft.maxPartnersPerAirline}
+                onChange={(e) => {
+                  const val = Math.max(0, Math.min(5, Number(e.target.value) || 0));
+                  patchSetupDraft({ maxPartnersPerAirline: val });
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            data-testid="setup-create-submit"
+            disabled={createWorldMutation.isPending}
+            className="w-full rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {createWorldMutation.isPending ? t('setup.creating') : t('setup.createAction')}
+          </button>
+        </form>
+      </PanelCard>
+
+      <div className="space-y-4">
+        <PanelCard title={t('setup.existingWorldsTitle')}>
+          {worldsQuery.isLoading ? (
+            <p className="text-sm text-slate-400">{t('states.loading')}</p>
+          ) : (worldsQuery.data?.worlds.length ?? 0) === 0 ? (
+            <p className="text-sm text-slate-400" data-testid="setup-no-worlds">
+              {t('setup.noWorlds')}
+            </p>
+          ) : (
+            <ul className="space-y-2" data-testid="setup-worlds-list">
+              {(worldsQuery.data?.worlds ?? []).map((w) => (
+                <li
+                  key={w.worldId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-100">{w.name}</div>
+                    <div className="text-xs text-slate-400">
+                      {w.worldId} · {t('header.weekBadge', { week: formatWeekNumber(w.simMinute) })} ·{' '}
+                      {t('header.versionBadge', { version: w.stateVersion })}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <StatusBadge
+                      tone={w.status === 'READY' ? 'success' : w.status === 'RUNNING' ? 'info' : 'danger'}
+                      label={t(`worldStatus.${w.status}`)}
+                    />
+                    <button
+                      type="button"
+                      data-testid={`load-world-${w.worldId}`}
+                      onClick={() => {
+                        handleOpenWorld(w.worldId);
+                      }}
+                      className="rounded-lg border border-sky-600/70 bg-sky-950/70 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-900/70"
+                    >
+                      {t('setup.loadAction')}
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </PanelCard>
+
+        <PanelCard title={t('setup.importSectionTitle')}>
+          <div className="space-y-2">
+            <label
+              htmlFor="setup-import-file"
+              className="inline-flex cursor-pointer items-center rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"
+            >
+              {t('setup.importAction')}
+            </label>
+            <input
+              id="setup-import-file"
+              data-testid="setup-import-file"
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => {
+                void handleImportFile(e);
+              }}
+              className="sr-only"
+            />
+            {importNotice && (
+              <p className="text-xs text-emerald-300" data-testid="setup-import-notice">
+                {importNotice}
+              </p>
+            )}
+          </div>
+        </PanelCard>
+      </div>
+    </div>
+  );
+}

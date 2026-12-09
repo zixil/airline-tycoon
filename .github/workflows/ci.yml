@@ -64,5 +64,14 @@ jobs:
       - name: Run tests (unit, PGlite + PostgreSQL parity, i18n, server)
         run: pnpm test
 
+      - name: Run bilingual i18n & formatting gate
+        run: pnpm run test:i18n
+
       - name: Build all packages and apps
         run: pnpm build
+
+      - name: Install Playwright Chromium for E2E verification
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run offline Playwright E2E suites (globe prototype + full-stack bilingual gameplay)
+        run: pnpm run test:e2e

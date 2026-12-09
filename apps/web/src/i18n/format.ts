@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 import {
+  MINUTES_PER_WEEK,
   simMinuteToLocalParts,
   type ApiErrorEnvelope,
   type MoneyCents,
@@ -32,6 +33,72 @@ export function formatUsdCents(cents: MoneyCents | bigint, locale: SupportedLoca
   const fractionalCents = (absCents % 100n).toString(10).padStart(2, '0');
   const parts = formatter.formatToParts(wholeDollars);
   return parts.map((part) => (part.type === 'fraction' ? fractionalCents : part.value)).join('');
+}
+
+export function parseDecimalBigInt(raw: string | number | bigint | null | undefined): bigint {
+  if (typeof raw === 'bigint') return raw;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return BigInt(Math.trunc(raw));
+  if (typeof raw === 'string' && /^-?[0-9]+$/.test(raw.trim())) {
+    return BigInt(raw.trim());
+  }
+  return 0n;
+}
+
+export function formatDecimalCentsString(
+  raw: string | number | bigint | null | undefined,
+  locale: SupportedLocale,
+): string {
+  return formatUsdCents(parseDecimalBigInt(raw), locale);
+}
+
+export function formatBpsPercent(bps: number | null | undefined, locale: SupportedLocale): string {
+  if (bps === null || bps === undefined || !Number.isFinite(bps)) {
+    return '—';
+  }
+  return new Intl.NumberFormat(locale, {
+    style: 'percent',
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  }).format(bps / 10_000);
+}
+
+/**
+ * Formats COST_SCALE (10^6) scaled cents-per-km metrics (Yield / RASK / CASK) into USD cents/km.
+ * Returns `—` cleanly when denominator was zero (null).
+ */
+export function formatUnitRateFixed(
+  fixedRaw: string | number | bigint | null | undefined,
+  locale: SupportedLocale,
+): string {
+  if (fixedRaw === null || fixedRaw === undefined) {
+    return '—';
+  }
+  const val = parseDecimalBigInt(fixedRaw);
+  const centsPerKm = Number(val) / 1_000_000;
+  const formatted = new Intl.NumberFormat(locale, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(centsPerKm);
+  return `${formatted}¢`;
+}
+
+export function formatIntegerCount(
+  raw: string | number | bigint | null | undefined,
+  locale: SupportedLocale,
+): string {
+  if (raw === null || raw === undefined) return '—';
+  const num = typeof raw === 'bigint' ? Number(raw) : typeof raw === 'string' ? Number(raw) : raw;
+  if (!Number.isFinite(num)) return String(raw);
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(num);
+}
+
+export function formatDistanceKm(distanceMeters: number, locale: SupportedLocale): string {
+  const km = Math.round(distanceMeters / 1000);
+  return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(km)} km`;
+}
+
+export function formatWeekNumber(simMinute: number): number {
+  return Math.floor(Math.max(0, simMinute) / MINUTES_PER_WEEK) + 1;
 }
 
 export function formatFixedUtcOffset(utcOffsetMinutes: UtcOffsetMinutes): string {
@@ -67,7 +134,9 @@ export function formatAirportLocalTime(
   const timeText = `${hh}:${mm}`;
 
   // Epoch day 0 in simulation = Monday (fixed 2024-01-01T00:00:00Z reference Monday for weekday labels).
-  const refDate = new Date(Date.UTC(2024, 0, 1 + parts.localDayOfWeek, parts.localHour, parts.localMinuteOfHour));
+  const refDate = new Date(
+    Date.UTC(2024, 0, 1 + parts.localDayOfWeek, parts.localHour, parts.localMinuteOfHour),
+  );
   const weekdayText = new Intl.DateTimeFormat(locale, {
     weekday: 'short',
     timeZone: 'UTC',
@@ -90,10 +159,119 @@ export function formatAirportLocalTime(
   };
 }
 
-export function translateApiError(t: TFunction, error: ApiErrorEnvelope['error']): string {
+function asDetailsRecord(details: unknown): Record<string, unknown> {
+  if (typeof details === 'object' && details !== null && !Array.isArray(details)) {
+    return details as Record<string, unknown>;
+  }
+  return {};
+}
+
+function pickParamString(
+  details: Record<string, unknown>,
+  params: Record<string, string | number | boolean>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const pVal = params[key];
+    if (pVal !== undefined) return String(pVal);
+    const dVal = details[key];
+    if (typeof dVal === 'string' || typeof dVal === 'number' || typeof dVal === 'boolean') {
+      return String(dVal);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Translates structured API / domain errors by `code + details + params`, formatting currency amounts
+ * in USD without parsing English diagnostic messages. Falls back to `error.message` only when unmapped.
+ */
+export function translateApiError(
+  t: TFunction,
+  error: ApiErrorEnvelope['error'],
+  locale: SupportedLocale = 'en',
+): string {
   const params = error.params ?? {};
+  const details = asDetailsRecord(error.details);
+
+  const merged: Record<string, string | number | boolean> = { ...params };
+
+  const requiredRaw = pickParamString(details, params, ['requiredCents', 'requiredAmount']);
+  if (requiredRaw !== undefined) {
+    merged.requiredAmount = /^-?[0-9]+$/.test(requiredRaw)
+      ? formatUsdCents(BigInt(requiredRaw), locale)
+      : requiredRaw;
+  }
+
+  const availableRaw = pickParamString(details, params, ['availableCents', 'availableAmount']);
+  if (availableRaw !== undefined) {
+    merged.availableAmount = /^-?[0-9]+$/.test(availableRaw)
+      ? formatUsdCents(BigInt(availableRaw), locale)
+      : availableRaw;
+  }
+
+  const airportCode = pickParamString(details, params, ['airportCode', 'airportId']);
+  if (airportCode !== undefined) {
+    merged.airportCode = airportCode;
+  }
+
+  const aircraftId = pickParamString(details, params, ['aircraftId']);
+  if (aircraftId !== undefined) {
+    merged.aircraftId = aircraftId;
+  }
+
+  const worldId = pickParamString(details, params, ['worldId']);
+  if (worldId !== undefined) {
+    merged.worldId = worldId;
+  }
+
+  const expectedVersion = pickParamString(details, params, ['expectedVersion']);
+  if (expectedVersion !== undefined) {
+    merged.expectedVersion = expectedVersion;
+  }
+
+  const currentVersion = pickParamString(details, params, ['currentVersion']);
+  if (currentVersion !== undefined) {
+    merged.currentVersion = currentVersion;
+  }
+
+  const maxPartners = pickParamString(details, params, ['maxPartners', 'limit']);
+  if (maxPartners !== undefined) {
+    merged.maxPartners = maxPartners;
+  }
+
+  const earliestSafeMinute = pickParamString(details, params, ['earliestSafeMinute']);
+  if (earliestSafeMinute !== undefined) {
+    merged.earliestSafeMinute = earliestSafeMinute;
+  }
+
+  const limit = pickParamString(details, params, ['limit']);
+  if (limit !== undefined) {
+    merged.limit = limit;
+  }
+
+  // Choose richer detail key when structured parameters are present
+  if (error.code === 'INSUFFICIENT_CASH' && merged.requiredAmount && merged.availableAmount) {
+    return t('errors:INSUFFICIENT_CASH', { ...merged, defaultValue: error.message });
+  }
+  if (error.code === 'SCHEDULE_TRANSITION' && merged.earliestSafeMinute) {
+    return t('errors:SCHEDULE_TRANSITION_WITH_SAFE_MINUTE', { ...merged, defaultValue: error.message });
+  }
+  if (error.code === 'SLOT_LIMIT' && !merged.airportCode) {
+    merged.airportCode = '—';
+  }
+  if (error.code === 'AIRCRAFT_BUSY' && !merged.aircraftId) {
+    merged.aircraftId = '—';
+  }
+  if (error.code === 'WORLD_BUSY' && !merged.worldId) {
+    merged.worldId = '—';
+  }
+  if (error.code === 'PARTNER_LIMIT' && !merged.maxPartners) {
+    merged.maxPartners = '3';
+  }
+
   return t(`errors:${error.code}`, {
-    ...params,
+    ...merged,
     defaultValue: error.message,
   });
 }

@@ -1,8 +1,24 @@
 import { defineConfig } from '@playwright/test';
 
+const isCi = process.env.CI === 'true';
+
+const launchArgs = isCi
+  ? [
+      '--ignore-gpu-blocklist',
+      '--enable-webgl',
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+    ]
+  : [
+      '--ignore-gpu-blocklist',
+      '--enable-webgl',
+      '--enable-unsafe-swiftshader',
+    ];
+
 export default defineConfig({
   testDir: './apps/web/e2e',
-  timeout: 90_000,
+  timeout: 120_000,
   expect: {
     timeout: 20_000,
   },
@@ -11,15 +27,12 @@ export default defineConfig({
   reporter: [['list']],
   use: {
     browserName: 'chromium',
-    channel: 'chromium',
+    ...(isCi ? {} : { channel: 'chromium' }),
     headless: true,
     viewport: { width: 1280, height: 840 },
+    acceptDownloads: true,
     launchOptions: {
-      args: [
-        '--ignore-gpu-blocklist',
-        '--enable-webgl',
-        '--enable-unsafe-swiftshader',
-      ],
+      args: launchArgs,
     },
   },
 });

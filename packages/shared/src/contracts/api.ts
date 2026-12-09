@@ -491,3 +491,15 @@ export const ImportWorldRequestSchema = z.union([
   z.record(z.string(), z.unknown()),
 ]);
 export type ImportWorldRequest = z.infer<typeof ImportWorldRequestSchema>;
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/catalog/default (public read-only setup catalog)
+// ---------------------------------------------------------------------------
+
+export const DefaultCatalogResponseSchema = z.object({
+  catalogId: CatalogIdSchema,
+  version: z.string().min(1),
+  airports: z.array(PublicAirportViewSchema),
+  aircraftTypes: z.array(AircraftTypeFixtureSchema),
+});
+export type DefaultCatalogResponse = z.infer<typeof DefaultCatalogResponseSchema>;

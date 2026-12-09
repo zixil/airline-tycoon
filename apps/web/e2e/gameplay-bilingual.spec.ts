@@ -1,0 +1,440 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { expect, test, type Page } from '@playwright/test';
+
+const WEB_ROOT = path.resolve(import.meta.dirname, '..');
+const WORKSPACE_ROOT = path.resolve(WEB_ROOT, '..', '..');
+const DIST_DIR = path.resolve(WEB_ROOT, 'dist');
+const SERVER_ENTRY = path.resolve(WORKSPACE_ROOT, 'apps', 'server', 'dist', 'main.js');
+
+const MIME_TYPES: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+interface FullStackHarness {
+  readonly baseUrl: string;
+  readonly apiPort: number;
+  readonly pgliteDir: string;
+  close(): Promise<void>;
+}
+
+async function allocateFreePort(): Promise<number> {
+  const srv = http.createServer();
+  await new Promise<void>((resolve) => {
+    srv.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+  const addr = srv.address();
+  const port = addr && typeof addr !== 'string' ? addr.port : 3099;
+  await new Promise<void>((resolve) => {
+    srv.close(() => {
+      resolve();
+    });
+  });
+  return port;
+}
+
+async function startFullStackHarness(): Promise<FullStackHarness> {
+  if (!fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+    throw new Error(`Built frontend not found at ${DIST_DIR}. Run pnpm build first.`);
+  }
+  if (!fs.existsSync(SERVER_ENTRY)) {
+    throw new Error(`Built server not found at ${SERVER_ENTRY}. Run pnpm build first.`);
+  }
+
+  const pgliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airline-tycoon-e2e-m2d-'));
+  const apiPort = await allocateFreePort();
+
+  const serverProc: ChildProcess = spawn(process.execPath, [SERVER_ENTRY], {
+    cwd: WORKSPACE_ROOT,
+    env: {
+      ...process.env,
+      DB_DRIVER: 'pglite',
+      PGLITE_DATA_DIR: pgliteDir,
+      HOST: '127.0.0.1',
+      PORT: String(apiPort),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let serverLogs = '';
+  serverProc.stdout?.on('data', (chunk: Buffer) => {
+    serverLogs += chunk.toString('utf8');
+  });
+  serverProc.stderr?.on('data', (chunk: Buffer) => {
+    serverLogs += chunk.toString('utf8');
+  });
+
+  // Poll /api/v1/health until Fastify server is accepting requests
+  let healthy = false;
+  for (let i = 0; i < 80; i += 1) {
+    if (serverProc.exitCode !== null) {
+      throw new Error(`Fastify server exited early (${String(serverProc.exitCode)}): ${serverLogs}`);
+    }
+    try {
+      const resp = await fetch(`http://127.0.0.1:${String(apiPort)}/api/v1/health`);
+      if (resp.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      // Waiting for startup
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  if (!healthy) {
+    serverProc.kill('SIGTERM');
+    throw new Error(`Fastify server failed health check on port ${String(apiPort)}: ${serverLogs}`);
+  }
+
+  // Front static dist + reverse-proxy /api/* to the Fastify server on one loopback origin
+  const proxyServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (reqUrl.pathname.startsWith('/api/')) {
+      const proxyReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: apiPort,
+          path: `${reqUrl.pathname}${reqUrl.search}`,
+          method: req.method,
+          headers: {
+            ...req.headers,
+            host: `127.0.0.1:${String(apiPort)}`,
+          },
+        },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+          proxyRes.pipe(res);
+        },
+      );
+      proxyReq.on('error', (err) => {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: err.message } }));
+      });
+      req.pipe(proxyReq);
+      return;
+    }
+
+    const relPath = reqUrl.pathname === '/' ? 'index.html' : reqUrl.pathname.replace(/^\/+/, '');
+    const candidate = path.resolve(DIST_DIR, relPath);
+    const target =
+      candidate.startsWith(DIST_DIR) && fs.existsSync(candidate) && !fs.statSync(candidate).isDirectory()
+        ? candidate
+        : path.join(DIST_DIR, 'index.html');
+    const ext = path.extname(target).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    fs.createReadStream(target).pipe(res);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    proxyServer.once('error', reject);
+    proxyServer.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+
+  const addr = proxyServer.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind local proxy server');
+  }
+
+  return {
+    baseUrl: `http://127.0.0.1:${String(addr.port)}`,
+    apiPort,
+    pgliteDir,
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        proxyServer.close(() => {
+          resolve();
+        });
+      });
+      if (serverProc.exitCode === null) {
+        serverProc.kill('SIGTERM');
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            serverProc.kill('SIGKILL');
+            resolve();
+          }, 4000);
+          serverProc.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      fs.rmSync(pgliteDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function attachOfflineGuard(page: Page): Promise<string[]> {
+  const blockedExternal: string[] = [];
+  await page.route('**/*', async (route) => {
+    const urlStr = route.request().url();
+    if (urlStr.startsWith('data:') || urlStr.startsWith('blob:')) {
+      await route.continue();
+      return;
+    }
+    const parsed = new URL(urlStr);
+    if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+      blockedExternal.push(urlStr);
+      await route.abort('internetdisconnected');
+      return;
+    }
+    await route.continue();
+  });
+  return blockedExternal;
+}
+
+test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', () => {
+  test('core gameplay flow: create world -> buy aircraft -> schedule Gantt + forecast -> advance week -> inspect reports -> export & import save', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('setup-screen')).toBeVisible();
+
+      // Verify catalog airports loaded dynamically from GET /api/v1/catalog/default
+      await page.waitForFunction(() => {
+        const sel = document.querySelector('[data-testid="setup-home-airport"]');
+        return sel !== null && sel.querySelectorAll('option').length >= 10;
+      });
+
+      await page.getByTestId('setup-airline-name').fill('Cascade Air Lines');
+      await page.getByTestId('setup-world-name').fill('Vertical Slice Sandbox');
+      await page.getByTestId('setup-seed').fill('m2d-e2e-seed-1');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+
+      // Overview screen loads at Week 1, v0
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      await expect(page.getByTestId('header-airline-name')).toHaveText('Cascade Air Lines');
+      await expect(page.getByTestId('header-week')).toContainText('Week 1');
+      await expect(page.getByTestId('overview-kpi-cash')).toContainText('$100,000,000.00');
+
+      // Buy AC_NB_180 (SYN-N180) aircraft in Fleet screen
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+
+      // Advance Week 1 -> Week 2 (applies queued aircraft purchase; verify button disables while running)
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 0');
+
+      // Open Route & Aircraft Gantt Timeline Editor
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await page.getByTestId('route-destination').selectOption('APT_PAC');
+      await page.getByTestId('route-fare').fill('150');
+
+      // Exercise local arrival lock <-> departure lock
+      await page.getByTestId('route-lock-mode').selectOption('arrival');
+      const arrDerived = await page.getByTestId('derived-times-summary').textContent();
+      expect(arrDerived).toBeTruthy();
+      await page.getByTestId('route-lock-mode').selectOption('departure');
+
+      // Exercise Auto-Space proposal helper (explicit preview -> apply)
+      await page.getByTestId('route-autospace-btn').click();
+      await expect(page.getByTestId('autospace-proposal-card')).toBeVisible();
+      await page.getByTestId('autospace-apply-btn').click();
+      await expect(page.getByTestId('aircraft-gantt-grid')).toBeVisible();
+
+      // Run non-mutating Forecast preview and verify estimate disclaimer + ECharts curves
+      await page.getByTestId('route-forecast-btn').click();
+      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByTestId('forecast-disclaimer')).toBeVisible();
+      await expect(page.getByTestId('forecast-demand-chart')).toBeVisible();
+      await expect(page.getByTestId('forecast-slot-chart')).toBeVisible();
+
+      // Submit atomic UpsertService + SetAircraftSchedule batch
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible();
+
+      // Advance Week 2 -> Week 3 so the schedule executes, books passengers, flies legs & settles revenue/costs
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
+      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 2');
+
+      // Inspect Financial Statements & Weekly KPIs (ledger-derived revenue, costs, ECharts)
+      await page.getByTestId('nav-reports').click();
+      await expect(page.getByTestId('reports-screen')).toBeVisible();
+      const ticketRevText = (await page.getByTestId('ledger-ticket-revenue').textContent()) ?? '';
+      const opExpText = (await page.getByTestId('ledger-operating-expenses').textContent()) ?? '';
+      expect(ticketRevText).toContain('$');
+      expect(ticketRevText.includes('$0.00')).toBe(false);
+      expect(opExpText).toContain('$');
+      expect(opExpText.includes('$0.00')).toBe(false);
+      await expect(page.getByTestId('weekly-kpi-table')).toBeVisible();
+      await expect(page.getByTestId('reports-profit-chart')).toBeVisible();
+      await expect(page.getByTestId('reports-kpi-chart')).toBeVisible();
+
+      // Visit Map, Airport Market & Rivals screens to confirm all 9 screens render cleanly
+      await page.getByTestId('nav-map').click();
+      await expect(page.getByTestId('world-map-screen')).toBeVisible();
+      await page.getByTestId('nav-airports').click();
+      await expect(page.getByTestId('airport-market-screen')).toBeVisible();
+      await expect(page.getByTestId('airport-detail-panel')).toBeVisible();
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('rivals-screen')).toBeVisible();
+
+      // Export save JSON & re-import as a restored playable world
+      await page.getByTestId('nav-settings').click();
+      await expect(page.getByTestId('settings-screen')).toBeVisible();
+      const downloadPromise = page.waitForEvent('download');
+      await page.getByTestId('settings-export-btn').click();
+      const download = await downloadPromise;
+      const exportedPath = path.join(harness.pgliteDir, 'exported-save.json');
+      await download.saveAs(exportedPath);
+      expect(fs.existsSync(exportedPath)).toBe(true);
+
+      const exportedJson = JSON.parse(fs.readFileSync(exportedPath, 'utf8')) as {
+        readonly format?: string;
+        readonly stateHash?: string;
+      };
+      expect(exportedJson.format).toBe('airline-tycoon-save');
+      expect(exportedJson.stateHash).toMatch(/^[a-f0-9]{64}$/);
+
+      await page.getByTestId('settings-import-file').setInputFiles(exportedPath);
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByTestId('header-week')).toContainText('Week 3');
+      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 2');
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('bilingual en/zh-CN flow: Chinese IME composition, live mid-editor language switch, structured error localization & overflow checks', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('setup-screen')).toBeVisible();
+
+      // Switch live to Simplified Chinese (zh-CN) and verify document.documentElement.lang
+      await page.locator('#language-select').selectOption('zh-CN');
+      await expect(page.getByRole('heading', { name: '航空大亨' })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.lang)).toBe('zh-CN');
+
+      await page.waitForFunction(() => {
+        const sel = document.querySelector('[data-testid="setup-home-airport"]');
+        return sel !== null && sel.querySelectorAll('option').length >= 10;
+      });
+
+      // Simulate real Chinese IME compositionstart -> compositionupdate -> compositionend on airline name input
+      const airlineInput = page.getByTestId('setup-airline-name');
+      await airlineInput.click();
+      await airlineInput.fill('');
+      await airlineInput.evaluate((el) => {
+        const input = el as HTMLInputElement;
+        input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+        input.dispatchEvent(
+          new CompositionEvent('compositionupdate', { bubbles: true, data: 'dongfang' }),
+        );
+        input.dispatchEvent(
+          new CompositionEvent('compositionend', { bubbles: true, data: '东方天际航空' }),
+        );
+      });
+      await airlineInput.fill('东方天际航空');
+      await page.getByTestId('setup-seed').fill('m2d-zh-ime-seed');
+      await page.getByTestId('setup-create-submit').click();
+
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      await expect(page.getByTestId('header-airline-name')).toHaveText('东方天际航空');
+
+      // Trigger structured INSUFFICIENT_CASH error in zh-CN (AC_VL_460 / SYN-V460 costs $210M vs $100M cash)
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      await page.getByTestId('buy-aircraft-AC_VL_460').click();
+      const errBanner = page.getByTestId('api-error-banner');
+      await expect(errBanner).toBeVisible();
+      const errTextZh = (await errBanner.textContent()) ?? '';
+      expect(errTextZh).toContain('INSUFFICIENT_CASH');
+      expect(errTextZh).toContain('可用现金不足');
+      expect(errTextZh).toContain('210,000,000.00');
+      expect(errTextZh).toContain('100,000,000.00');
+
+      // Open Route Editor, populate unsaved form inputs, then switch zh-CN -> en -> zh-CN live mid-editor
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      const versionBefore = await page.getByTestId('header-version').textContent();
+
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await page.getByTestId('route-out-id').fill('SVC_CN_DRAFT');
+      await page.getByTestId('route-fare').fill('225');
+
+      // Live switch zh-CN -> en
+      await page.locator('#language-select').selectOption('en');
+      expect(await page.evaluate(() => document.documentElement.lang)).toBe('en');
+      await expect(page.getByRole('heading', { name: 'Airline Tycoon' })).toBeVisible();
+      // Unsaved draft values and world version must remain intact!
+      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_CN_DRAFT');
+      expect(await page.getByTestId('route-fare').inputValue()).toBe('225');
+      expect(await page.getByTestId('header-version').textContent()).toBe(versionBefore);
+
+      // Verify layout overflow/clipping bounds in English
+      const enOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(enOverflow).toBeLessThanOrEqual(4);
+      const ganttBoxEn = await page.getByTestId('aircraft-gantt-panel').boundingBox();
+      expect(ganttBoxEn && ganttBoxEn.width > 300 && ganttBoxEn.height > 120).toBe(true);
+
+      // Live switch en -> zh-CN and verify layout overflow/clipping in Simplified Chinese
+      await page.locator('#language-select').selectOption('zh-CN');
+      expect(await page.evaluate(() => document.documentElement.lang)).toBe('zh-CN');
+      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_CN_DRAFT');
+      const zhOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(zhOverflow).toBeLessThanOrEqual(4);
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+});

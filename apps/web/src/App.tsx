@@ -1,216 +1,284 @@
-import { asMoneyCents, asSimMinute, asUtcOffsetMinutes, type AirportId } from '@airline-tycoon/shared';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { formatAirportLocalTime, formatUsdCents } from './i18n/format.js';
-import { SUPPORTED_LOCALES, type SupportedLocale } from './i18n/index.js';
+import { useWorldSummaryQuery } from './api/index.js';
+import { StatusBadge } from './components/UiPrimitives.js';
 import {
-  WorldMapCanvas,
-  buildCardinalRigDataset,
-  buildStressPrototypeDataset,
-  resolveLocalizedAirportName,
-  type MapIconOrientationMode,
-  type MapProjectionMode,
-  type MapRuntimeTelemetry,
-  type PrototypeDatasetMode,
-} from './map/index.js';
+  formatDecimalCentsString,
+  formatWeekNumber,
+  translateApiError,
+} from './i18n/format.js';
+import { SUPPORTED_LOCALES, type SupportedLocale } from './i18n/index.js';
+import { AirportMarketScreen } from './screens/AirportMarketScreen.js';
+import { FleetScreen } from './screens/FleetScreen.js';
+import { GlobePrototypeView } from './screens/GlobePrototypeView.js';
+import { OverviewScreen } from './screens/OverviewScreen.js';
+import { ReportsScreen } from './screens/ReportsScreen.js';
+import { RivalsScreen } from './screens/RivalsScreen.js';
+import { RouteEditorScreen } from './screens/RouteEditorScreen.js';
+import { SettingsScreen } from './screens/SettingsScreen.js';
+import { SetupScreen } from './screens/SetupScreen.js';
+import { WorldMapScreen } from './screens/WorldMapScreen.js';
+import { useAppStore, type AppScreenId } from './state/useAppStore.js';
 
-export function App() {
-  const { t, i18n } = useTranslation(['common', 'glossary']);
+const WORLD_SCREENS: readonly AppScreenId[] = [
+  'overview',
+  'map',
+  'airports',
+  'fleet',
+  'routes',
+  'reports',
+  'rivals',
+  'settings',
+];
+
+function AppShell() {
+  const { t, i18n } = useTranslation(['common', 'errors', 'glossary']);
+  const qc = useQueryClient();
   const currentLocale: SupportedLocale = i18n.language === 'zh-CN' ? 'zh-CN' : 'en';
 
-  const [projection, setProjection] = useState<MapProjectionMode>('globe');
-  const [datasetMode, setDatasetMode] = useState<PrototypeDatasetMode>('stress');
-  const [orientationMode, setOrientationMode] = useState<MapIconOrientationMode>('billboard-projected');
-  const [playing, setPlaying] = useState<boolean>(true);
-  const [simMinute, setSimMinute] = useState<number>(360);
-  const [selectedAirportId, setSelectedAirportId] = useState<AirportId | null>(null);
-  const [telemetry, setTelemetry] = useState<MapRuntimeTelemetry | null>(null);
+  const activeScreen = useAppStore((s) => s.activeScreen);
+  const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const activeWorldId = useAppStore((s) => s.activeWorldId);
+  const setActiveWorldId = useAppStore((s) => s.setActiveWorldId);
+  const lastError = useAppStore((s) => s.lastError);
+  const setLastError = useAppStore((s) => s.setLastError);
 
-  const stressDataset = useMemo(() => buildStressPrototypeDataset(), []);
-  const cardinalDataset = useMemo(() => buildCardinalRigDataset(), []);
-  const activeDataset = datasetMode === 'stress' ? stressDataset : cardinalDataset;
-
-  const selectedAirport = useMemo(
-    () => activeDataset.airports.find((ap) => ap.id === selectedAirportId) ?? null,
-    [activeDataset.airports, selectedAirportId],
-  );
-
-  // Bounded animation clock for smooth visual great-circle interpolation preview
-  useEffect(() => {
-    if (!playing || datasetMode !== 'stress') {
-      return;
-    }
-    let rafId = 0;
-    let lastTs = performance.now();
-    const tick = (now: number) => {
-      const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
-      lastTs = now;
-      setSimMinute((prev) => {
-        const next = prev + dtSec * 8;
-        return next > 460 ? 320 : next;
-      });
-      rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [playing, datasetMode]);
-
-  const handleTelemetry = useCallback((next: MapRuntimeTelemetry) => {
-    setTelemetry(next);
-  }, []);
-
-  const sampleCapital = formatUsdCents(asMoneyCents(10_000_000_000), currentLocale);
-  const sampleClock = formatAirportLocalTime(
-    asSimMinute(1380),
-    asUtcOffsetMinutes(480),
-    currentLocale,
-  );
+  const worldQuery = useWorldSummaryQuery(activeWorldId);
+  const world = worldQuery.data ?? null;
 
   const handleLanguageChange = (nextLocale: SupportedLocale) => {
     void i18n.changeLanguage(nextLocale);
   };
 
+  const handleRefresh = () => {
+    setLastError(null);
+    void qc.invalidateQueries();
+  };
+
+  const navItems: readonly AppScreenId[] = ['setup', ...WORLD_SCREENS];
+
   return (
-    <main style={{ fontFamily: 'system-ui, sans-serif', padding: '16px', maxWidth: '1280px', margin: '0 auto' }}>
-      <header style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-        <div>
-          <h1 style={{ margin: 0 }}>{t('common:appTitle')}</h1>
-          <p style={{ margin: '4px 0 0' }}>{t('common:subtitle')}</p>
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      <header className="border-b border-slate-800 bg-slate-900/90 px-4 py-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-lg font-bold tracking-tight text-slate-50">{t('common:appTitle')}</h1>
+            <p className="text-xs text-slate-400">{t('common:subtitle')}</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {world ? (
+              <>
+                <span className="font-semibold text-sky-300" data-testid="header-airline-name">
+                  {world.player.name}
+                </span>
+                <StatusBadge
+                  tone={world.status === 'READY' ? 'success' : world.status === 'RUNNING' ? 'info' : 'danger'}
+                  label={t(`common:worldStatus.${world.status}`)}
+                />
+                <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono" data-testid="header-week">
+                  {t('common:header.weekBadge', { week: formatWeekNumber(world.simMinute) })}
+                </span>
+                <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono" data-testid="header-version">
+                  {t('common:header.versionBadge', { version: world.stateVersion })}
+                </span>
+                <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-semibold text-emerald-300" data-testid="header-cash">
+                  {t('common:header.cashLabel')}: {formatDecimalCentsString(world.player.cashCents, currentLocale)}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRefresh}
+                  className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
+                >
+                  {t('common:header.refreshAction')}
+                </button>
+              </>
+            ) : (
+              <span className="text-slate-400">{t('common:header.noWorldActive')}</span>
+            )}
+
+            <label htmlFor="language-select" className="ml-2 text-slate-300">
+              {t('common:languageSelectorLabel')}
+            </label>
+            <select
+              id="language-select"
+              aria-label={t('common:languageSelectorLabel')}
+              value={currentLocale}
+              onChange={(event) => {
+                handleLanguageChange(event.target.value as SupportedLocale);
+              }}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+            >
+              {SUPPORTED_LOCALES.map((locale) => (
+                <option key={locale} value={locale}>
+                  {t(`common:languages.${locale}`)}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-          <label htmlFor="language-select">{t('common:languageSelectorLabel')}</label>
-          <select
-            id="language-select"
-            aria-label={t('common:languageSelectorLabel')}
-            value={currentLocale}
-            onChange={(event) => {
-              const value = event.target.value as SupportedLocale;
-              handleLanguageChange(value);
-            }}
-          >
-            {SUPPORTED_LOCALES.map((locale) => (
-              <option key={locale} value={locale}>
-                {t(`common:languages.${locale}`)}
-              </option>
-            ))}
-          </select>
-        </div>
+
+        <nav
+          aria-label={t('common:nav.ariaLabel')}
+          className="mx-auto mt-3 flex max-w-7xl flex-wrap gap-1.5"
+        >
+          {navItems.map((screenId) => {
+            const disabled = screenId !== 'setup' && !world;
+            const active = activeScreen === screenId;
+            return (
+              <button
+                key={screenId}
+                type="button"
+                data-testid={`nav-${screenId}`}
+                aria-current={active ? 'page' : undefined}
+                disabled={disabled}
+                onClick={() => {
+                  setActiveScreen(screenId);
+                }}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-sky-500 ${
+                  active
+                    ? 'bg-sky-600 text-white'
+                    : 'border border-slate-800 bg-slate-950/70 text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40'
+                }`}
+              >
+                {t(`common:nav.${screenId}`)}
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
-      <section aria-label={t('common:map.sectionTitle')} style={{ marginBottom: '16px' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', marginBottom: '10px' }}>
-          <strong>{t('common:map.sectionTitle')}</strong>
-          <span>· {t('common:map.offlineBasemapBadge')}</span>
-
-          <label htmlFor="projection-select">{t('common:map.projectionLabel')}</label>
-          <select
-            id="projection-select"
-            data-testid="projection-select"
-            value={projection}
-            onChange={(event) => {
-              setProjection(event.target.value as MapProjectionMode);
-            }}
+      <main className="mx-auto max-w-7xl space-y-4 p-4">
+        {worldQuery.isStale && world && (
+          <div
+            role="status"
+            data-testid="stale-data-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"
           >
-            <option value="globe">{t('common:map.projectionGlobe')}</option>
-            <option value="mercator">{t('common:map.projectionMercator')}</option>
-          </select>
+            <span>▲ {t('common:states.staleData', { version: world.stateVersion })}</span>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              className="rounded border border-amber-500/60 px-2 py-0.5 text-xs font-medium text-amber-100"
+            >
+              {t('common:header.refreshAction')}
+            </button>
+          </div>
+        )}
 
-          <label htmlFor="dataset-mode-select">{t('common:map.modeLabel')}</label>
-          <select
-            id="dataset-mode-select"
-            data-testid="dataset-mode-select"
-            value={datasetMode}
-            onChange={(event) => {
-              setDatasetMode(event.target.value as PrototypeDatasetMode);
-            }}
+        {lastError && (
+          <div
+            role="alert"
+            data-testid="api-error-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-600/70 bg-rose-950/70 px-3 py-2 text-xs text-rose-100"
           >
-            <option value="stress">{t('common:map.modeStress')}</option>
-            <option value="cardinal">{t('common:map.modeCardinal')}</option>
-          </select>
+            <span>
+              ✕ [{lastError.code}] {translateApiError(t, lastError, currentLocale)}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setLastError(null);
+              }}
+              className="rounded border border-rose-500/60 px-2 py-0.5 text-xs text-rose-100 hover:bg-rose-900"
+            >
+              {t('common:states.dismiss')}
+            </button>
+          </div>
+        )}
 
-          <label htmlFor="orientation-mode-select">{t('common:map.orientationLabel')}</label>
-          <select
-            id="orientation-mode-select"
-            data-testid="orientation-mode-select"
-            value={orientationMode}
-            onChange={(event) => {
-              setOrientationMode(event.target.value as MapIconOrientationMode);
-            }}
-          >
-            <option value="billboard-projected">{t('common:map.orientationBillboardProjected')}</option>
-            <option value="surface-flat">{t('common:map.orientationSurfaceFlat')}</option>
-          </select>
+        {activeScreen === 'setup' && <SetupScreen />}
+        {activeScreen !== 'setup' && worldQuery.isLoading && (
+          <p className="text-sm text-slate-400">{t('common:states.loading')}</p>
+        )}
+        {activeScreen !== 'setup' && world && (
+          <>
+            {activeScreen === 'overview' && <OverviewScreen world={world} locale={currentLocale} />}
+            {activeScreen === 'map' && <WorldMapScreen world={world} locale={currentLocale} />}
+            {activeScreen === 'airports' && (
+              <AirportMarketScreen world={world} locale={currentLocale} />
+            )}
+            {activeScreen === 'fleet' && <FleetScreen world={world} locale={currentLocale} />}
+            {activeScreen === 'routes' && <RouteEditorScreen world={world} locale={currentLocale} />}
+            {activeScreen === 'reports' && <ReportsScreen world={world} locale={currentLocale} />}
+            {activeScreen === 'rivals' && <RivalsScreen world={world} locale={currentLocale} />}
+            {activeScreen === 'settings' && (
+              <SettingsScreen
+                world={world}
+                locale={currentLocale}
+                onChangeLocale={handleLanguageChange}
+              />
+            )}
+          </>
+        )}
+      </main>
 
-          <button
-            type="button"
-            data-testid="playback-toggle"
-            onClick={() => {
-              setPlaying((p) => !p);
-            }}
-          >
-            {playing ? t('common:map.playbackPause') : t('common:map.playbackPlay')}
-          </button>
-
-          <span data-testid="sim-minute-label">
-            {t('common:map.simMinuteLabel', { minute: Math.round(simMinute) })}
-          </span>
+      {/* Authoritative Bankruptcy Pause Dialog */}
+      {world?.pausedForBankruptcy && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bankruptcy-dialog-title"
+          data-testid="bankruptcy-dialog"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-rose-600/80 bg-slate-900 p-5 shadow-xl">
+            <h2 id="bankruptcy-dialog-title" className="text-base font-bold text-rose-200">
+              ✕ {t('common:bankruptcy.title')}
+            </h2>
+            <p className="mt-2 text-sm text-slate-200">
+              {t('common:bankruptcy.body', { week: formatWeekNumber(world.simMinute) })}
+            </p>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveWorldId(null);
+                  setActiveScreen('setup');
+                }}
+                className="rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                {t('common:bankruptcy.newWorldAction')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveScreen('settings');
+                }}
+                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"
+              >
+                {t('common:bankruptcy.loadSaveAction')}
+              </button>
+            </div>
+          </div>
         </div>
+      )}
+    </div>
+  );
+}
 
-        <WorldMapCanvas
-          airports={activeDataset.airports}
-          routes={activeDataset.routes}
-          flights={activeDataset.flights}
-          simMinute={simMinute}
-          projection={projection}
-          locale={currentLocale}
-          iconOrientationMode={orientationMode}
-          selectedAirportId={selectedAirportId}
-          onSelectAirport={setSelectedAirportId}
-          onTelemetry={handleTelemetry}
-          heightPx={540}
-        />
+export function App() {
+  const queryClient = useMemo(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            retry: false,
+            refetchOnWindowFocus: false,
+          },
+        },
+      }),
+    [],
+  );
 
-        <div style={{ marginTop: '8px', fontSize: '0.9rem', display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
-          <span data-testid="map-worker-status">
-            {telemetry?.workerLoaded
-              ? t('common:map.statusWorkerReady')
-              : t('common:map.statusWorkerPending')}
-          </span>
-          <span data-testid="map-aa-status">
-            {telemetry?.webglAntialiasActual
-              ? t('common:map.statusAntialiasOn')
-              : t('common:map.statusAntialiasOff')}
-          </span>
-          <span data-testid="map-telemetry-summary">
-            {t('common:map.telemetrySummary', {
-              airports: telemetry?.airportCount ?? activeDataset.airports.length,
-              routes: telemetry?.routeCount ?? activeDataset.routes.length,
-              segments: telemetry?.routeSegmentCount ?? 0,
-              flights: telemetry?.activeFlightCount ?? 0,
-              p50: telemetry ? telemetry.p50FrameMs.toFixed(1) : '0.0',
-              p95: telemetry ? telemetry.p95FrameMs.toFixed(1) : '0.0',
-            })}
-          </span>
-        </div>
-        <p style={{ margin: '6px 0 0', fontSize: '0.9rem' }} data-testid="selected-airport-status">
-          {selectedAirport
-            ? t('common:map.selectedAirport', {
-                iata: selectedAirport.iataCode,
-                name: resolveLocalizedAirportName(selectedAirport, currentLocale),
-              })
-            : t('common:map.noAirportSelected')}
-        </p>
-      </section>
+  const isGlobePrototype =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('prototype') === 'globe';
 
-      <section style={{ fontSize: '0.9rem', borderTop: '1px solid #cbd5e1', paddingTop: '10px' }}>
-        <p>{t('common:finance.currencyNotice')}</p>
-        <p>{t('common:finance.cashSample', { amount: sampleCapital })}</p>
-        <p>{t('common:time.fixedStandardTimeBadge')}</p>
-        <p>{t('common:time.localClockSample', { iata: 'SHN', formatted: sampleClock.formatted })}</p>
-        <p>{t('common:forecast.estimateDisclaimer')}</p>
-      </section>
-    </main>
+  return (
+    <QueryClientProvider client={queryClient}>
+      {isGlobePrototype ? <GlobePrototypeView /> : <AppShell />}
+    </QueryClientProvider>
   );
 }

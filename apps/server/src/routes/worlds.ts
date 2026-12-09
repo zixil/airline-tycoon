@@ -4,6 +4,7 @@ import {
   AdvanceWorldResponseSchema,
   CommandBatchSchema,
   CreateWorldRequestSchema,
+  DefaultCatalogResponseSchema,
   FleetQuerySchema,
   ForecastRequestSchema,
   ForecastResponseSchema,
@@ -25,6 +26,12 @@ import { DEFAULT_MAX_SAVE_BUNDLE_BYTES } from '../persistence/index.js';
 import type { WorldService } from '../services/worldService.js';
 
 export function registerWorldRoutes(app: FastifyInstance, worldService: WorldService): void {
+  // GET /api/v1/catalog/default
+  app.get('/api/v1/catalog/default', (_request, reply) => {
+    const catalog = worldService.getDefaultCatalogSummary();
+    return reply.status(200).send(DefaultCatalogResponseSchema.parse(catalog));
+  });
+
   // POST /api/v1/worlds
   app.post('/api/v1/worlds', async (request, reply) => {
     const body = CreateWorldRequestSchema.parse(request.body);

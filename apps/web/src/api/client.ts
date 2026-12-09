@@ -1,0 +1,240 @@
+import {
+  AdvanceWorldResponseSchema,
+  ApiErrorEnvelopeSchema,
+  DefaultCatalogResponseSchema,
+  ForecastResponseSchema,
+  GetFleetResponseSchema,
+  GetJobResponseSchema,
+  GetReportsResponseSchema,
+  ListAirportsResponseSchema,
+  ListRoutesResponseSchema,
+  ListWorldsResponseSchema,
+  SubmitCommandBatchResponseSchema,
+  WorldSummaryResponseSchema,
+  type AdvanceWorldRequest,
+  type AdvanceWorldResponse,
+  type ApiErrorEnvelope,
+  type CommandBatch,
+  type CreateWorldRequest,
+  type DefaultCatalogResponse,
+  type ErrorCode,
+  type ForecastResponse,
+  type GetFleetResponse,
+  type GetJobResponse,
+  type GetReportsResponse,
+  type JobId,
+  type ListAirportsResponse,
+  type ListRoutesResponse,
+  type ListWorldsResponse,
+  type SubmitCommandBatchResponse,
+  type WorldId,
+  type WorldSummaryResponse,
+} from '@airline-tycoon/shared';
+
+export class ApiClientError extends Error {
+  public readonly statusCode: number;
+  public readonly code: ErrorCode;
+  public readonly details: unknown;
+  public readonly params: Readonly<Record<string, string | number | boolean>> | undefined;
+  public readonly requestId: string;
+
+  constructor(params: {
+    readonly statusCode: number;
+    readonly error: ApiErrorEnvelope['error'];
+    readonly requestId: string;
+  }) {
+    super(params.error.message);
+    this.name = 'ApiClientError';
+    this.statusCode = params.statusCode;
+    this.code = params.error.code;
+    this.details = params.error.details;
+    this.params = params.error.params;
+    this.requestId = params.requestId;
+  }
+
+  public toEnvelopeError(): ApiErrorEnvelope['error'] {
+    return {
+      code: this.code,
+      message: this.message,
+      ...(this.details !== undefined ? { details: this.details } : {}),
+      ...(this.params !== undefined ? { params: { ...this.params } } : {}),
+    };
+  }
+}
+
+function getApiBaseUrl(): string {
+  const configured = (import.meta.env as { readonly VITE_API_BASE_URL?: string }).VITE_API_BASE_URL;
+  return configured ? configured.replace(/\/+$/, '') : '';
+}
+
+async function requestJson<T>(
+  path: string,
+  parser: { parse: (input: unknown) => T },
+  init?: RequestInit,
+): Promise<T> {
+  const url = `${getApiBaseUrl()}${path}`;
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const response = await fetch(url, {
+    ...init,
+    headers,
+  });
+
+  const text = await response.text();
+  let parsedBody: unknown = null;
+  if (text.length > 0) {
+    try {
+      parsedBody = JSON.parse(text) as unknown;
+    } catch {
+      parsedBody = null;
+    }
+  }
+
+  if (!response.ok) {
+    const envCheck = ApiErrorEnvelopeSchema.safeParse(parsedBody);
+    if (envCheck.success) {
+      throw new ApiClientError({
+        statusCode: response.status,
+        error: envCheck.data.error,
+        requestId: envCheck.data.requestId,
+      });
+    }
+    throw new ApiClientError({
+      statusCode: response.status,
+      error: {
+        code: response.status === 404 ? 'NOT_FOUND' : response.status === 403 ? 'FORBIDDEN' : 'INTERNAL_ERROR',
+        message: text || `HTTP ${String(response.status)}`,
+      },
+      requestId: 'client-fallback',
+    });
+  }
+
+  return parser.parse(parsedBody);
+}
+
+export async function fetchDefaultCatalog(): Promise<DefaultCatalogResponse> {
+  return requestJson('/api/v1/catalog/default', DefaultCatalogResponseSchema);
+}
+
+export async function listWorlds(): Promise<ListWorldsResponse> {
+  return requestJson('/api/v1/worlds', ListWorldsResponseSchema);
+}
+
+export async function createWorld(payload: CreateWorldRequest): Promise<WorldSummaryResponse> {
+  return requestJson('/api/v1/worlds', WorldSummaryResponseSchema, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getWorldSummary(worldId: WorldId): Promise<WorldSummaryResponse> {
+  return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}`, WorldSummaryResponseSchema);
+}
+
+export async function listAirports(
+  worldId: WorldId,
+  query?: { readonly page?: number; readonly pageSize?: number; readonly region?: string; readonly search?: string },
+): Promise<ListAirportsResponse> {
+  const params = new URLSearchParams();
+  params.set('page', String(query?.page ?? 1));
+  params.set('pageSize', String(query?.pageSize ?? 200));
+  if (query?.region) params.set('region', query.region);
+  if (query?.search) params.set('search', query.search);
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/airports?${params.toString()}`,
+    ListAirportsResponseSchema,
+  );
+}
+
+export async function listRoutes(
+  worldId: WorldId,
+  query?: { readonly scope?: 'public' | 'own'; readonly page?: number; readonly pageSize?: number },
+): Promise<ListRoutesResponse> {
+  const params = new URLSearchParams();
+  params.set('scope', query?.scope ?? 'public');
+  params.set('page', String(query?.page ?? 1));
+  params.set('pageSize', String(query?.pageSize ?? 200));
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/routes?${params.toString()}`,
+    ListRoutesResponseSchema,
+  );
+}
+
+export async function getFleet(worldId: WorldId): Promise<GetFleetResponse> {
+  return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/fleet`, GetFleetResponseSchema);
+}
+
+export async function forecastBatch(
+  worldId: WorldId,
+  batch: CommandBatch,
+): Promise<ForecastResponse> {
+  return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/forecast`, ForecastResponseSchema, {
+    method: 'POST',
+    body: JSON.stringify({ batch }),
+  });
+}
+
+export async function submitCommandBatch(
+  worldId: WorldId,
+  batch: CommandBatch,
+): Promise<SubmitCommandBatchResponse> {
+  return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/commands`, SubmitCommandBatchResponseSchema, {
+    method: 'POST',
+    body: JSON.stringify(batch),
+  });
+}
+
+export async function advanceWorld(
+  worldId: WorldId,
+  payload: AdvanceWorldRequest,
+): Promise<AdvanceWorldResponse> {
+  return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/advance`, AdvanceWorldResponseSchema, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getJob(worldId: WorldId, jobId: JobId): Promise<GetJobResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/jobs/${encodeURIComponent(jobId)}`,
+    GetJobResponseSchema,
+  );
+}
+
+export async function getReports(
+  worldId: WorldId,
+  query?: { readonly fromWeek?: number; readonly toWeek?: number },
+): Promise<GetReportsResponse> {
+  const params = new URLSearchParams();
+  if (query?.fromWeek !== undefined) params.set('fromWeek', String(query.fromWeek));
+  if (query?.toWeek !== undefined) params.set('toWeek', String(query.toWeek));
+  const suffix = params.toString() ? `?${params.toString()}` : '';
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/reports${suffix}`,
+    GetReportsResponseSchema,
+  );
+}
+
+export async function exportWorldSave(worldId: WorldId): Promise<Record<string, unknown>> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/export`,
+    {
+      parse: (input: unknown) => {
+        if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+          throw new Error('Invalid save bundle response');
+        }
+        return input as Record<string, unknown>;
+      },
+    },
+  );
+}
+
+export async function importWorldSave(bundle: unknown): Promise<WorldSummaryResponse> {
+  return requestJson('/api/v1/worlds/import', WorldSummaryResponseSchema, {
+    method: 'POST',
+    body: JSON.stringify(bundle),
+  });
+}

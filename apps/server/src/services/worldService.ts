@@ -13,6 +13,7 @@ import {
   type CatalogId,
   type CommandBatch,
   type CreateWorldRequest,
+  type DefaultCatalogResponse,
   type ErrorCode,
   type FleetQuery,
   type ForecastResponse,
@@ -134,6 +135,16 @@ export class WorldService {
       this.coordinator.registerCatalogBundle(this.defaultCatalogCache.bundle);
     }
     return this.defaultCatalogCache;
+  }
+
+  public getDefaultCatalogSummary(): DefaultCatalogResponse {
+    const { bundle } = this.getDefaultCatalog();
+    return {
+      catalogId: bundle.catalogId,
+      version: bundle.version,
+      airports: bundle.airports,
+      aircraftTypes: bundle.aircraftTypes,
+    };
   }
 
   private async ensureCatalogAvailable(

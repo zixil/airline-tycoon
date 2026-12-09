@@ -165,7 +165,7 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
     });
 
     try {
-      await page.goto(server.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${server.baseUrl}/?prototype=globe`, { waitUntil: 'domcontentloaded' });
       const initialTelemetry = await waitForMapReady(page);
 
       expect(initialTelemetry.webgl2Supported).toBe(true);
@@ -336,7 +336,7 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
     });
 
     try {
-      await page.goto(server.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${server.baseUrl}/?prototype=globe`, { waitUntil: 'domcontentloaded' });
       await waitForMapReady(page);
 
       // Switch to Cardinal N/E/S/W inspection rig
@@ -497,7 +497,7 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       }
       expect(ready).toBe(true);
 
-      await page.goto(devUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${devUrl}/?prototype=globe`, { waitUntil: 'domcontentloaded' });
       const devTelemetry = await waitForMapReady(page);
 
       expect(devTelemetry.webgl2Supported).toBe(true);
@@ -550,7 +550,7 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
         } as typeof HTMLCanvasElement.prototype.getContext;
       });
 
-      await page.goto(server.baseUrl, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${server.baseUrl}/?prototype=globe`, { waitUntil: 'domcontentloaded' });
       await expect(page.getByTestId('map-webgl-fallback')).toBeVisible();
       await expect(page.getByTestId('map-webgl-fallback')).toContainText(
         'WebGL2 Graphics Unavailable',

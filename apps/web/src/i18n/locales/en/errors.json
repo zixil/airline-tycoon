@@ -10,6 +10,7 @@
   "WORLD_BUSY": "World {{worldId}} already has an active simulation job.",
   "MAINTENANCE_WINDOW": "Schedule lacks a contiguous 420-minute maintenance window at base.",
   "SCHEDULE_TRANSITION": "Schedule revision conflicts with frozen commitments or transition continuity.",
+  "SCHEDULE_TRANSITION_WITH_SAFE_MINUTE": "Schedule revision conflicts with frozen commitments. Earliest safe transition minute: {{earliestSafeMinute}}.",
   "PARTNER_LIMIT": "Partnership limit ({{maxPartners}}) reached.",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }
