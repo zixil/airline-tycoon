@@ -30,5 +30,30 @@
   },
   "forecast": {
     "estimateDisclaimer": "Forecasts are estimates based on current assumptions, not guaranteed results."
+  },
+  "map": {
+    "sectionTitle": "Globe & Route Renderer Prototype",
+    "projectionLabel": "Projection",
+    "projectionGlobe": "3D Globe",
+    "projectionMercator": "Flat Mercator",
+    "modeLabel": "Prototype Dataset",
+    "modeStress": "1,000 Aircraft / 5,000 Routes",
+    "modeCardinal": "Cardinal N/E/S/W Heading Rig",
+    "orientationLabel": "Aircraft Orientation",
+    "orientationBillboardProjected": "Billboard (Geodesic Screen Heading)",
+    "orientationSurfaceFlat": "Surface-Aligned (Flat Tangent)",
+    "playbackPlay": "Play",
+    "playbackPause": "Pause",
+    "simMinuteLabel": "Simulation minute: {{minute}}",
+    "telemetrySummary": "Airports: {{airports}} · Routes: {{routes}} ({{segments}} segments) · Active aircraft: {{flights}} · Frame p50/p95: {{p50}}ms / {{p95}}ms",
+    "statusWorkerReady": "MapLibre Worker: Ready",
+    "statusWorkerPending": "MapLibre Worker: Initializing",
+    "statusAntialiasOn": "WebGL2 Antialias: On",
+    "statusAntialiasOff": "WebGL2 Antialias: Off",
+    "webglUnavailableTitle": "WebGL2 Graphics Unavailable",
+    "webglUnavailableBody": "This browser environment does not support WebGL2 required for the interactive globe map. Core management tables remain available.",
+    "selectedAirport": "Selected airport: {{iata}} — {{name}}",
+    "noAirportSelected": "Click any airport on the map to inspect its localized label.",
+    "offlineBasemapBadge": "100% Offline Vector Basemap"
   }
 }

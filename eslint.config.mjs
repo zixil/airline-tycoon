@@ -54,6 +54,8 @@ export default defineConfig(
       '**/node_modules/**',
       '**/coverage/**',
       '**/.pglite/**',
+      '**/test-results/**',
+      '**/playwright-report/**',
       'packages/database/src/migrations/**',
     ],
   },
@@ -66,6 +68,7 @@ export default defineConfig(
           allowDefaultProject: [
             'eslint.config.mjs',
             'vitest.config.ts',
+            'playwright.config.ts',
             'apps/web/vite.config.ts',
             'packages/database/drizzle.config.ts',
           ],
@@ -259,9 +262,9 @@ export default defineConfig(
     },
   },
   {
-    files: ['**/*.config.{ts,mjs,js}', '**/*.test.{ts,tsx}'],
+    files: ['**/*.config.{ts,mjs,js}', '**/*.test.{ts,tsx}', '**/*.spec.{ts,tsx}'],
     languageOptions: {
-      globals: { ...globals.node },
+      globals: { ...globals.node, ...globals.browser },
     },
     rules: {
       '@typescript-eslint/no-unsafe-assignment': 'off',

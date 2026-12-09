@@ -1,0 +1,209 @@
+{
+  "type": "FeatureCollection",
+  "name": "world-basemap-offline-v1",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "id": "north-america", "name": "North America", "region": "NA" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-166, 65], [-162, 55], [-148, 60], [-136, 58], [-128, 50], [-124, 42],
+          [-120, 34], [-112, 24], [-105, 20], [-92, 15], [-83, 9], [-78, 8],
+          [-82, 14], [-88, 21], [-97, 22], [-95, 29], [-82, 25], [-80, 32],
+          [-75, 36], [-70, 42], [-60, 46], [-55, 52], [-64, 60], [-78, 62],
+          [-82, 52], [-94, 58], [-92, 68], [-115, 70], [-140, 70], [-160, 71],
+          [-166, 65]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "greenland", "name": "Greenland", "region": "NA" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-52, 60], [-44, 60], [-36, 66], [-22, 72], [-18, 80], [-35, 83],
+          [-58, 81], [-70, 76], [-56, 68], [-52, 60]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "cuba-caribbean", "name": "Caribbean", "region": "NA" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-84, 22], [-75, 20], [-74, 21], [-80, 23], [-84, 22]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "south-america", "name": "South America", "region": "SA" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-78, 9], [-81, -4], [-77, -12], [-71, -18], [-72, -35], [-74, -48],
+          [-68, -55], [-63, -42], [-57, -35], [-48, -26], [-39, -14], [-35, -6],
+          [-48, 0], [-56, 6], [-65, 11], [-75, 11], [-78, 9]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "europe-asia", "name": "Eurasia", "region": "EU-AS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-9, 37], [-5, 36], [3, 43], [12, 42], [16, 38], [23, 37], [28, 41],
+          [26, 36], [36, 36], [35, 31], [39, 21], [44, 13], [54, 17], [59, 22],
+          [51, 26], [56, 27], [66, 25], [73, 19], [77, 8], [80, 14], [88, 22],
+          [96, 16], [100, 7], [103, 1], [104, 10], [109, 13], [107, 21],
+          [116, 22], [122, 31], [120, 38], [126, 35], [129, 36], [131, 43],
+          [141, 48], [142, 55], [156, 51], [162, 60], [178, 66], [170, 70],
+          [145, 72], [115, 74], [95, 76], [70, 72], [50, 69], [36, 69],
+          [28, 71], [18, 69], [10, 64], [5, 59], [11, 56], [18, 60], [22, 64],
+          [28, 60], [18, 54], [9, 54], [4, 52], [-4, 48], [-1, 44], [-9, 43],
+          [-9, 37]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "british-isles", "name": "British Isles", "region": "EU" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-6, 50], [1, 51], [1, 53], [-2, 58], [-6, 58], [-6, 54], [-10, 52], [-6, 50]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "iceland", "name": "Iceland", "region": "EU" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-24, 64], [-14, 64], [-14, 66], [-23, 66], [-24, 64]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "africa", "name": "Africa", "region": "AF" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-17, 15], [-14, 8], [-5, 5], [6, 4], [10, -2], [14, -15], [18, -34],
+          [28, -33], [35, -24], [41, -12], [41, -2], [51, 11], [43, 12],
+          [38, 22], [33, 31], [22, 33], [11, 37], [0, 36], [-6, 35], [-13, 27],
+          [-17, 15]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "madagascar", "name": "Madagascar", "region": "AF" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [44, -25], [47, -25], [50, -15], [49, -12], [44, -18], [44, -25]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "japan", "name": "Japan", "region": "AS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [130, 31], [134, 34], [140, 35], [142, 41], [145, 44], [141, 45],
+          [139, 39], [135, 36], [130, 34], [130, 31]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "taiwan", "name": "Taiwan", "region": "AS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [120, 22], [122, 22], [122, 25], [120, 25], [120, 22]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "philippines", "name": "Philippines", "region": "AS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [120, 14], [123, 12], [126, 7], [125, 13], [122, 18], [120, 18], [120, 14]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "sumatra-java", "name": "Sumatra-Java", "region": "AS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [95, 5], [101, 0], [106, -6], [114, -8], [114, -7], [105, -5], [99, 2], [95, 5]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "borneo", "name": "Borneo", "region": "AS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [109, -3], [116, -4], [119, 1], [117, 7], [112, 3], [109, 1], [109, -3]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "new-guinea", "name": "New Guinea", "region": "OC" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [132, -2], [141, -8], [150, -10], [148, -7], [141, -3], [134, -1], [132, -2]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "australia", "name": "Australia", "region": "OC" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [114, -22], [115, -34], [128, -32], [138, -35], [147, -38], [153, -28],
+          [145, -15], [142, -11], [136, -12], [129, -15], [122, -18], [114, -22]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "new-zealand", "name": "New Zealand", "region": "OC" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [167, -46], [171, -44], [176, -39], [174, -35], [172, -40], [167, -45], [167, -46]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "id": "antarctica", "name": "Antarctica", "region": "AQ" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-180, -84], [180, -84], [180, -72], [140, -67], [90, -67], [40, -68],
+          [0, -70], [-55, -64], [-70, -73], [-120, -74], [-180, -75], [-180, -84]
+        ]]
+      }
+    }
+  ]
+}

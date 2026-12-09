@@ -30,5 +30,30 @@
   },
   "forecast": {
     "estimateDisclaimer": "预测结果基于当前假设估算，不代表最终保证收益。"
+  },
+  "map": {
+    "sectionTitle": "地球与航线渲染原型",
+    "projectionLabel": "地图投影",
+    "projectionGlobe": "3D 地球",
+    "projectionMercator": "平面墨卡托",
+    "modeLabel": "原型数据集",
+    "modeStress": "1,000 架飞机 / 5,000 条航线",
+    "modeCardinal": "四向航向（北/东/南/西）校准台",
+    "orientationLabel": "飞机图标朝向模式",
+    "orientationBillboardProjected": "屏幕公告板（大圆切线投影航向）",
+    "orientationSurfaceFlat": "地表贴合（切平面朝向）",
+    "playbackPlay": "播放",
+    "playbackPause": "暂停",
+    "simMinuteLabel": "模拟分钟：{{minute}}",
+    "telemetrySummary": "机场：{{airports}} · 航线：{{routes}}（{{segments}} 段）· 在飞航班：{{flights}} · 帧耗时 p50/p95：{{p50}}ms / {{p95}}ms",
+    "statusWorkerReady": "MapLibre Worker：就绪",
+    "statusWorkerPending": "MapLibre Worker：初始化中",
+    "statusAntialiasOn": "WebGL2 抗锯齿：已开启",
+    "statusAntialiasOff": "WebGL2 抗锯齿：未开启",
+    "webglUnavailableTitle": "无法启用 WebGL2 图形渲染",
+    "webglUnavailableBody": "当前浏览器环境不支持交互式地球地图所需的 WebGL2。核心运营与表格视图仍可正常使用。",
+    "selectedAirport": "已选机场：{{iata}} — {{name}}",
+    "noAirportSelected": "点击地图上的任意机场以查看本地化名称。",
+    "offlineBasemapBadge": "100% 离线矢量底图"
   }
 }
