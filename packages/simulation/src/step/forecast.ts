@@ -508,6 +508,12 @@ export function forecastCommandBatch(params: {
       case 'EndPartnership':
       case 'SetPartnerLimit':
         break;
+      case 'EstablishBase':
+      case 'CloseBase':
+        if (catalog.airports.has(cmd.airportId)) {
+          touchedAirportIds.add(cmd.airportId);
+        }
+        break;
     }
   }
 

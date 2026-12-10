@@ -11,6 +11,7 @@ import {
   type ThroughServiceId,
 } from '@airline-tycoon/shared';
 import {
+  DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
   DEFAULT_ECONOMIC_CONFIG,
   MAX_THROUGH_ELAPSED_MINUTES,
   SEGMENT_COEFFICIENTS,
@@ -19,8 +20,10 @@ import {
   allocateBookingEpoch,
   applyCommandBatch,
   computeAircraftSaleProceedsCents,
+  computeAirlineWeeklyOverheadCents,
   computeLegOperatingCost,
   computeWeeklyDepreciationCents,
+  getAirlineOperatingBaseIds,
   getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   getStaticCatalogOdDemandTable,
@@ -110,20 +113,24 @@ function resolveEffectiveEconomicConfig(
       overrides?.passengerServiceCents ?? DEFAULT_ECONOMIC_CONFIG.passengerServiceCents,
     weeklyOverheadCents:
       overrides?.weeklyOverheadCents ?? DEFAULT_ECONOMIC_CONFIG.weeklyOverheadCents,
+    extraBaseWeeklyOverheadCents:
+      overrides?.extraBaseWeeklyOverheadCents ??
+      DEFAULT_ECONOMIC_CONFIG.extraBaseWeeklyOverheadCents,
     permittedFinancingCents:
       overrides?.permittedFinancingCents ?? DEFAULT_ECONOMIC_CONFIG.permittedFinancingCents,
   };
 }
 
-function countHomeSpokesAndActiveThroughOds(
+function countBaseSpokesAndActiveThroughOds(
   state: WorldState,
   airlineId: AirlineId,
-  homeAirportId: AirportId,
+  operatingBaseIds: readonly AirportId[],
   candidateOwnAircraftIds?: readonly AircraftId[],
   candidateOwnThroughServiceIds?: readonly ThroughServiceId[],
 ): { readonly homeSpokeCount: number; readonly activeThroughOdCount: number } {
   const activeSvcIds = new Set<string>();
-  const homeSpokes = new Set<string>();
+  const baseSet = new Set<AirportId>(operatingBaseIds);
+  const baseSpokes = new Set<string>();
 
   const fleetIter = candidateOwnAircraftIds
     ? candidateOwnAircraftIds.map((id) => state.fleet[id])
@@ -148,10 +155,18 @@ function countHomeSpokesAndActiveThroughOds(
           continue;
         }
         activeSvcIds.add(svc.id);
-        if (svc.originId === homeAirportId) {
-          homeSpokes.add(svc.destinationId);
-        } else if (svc.destinationId === homeAirportId) {
-          homeSpokes.add(svc.originId);
+        if (baseSet.has(svc.originId)) {
+          baseSpokes.add(
+            operatingBaseIds.length === 1
+              ? svc.destinationId
+              : `${svc.originId}:${svc.destinationId}`,
+          );
+        } else if (baseSet.has(svc.destinationId)) {
+          baseSpokes.add(
+            operatingBaseIds.length === 1
+              ? svc.originId
+              : `${svc.destinationId}:${svc.originId}`,
+          );
         }
       }
     }
@@ -181,7 +196,7 @@ function countHomeSpokesAndActiveThroughOds(
   }
 
   return {
-    homeSpokeCount: homeSpokes.size,
+    homeSpokeCount: baseSpokes.size,
     activeThroughOdCount: throughOds.size,
   };
 }
@@ -407,17 +422,27 @@ function evaluateSingleEpochForAirline(params: {
     ...(candidateOwnAircraftIds ? { candidateOwnAircraftIds } : {}),
   });
 
+  const airlineForOverhead = prepared.airlines[airlineId];
+  const weeklyOverheadCents = computeAirlineWeeklyOverheadCents({
+    operatingBaseCount: airlineForOverhead
+      ? getAirlineOperatingBaseIds(airlineForOverhead).length
+      : 1,
+    baseWeeklyOverheadCents: economicConfig.weeklyOverheadCents,
+    extraBaseWeeklyOverheadCents:
+      prepared.settings.extraBaseWeeklyOverheadCents ?? economicConfig.extraBaseWeeklyOverheadCents,
+  });
+
   const operationalProfitCents =
     revenueCents -
     legOperatingCostCents -
-    economicConfig.weeklyOverheadCents -
+    weeklyOverheadCents -
     depreciationCents;
 
   return {
     epochMinute,
     revenueCents,
     legOperatingCostCents,
-    weeklyOverheadCents: economicConfig.weeklyOverheadCents,
+    weeklyOverheadCents,
     depreciationCents,
     operationalProfitCents,
     boardedPassengers,
@@ -530,10 +555,10 @@ export function createAiRoundBaselineCache(params: {
     baselineOdClosureNeighbors.set(k, [...set]);
   }
 
-  const netCounts = countHomeSpokesAndActiveThroughOds(
+  const netCounts = countBaseSpokesAndActiveThroughOds(
     state,
     airlineId,
-    airline.homeAirportId,
+    getAirlineOperatingBaseIds(airline),
     ownAircraftIds,
     ownThroughServiceIds,
   );
@@ -1006,6 +1031,12 @@ export function evaluateAiCandidateForecast(params: {
       case 'AcceptPartnership':
       case 'EndPartnership':
       case 'SetPartnerLimit':
+      case 'CloseBase':
+        break;
+      case 'EstablishBase':
+        totalPurchasePriceCents +=
+          baselineState.settings.baseEstablishmentCostCents ??
+          DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
         break;
     }
   }
@@ -1141,6 +1172,8 @@ export function evaluateAiCandidateForecast(params: {
       case 'AcceptPartnership':
       case 'EndPartnership':
       case 'SetPartnerLimit':
+      case 'EstablishBase':
+      case 'CloseBase':
         hasImmediateCommand = true;
         earliestCommandEffectiveMinute = nextBoundaryNum;
         break;
@@ -1350,13 +1383,17 @@ export function evaluateAiCandidateForecast(params: {
       candidateOwnAircraftIds,
     });
 
+    const weekOpCostDelta =
+      candWeek.legOperatingCostCents -
+      baseWeek.legOperatingCostCents +
+      (candWeek.weeklyOverheadCents - baseWeek.weeklyOverheadCents);
+
     if (offset === steadyOffset) {
-      steadyOpCostDelta = candWeek.legOperatingCostCents - baseWeek.legOperatingCostCents;
+      steadyOpCostDelta = weekOpCostDelta;
     }
 
     sumRevDelta += (candWeek.revenueCents - baseWeek.revenueCents) * weightWeeks;
-    sumOpCostDelta +=
-      (candWeek.legOperatingCostCents - baseWeek.legOperatingCostCents) * weightWeeks;
+    sumOpCostDelta += weekOpCostDelta * weightWeeks;
     sumDeprDelta += (candWeek.depreciationCents - baseWeek.depreciationCents) * weightWeeks;
     sumProfitDelta +=
       (candWeek.operationalProfitCents - baseWeek.operationalProfitCents) * weightWeeks;
@@ -1383,11 +1420,20 @@ export function evaluateAiCandidateForecast(params: {
   );
   const baselineWeeklyPassengers = baseline.baselineTotalWeeklyPassengers;
 
+  const airline = postBatchState.airlines[airlineId];
+  const postWeeklyOverheadCents = computeAirlineWeeklyOverheadCents({
+    operatingBaseCount: airline ? getAirlineOperatingBaseIds(airline).length : 1,
+    baseWeeklyOverheadCents: economicConfig.weeklyOverheadCents,
+    extraBaseWeeklyOverheadCents:
+      postBatchState.settings.extraBaseWeeklyOverheadCents ??
+      economicConfig.extraBaseWeeklyOverheadCents,
+  });
+
   const rawPostRecurringCost = baseline.currentWeeklyOperatingCostCents + steadyOpCostDelta;
   const postPlanRecurringWeeklyOperatingCostCents =
-    rawPostRecurringCost > economicConfig.weeklyOverheadCents
+    rawPostRecurringCost > postWeeklyOverheadCents
       ? rawPostRecurringCost
-      : economicConfig.weeklyOverheadCents;
+      : postWeeklyOverheadCents;
 
   // Compute touched OD potential demand & unserved demand prior to candidate using public static cache & public seats.
   const staticDemand = getStaticCatalogOdDemandTable(catalog, baselineState.rulesVersion);
@@ -1406,12 +1452,11 @@ export function evaluateAiCandidateForecast(params: {
     }
   }
 
-  const airline = postBatchState.airlines[airlineId];
   const postNet = airline
-    ? countHomeSpokesAndActiveThroughOds(
+    ? countBaseSpokesAndActiveThroughOds(
         postBatchState,
         airlineId,
-        airline.homeAirportId,
+        getAirlineOperatingBaseIds(airline),
         candidateOwnAircraftIds,
         candidateOwnThroughServiceIds,
       )

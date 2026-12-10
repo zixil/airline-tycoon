@@ -1,5 +1,6 @@
 import {
   asSimMinute,
+  compareCodepoint,
   createSeededRng,
   type AircraftId,
   type AircraftTypeId,
@@ -59,6 +60,17 @@ export interface WorldSettings {
    * Omitted on M1–M4 worlds so canonical replay hashes remain bit-identical.
    */
   readonly coalesceEpochManifests?: boolean;
+  /**
+   * Optional multi-base establishment fee in cents (defaults to `DEFAULT_BASE_ESTABLISHMENT_COST_CENTS` = 1,500,000,000n).
+   * Omitted on default worlds so canonical replay hashes remain bit-identical.
+   */
+  readonly baseEstablishmentCostCents?: bigint;
+  /**
+   * Optional additional weekly fixed overhead in cents for each operating base beyond Base #1
+   * (defaults to `DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS` = 250,000n).
+   * Omitted on default worlds so canonical replay hashes remain bit-identical.
+   */
+  readonly extraBaseWeeklyOverheadCents?: bigint;
 }
 
 export interface SimulationClockCursor {
@@ -74,8 +86,19 @@ export interface AirlineState {
   readonly name: string;
   readonly isHuman: boolean;
   readonly homeAirportId: AirportId;
+  readonly operatingBaseIds: readonly AirportId[];
   readonly status: AirlineStatus;
   readonly ledger: AirlineLedgerBalances;
+}
+
+/**
+ * Returns the airline's active operating bases, falling back to `[airline.homeAirportId]`
+ * for backward compatibility with unnormalized legacy objects.
+ */
+export function getAirlineOperatingBaseIds(
+  airline: Pick<AirlineState, 'homeAirportId'> & { readonly operatingBaseIds?: readonly AirportId[] },
+): readonly AirportId[] {
+  return airline.operatingBaseIds ?? [airline.homeAirportId];
 }
 
 export type AircraftLifecycle = 'active' | 'retiring' | 'sold';
@@ -325,6 +348,7 @@ export interface InitialAirlineSeed {
   readonly name: string;
   readonly isHuman: boolean;
   readonly homeAirportId: AirportId;
+  readonly operatingBaseIds?: readonly AirportId[];
   readonly startingCashCents?: bigint;
 }
 
@@ -339,6 +363,8 @@ export interface CreateInitialWorldStateInput {
   readonly difficulty?: Difficulty;
   readonly pruneCompletedBookings?: boolean;
   readonly coalesceEpochManifests?: boolean;
+  readonly baseEstablishmentCostCents?: bigint;
+  readonly extraBaseWeeklyOverheadCents?: bigint;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -353,6 +379,17 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
     throw new RangeError(`maxPartnersPerAirline must be a nonnegative integer, received ${String(maxPartnersPerAirline)}`);
   }
 
+  if (input.baseEstablishmentCostCents !== undefined && input.baseEstablishmentCostCents < 0n) {
+    throw new RangeError(
+      `baseEstablishmentCostCents must be nonnegative, received ${input.baseEstablishmentCostCents.toString()}`,
+    );
+  }
+  if (input.extraBaseWeeklyOverheadCents !== undefined && input.extraBaseWeeklyOverheadCents < 0n) {
+    throw new RangeError(
+      `extraBaseWeeklyOverheadCents must be nonnegative, received ${input.extraBaseWeeklyOverheadCents.toString()}`,
+    );
+  }
+
   const rng = createSeededRng(input.seed);
   const airlines: Record<string, AirlineState> = {};
   const ledgerEntries: SimulationLedgerEntry[] = [];
@@ -362,6 +399,15 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
     if (airlines[seedAirline.id] !== undefined) {
       throw new RangeError(`Duplicate initial airline id: "${seedAirline.id}"`);
     }
+    const rawBases = seedAirline.operatingBaseIds ?? [seedAirline.homeAirportId];
+    if (rawBases.length === 0) {
+      throw new RangeError(`Initial airline "${seedAirline.id}" operatingBaseIds cannot be empty`);
+    }
+    const uniqueBases = new Set(rawBases);
+    if (uniqueBases.size !== rawBases.length) {
+      throw new RangeError(`Initial airline "${seedAirline.id}" operatingBaseIds contains duplicates`);
+    }
+    const operatingBaseIds = [...rawBases].sort(compareCodepoint);
     const startingCash = seedAirline.startingCashCents ?? DEFAULT_STARTING_CASH_CENTS;
     const settlementId = `init:${seedAirline.id}`;
     const funded = postInitialEquityFunding({
@@ -375,6 +421,7 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       name: seedAirline.name,
       isHuman: seedAirline.isHuman,
       homeAirportId: seedAirline.homeAirportId,
+      operatingBaseIds,
       status: 'active',
       ledger: funded.balances,
     };
@@ -407,6 +454,12 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
         : {}),
       ...(input.coalesceEpochManifests !== undefined
         ? { coalesceEpochManifests: input.coalesceEpochManifests }
+        : {}),
+      ...(input.baseEstablishmentCostCents !== undefined
+        ? { baseEstablishmentCostCents: input.baseEstablishmentCostCents }
+        : {}),
+      ...(input.extraBaseWeeklyOverheadCents !== undefined
+        ? { extraBaseWeeklyOverheadCents: input.extraBaseWeeklyOverheadCents }
         : {}),
     },
     cohortGenerationWatermarkMinute: asSimMinute(0),

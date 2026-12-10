@@ -34,6 +34,7 @@ import {
   computeLegBlockMinutes,
   computeReferenceFareCents,
   countActivePartnershipsForAirline,
+  getAirlineOperatingBaseIds,
   getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   getStaticCatalogOdDemandTable,
@@ -494,10 +495,20 @@ export function generateAiCandidatePlans(
   const nextBoundaryNum = Number(nextBoundaryMinute);
   const weekIndex = snapshot.weekIndex;
   const homeAirportId = airline.homeAirportId;
-  const homeAirport = catalog.airports.get(homeAirportId);
-  if (!homeAirport) {
+  const rawOperatingBases = getAirlineOperatingBaseIds(airline);
+  const orderedOperatingBaseIds: AirportId[] = [];
+  if (rawOperatingBases.includes(homeAirportId) && catalog.airports.has(homeAirportId)) {
+    orderedOperatingBaseIds.push(homeAirportId);
+  }
+  for (const bId of [...rawOperatingBases].sort(compareCodepoint)) {
+    if (bId !== homeAirportId && catalog.airports.has(bId)) {
+      orderedOperatingBaseIds.push(bId);
+    }
+  }
+  if (orderedOperatingBaseIds.length === 0) {
     return [];
   }
+  const operatingBaseSet = new Set<AirportId>(orderedOperatingBaseIds);
 
   const availableCashCents = airline.ledger.cash;
   const { publicSeatsByOd, minFareByOd } = buildPublicSeatsAndMinFareIndex(workingState, catalog);
@@ -1083,7 +1094,7 @@ export function generateAiCandidatePlans(
   }
 
   // -------------------------------------------------------------------------
-  // 3. Rank Candidate Out-and-Back Destinations & Triangle Pairs from Home Base
+  // 3 & 3b. Rank Candidate Destinations, Triangle Pairs & Hub-Wave Bank Anchors Per Operating Base
   // -------------------------------------------------------------------------
   // Determine preferred fleet category range envelope so regional specialists prioritize regional-range spokes
   // and long-haul flagship carriers prioritize medium/long-haul trunks before falling back to other markets.
@@ -1116,53 +1127,6 @@ export function generateAiCandidatePlans(
     readonly underservedDemand: bigint;
   }
 
-  const candidateDestinations: RankedDestination[] = [];
-  for (const apt of catalog.sortedAirports) {
-    if (
-      apt.id === homeAirportId ||
-      apt.runwayCount <= 0 ||
-      apt.movementsPerHour <= 0 ||
-      params.excludedAirportIds?.has(apt.id)
-    ) {
-      continue;
-    }
-    const outDemand =
-      staticDemand.getPairBaseDemand(homeAirportId, apt.id)?.weeklyPotentialDemand ?? 0n;
-    const backDemand =
-      staticDemand.getPairBaseDemand(apt.id, homeAirportId)?.weeklyPotentialDemand ?? 0n;
-    const biPotential = outDemand + backDemand;
-    if (biPotential <= 0n) continue;
-
-    const distMeters = catalog.getPairDistanceMeters(homeAirportId, apt.id);
-    const outSeats = publicSeatsByOd.get(`${homeAirportId}:${apt.id}`) ?? 0n;
-    const backSeats = publicSeatsByOd.get(`${apt.id}:${homeAirportId}`) ?? 0n;
-    const unservedOut = outDemand > outSeats ? outDemand - outSeats : 0n;
-    const unservedBack = backDemand > backSeats ? backDemand - backSeats : 0n;
-
-    candidateDestinations.push({
-      airportId: apt.id,
-      fitsPrimaryEnvelope: fitsPrimaryRangeEnvelope(distMeters),
-      biDirectionalPotential: biPotential,
-      underservedDemand: unservedOut + unservedBack,
-    });
-  }
-
-  candidateDestinations.sort((a, b) => {
-    if (a.fitsPrimaryEnvelope !== b.fitsPrimaryEnvelope) {
-      return a.fitsPrimaryEnvelope ? -1 : 1;
-    }
-    if (a.underservedDemand !== b.underservedDemand) {
-      return a.underservedDemand > b.underservedDemand ? -1 : 1;
-    }
-    if (a.biDirectionalPotential !== b.biDirectionalPotential) {
-      return a.biDirectionalPotential > b.biDirectionalPotential ? -1 : 1;
-    }
-    return compareCodepoint(a.airportId, b.airportId);
-  });
-
-  const selectedDestinations = candidateDestinations.slice(0, budget.maxMarketDestinations);
-
-  // Build ranked Triangle pairs (Base -> A -> B -> Base) from top candidate destinations.
   interface RankedTriangle {
     readonly stopA: AirportId;
     readonly stopB: AirportId;
@@ -1172,90 +1136,17 @@ export function generateAiCandidatePlans(
     readonly combinedOpportunity: bigint;
   }
 
-  const trianglePool = candidateDestinations.slice(
-    0,
-    Math.min(candidateDestinations.length, Math.max(6, budget.maxMarketDestinations)),
-  );
-  const candidateTriangles: RankedTriangle[] = [];
-
-  for (const first of trianglePool) {
-    for (const second of trianglePool) {
-      if (first.airportId === second.airportId) continue;
-      const stopA = first.airportId;
-      const stopB = second.airportId;
-
-      const dBaseA = catalog.getPairDistanceMeters(homeAirportId, stopA);
-      const dAB = catalog.getPairDistanceMeters(stopA, stopB);
-      const dBBase = catalog.getPairDistanceMeters(stopB, homeAirportId);
-      const dBaseBDirect = catalog.getPairDistanceMeters(homeAirportId, stopB);
-      const dABaseDirect = catalog.getPairDistanceMeters(stopA, homeAirportId);
-
-      const throughBaseToBValid =
-        BigInt(dBaseA + dAB) * MAX_THROUGH_DETOUR_DENOMINATOR <=
-        BigInt(dBaseBDirect) * MAX_THROUGH_DETOUR_NUMERATOR;
-      const throughAToBaseValid =
-        BigInt(dAB + dBBase) * MAX_THROUGH_DETOUR_DENOMINATOR <=
-        BigInt(dABaseDirect) * MAX_THROUGH_DETOUR_NUMERATOR;
-
-      if (!throughBaseToBValid && !throughAToBaseValid) {
-        continue;
-      }
-
-      const demBaseA =
-        staticDemand.getPairBaseDemand(homeAirportId, stopA)?.weeklyPotentialDemand ?? 0n;
-      const demAB = staticDemand.getPairBaseDemand(stopA, stopB)?.weeklyPotentialDemand ?? 0n;
-      const demBBase =
-        staticDemand.getPairBaseDemand(stopB, homeAirportId)?.weeklyPotentialDemand ?? 0n;
-      if (demAB <= 0n) continue;
-
-      const demBaseB = throughBaseToBValid
-        ? (staticDemand.getPairBaseDemand(homeAirportId, stopB)?.weeklyPotentialDemand ?? 0n)
-        : 0n;
-      const demABase = throughAToBaseValid
-        ? (staticDemand.getPairBaseDemand(stopA, homeAirportId)?.weeklyPotentialDemand ?? 0n)
-        : 0n;
-
-      const opp =
-        (demBaseA > (publicSeatsByOd.get(`${homeAirportId}:${stopA}`) ?? 0n)
-          ? demBaseA - (publicSeatsByOd.get(`${homeAirportId}:${stopA}`) ?? 0n)
-          : 0n) +
-        (demAB > (publicSeatsByOd.get(`${stopA}:${stopB}`) ?? 0n)
-          ? demAB - (publicSeatsByOd.get(`${stopA}:${stopB}`) ?? 0n)
-          : 0n) +
-        (demBBase > (publicSeatsByOd.get(`${stopB}:${homeAirportId}`) ?? 0n)
-          ? demBBase - (publicSeatsByOd.get(`${stopB}:${homeAirportId}`) ?? 0n)
-          : 0n) +
-        divRoundHalfAwayFromZero(demBaseB + demABase, 2n);
-
-      const maxTriLegMeters = Math.max(dBaseA, dAB, dBBase);
-      candidateTriangles.push({
-        stopA,
-        stopB,
-        fitsPrimaryEnvelope: fitsPrimaryRangeEnvelope(maxTriLegMeters),
-        throughBaseToBValid,
-        throughAToBaseValid,
-        combinedOpportunity: opp,
-      });
-    }
+  interface BaseNetworkContext {
+    readonly baseId: AirportId;
+    readonly selectedDestinations: readonly RankedDestination[];
+    readonly selectedTriangles: readonly RankedTriangle[];
+    readonly existingHubSpokes: ReadonlySet<AirportId>;
+    readonly computeHubWaveAnchorsForSpoke: (
+      destId: AirportId,
+      aircraftType: AircraftTypeFixture,
+    ) => readonly { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[];
+    readonly buildCrossSpokeConnectingOds: (destId: AirportId) => readonly string[];
   }
-
-  candidateTriangles.sort((a, b) => {
-    if (a.fitsPrimaryEnvelope !== b.fitsPrimaryEnvelope) {
-      return a.fitsPrimaryEnvelope ? -1 : 1;
-    }
-    if (a.combinedOpportunity !== b.combinedOpportunity) {
-      return a.combinedOpportunity > b.combinedOpportunity ? -1 : 1;
-    }
-    const cmpA = compareCodepoint(a.stopA, b.stopA);
-    return cmpA !== 0 ? cmpA : compareCodepoint(a.stopB, b.stopB);
-  });
-
-  const effectiveMaxTriangles = personality.prefersTriangles
-    ? budget.maxTrianglePairs
-    : selectedDestinations.length >= 2
-      ? 0
-      : Math.min(1, budget.maxTrianglePairs);
-  const selectedTriangles = candidateTriangles.slice(0, effectiveMaxTriangles);
 
   // Select anchors and patterns within difficulty budget (seeded permutation of secondary anchors for diversity).
   const anchorChoices: number[] =
@@ -1273,109 +1164,255 @@ export function generateAiCandidatePlans(
     budget.maxPatternsPerRoute,
   );
 
-  // -------------------------------------------------------------------------
-  // 3b. Hub-Wave Bank Anchor Discovery (Targeting 60..150m Protected Transfers at Home Hub)
-  // -------------------------------------------------------------------------
   const TARGET_HUB_WAVE_LAYOVER_MINUTES = 90;
-  const homeAptForWaves = catalog.airports.get(homeAirportId);
-  const existingHubSpokes = new Set<AirportId>();
-  const existingHubArrivalLocalMinutes: number[] = [];
-  const existingHubDepartureLocalMinutes: number[] = [];
 
-  if (homeAptForWaves) {
-    const arrSet = new Set<number>();
-    const depSet = new Set<number>();
-    for (const ac of activeOwnPreExistingFleet) {
-      const acType = catalog.aircraftTypes.get(ac.typeId);
-      if (!acType) continue;
-      const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
-      const finalRev = revs[revs.length - 1];
-      if (!finalRev) continue;
-      for (const rot of finalRev.rotations) {
-        let cursorUtc = rot.departureMinuteOfWeek;
-        for (const leg of rot.legs) {
-          const svc = workingState.services[leg.serviceId];
-          if (!svc) {
-            cursorUtc += leg.dwellAfterArrivalMinutes;
-            continue;
-          }
-          const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-          const block = computeLegBlockMinutes(dist, acType.cruiseKmh);
-          if (svc.originId === homeAirportId) {
-            existingHubSpokes.add(svc.destinationId);
-            const depLocal = floorMod(
-              cursorUtc + homeAptForWaves.utcOffsetMinutes,
-              MINUTES_PER_DAY,
-            );
-            depSet.add(depLocal);
-          }
-          if (svc.destinationId === homeAirportId) {
-            existingHubSpokes.add(svc.originId);
-            const arrLocal = floorMod(
-              cursorUtc + block + homeAptForWaves.utcOffsetMinutes,
-              MINUTES_PER_DAY,
-            );
-            arrSet.add(arrLocal);
-          }
-          cursorUtc += block + leg.dwellAfterArrivalMinutes;
-        }
+  const buildBaseNetworkContext = (baseId: AirportId): BaseNetworkContext => {
+    const candidateDestinations: RankedDestination[] = [];
+    for (const apt of catalog.sortedAirports) {
+      if (
+        apt.id === baseId ||
+        apt.runwayCount <= 0 ||
+        apt.movementsPerHour <= 0 ||
+        params.excludedAirportIds?.has(apt.id)
+      ) {
+        continue;
       }
-    }
-    existingHubArrivalLocalMinutes.push(...[...arrSet].sort((a, b) => a - b));
-    existingHubDepartureLocalMinutes.push(...[...depSet].sort((a, b) => a - b));
-  }
+      const outDemand =
+        staticDemand.getPairBaseDemand(baseId, apt.id)?.weeklyPotentialDemand ?? 0n;
+      const backDemand =
+        staticDemand.getPairBaseDemand(apt.id, baseId)?.weeklyPotentialDemand ?? 0n;
+      const biPotential = outDemand + backDemand;
+      if (biPotential <= 0n) continue;
 
-  const computeHubWaveAnchorsForSpoke = (
-    destId: AirportId,
-    aircraftType: AircraftTypeFixture,
-  ): readonly { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[] => {
-    if (existingHubSpokes.size === 0 || existingHubSpokes.has(destId)) {
-      return [];
-    }
-    const dOut = catalog.getPairDistanceMeters(homeAirportId, destId);
-    const dRet = catalog.getPairDistanceMeters(destId, homeAirportId);
-    const bOut = computeLegBlockMinutes(dOut, aircraftType.cruiseKmh);
-    const bRet = computeLegBlockMinutes(dRet, aircraftType.cruiseKmh);
-    const roundTripMin = bOut + aircraftType.turnaroundMinutes + bRet;
+      const distMeters = catalog.getPairDistanceMeters(baseId, apt.id);
+      const outSeats = publicSeatsByOd.get(`${baseId}:${apt.id}`) ?? 0n;
+      const backSeats = publicSeatsByOd.get(`${apt.id}:${baseId}`) ?? 0n;
+      const unservedOut = outDemand > outSeats ? outDemand - outSeats : 0n;
+      const unservedBack = backDemand > backSeats ? backDemand - backSeats : 0n;
 
-    const results: { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[] = [];
-    const seen = new Set<number>();
-    const pushIfDaytime = (candMin: number) => {
-      const normalized = floorMod(candMin, MINUTES_PER_DAY);
-      // Prefer 05:30..22:30 local departures to avoid red-eye departure penalties while staying wave-aligned.
-      if (normalized >= 330 && normalized <= 1_350 && !seen.has(normalized)) {
-        seen.add(normalized);
-        results.push({
-          localAnchorMinute: normalized,
-          targetLayoverMinutes: TARGET_HUB_WAVE_LAYOVER_MINUTES,
+      candidateDestinations.push({
+        airportId: apt.id,
+        fitsPrimaryEnvelope: fitsPrimaryRangeEnvelope(distMeters),
+        biDirectionalPotential: biPotential,
+        underservedDemand: unservedOut + unservedBack,
+      });
+    }
+
+    candidateDestinations.sort((a, b) => {
+      if (a.fitsPrimaryEnvelope !== b.fitsPrimaryEnvelope) {
+        return a.fitsPrimaryEnvelope ? -1 : 1;
+      }
+      if (a.underservedDemand !== b.underservedDemand) {
+        return a.underservedDemand > b.underservedDemand ? -1 : 1;
+      }
+      if (a.biDirectionalPotential !== b.biDirectionalPotential) {
+        return a.biDirectionalPotential > b.biDirectionalPotential ? -1 : 1;
+      }
+      return compareCodepoint(a.airportId, b.airportId);
+    });
+
+    const selectedDestinations = candidateDestinations.slice(0, budget.maxMarketDestinations);
+
+    const trianglePool = candidateDestinations.slice(
+      0,
+      Math.min(candidateDestinations.length, Math.max(6, budget.maxMarketDestinations)),
+    );
+    const candidateTriangles: RankedTriangle[] = [];
+
+    for (const first of trianglePool) {
+      for (const second of trianglePool) {
+        if (first.airportId === second.airportId) continue;
+        const stopA = first.airportId;
+        const stopB = second.airportId;
+
+        const dBaseA = catalog.getPairDistanceMeters(baseId, stopA);
+        const dAB = catalog.getPairDistanceMeters(stopA, stopB);
+        const dBBase = catalog.getPairDistanceMeters(stopB, baseId);
+        const dBaseBDirect = catalog.getPairDistanceMeters(baseId, stopB);
+        const dABaseDirect = catalog.getPairDistanceMeters(stopA, baseId);
+
+        const throughBaseToBValid =
+          BigInt(dBaseA + dAB) * MAX_THROUGH_DETOUR_DENOMINATOR <=
+          BigInt(dBaseBDirect) * MAX_THROUGH_DETOUR_NUMERATOR;
+        const throughAToBaseValid =
+          BigInt(dAB + dBBase) * MAX_THROUGH_DETOUR_DENOMINATOR <=
+          BigInt(dABaseDirect) * MAX_THROUGH_DETOUR_NUMERATOR;
+
+        if (!throughBaseToBValid && !throughAToBaseValid) {
+          continue;
+        }
+
+        const demBaseA =
+          staticDemand.getPairBaseDemand(baseId, stopA)?.weeklyPotentialDemand ?? 0n;
+        const demAB = staticDemand.getPairBaseDemand(stopA, stopB)?.weeklyPotentialDemand ?? 0n;
+        const demBBase =
+          staticDemand.getPairBaseDemand(stopB, baseId)?.weeklyPotentialDemand ?? 0n;
+        if (demAB <= 0n) continue;
+
+        const demBaseB = throughBaseToBValid
+          ? (staticDemand.getPairBaseDemand(baseId, stopB)?.weeklyPotentialDemand ?? 0n)
+          : 0n;
+        const demABase = throughAToBaseValid
+          ? (staticDemand.getPairBaseDemand(stopA, baseId)?.weeklyPotentialDemand ?? 0n)
+          : 0n;
+
+        const opp =
+          (demBaseA > (publicSeatsByOd.get(`${baseId}:${stopA}`) ?? 0n)
+            ? demBaseA - (publicSeatsByOd.get(`${baseId}:${stopA}`) ?? 0n)
+            : 0n) +
+          (demAB > (publicSeatsByOd.get(`${stopA}:${stopB}`) ?? 0n)
+            ? demAB - (publicSeatsByOd.get(`${stopA}:${stopB}`) ?? 0n)
+            : 0n) +
+          (demBBase > (publicSeatsByOd.get(`${stopB}:${baseId}`) ?? 0n)
+            ? demBBase - (publicSeatsByOd.get(`${stopB}:${baseId}`) ?? 0n)
+            : 0n) +
+          divRoundHalfAwayFromZero(demBaseB + demABase, 2n);
+
+        const maxTriLegMeters = Math.max(dBaseA, dAB, dBBase);
+        candidateTriangles.push({
+          stopA,
+          stopB,
+          fitsPrimaryEnvelope: fitsPrimaryRangeEnvelope(maxTriLegMeters),
+          throughBaseToBValid,
+          throughAToBaseValid,
+          combinedOpportunity: opp,
         });
       }
+    }
+
+    candidateTriangles.sort((a, b) => {
+      if (a.fitsPrimaryEnvelope !== b.fitsPrimaryEnvelope) {
+        return a.fitsPrimaryEnvelope ? -1 : 1;
+      }
+      if (a.combinedOpportunity !== b.combinedOpportunity) {
+        return a.combinedOpportunity > b.combinedOpportunity ? -1 : 1;
+      }
+      const cmpA = compareCodepoint(a.stopA, b.stopA);
+      return cmpA !== 0 ? cmpA : compareCodepoint(a.stopB, b.stopB);
+    });
+
+    const effectiveMaxTriangles = personality.prefersTriangles
+      ? budget.maxTrianglePairs
+      : selectedDestinations.length >= 2
+        ? 0
+        : Math.min(1, budget.maxTrianglePairs);
+    const selectedTriangles = candidateTriangles.slice(0, effectiveMaxTriangles);
+
+    // Hub-Wave Bank Anchor Discovery (Targeting 60..150m Protected Transfers at this Operating Base)
+    const baseAptForWaves = catalog.airports.get(baseId);
+    const existingHubSpokes = new Set<AirportId>();
+    const existingHubArrivalLocalMinutes: number[] = [];
+    const existingHubDepartureLocalMinutes: number[] = [];
+
+    if (baseAptForWaves) {
+      const arrSet = new Set<number>();
+      const depSet = new Set<number>();
+      for (const ac of activeOwnPreExistingFleet) {
+        const acType = catalog.aircraftTypes.get(ac.typeId);
+        if (!acType) continue;
+        const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
+        const finalRev = revs[revs.length - 1];
+        if (!finalRev) continue;
+        for (const rot of finalRev.rotations) {
+          let cursorUtc = rot.departureMinuteOfWeek;
+          for (const leg of rot.legs) {
+            const svc = workingState.services[leg.serviceId];
+            if (!svc) {
+              cursorUtc += leg.dwellAfterArrivalMinutes;
+              continue;
+            }
+            const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+            const block = computeLegBlockMinutes(dist, acType.cruiseKmh);
+            if (svc.originId === baseId) {
+              existingHubSpokes.add(svc.destinationId);
+              const depLocal = floorMod(
+                cursorUtc + baseAptForWaves.utcOffsetMinutes,
+                MINUTES_PER_DAY,
+              );
+              depSet.add(depLocal);
+            }
+            if (svc.destinationId === baseId) {
+              existingHubSpokes.add(svc.originId);
+              const arrLocal = floorMod(
+                cursorUtc + block + baseAptForWaves.utcOffsetMinutes,
+                MINUTES_PER_DAY,
+              );
+              arrSet.add(arrLocal);
+            }
+            cursorUtc += block + leg.dwellAfterArrivalMinutes;
+          }
+        }
+      }
+      existingHubArrivalLocalMinutes.push(...[...arrSet].sort((a, b) => a - b));
+      existingHubDepartureLocalMinutes.push(...[...depSet].sort((a, b) => a - b));
+    }
+
+    const computeHubWaveAnchorsForSpoke = (
+      destId: AirportId,
+      aircraftType: AircraftTypeFixture,
+    ): readonly { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[] => {
+      if (existingHubSpokes.size === 0 || existingHubSpokes.has(destId)) {
+        return [];
+      }
+      const dOut = catalog.getPairDistanceMeters(baseId, destId);
+      const dRet = catalog.getPairDistanceMeters(destId, baseId);
+      const bOut = computeLegBlockMinutes(dOut, aircraftType.cruiseKmh);
+      const bRet = computeLegBlockMinutes(dRet, aircraftType.cruiseKmh);
+      const roundTripMin = bOut + aircraftType.turnaroundMinutes + bRet;
+
+      const results: { readonly localAnchorMinute: number; readonly targetLayoverMinutes: number }[] = [];
+      const seen = new Set<number>();
+      const pushIfDaytime = (candMin: number) => {
+        const normalized = floorMod(candMin, MINUTES_PER_DAY);
+        // Prefer 05:30..22:30 local departures to avoid red-eye departure penalties while staying wave-aligned.
+        if (normalized >= 330 && normalized <= 1_350 && !seen.has(normalized)) {
+          seen.add(normalized);
+          results.push({
+            localAnchorMinute: normalized,
+            targetLayoverMinutes: TARGET_HUB_WAVE_LAYOVER_MINUTES,
+          });
+        }
+      };
+
+      // Outbound wave: depart base 90m after an existing inbound spoke arrival at base.
+      for (const arrLocal of existingHubArrivalLocalMinutes) {
+        pushIfDaytime(arrLocal + TARGET_HUB_WAVE_LAYOVER_MINUTES);
+        if (results.length >= 2) break;
+      }
+      // Inbound wave: time departure so return leg arrives at base 90m before an existing outbound departure.
+      for (const depLocal of existingHubDepartureLocalMinutes) {
+        pushIfDaytime(depLocal - TARGET_HUB_WAVE_LAYOVER_MINUTES - roundTripMin);
+        if (results.length >= 3) break;
+      }
+
+      return results.slice(0, personality.id === 'hub_connector' ? 2 : 1);
     };
 
-    // Outbound wave: depart hub 90m after an existing inbound spoke arrival at hub.
-    for (const arrLocal of existingHubArrivalLocalMinutes) {
-      pushIfDaytime(arrLocal + TARGET_HUB_WAVE_LAYOVER_MINUTES);
-      if (results.length >= 2) break;
-    }
-    // Inbound wave: time departure so return leg arrives at hub 90m before an existing outbound hub departure.
-    for (const depLocal of existingHubDepartureLocalMinutes) {
-      pushIfDaytime(depLocal - TARGET_HUB_WAVE_LAYOVER_MINUTES - roundTripMin);
-      if (results.length >= 3) break;
-    }
+    const buildCrossSpokeConnectingOds = (destId: AirportId): readonly string[] => {
+      const out: string[] = [];
+      const sortedSpokes = [...existingHubSpokes].sort(compareCodepoint);
+      for (const spoke of sortedSpokes) {
+        if (spoke === destId) continue;
+        out.push(`${spoke}:${destId}`, `${destId}:${spoke}`);
+        if (out.length >= 8) break;
+      }
+      return out;
+    };
 
-    return results.slice(0, personality.id === 'hub_connector' ? 2 : 1);
+    return {
+      baseId,
+      selectedDestinations,
+      selectedTriangles,
+      existingHubSpokes,
+      computeHubWaveAnchorsForSpoke,
+      buildCrossSpokeConnectingOds,
+    };
   };
 
-  const buildCrossSpokeConnectingOds = (destId: AirportId): readonly string[] => {
-    const out: string[] = [];
-    const sortedSpokes = [...existingHubSpokes].sort(compareCodepoint);
-    for (const spoke of sortedSpokes) {
-      if (spoke === destId) continue;
-      out.push(`${spoke}:${destId}`, `${destId}:${spoke}`);
-      if (out.length >= 8) break;
-    }
-    return out;
-  };
+  const baseContextById = new Map<AirportId, BaseNetworkContext>();
+  for (const baseId of orderedOperatingBaseIds) {
+    baseContextById.set(baseId, buildBaseNetworkContext(baseId));
+  }
 
   // Helper to assemble commands + nearest-slot schedule for either an existing tail or a BuyAircraft batchRef.
   const tryBuildRouteScheduleDraft = (opts: {
@@ -1385,7 +1422,7 @@ export function generateAiCandidatePlans(
     readonly enableThroughAToBase: boolean;
     readonly targetAircraft:
       | { readonly mode: 'existing'; readonly aircraft: AircraftState; readonly existingRotations: readonly RotationTemplate[] }
-      | { readonly mode: 'buy'; readonly aircraftType: AircraftTypeFixture };
+      | { readonly mode: 'buy'; readonly aircraftType: AircraftTypeFixture; readonly baseId: AirportId };
     readonly pattern: AiSchedulePattern;
     readonly localAnchorMinute: number;
     readonly tagSlug: string;
@@ -1400,7 +1437,7 @@ export function generateAiCandidatePlans(
 
     const baseId =
       opts.targetAircraft.mode === 'buy'
-        ? homeAirportId
+        ? opts.targetAircraft.baseId
         : opts.targetAircraft.aircraft.maintenanceBaseId;
     const baseApt = catalog.airports.get(baseId);
     if (!baseApt) return null;
@@ -1712,36 +1749,95 @@ export function generateAiCandidatePlans(
   // -------------------------------------------------------------------------
   // 4. Timetable Additions on Spare / Under-Utilized Pre-Existing Own Tails
   // -------------------------------------------------------------------------
-  const spareExistingTails: {
+  interface SpareTailEntry {
     readonly aircraft: AircraftState;
     readonly existingRotations: readonly RotationTemplate[];
-  }[] = [];
+  }
+  const spareTailsByBase = new Map<AirportId, SpareTailEntry[]>();
 
   for (const ac of activeOwnPreExistingFleet) {
     const revs = getOrderedAircraftRevisions(workingState.schedules[ac.id]);
     const finalRev = revs[revs.length - 1] ?? null;
     const existingRots = finalRev?.rotations ?? [];
-    if (existingRots.length <= 4 && ac.maintenanceBaseId === homeAirportId) {
-      spareExistingTails.push({ aircraft: ac, existingRotations: existingRots });
+    if (existingRots.length <= 4 && operatingBaseSet.has(ac.maintenanceBaseId)) {
+      let list = spareTailsByBase.get(ac.maintenanceBaseId);
+      if (!list) {
+        list = [];
+        spareTailsByBase.set(ac.maintenanceBaseId, list);
+      }
+      list.push({ aircraft: ac, existingRotations: existingRots });
     }
   }
 
-  for (const spare of spareExistingTails.slice(0, 2)) {
-    const spareAcType = catalog.aircraftTypes.get(spare.aircraft.typeId);
-    // Out-and-back & Hub-Wave Bank additions on spare tail
-    for (const dest of selectedDestinations.slice(0, 4)) {
-      const legPairs: readonly (readonly [AirportId, AirportId])[] = [
-        [homeAirportId, dest.airportId],
-        [dest.airportId, homeAirportId],
-      ];
-      const pattern = spare.existingRotations.length === 0 ? 'daily' : 'three-day';
+  const interleavePools = <T>(pools: readonly (readonly T[])[]): T[] => {
+    if (pools.length <= 1) {
+      return pools[0] ? [...pools[0]] : [];
+    }
+    const out: T[] = [];
+    let maxLen = 0;
+    for (const p of pools) {
+      if (p.length > maxLen) maxLen = p.length;
+    }
+    for (let i = 0; i < maxLen; i += 1) {
+      for (const p of pools) {
+        const item = p[i];
+        if (item !== undefined) {
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  };
 
-      if (spareAcType && existingHubSpokes.size >= 1) {
-        const waveAnchors = computeHubWaveAnchorsForSpoke(dest.airportId, spareAcType);
-        const crossOds = buildCrossSpokeConnectingOds(dest.airportId);
-        for (const wave of waveAnchors) {
-          const waveDraft = tryBuildRouteScheduleDraft({
-            topology: 'hub_wave',
+  const perBaseScheduleAddPools: RawDraftCandidate[][] = [];
+  for (const baseId of orderedOperatingBaseIds) {
+    const baseCtx = baseContextById.get(baseId);
+    const baseSpares = spareTailsByBase.get(baseId);
+    if (!baseCtx || !baseSpares || baseSpares.length === 0) continue;
+
+    const baseAddDrafts: RawDraftCandidate[] = [];
+    for (const spare of baseSpares.slice(0, 2)) {
+      const spareAcType = catalog.aircraftTypes.get(spare.aircraft.typeId);
+      // Out-and-back & Hub-Wave Bank additions on spare tail
+      for (const dest of baseCtx.selectedDestinations.slice(0, 4)) {
+        const legPairs: readonly (readonly [AirportId, AirportId])[] = [
+          [baseId, dest.airportId],
+          [dest.airportId, baseId],
+        ];
+        const pattern = spare.existingRotations.length === 0 ? 'daily' : 'three-day';
+
+        if (spareAcType && baseCtx.existingHubSpokes.size >= 1) {
+          const waveAnchors = baseCtx.computeHubWaveAnchorsForSpoke(dest.airportId, spareAcType);
+          const crossOds = baseCtx.buildCrossSpokeConnectingOds(dest.airportId);
+          for (const wave of waveAnchors) {
+            const waveDraft = tryBuildRouteScheduleDraft({
+              topology: 'hub_wave',
+              legPairs,
+              enableThroughBaseToB: false,
+              enableThroughAToBase: false,
+              targetAircraft: {
+                mode: 'existing',
+                aircraft: spare.aircraft,
+                existingRotations: spare.existingRotations,
+              },
+              pattern,
+              localAnchorMinute: wave.localAnchorMinute,
+              tagSlug: sanitizeIdToken(
+                `exwv_${spare.aircraft.id}_${dest.airportId}_${pattern}_${String(wave.localAnchorMinute)}`,
+              ),
+              extraTouchedOds: crossOds,
+              hubWaveTargetLayoverMinutes: wave.targetLayoverMinutes,
+            });
+            if (waveDraft) {
+              baseAddDrafts.push(waveDraft);
+              break;
+            }
+          }
+        }
+
+        for (const anchor of anchorChoices.slice(0, 2)) {
+          const draft = tryBuildRouteScheduleDraft({
+            topology: 'out_and_back',
             legPairs,
             enableThroughBaseToB: false,
             enableThroughAToBase: false,
@@ -1751,191 +1847,185 @@ export function generateAiCandidatePlans(
               existingRotations: spare.existingRotations,
             },
             pattern,
-            localAnchorMinute: wave.localAnchorMinute,
+            localAnchorMinute: anchor,
             tagSlug: sanitizeIdToken(
-              `exwv_${spare.aircraft.id}_${dest.airportId}_${pattern}_${String(wave.localAnchorMinute)}`,
+              `ex_${spare.aircraft.id}_${dest.airportId}_${pattern}_${String(anchor)}`,
             ),
-            extraTouchedOds: crossOds,
-            hubWaveTargetLayoverMinutes: wave.targetLayoverMinutes,
           });
-          if (waveDraft) {
-            existingScheduleAddDrafts.push(waveDraft);
+          if (draft) {
+            baseAddDrafts.push(draft);
             break;
           }
         }
       }
 
-      for (const anchor of anchorChoices.slice(0, 2)) {
-        const draft = tryBuildRouteScheduleDraft({
-          topology: 'out_and_back',
-          legPairs,
-          enableThroughBaseToB: false,
-          enableThroughAToBase: false,
-          targetAircraft: {
-            mode: 'existing',
-            aircraft: spare.aircraft,
-            existingRotations: spare.existingRotations,
-          },
-          pattern,
-          localAnchorMinute: anchor,
-          tagSlug: sanitizeIdToken(
-            `ex_${spare.aircraft.id}_${dest.airportId}_${pattern}_${String(anchor)}`,
-          ),
-        });
-        if (draft) {
-          existingScheduleAddDrafts.push(draft);
-          break;
+      // Triangle additions on spare tail
+      for (const tri of baseCtx.selectedTriangles.slice(0, 2)) {
+        const legPairs: readonly (readonly [AirportId, AirportId])[] = [
+          [baseId, tri.stopA],
+          [tri.stopA, tri.stopB],
+          [tri.stopB, baseId],
+        ];
+        const pattern = spare.existingRotations.length === 0 ? 'daily' : 'three-day';
+        for (const anchor of anchorChoices.slice(0, 2)) {
+          const draft = tryBuildRouteScheduleDraft({
+            topology: 'triangle',
+            legPairs,
+            enableThroughBaseToB: tri.throughBaseToBValid,
+            enableThroughAToBase: tri.throughAToBaseValid,
+            targetAircraft: {
+              mode: 'existing',
+              aircraft: spare.aircraft,
+              existingRotations: spare.existingRotations,
+            },
+            pattern,
+            localAnchorMinute: anchor,
+            tagSlug: sanitizeIdToken(
+              `extri_${spare.aircraft.id}_${tri.stopA}_${tri.stopB}_${pattern}_${String(anchor)}`,
+            ),
+          });
+          if (draft) {
+            baseAddDrafts.push(draft);
+            break;
+          }
         }
       }
     }
-
-    // Triangle additions on spare tail
-    for (const tri of selectedTriangles.slice(0, 2)) {
-      const legPairs: readonly (readonly [AirportId, AirportId])[] = [
-        [homeAirportId, tri.stopA],
-        [tri.stopA, tri.stopB],
-        [tri.stopB, homeAirportId],
-      ];
-      const pattern = spare.existingRotations.length === 0 ? 'daily' : 'three-day';
-      for (const anchor of anchorChoices.slice(0, 2)) {
-        const draft = tryBuildRouteScheduleDraft({
-          topology: 'triangle',
-          legPairs,
-          enableThroughBaseToB: tri.throughBaseToBValid,
-          enableThroughAToBase: tri.throughAToBaseValid,
-          targetAircraft: {
-            mode: 'existing',
-            aircraft: spare.aircraft,
-            existingRotations: spare.existingRotations,
-          },
-          pattern,
-          localAnchorMinute: anchor,
-          tagSlug: sanitizeIdToken(
-            `extri_${spare.aircraft.id}_${tri.stopA}_${tri.stopB}_${pattern}_${String(anchor)}`,
-          ),
-        });
-        if (draft) {
-          existingScheduleAddDrafts.push(draft);
-          break;
-        }
-      }
+    if (baseAddDrafts.length > 0) {
+      perBaseScheduleAddPools.push(baseAddDrafts);
     }
   }
+  existingScheduleAddDrafts.push(...interleavePools(perBaseScheduleAddPools));
 
   // -------------------------------------------------------------------------
   // 5. Atomic Investment Plans (BuyAircraft + UpsertService + [UpsertThroughService] + SetAircraftSchedule)
   // -------------------------------------------------------------------------
   if (availableCashCents > 0n && !isDistressed) {
-    // Out-and-back Atomic Investment Plans
-    for (const dest of selectedDestinations) {
-      const legPairs: readonly (readonly [AirportId, AirportId])[] = [
-        [homeAirportId, dest.airportId],
-        [dest.airportId, homeAirportId],
-      ];
-      const rankedTypes = rankAircraftTypesForRoute({
-        catalog,
-        baseId: homeAirportId,
-        legPairs,
-        personality,
-        weeklyTargetDemandPerLeg: divRoundHalfAwayFromZero(dest.underservedDemand, 2n),
-        maxPurchasePriceCents: availableCashCents,
-      });
+    const perBaseInvestmentPools: RawDraftCandidate[][] = [];
 
-      for (const acType of rankedTypes.slice(0, 2)) {
-        // Hub-Wave Bank Atomic Investment Plan when carrier already operates >= 1 hub spoke
-        if (existingHubSpokes.size >= 1) {
-          const waveAnchors = computeHubWaveAnchorsForSpoke(dest.airportId, acType);
-          const crossOds = buildCrossSpokeConnectingOds(dest.airportId);
-          for (const wave of waveAnchors) {
-            const waveDraft = tryBuildRouteScheduleDraft({
-              topology: 'hub_wave',
-              legPairs,
-              enableThroughBaseToB: false,
-              enableThroughAToBase: false,
-              targetAircraft: { mode: 'buy', aircraftType: acType },
-              pattern: patternChoices[0] ?? 'daily',
-              localAnchorMinute: wave.localAnchorMinute,
-              tagSlug: sanitizeIdToken(
-                `buywv_${acType.id}_${dest.airportId}_${String(wave.localAnchorMinute)}`,
-              ),
-              extraTouchedOds: crossOds,
-              hubWaveTargetLayoverMinutes: wave.targetLayoverMinutes,
-            });
-            if (waveDraft) {
-              investmentDrafts.push(waveDraft);
-              break;
+    for (const baseId of orderedOperatingBaseIds) {
+      const baseCtx = baseContextById.get(baseId);
+      if (!baseCtx) continue;
+      const baseTagPrefix = baseId === homeAirportId ? '' : `${baseId}_`;
+      const baseInvDrafts: RawDraftCandidate[] = [];
+
+      // Out-and-back Atomic Investment Plans
+      for (const dest of baseCtx.selectedDestinations) {
+        const legPairs: readonly (readonly [AirportId, AirportId])[] = [
+          [baseId, dest.airportId],
+          [dest.airportId, baseId],
+        ];
+        const rankedTypes = rankAircraftTypesForRoute({
+          catalog,
+          baseId,
+          legPairs,
+          personality,
+          weeklyTargetDemandPerLeg: divRoundHalfAwayFromZero(dest.underservedDemand, 2n),
+          maxPurchasePriceCents: availableCashCents,
+        });
+
+        for (const acType of rankedTypes.slice(0, 2)) {
+          // Hub-Wave Bank Atomic Investment Plan when carrier already operates >= 1 hub spoke at this base
+          if (baseCtx.existingHubSpokes.size >= 1) {
+            const waveAnchors = baseCtx.computeHubWaveAnchorsForSpoke(dest.airportId, acType);
+            const crossOds = baseCtx.buildCrossSpokeConnectingOds(dest.airportId);
+            for (const wave of waveAnchors) {
+              const waveDraft = tryBuildRouteScheduleDraft({
+                topology: 'hub_wave',
+                legPairs,
+                enableThroughBaseToB: false,
+                enableThroughAToBase: false,
+                targetAircraft: { mode: 'buy', aircraftType: acType, baseId },
+                pattern: patternChoices[0] ?? 'daily',
+                localAnchorMinute: wave.localAnchorMinute,
+                tagSlug: sanitizeIdToken(
+                  `buywv_${baseTagPrefix}${acType.id}_${dest.airportId}_${String(wave.localAnchorMinute)}`,
+                ),
+                extraTouchedOds: crossOds,
+                hubWaveTargetLayoverMinutes: wave.targetLayoverMinutes,
+              });
+              if (waveDraft) {
+                baseInvDrafts.push(waveDraft);
+                break;
+              }
             }
           }
-        }
 
-        let addedForType = 0;
-        for (const pattern of patternChoices) {
-          for (const anchor of anchorChoices) {
-            const draft = tryBuildRouteScheduleDraft({
-              topology: 'out_and_back',
-              legPairs,
-              enableThroughBaseToB: false,
-              enableThroughAToBase: false,
-              targetAircraft: { mode: 'buy', aircraftType: acType },
-              pattern,
-              localAnchorMinute: anchor,
-              tagSlug: sanitizeIdToken(
-                `buy_${acType.id}_${dest.airportId}_${pattern}_${String(anchor)}`,
-              ),
-            });
-            if (draft) {
-              investmentDrafts.push(draft);
-              addedForType += 1;
-              break;
+          let addedForType = 0;
+          for (const pattern of patternChoices) {
+            for (const anchor of anchorChoices) {
+              const draft = tryBuildRouteScheduleDraft({
+                topology: 'out_and_back',
+                legPairs,
+                enableThroughBaseToB: false,
+                enableThroughAToBase: false,
+                targetAircraft: { mode: 'buy', aircraftType: acType, baseId },
+                pattern,
+                localAnchorMinute: anchor,
+                tagSlug: sanitizeIdToken(
+                  `buy_${baseTagPrefix}${acType.id}_${dest.airportId}_${pattern}_${String(anchor)}`,
+                ),
+              });
+              if (draft) {
+                baseInvDrafts.push(draft);
+                addedForType += 1;
+                break;
+              }
             }
+            if (addedForType >= 2) break;
           }
-          if (addedForType >= 2) break;
         }
+      }
+
+      // Triangle Atomic Investment Plans (Base -> A -> B -> Base + optional UpsertThroughService)
+      for (const tri of baseCtx.selectedTriangles) {
+        const legPairs: readonly (readonly [AirportId, AirportId])[] = [
+          [baseId, tri.stopA],
+          [tri.stopA, tri.stopB],
+          [tri.stopB, baseId],
+        ];
+        const rankedTypes = rankAircraftTypesForRoute({
+          catalog,
+          baseId,
+          legPairs,
+          personality,
+          weeklyTargetDemandPerLeg: divRoundHalfAwayFromZero(tri.combinedOpportunity, 3n),
+          maxPurchasePriceCents: availableCashCents,
+        });
+
+        for (const acType of rankedTypes.slice(0, 2)) {
+          for (const pattern of patternChoices) {
+            let built = false;
+            for (const anchor of anchorChoices) {
+              const draft = tryBuildRouteScheduleDraft({
+                topology: 'triangle',
+                legPairs,
+                enableThroughBaseToB: tri.throughBaseToBValid,
+                enableThroughAToBase: tri.throughAToBaseValid,
+                targetAircraft: { mode: 'buy', aircraftType: acType, baseId },
+                pattern,
+                localAnchorMinute: anchor,
+                tagSlug: sanitizeIdToken(
+                  `buytri_${baseTagPrefix}${acType.id}_${tri.stopA}_${tri.stopB}_${pattern}_${String(anchor)}`,
+                ),
+              });
+              if (draft) {
+                baseInvDrafts.push(draft);
+                built = true;
+                break;
+              }
+            }
+            if (built) break;
+          }
+        }
+      }
+
+      if (baseInvDrafts.length > 0) {
+        perBaseInvestmentPools.push(baseInvDrafts);
       }
     }
 
-    // Triangle Atomic Investment Plans (Base -> A -> B -> Base + optional UpsertThroughService)
-    for (const tri of selectedTriangles) {
-      const legPairs: readonly (readonly [AirportId, AirportId])[] = [
-        [homeAirportId, tri.stopA],
-        [tri.stopA, tri.stopB],
-        [tri.stopB, homeAirportId],
-      ];
-      const rankedTypes = rankAircraftTypesForRoute({
-        catalog,
-        baseId: homeAirportId,
-        legPairs,
-        personality,
-        weeklyTargetDemandPerLeg: divRoundHalfAwayFromZero(tri.combinedOpportunity, 3n),
-        maxPurchasePriceCents: availableCashCents,
-      });
-
-      for (const acType of rankedTypes.slice(0, 2)) {
-        for (const pattern of patternChoices) {
-          let built = false;
-          for (const anchor of anchorChoices) {
-            const draft = tryBuildRouteScheduleDraft({
-              topology: 'triangle',
-              legPairs,
-              enableThroughBaseToB: tri.throughBaseToBValid,
-              enableThroughAToBase: tri.throughAToBaseValid,
-              targetAircraft: { mode: 'buy', aircraftType: acType },
-              pattern,
-              localAnchorMinute: anchor,
-              tagSlug: sanitizeIdToken(
-                `buytri_${acType.id}_${tri.stopA}_${tri.stopB}_${pattern}_${String(anchor)}`,
-              ),
-            });
-            if (draft) {
-              investmentDrafts.push(draft);
-              built = true;
-              break;
-            }
-          }
-          if (built) break;
-        }
-      }
-    }
+    investmentDrafts.push(...interleavePools(perBaseInvestmentPools));
   }
 
   // -------------------------------------------------------------------------

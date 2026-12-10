@@ -16,17 +16,18 @@ import { createEmptyLedgerBalances } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import { activateDueServiceDiscontinuations } from '../network/services.js';
 import type { WeekReport } from '../step/economics.js';
-import type {
-  AircraftScheduleState,
-  AircraftState,
-  AirlineState,
-  BookingManifestState,
-  CommercialServiceState,
-  PartnershipOfferState,
-  QueuedSimulationEvent,
-  ScheduledLegState,
-  ThroughServiceState,
-  WorldState,
+import {
+  getAirlineOperatingBaseIds,
+  type AircraftScheduleState,
+  type AircraftState,
+  type AirlineState,
+  type BookingManifestState,
+  type CommercialServiceState,
+  type PartnershipOfferState,
+  type QueuedSimulationEvent,
+  type ScheduledLegState,
+  type ThroughServiceState,
+  type WorldState,
 } from './index.js';
 
 /**
@@ -162,6 +163,7 @@ function getOrBuildPublicProjectionBase(
       name: airline.name,
       isHuman: airline.isHuman,
       homeAirportId: airline.homeAirportId,
+      operatingBaseIds: [...getAirlineOperatingBaseIds(airline)],
       status: airline.status,
       ledger: createEmptyLedgerBalances(),
     };
@@ -437,6 +439,10 @@ function getOrBuildPublicProjectionBase(
       pushSettled(id.slice('init:'.length), id);
     } else if (id.startsWith('overhead:')) {
       const rest = id.slice('overhead:'.length);
+      const sep = rest.indexOf(':');
+      if (sep > 0) pushSettled(rest.slice(0, sep), id);
+    } else if (id.startsWith('base-establish:')) {
+      const rest = id.slice('base-establish:'.length);
       const sep = rest.indexOf(':');
       if (sep > 0) pushSettled(rest.slice(0, sep), id);
     } else if (id.startsWith('buy:') || id.startsWith('sell:') || id.startsWith('retire-sale:') || id.startsWith('depr:')) {

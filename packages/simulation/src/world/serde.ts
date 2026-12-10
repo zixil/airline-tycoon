@@ -352,6 +352,20 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           settingsObj.coalesceEpochManifests,
           'WorldState.settings.coalesceEpochManifests',
         );
+  const baseEstablishmentCostCents =
+    settingsObj.baseEstablishmentCostCents === undefined
+      ? undefined
+      : asDecimalBigInt(
+          settingsObj.baseEstablishmentCostCents,
+          'WorldState.settings.baseEstablishmentCostCents',
+        );
+  const extraBaseWeeklyOverheadCents =
+    settingsObj.extraBaseWeeklyOverheadCents === undefined
+      ? undefined
+      : asDecimalBigInt(
+          settingsObj.extraBaseWeeklyOverheadCents,
+          'WorldState.settings.extraBaseWeeklyOverheadCents',
+        );
   const settings = {
     maxPartnersPerAirline: asSafeInt(
       settingsObj.maxPartnersPerAirline,
@@ -361,6 +375,8 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     ...(difficulty !== undefined ? { difficulty } : {}),
     ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
     ...(coalesceEpochManifests !== undefined ? { coalesceEpochManifests } : {}),
+    ...(baseEstablishmentCostCents !== undefined ? { baseEstablishmentCostCents } : {}),
+    ...(extraBaseWeeklyOverheadCents !== undefined ? { extraBaseWeeklyOverheadCents } : {}),
   };
 
   const airlinesObj = asObj(root.airlines, 'WorldState.airlines');
@@ -371,11 +387,26 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     if (id !== key) {
       throw new RangeError(`Airline record key "${key}" does not match id "${id}"`);
     }
+    const homeAirportId = asAirportId(
+      asNonEmptyStr(obj.homeAirportId, `airlines.${key}.homeAirportId`),
+    );
+    let operatingBaseIds: readonly ReturnType<typeof asAirportId>[];
+    if (obj.operatingBaseIds === undefined) {
+      operatingBaseIds = [homeAirportId];
+    } else {
+      if (!Array.isArray(obj.operatingBaseIds)) {
+        throw new TypeError(`airlines.${key}.operatingBaseIds must be an array`);
+      }
+      operatingBaseIds = obj.operatingBaseIds.map((b, idx) =>
+        asAirportId(asNonEmptyStr(b, `airlines.${key}.operatingBaseIds[${String(idx)}]`)),
+      );
+    }
     airlines[key] = {
       id,
       name: asNonEmptyStr(obj.name, `airlines.${key}.name`),
       isHuman: asBool(obj.isHuman, `airlines.${key}.isHuman`),
-      homeAirportId: asAirportId(asNonEmptyStr(obj.homeAirportId, `airlines.${key}.homeAirportId`)),
+      homeAirportId,
+      operatingBaseIds,
       status: parseAirlineStatus(obj.status, `airlines.${key}.status`),
       ledger: parseLedgerBalances(obj.ledger, `airlines.${key}.ledger`),
     };

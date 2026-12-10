@@ -1355,7 +1355,13 @@ describe('Milestone 4, Increment A — Bilateral Partnerships, Time-Indexed 1-Tr
       airlines: [
         { id: AIRLINE_A, name: 'Alpha', isHuman: true, homeAirportId: asAirportId('APT_ORG') },
         { id: AIRLINE_B, name: 'Bravo', isHuman: false, homeAirportId: asAirportId('APT_HB1') },
-        { id: AIRLINE_C, name: 'Charlie', isHuman: false, homeAirportId: asAirportId('APT_DST') },
+        {
+          id: AIRLINE_C,
+          name: 'Charlie',
+          isHuman: false,
+          homeAirportId: asAirportId('APT_DST'),
+          operatingBaseIds: [asAirportId('APT_DST'), asAirportId('APT_HB1')],
+        },
         { id: AIRLINE_D, name: 'Delta', isHuman: false, homeAirportId: asAirportId('APT_FAR') },
       ],
     }).state;

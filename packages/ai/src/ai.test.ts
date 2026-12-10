@@ -333,6 +333,7 @@ function createTwoAirlineWorld(params?: {
   readonly playerCashCents?: bigint;
   readonly aiHomeAirportId?: string;
   readonly playerHomeAirportId?: string;
+  readonly playerOperatingBaseIds?: readonly string[];
   readonly simMinute?: number;
   readonly catalogBundle?: CatalogBundle;
 }): {
@@ -357,6 +358,9 @@ function createTwoAirlineWorld(params?: {
         name: 'Player Airways',
         isHuman: true,
         homeAirportId: asAirportId(params?.playerHomeAirportId ?? 'APT_EST'),
+        ...(params?.playerOperatingBaseIds !== undefined
+          ? { operatingBaseIds: params.playerOperatingBaseIds.map((id) => asAirportId(id)) }
+          : {}),
         ...(params?.playerCashCents !== undefined
           ? { startingCashCents: params.playerCashCents }
           : {}),
@@ -512,6 +516,7 @@ describe('packages/ai M3-A Pure Deterministic Rival AI Engine', () => {
       seed: 'triangle-slot-shift-seed',
       aiHomeAirportId: 'APT_WST',
       playerHomeAirportId: 'APT_EST',
+      playerOperatingBaseIds: ['APT_EST', 'APT_WST'],
       playerCashCents: 15_000_000_000n,
       catalogBundle,
     });

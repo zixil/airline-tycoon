@@ -36,6 +36,7 @@ import {
 } from '../fleet/index.js';
 import {
   computeAircraftSaleProceedsCents,
+  computeAirlineWeeklyOverheadCents,
   evaluateInsolvency,
   postLegSettlement,
   postWeeklyDepreciation,
@@ -44,21 +45,22 @@ import {
 } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import { SLOT_WINDOW_60_MINUTES } from '../network/slots.js';
-import type {
-  AircraftRetirementEvent,
-  AircraftScheduleState,
-  AircraftState,
-  AirlineState,
-  AirlineStatus,
-  BookingManifestState,
-  CommercialServiceState,
-  QueuedEventKind,
-  QueuedSimulationEvent,
-  ScheduledLegState,
-  ThroughServiceState,
-  WeeklyAirlineMetricsBucket,
-  WeeklyMetricsAccumulator,
-  WorldState,
+import {
+  getAirlineOperatingBaseIds,
+  type AircraftRetirementEvent,
+  type AircraftScheduleState,
+  type AircraftState,
+  type AirlineState,
+  type AirlineStatus,
+  type BookingManifestState,
+  type CommercialServiceState,
+  type QueuedEventKind,
+  type QueuedSimulationEvent,
+  type ScheduledLegState,
+  type ThroughServiceState,
+  type WeeklyAirlineMetricsBucket,
+  type WeeklyMetricsAccumulator,
+  type WorldState,
 } from '../world/index.js';
 import {
   DEFAULT_ECONOMIC_CONFIG,
@@ -230,6 +232,9 @@ function getEffectiveEconomicConfig(
     passengerServiceCents:
       overrides?.passengerServiceCents ?? DEFAULT_ECONOMIC_CONFIG.passengerServiceCents,
     weeklyOverheadCents: overrides?.weeklyOverheadCents ?? DEFAULT_ECONOMIC_CONFIG.weeklyOverheadCents,
+    extraBaseWeeklyOverheadCents:
+      overrides?.extraBaseWeeklyOverheadCents ??
+      DEFAULT_ECONOMIC_CONFIG.extraBaseWeeklyOverheadCents,
     permittedFinancingCents:
       overrides?.permittedFinancingCents ?? DEFAULT_ECONOMIC_CONFIG.permittedFinancingCents,
   };
@@ -1092,12 +1097,18 @@ function handleAccountingCloseEvent(params: {
     if (!airline) continue;
     let balances = airline.ledger;
 
-    // 1. Weekly fixed overhead
+    // 1. Weekly fixed overhead (Base #1 = weeklyOverheadCents; each additional base adds extraBaseWeeklyOverheadCents)
+    const airlineWeeklyOverheadCents = computeAirlineWeeklyOverheadCents({
+      operatingBaseCount: getAirlineOperatingBaseIds(airline).length,
+      baseWeeklyOverheadCents: economicConfig.weeklyOverheadCents,
+      extraBaseWeeklyOverheadCents:
+        state.settings.extraBaseWeeklyOverheadCents ?? economicConfig.extraBaseWeeklyOverheadCents,
+    });
     const overheadSettlementId = `overhead:${airline.id}:w${String(closingWeekIndex)}`;
     const overheadRes = postWeeklyOverhead({
       airlineId: airline.id,
       balances,
-      overheadCents: economicConfig.weeklyOverheadCents,
+      overheadCents: airlineWeeklyOverheadCents,
       settlementId: overheadSettlementId,
       settledIds: settledSet,
     });
@@ -1106,7 +1117,7 @@ function handleAccountingCloseEvent(params: {
       ledgerEntries.push(...overheadRes.entries);
       settledSet.add(overheadSettlementId);
       addedSettledIds.push(overheadSettlementId);
-      overheadByAirlineCents[rawAirlineId] = economicConfig.weeklyOverheadCents;
+      overheadByAirlineCents[rawAirlineId] = airlineWeeklyOverheadCents;
     } else {
       overheadByAirlineCents[rawAirlineId] = 0n;
     }

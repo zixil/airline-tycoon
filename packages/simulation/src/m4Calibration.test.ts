@@ -388,7 +388,13 @@ describe('Milestone 4, Increment B — Segment & Connection Calibration Suite', 
         catalogVersion: bundle.version,
         airlines: [
           { id: AIRLINE_NS, name: 'Nonstop Air', homeAirportId: ORG, isHuman: true },
-          { id: AIRLINE_SA, name: 'Hub Connect Air', homeAirportId: HUB, isHuman: false },
+          {
+            id: AIRLINE_SA,
+            name: 'Hub Connect Air',
+            homeAirportId: HUB,
+            operatingBaseIds: [HUB, ORG],
+            isHuman: false,
+          },
         ],
       }).state;
 
@@ -548,7 +554,13 @@ describe('Milestone 4, Increment B — Segment & Connection Calibration Suite', 
       catalogVersion: bundle.version,
       airlines: [
         { id: AIRLINE_NS, name: 'Nonstop Carrier', homeAirportId: ORG, isHuman: true },
-        { id: AIRLINE_SA, name: 'Same-Airline Hub', homeAirportId: HUB, isHuman: false },
+        {
+          id: AIRLINE_SA,
+          name: 'Same-Airline Hub',
+          homeAirportId: HUB,
+          operatingBaseIds: [HUB, ORG],
+          isHuman: false,
+        },
         { id: AIRLINE_PA, name: 'Partner Feeder', homeAirportId: ORG, isHuman: false },
         { id: AIRLINE_PB, name: 'Partner Mainline', homeAirportId: HUB, isHuman: false },
         { id: AIRLINE_ST1, name: 'Self-Transfer Feeder', homeAirportId: ORG, isHuman: false },

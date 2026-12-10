@@ -107,6 +107,14 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('SetPartnerLimit'),
     maxPartnersPerAirline: z.number().int().min(0),
   }),
+  z.object({
+    kind: z.literal('EstablishBase'),
+    airportId: AirportIdSchema,
+  }),
+  z.object({
+    kind: z.literal('CloseBase'),
+    airportId: AirportIdSchema,
+  }),
 ]);
 
 export type Command = z.infer<typeof CommandSchema>;

@@ -321,6 +321,7 @@ function buildMultiCarrierConnectingWorld(params: {
         name: 'Charlie Self-Transfer Carrier',
         isHuman: false,
         homeAirportId: asAirportId('APT_HUB_E'),
+        operatingBaseIds: [asAirportId('APT_HUB_E'), asAirportId('APT_HUB_C')],
         startingCashCents: 50_000_000_000n,
       },
     ],

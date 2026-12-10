@@ -21,8 +21,10 @@ import {
 } from '@airline-tycoon/shared';
 import { EVENT_PRIORITY } from '../clock/index.js';
 import {
+  DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
   postAircraftPurchase,
   postAircraftSale,
+  postBaseEstablishment,
   type SimulationLedgerEntry,
 } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
@@ -41,13 +43,14 @@ import {
   validateThroughServiceHasMatchingSchedule,
 } from '../network/services.js';
 import { validateGlobalAirportSlots } from '../network/slots.js';
-import type {
-  AircraftRetirementEvent,
-  AircraftScheduleState,
-  AircraftState,
-  QueuedSimulationEvent,
-  ScheduledLegState,
-  WorldState,
+import {
+  getAirlineOperatingBaseIds,
+  type AircraftRetirementEvent,
+  type AircraftScheduleState,
+  type AircraftState,
+  type QueuedSimulationEvent,
+  type ScheduledLegState,
+  type WorldState,
 } from '../world/index.js';
 import {
   validateAirportAircraftCompatibility,
@@ -153,6 +156,19 @@ export function applyBuyAircraft(params: {
     };
   }
 
+  const operatingBases = getAirlineOperatingBaseIds(airline);
+  if (!operatingBases.includes(baseId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Airport "${baseId}" is not an operating base of airline "${airlineId}"`,
+        details: { reason: 'BASE_NOT_OWNED', airlineId, airportId: baseId },
+        params: { airportCode: baseAirport.iataCode },
+      },
+    };
+  }
+
   const baseCompatErr = validateAirportAircraftCompatibility(baseAirport, aircraftType);
   if (baseCompatErr) {
     return { ok: false, error: baseCompatErr };
@@ -231,6 +247,205 @@ export function applyBuyAircraft(params: {
       },
       aircraftId,
       ledgerEntries: purchase.entries,
+    },
+  };
+}
+
+export function applyEstablishBase(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly airportId: AirportId;
+  readonly commandId: CommandId;
+  readonly catalog: CatalogIndex;
+}): ValidationResult<{
+  readonly state: WorldState;
+  readonly ledgerEntries: readonly SimulationLedgerEntry[];
+}> {
+  const { state, airlineId, airportId, commandId, catalog } = params;
+
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Unknown airline "${airlineId}"`,
+      },
+    };
+  }
+
+  const airport = catalog.airports.get(airportId);
+  if (!airport) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown airport "${airportId}"`,
+        details: { reason: 'UNKNOWN_AIRPORT', airportId },
+      },
+    };
+  }
+
+  if (
+    airport.runwayCount <= 0 ||
+    airport.movementsPerHour <= 0 ||
+    airport.movementsPer15Minutes <= 0
+  ) {
+    return {
+      ok: false,
+      error: {
+        code: 'SLOT_LIMIT',
+        message: `Airport ${airport.iataCode} (${airport.id}) has zero operational movement capacity`,
+        details: {
+          reason: 'ZERO_AIRPORT_CAPACITY',
+          airportId: airport.id,
+          runwayCount: airport.runwayCount,
+          movementsPerHour: airport.movementsPerHour,
+          movementsPer15Minutes: airport.movementsPer15Minutes,
+        },
+        params: { airportCode: airport.iataCode },
+      },
+    };
+  }
+
+  const operatingBases = getAirlineOperatingBaseIds(airline);
+  if (operatingBases.includes(airportId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Airline "${airlineId}" already operates a base at "${airportId}"`,
+        details: { reason: 'BASE_ALREADY_EXISTS', airlineId, airportId },
+        params: { airportCode: airport.iataCode },
+      },
+    };
+  }
+
+  const establishmentCostCents =
+    state.settings.baseEstablishmentCostCents ?? DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
+  const settlementId = `base-establish:${airlineId}:${airportId}:${commandId}`;
+  const settledSet = new Set(state.settledIds);
+
+  const posted = postBaseEstablishment({
+    airlineId,
+    balances: airline.ledger,
+    establishmentCostCents,
+    settlementId,
+    settledIds: settledSet,
+  });
+
+  if (!posted.ok) {
+    return {
+      ok: false,
+      error: {
+        code: posted.code,
+        message: posted.message,
+        ...(posted.params ? { params: posted.params } : {}),
+      },
+    };
+  }
+
+  const nextOperatingBaseIds = [...operatingBases, airportId].sort(compareCodepoint);
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        airlines: {
+          ...state.airlines,
+          [airlineId]: {
+            ...airline,
+            operatingBaseIds: nextOperatingBaseIds,
+            ledger: posted.balances,
+          },
+        },
+        settledIds: posted.skippedDuplicate ? state.settledIds : [...state.settledIds, settlementId],
+      },
+      ledgerEntries: posted.entries,
+    },
+  };
+}
+
+export function applyCloseBase(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly airportId: AirportId;
+}): ValidationResult<{
+  readonly state: WorldState;
+}> {
+  const { state, airlineId, airportId } = params;
+
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Unknown airline "${airlineId}"`,
+      },
+    };
+  }
+
+  const operatingBases = getAirlineOperatingBaseIds(airline);
+  if (!operatingBases.includes(airportId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Airline "${airlineId}" does not operate a base at "${airportId}"`,
+        details: { reason: 'BASE_NOT_OWNED', airlineId, airportId },
+      },
+    };
+  }
+
+  if (operatingBases.length <= 1) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Airline "${airlineId}" cannot close its last remaining operating base "${airportId}"`,
+        details: { reason: 'CANNOT_CLOSE_LAST_BASE', airlineId, airportId },
+      },
+    };
+  }
+
+  const sortedAcIds = Object.keys(state.fleet).sort(compareCodepoint);
+  for (const acId of sortedAcIds) {
+    const ac = state.fleet[acId];
+    if (
+      ac &&
+      ac.ownerAirlineId === airlineId &&
+      ac.lifecycle !== 'sold' &&
+      ac.maintenanceBaseId === airportId
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'AIRCRAFT_BUSY',
+          message: `Cannot close operating base "${airportId}" while aircraft "${ac.id}" is assigned to it`,
+          details: { reason: 'BASE_HAS_AIRCRAFT', airlineId, airportId, aircraftId: ac.id },
+          params: { aircraftId: ac.id },
+        },
+      };
+    }
+  }
+
+  const nextOperatingBaseIds = operatingBases.filter((b) => b !== airportId);
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        airlines: {
+          ...state.airlines,
+          [airlineId]: {
+            ...airline,
+            operatingBaseIds: nextOperatingBaseIds,
+          },
+        },
+      },
     },
   };
 }
@@ -1592,6 +1807,43 @@ export function applyCommandBatch(params: {
           airlineId: envelope.airlineId,
           partnerAirlineId: cmd.partnerAirlineId,
           nextBoundaryMinute,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        break;
+      }
+
+      case 'EstablishBase': {
+        const res = applyEstablishBase({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          airportId: cmd.airportId,
+          commandId: envelope.id,
+          catalog,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        ledgerEntries.push(...res.value.ledgerEntries);
+        break;
+      }
+
+      case 'CloseBase': {
+        const res = applyCloseBase({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          airportId: cmd.airportId,
         });
         if (!res.ok) {
           return {

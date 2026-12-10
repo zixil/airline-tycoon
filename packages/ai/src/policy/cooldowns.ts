@@ -6,6 +6,7 @@ import {
   type CommandBatch,
 } from '@airline-tycoon/shared';
 import {
+  DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
   canonicalizeAirlinePair,
   getOrderedAircraftRevisions,
   type AirlineStatus,
@@ -575,9 +576,12 @@ export function checkDiscretionaryPurchaseCashReserve(params: {
   readonly availableCashCents: bigint;
   readonly estimatedWeeklyOperatingCostCents: bigint;
   readonly reserveWeeks?: bigint;
+  readonly baseEstablishmentCostCents?: bigint;
 }): CashReserveCheckResult {
   const { batch, catalog, availableCashCents, estimatedWeeklyOperatingCostCents } = params;
   const reserveWeeks = params.reserveWeeks ?? DISCRETIONARY_CASH_RESERVE_WEEKS;
+  const baseEstablishmentCost =
+    params.baseEstablishmentCostCents ?? DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
 
   let totalPurchasePriceCents = 0n;
   for (const env of batch.commands) {
@@ -586,6 +590,8 @@ export function checkDiscretionaryPurchaseCashReserve(params: {
       if (acType) {
         totalPurchasePriceCents += BigInt(acType.purchasePriceCents);
       }
+    } else if (env.command.kind === 'EstablishBase') {
+      totalPurchasePriceCents += baseEstablishmentCost;
     }
   }
 

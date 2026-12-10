@@ -11,6 +11,7 @@ import {
   type SimMinute,
 } from '@airline-tycoon/shared';
 import {
+  DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS,
   DEFAULT_WEEKLY_OVERHEAD_CENTS,
   computeTotalEquityCents,
 } from '../ledger/index.js';
@@ -31,6 +32,7 @@ export interface SimulationEconomicConfig {
   readonly fuelPriceCentsPerKg: bigint;
   readonly passengerServiceCents: bigint;
   readonly weeklyOverheadCents: bigint;
+  readonly extraBaseWeeklyOverheadCents: bigint;
   readonly permittedFinancingCents: bigint;
 }
 
@@ -38,6 +40,7 @@ export const DEFAULT_ECONOMIC_CONFIG: SimulationEconomicConfig = {
   fuelPriceCentsPerKg: DEFAULT_FUEL_PRICE_CENTS_PER_KG,
   passengerServiceCents: DEFAULT_PASSENGER_SERVICE_CENTS,
   weeklyOverheadCents: DEFAULT_WEEKLY_OVERHEAD_CENTS,
+  extraBaseWeeklyOverheadCents: DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS,
   permittedFinancingCents: 0n,
 } as const;
 

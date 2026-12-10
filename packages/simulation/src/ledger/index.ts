@@ -29,6 +29,12 @@ export const RESIDUAL_VALUE_PERCENT = 20n;
 /** Default weekly airline overhead in cents (GAME_DESIGN.md §7 provisional gameplay default). */
 export const DEFAULT_WEEKLY_OVERHEAD_CENTS = 500_000n;
 
+/** Default additional weekly fixed overhead in cents for each operating base beyond Base #1 (50% of Base #1). */
+export const DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS = 250_000n;
+
+/** Default one-off establishment cost in cents to open a new operating base ($15,000,000). */
+export const DEFAULT_BASE_ESTABLISHMENT_COST_CENTS = 1_500_000_000n;
+
 export interface SimulationLedgerEntry {
   readonly entryId: string;
   readonly airlineId: AirlineId;
@@ -477,6 +483,72 @@ export function postLegSettlement(params: {
     );
   }
 
+  return {
+    ok: true,
+    balances: applyLedgerEntries(params.balances, entries),
+    entries,
+    skippedDuplicate: false,
+  };
+}
+
+/**
+ * Computes weekly fixed overhead in cents for an airline given its active operating base count:
+ * Base #1 incurs `baseWeeklyOverheadCents` (default 500,000 cents), and each additional base
+ * (`Math.max(0, operatingBaseCount - 1)`) adds `extraBaseWeeklyOverheadCents` (default 250,000 cents).
+ */
+export function computeAirlineWeeklyOverheadCents(params: {
+  readonly operatingBaseCount: number;
+  readonly baseWeeklyOverheadCents?: bigint;
+  readonly extraBaseWeeklyOverheadCents?: bigint;
+}): bigint {
+  if (!Number.isSafeInteger(params.operatingBaseCount) || params.operatingBaseCount < 0) {
+    throw new RangeError(
+      `operatingBaseCount must be a nonnegative safe integer, received ${String(params.operatingBaseCount)}`,
+    );
+  }
+  const baseOverhead = params.baseWeeklyOverheadCents ?? DEFAULT_WEEKLY_OVERHEAD_CENTS;
+  const extraBaseOverhead =
+    params.extraBaseWeeklyOverheadCents ?? DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS;
+  assertNonNegativeBigInt(baseOverhead, 'baseWeeklyOverheadCents');
+  assertNonNegativeBigInt(extraBaseOverhead, 'extraBaseWeeklyOverheadCents');
+  const extraBaseCount = Math.max(0, params.operatingBaseCount - 1);
+  return baseOverhead + BigInt(extraBaseCount) * extraBaseOverhead;
+}
+
+/**
+ * Voluntary operating-base establishment fee (Debit operating_expenses, Credit cash).
+ * Enforces non-negative cash guard: rejects if cash < establishmentCostCents.
+ * Excluded from recurring weekly CASK and operating-cost reserve calculations.
+ */
+export function postBaseEstablishment(params: {
+  readonly airlineId: AirlineId;
+  readonly balances: AirlineLedgerBalances;
+  readonly establishmentCostCents: bigint;
+  readonly settlementId: string;
+  readonly settledIds?: ReadonlySet<string>;
+}): LedgerPostResult {
+  assertNonNegativeBigInt(params.establishmentCostCents, 'establishmentCostCents');
+  if (params.settledIds?.has(params.settlementId)) {
+    return { ok: true, balances: params.balances, entries: [], skippedDuplicate: true };
+  }
+  if (params.balances.cash < params.establishmentCostCents) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_CASH',
+      message: `Insufficient cash to establish operating base: required ${params.establishmentCostCents.toString()}, available ${params.balances.cash.toString()}`,
+      params: {
+        requiredAmount: params.establishmentCostCents.toString(10),
+        availableAmount: params.balances.cash.toString(10),
+      },
+    };
+  }
+  if (params.establishmentCostCents === 0n) {
+    return { ok: true, balances: params.balances, entries: [], skippedDuplicate: false };
+  }
+  const entries = buildTransactionEntries(params.airlineId, params.settlementId, [
+    { account: 'operating_expenses', side: 'debit', amountCents: params.establishmentCostCents },
+    { account: 'cash', side: 'credit', amountCents: params.establishmentCostCents },
+  ]);
   return {
     ok: true,
     balances: applyLedgerEntries(params.balances, entries),

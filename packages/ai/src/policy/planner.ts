@@ -246,6 +246,9 @@ export function planRivalAirlineWeek(
         catalog,
         availableCashCents: workingAirline.ledger.cash,
         estimatedWeeklyOperatingCostCents: baseline.currentWeeklyOperatingCostCents,
+        ...(workingState.settings.baseEstablishmentCostCents !== undefined
+          ? { baseEstablishmentCostCents: workingState.settings.baseEstablishmentCostCents }
+          : {}),
       });
 
       if (!reserveCheck.allowed) {

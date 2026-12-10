@@ -20,6 +20,15 @@ export const ErrorCodeSchema = z.enum([
 
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 
+export const BaseErrorReasonSchema = z.enum([
+  'BASE_ALREADY_EXISTS',
+  'BASE_NOT_OWNED',
+  'BASE_HAS_AIRCRAFT',
+  'CANNOT_CLOSE_LAST_BASE',
+]);
+
+export type BaseErrorReason = z.infer<typeof BaseErrorReasonSchema>;
+
 export const ApiErrorEnvelopeSchema = z.object({
   error: z.object({
     code: ErrorCodeSchema,

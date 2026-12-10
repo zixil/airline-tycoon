@@ -18,7 +18,7 @@ import {
 } from '../network/partnerships.js';
 import { validateAllServiceDiscontinuations } from '../network/services.js';
 import { validateGlobalAirportSlots } from '../network/slots.js';
-import type { WorldState } from './index.js';
+import { getAirlineOperatingBaseIds, type WorldState } from './index.js';
 
 export type WorldInvariantCategory =
   | 'VERSION_COMPATIBILITY'
@@ -98,6 +98,40 @@ export function validateWorldStateInvariants(params: {
 
   const fleetAssetsByAirline = new Map<string, bigint>();
   const fleetDeprByAirline = new Map<string, bigint>();
+  const operatingBaseSetsByAirline = new Map<string, Set<string>>();
+
+  for (const airline of Object.values(state.airlines)) {
+    if (!catalog.airports.has(airline.homeAirportId)) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Airline "${airline.id}" home airport "${airline.homeAirportId}" is missing from catalog`,
+      );
+    }
+    const bases = getAirlineOperatingBaseIds(airline);
+    if (bases.length === 0) {
+      return fail(
+        'FLEET_AND_LOCATION_CONTINUITY',
+        `Airline "${airline.id}" operatingBaseIds must be non-empty`,
+      );
+    }
+    const baseSet = new Set<string>();
+    for (const baseId of bases) {
+      if (baseSet.has(baseId)) {
+        return fail(
+          'FLEET_AND_LOCATION_CONTINUITY',
+          `Airline "${airline.id}" operatingBaseIds contains duplicate airport "${baseId}"`,
+        );
+      }
+      if (!catalog.airports.has(baseId)) {
+        return fail(
+          'FLEET_AND_LOCATION_CONTINUITY',
+          `Airline "${airline.id}" operating base "${baseId}" is missing from catalog`,
+        );
+      }
+      baseSet.add(baseId);
+    }
+    operatingBaseSetsByAirline.set(airline.id, baseSet);
+  }
 
   for (const aircraft of Object.values(state.fleet)) {
     if (!state.airlines[aircraft.ownerAirlineId]) {
@@ -158,6 +192,13 @@ export function validateWorldStateInvariants(params: {
         );
       }
     } else {
+      const ownerBaseSet = operatingBaseSetsByAirline.get(aircraft.ownerAirlineId);
+      if (!ownerBaseSet || !ownerBaseSet.has(aircraft.maintenanceBaseId)) {
+        return fail(
+          'FLEET_AND_LOCATION_CONTINUITY',
+          `Aircraft "${aircraft.id}" maintenanceBaseId "${aircraft.maintenanceBaseId}" is not in owner airline "${aircraft.ownerAirlineId}" operatingBaseIds`,
+        );
+      }
       fleetAssetsByAirline.set(
         aircraft.ownerAirlineId,
         (fleetAssetsByAirline.get(aircraft.ownerAirlineId) ?? 0n) + aircraft.purchasePriceCents,
@@ -484,6 +525,24 @@ export function validateWorldStateInvariants(params: {
     return fail(
       'LIFECYCLE_INTEGRITY',
       `WorldState.settings.maxPartnersPerAirline must be a nonnegative integer`,
+    );
+  }
+  if (
+    state.settings.baseEstablishmentCostCents !== undefined &&
+    state.settings.baseEstablishmentCostCents < 0n
+  ) {
+    return fail(
+      'LIFECYCLE_INTEGRITY',
+      `WorldState.settings.baseEstablishmentCostCents must be nonnegative`,
+    );
+  }
+  if (
+    state.settings.extraBaseWeeklyOverheadCents !== undefined &&
+    state.settings.extraBaseWeeklyOverheadCents < 0n
+  ) {
+    return fail(
+      'LIFECYCLE_INTEGRITY',
+      `WorldState.settings.extraBaseWeeklyOverheadCents must be nonnegative`,
     );
   }
 

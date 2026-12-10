@@ -18,10 +18,12 @@ import {
   DEFAULT_ECONOMIC_CONFIG,
   activateDueScheduleRevisions,
   activateDueServiceDiscontinuations,
+  computeAirlineWeeklyOverheadCents,
   computeEffectivePartnerCap,
   computeLegOperatingCost,
   countActivePartnershipsForAirline,
   extractPublicCompletedOdTotals,
+  getAirlineOperatingBaseIds,
   getOrderedAircraftRevisions,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
@@ -52,6 +54,7 @@ export interface PublicCarrierMarketSummary {
   readonly id: AirlineId;
   readonly name: string;
   readonly homeAirportId: AirportId;
+  readonly operatingBaseIds: readonly AirportId[];
   readonly status: AirlineStatus;
   readonly activeFleetCount: number;
   readonly activeServiceCount: number;
@@ -80,6 +83,7 @@ export interface AiSelfPrivateSnapshot {
   readonly airlineId: AirlineId;
   readonly name: string;
   readonly homeAirportId: AirportId;
+  readonly operatingBaseIds: readonly AirportId[];
   readonly status: AirlineStatus;
   readonly cashCents: bigint;
   /**
@@ -167,8 +171,19 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
     economicConfig?.fuelPriceCentsPerKg ?? DEFAULT_ECONOMIC_CONFIG.fuelPriceCentsPerKg;
   const paxService =
     economicConfig?.passengerServiceCents ?? DEFAULT_ECONOMIC_CONFIG.passengerServiceCents;
-  const weeklyOverhead =
+  const baseWeeklyOverhead =
     economicConfig?.weeklyOverheadCents ?? DEFAULT_ECONOMIC_CONFIG.weeklyOverheadCents;
+  const extraBaseWeeklyOverhead =
+    state.settings.extraBaseWeeklyOverheadCents ??
+    economicConfig?.extraBaseWeeklyOverheadCents ??
+    DEFAULT_ECONOMIC_CONFIG.extraBaseWeeklyOverheadCents;
+  const airlineState = state.airlines[airlineId];
+  const operatingBaseCount = airlineState ? getAirlineOperatingBaseIds(airlineState).length : 1;
+  const weeklyOverhead = computeAirlineWeeklyOverheadCents({
+    operatingBaseCount,
+    baseWeeklyOverheadCents: baseWeeklyOverhead,
+    extraBaseWeeklyOverheadCents: extraBaseWeeklyOverhead,
+  });
   const assumedLoadBps = params.unbookedLoadAssumedBps ?? 6_500n;
 
   const fromMin = Number(horizonStartMinute);
@@ -424,6 +439,7 @@ function getOrBuildSnapshotWorldIndex(
         id: a.id,
         name: a.name,
         homeAirportId: a.homeAirportId,
+        operatingBaseIds: [...getAirlineOperatingBaseIds(a)],
         status: a.status,
         activeFleetCount: activeFleetCountByCarrier.get(a.id) ?? 0,
         activeServiceCount: activeServiceCountByCarrier.get(a.id) ?? 0,
@@ -625,6 +641,7 @@ export function buildAiPlanningSnapshot(
       airlineId: actorAirline.id,
       name: actorAirline.name,
       homeAirportId: actorAirline.homeAirportId,
+      operatingBaseIds: [...getAirlineOperatingBaseIds(actorAirline)],
       status: actorAirline.status,
       cashCents: actorAirline.ledger.cash,
       recurringOperatingCostHistoryCents: recurringCostHistory,

@@ -1,12 +1,14 @@
 import { compareCodepoint, type ScheduleRevision } from '@airline-tycoon/shared';
 import { canonicalJsonStringify, sha256Hex } from '../hash/index.js';
-import type {
-  AircraftScheduleState,
-  BookingManifestState,
-  QueuedSimulationEvent,
-  WeeklyAirlineMetricsBucket,
-  WeeklyMetricsAccumulator,
-  WorldState,
+import {
+  getAirlineOperatingBaseIds,
+  type AircraftScheduleState,
+  type AirlineState,
+  type BookingManifestState,
+  type QueuedSimulationEvent,
+  type WeeklyAirlineMetricsBucket,
+  type WeeklyMetricsAccumulator,
+  type WorldState,
 } from './index.js';
 
 function sortRecordByKey<T>(
@@ -107,6 +109,20 @@ function canonicalizeWeekAccumulator(
   };
 }
 
+function canonicalizeAirline(airline: AirlineState): Record<string, unknown> {
+  const bases = getAirlineOperatingBaseIds(airline);
+  const isDefaultSingleBase = bases.length === 1 && bases[0] === airline.homeAirportId;
+  return {
+    id: airline.id,
+    name: airline.name,
+    isHuman: airline.isHuman,
+    homeAirportId: airline.homeAirportId,
+    ...(isDefaultSingleBase ? {} : { operatingBaseIds: [...bases].sort(compareCodepoint) }),
+    status: airline.status,
+    ledger: airline.ledger,
+  };
+}
+
 /**
  * Strips non-authoritative operational metadata and normalizes all maps and entity arrays
  * into canonical deterministic ordering for hashing and checkpoint serialization.
@@ -127,7 +143,7 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
     rng: state.rng,
     settings: state.settings,
     cohortGenerationWatermarkMinute: state.cohortGenerationWatermarkMinute,
-    airlines: sortRecordByKey(state.airlines),
+    airlines: sortRecordByKey(state.airlines, canonicalizeAirline),
     fleet: sortRecordByKey(state.fleet),
     services: sortRecordByKey(state.services),
     throughServices: sortRecordByKey(state.throughServices),
