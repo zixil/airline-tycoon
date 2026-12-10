@@ -46,6 +46,8 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
         setCompletedVersion(nextVer);
       });
       void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+      void qc.invalidateQueries({ queryKey: queryKeys.allSaves });
+      void qc.invalidateQueries({ queryKey: queryKeys.worldSaves(world.worldId) });
     } else if (job.status === 'FAILED') {
       setActiveJobId(null);
       const rawMsg =

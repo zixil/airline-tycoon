@@ -10,6 +10,7 @@ import {
   exportWorldSave,
   useImportWorldMutation,
   useSubmitCommandBatchMutation,
+  useUpdateWorldSettingsMutation,
 } from '../api/index.js';
 import { PanelCard } from '../components/UiPrimitives.js';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../i18n/index.js';
@@ -27,11 +28,39 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
   const resetForNewWorld = useAppStore((s) => s.resetForNewWorld);
 
   const [partnerCap, setPartnerCap] = useState<number>(world.settings.maxPartnersPerAirline);
+  const [optimisticAutosave, setOptimisticAutosave] = useState<boolean | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
   const importMutation = useImportWorldMutation();
+  const updateSettingsMutation = useUpdateWorldSettingsMutation(world.worldId);
+
+  const effectiveAutosaveEnabled = optimisticAutosave ?? world.autosaveEnabled;
+
+  const handleToggleAutosave = async (nextEnabled: boolean) => {
+    setLastError(null);
+    setNotice(null);
+    setOptimisticAutosave(nextEnabled);
+    try {
+      const updated = await updateSettingsMutation.mutateAsync({
+        autosaveEnabled: nextEnabled,
+      });
+      setOptimisticAutosave(null);
+      setNotice(
+        updated.autosaveEnabled
+          ? t('settings.autosaveUpdatedEnabled')
+          : t('settings.autosaveUpdatedDisabled'),
+      );
+    } catch (err) {
+      setOptimisticAutosave(null);
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
 
   const handleSavePartnerCap = async () => {
     setLastError(null);
@@ -144,6 +173,25 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
               ))}
             </select>
             <p className="text-xs text-slate-400">{t('settings.languageHint')}</p>
+          </div>
+        </PanelCard>
+
+        <PanelCard title={t('settings.autosaveSectionTitle')}>
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center gap-3 text-sm text-slate-100">
+              <input
+                type="checkbox"
+                data-testid="settings-autosave-toggle"
+                checked={effectiveAutosaveEnabled}
+                disabled={updateSettingsMutation.isPending}
+                onChange={(e) => {
+                  void handleToggleAutosave(e.target.checked);
+                }}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+              />
+              <span className="font-medium">{t('settings.autosaveToggleLabel')}</span>
+            </label>
+            <p className="text-xs text-slate-400">{t('settings.autosaveToggleHint')}</p>
           </div>
         </PanelCard>
 

@@ -82,6 +82,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const { t } = useTranslation(['common', 'errors']);
   const draft = useAppStore((s) => s.routeEditorDraft);
   const patchDraft = useAppStore((s) => s.patchRouteEditorDraft);
+  const markRouteEditorSubmitted = useAppStore((s) => s.markRouteEditorSubmitted);
   const setLastError = useAppStore((s) => s.setLastError);
 
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
@@ -530,6 +531,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     if (!batch) return;
     try {
       const receipt = await submitMutation.mutateAsync(batch);
+      markRouteEditorSubmitted();
       setSubmitNotice(
         t('common:fleet.batchQueuedNotice', {
           batchId: receipt.batchId,

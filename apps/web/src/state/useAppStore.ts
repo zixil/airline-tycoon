@@ -90,6 +90,7 @@ export interface AppUiState {
   readonly staleNoticeVersion: number | null;
   readonly setupDraft: SetupDraftState;
   readonly routeEditorDraft: RouteEditorDraftState;
+  readonly routeEditorDirty: boolean;
 
   setActiveScreen: (screen: AppScreenId) => void;
   setActiveWorldId: (worldId: WorldId | null) => void;
@@ -102,7 +103,9 @@ export interface AppUiState {
   setStaleNoticeVersion: (version: number | null) => void;
   patchSetupDraft: (patch: Partial<SetupDraftState>) => void;
   patchRouteEditorDraft: (patch: Partial<RouteEditorDraftState>) => void;
+  markRouteEditorSubmitted: () => void;
   resetForNewWorld: (worldId: WorldId, homeAirportId: AirportId) => void;
+  resetForLoadedWorld: (worldId: WorldId, homeAirportId: AirportId) => void;
 }
 
 const DEFAULT_SETUP_DRAFT: SetupDraftState = {
@@ -146,12 +149,19 @@ export const useAppStore = create<AppUiState>((set) => ({
   staleNoticeVersion: null,
   setupDraft: DEFAULT_SETUP_DRAFT,
   routeEditorDraft: DEFAULT_ROUTE_DRAFT,
+  routeEditorDirty: false,
 
   setActiveScreen: (activeScreen) => {
     set({ activeScreen });
   },
   setActiveWorldId: (activeWorldId) => {
-    set({ activeWorldId, activeJobId: null, lastError: null, staleNoticeVersion: null });
+    set({
+      activeWorldId,
+      activeJobId: null,
+      lastError: null,
+      staleNoticeVersion: null,
+      routeEditorDirty: false,
+    });
   },
   setSelectedAirportId: (selectedAirportId) => {
     set({ selectedAirportId });
@@ -178,7 +188,13 @@ export const useAppStore = create<AppUiState>((set) => ({
     set((state) => ({ setupDraft: { ...state.setupDraft, ...patch } }));
   },
   patchRouteEditorDraft: (patch) => {
-    set((state) => ({ routeEditorDraft: { ...state.routeEditorDraft, ...patch } }));
+    set((state) => ({
+      routeEditorDraft: { ...state.routeEditorDraft, ...patch },
+      routeEditorDirty: true,
+    }));
+  },
+  markRouteEditorSubmitted: () => {
+    set({ routeEditorDirty: false });
   },
   resetForNewWorld: (worldId, homeAirportId) => {
     set((state) => {
@@ -199,15 +215,34 @@ export const useAppStore = create<AppUiState>((set) => ({
         activeJobId: null,
         lastError: null,
         staleNoticeVersion: null,
+        routeEditorDirty: false,
         routeEditorDraft: {
           ...state.routeEditorDraft,
           aircraftId: '',
           stopAirportIds: nextStops,
+          customLegs: [],
           serviceOverrides: {},
           throughOverrides: {},
           effectiveFromMinute: '',
         },
       };
+    });
+  },
+  resetForLoadedWorld: (worldId, homeAirportId) => {
+    const secondaryAirport = homeAirportId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC';
+    set({
+      activeWorldId: worldId,
+      activeScreen: 'overview',
+      selectedAirportId: homeAirportId,
+      selectedAircraftId: null,
+      activeJobId: null,
+      lastError: null,
+      staleNoticeVersion: null,
+      routeEditorDirty: false,
+      routeEditorDraft: {
+        ...DEFAULT_ROUTE_DRAFT,
+        stopAirportIds: [homeAirportId, secondaryAirport],
+      },
     });
   },
 }));

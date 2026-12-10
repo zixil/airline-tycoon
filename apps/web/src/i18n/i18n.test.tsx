@@ -10,7 +10,13 @@ import {
   createSeededRng,
 } from '@airline-tycoon/shared';
 import { App } from '../App.js';
-import { formatAirportLocalTime, formatFixedUtcOffset, formatUsdCents, translateApiError } from './format.js';
+import {
+  formatAirportLocalTime,
+  formatFixedUtcOffset,
+  formatSaveTimestamp,
+  formatUsdCents,
+  translateApiError,
+} from './format.js';
 import {
   I18N_NAMESPACES,
   createWebI18n,
@@ -168,5 +174,39 @@ describe('apps/web i18n resource parity and formatting', () => {
 
     const rngAfter = createSeededRng('locale-invariance-seed').nextUint32();
     expect(rngAfter).toBe(rngBefore);
+  });
+
+  it('uses pure single-player phrasing for exit/save/recovery copy with zero server jargon and formats timestamps', () => {
+    const sections = ['exitGame', 'saves', 'recovery', 'header'] as const;
+    for (const locale of ['en', 'zh-CN'] as const) {
+      for (const section of sections) {
+        const rawSection: Record<string, unknown> = resources[locale].common[section];
+        const flat = flattenKeysAndPlaceholders(rawSection);
+        for (const key of flat.keys()) {
+          const parts = key.split('.');
+          let cur: unknown = rawSection;
+          for (const part of parts) {
+            cur = typeof cur === 'object' && cur !== null ? (cur as Record<string, unknown>)[part] : undefined;
+          }
+          const str = typeof cur === 'string' ? cur : '';
+          expect(str.toLowerCase().includes('server'), `${locale}:${section}.${key} must not mention server`).toBe(false);
+          expect(str.includes('服务器'), `${locale}:${section}.${key} must not mention 服务器`).toBe(false);
+        }
+      }
+    }
+
+    expect(resources.en.common.exitGame.warningMessage).toBe(
+      'Are you sure you want to exit? Any unsaved progress may be lost.',
+    );
+    expect(resources['zh-CN'].common.exitGame.warningMessage).toBe(
+      '确定要退出游戏吗？未保存的游戏进度可能会丢失。',
+    );
+    expect(resources.en.common.exitGame.exitedSavedTitle).toBe('Game Saved & Exited');
+    expect(resources['zh-CN'].common.exitGame.exitedSavedTitle).toBe('游戏已退出，存档已安全保存');
+
+    const tsEn = formatSaveTimestamp('2026-06-15T12:30:00.000Z', 'en');
+    const tsZh = formatSaveTimestamp('2026-06-15T12:30:00.000Z', 'zh-CN');
+    expect(tsEn).toContain('2026');
+    expect(tsZh).toContain('2026');
   });
 });

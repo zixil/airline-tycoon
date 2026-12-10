@@ -59,7 +59,8 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
     throw new Error(`Built server not found at ${SERVER_ENTRY}. Run pnpm build first.`);
   }
 
-  const pgliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airline-tycoon-e2e-m2d-'));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'airline-tycoon-e2e-m2d-'));
+  const pgliteDir = path.join(tempRoot, 'pgdata');
   const apiPort = await allocateFreePort();
 
   const serverProc: ChildProcess = spawn(process.execPath, [SERVER_ENTRY], {
@@ -181,7 +182,7 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
           });
         });
       }
-      fs.rmSync(pgliteDir, { recursive: true, force: true });
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     },
   };
 }
@@ -706,6 +707,183 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('bilateral-partnerships-panel')).toContainText('双边合作伙伴管理');
       await expect(page.getByTestId('rival-row-AIRLINE_AI_2')).toContainText('上限为 0');
 
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('Post-M5 Pass 3: single-port static hosting, Save/Load slots, rolling autosave, rewind, bilingual modals & Save & Exit flow', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    try {
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          consoleErrors.push(msg.text());
+        }
+      });
+
+      // Navigate directly to Fastify's single-port static web host (no Vite/proxy middleman)
+      const directOrigin = `http://127.0.0.1:${String(harness.apiPort)}`;
+      await page.goto(directOrigin, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('setup-screen')).toBeVisible();
+      await expect(page.getByTestId('setup-saves-panel')).toBeVisible();
+
+      await page.waitForFunction(() => {
+        const sel = document.querySelector('[data-testid="setup-home-airport"]');
+        return sel !== null && sel.querySelectorAll('option').length >= 10;
+      });
+
+      // Create a campaign
+      await page.getByTestId('setup-world-name').fill('Pass 3 Save Campaign');
+      await page.getByTestId('setup-airline-name').fill('Horizon Save Air');
+      await page.getByTestId('setup-seed').fill('e2e-pass3-saves-01');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await expect(page.getByTestId('header-week')).toContainText('Week 1');
+      await expect(page.getByTestId('header-save-status')).toContainText('Unsaved changes');
+
+      const week1Cash = (await page.getByTestId('header-cash').textContent()) ?? '';
+
+      // 1. Create named Manual Save at Week 1
+      await page.getByTestId('header-save-load-btn').click();
+      await expect(page.getByTestId('save-load-modal')).toBeVisible();
+      await page.getByTestId('save-slot-name-input').fill('Week 1 Baseline');
+      await page.getByTestId('save-slot-create-btn').click();
+      await expect(page.getByTestId('save-load-notice')).toContainText('Week 1 Baseline');
+      const manualRow = page.locator('[data-testid^="save-slot-row-"][data-slot-kind="manual"]').first();
+      await expect(manualRow).toContainText('Week 1 Baseline');
+      await expect(manualRow).toContainText('MANUAL');
+      await page.getByTestId('save-load-close-btn').click();
+      await expect(page.getByTestId('header-save-status')).toContainText('Saved · Week 1 Baseline');
+
+      // 2. Advance Week 1 -> Week 2 and verify rolling [AUTOSAVE] creation + header badge update
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await expect(page.getByTestId('header-save-status')).toContainText('Autosaved · Week 2', {
+        timeout: 15_000,
+      });
+
+      // Open Save / Load modal and verify both AUTOSAVE and MANUAL slots exist
+      await page.getByTestId('header-save-load-btn').click();
+      await expect(page.getByTestId('save-load-modal')).toBeVisible();
+      const autosaveRow = page.locator('[data-testid^="save-slot-row-"][data-slot-kind="autosave"]').first();
+      await expect(autosaveRow).toBeVisible();
+      await expect(autosaveRow).toContainText('AUTOSAVE');
+
+      // 3. Rewind back to Week 1 via Load on the Manual Save (confirming unsaved-progress warning)
+      const manualRowForLoad = page
+        .locator('[data-testid^="save-slot-row-"][data-slot-kind="manual"]')
+        .filter({ hasText: 'Week 1 Baseline' })
+        .first();
+      await manualRowForLoad.locator('[data-testid^="save-slot-load-"]').click();
+      await expect(page.getByTestId('save-load-confirm-box')).toBeVisible();
+      await page.getByTestId('save-load-confirm-accept-btn').click();
+
+      await expect(page.getByTestId('save-load-modal')).toHaveCount(0, { timeout: 15_000 });
+      await expect(page.getByTestId('header-week')).toContainText('Week 1', { timeout: 15_000 });
+      await expect(page.getByTestId('header-cash')).toHaveText(week1Cash);
+
+      // Verify Reports screen has zero ghost Week 2 reports after rewind
+      await page.getByTestId('nav-reports').click();
+      await expect(page.getByTestId('reports-screen')).toContainText(
+        'Advance at least one week to generate weekly financial statements and KPIs.',
+      );
+
+      // 4. Verify SetupScreen Load Saved Game panel & cold-load navigation into Overview
+      await page.getByTestId('nav-setup').click();
+      await expect(page.getByTestId('setup-saves-list')).toBeVisible();
+      await expect(page.getByTestId('setup-saves-list')).toContainText('Week 1 Baseline');
+      await page
+        .locator('[data-testid^="setup-save-row-"][data-slot-kind="manual"]')
+        .first()
+        .locator('[data-testid^="setup-load-save-"]')
+        .click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 15_000 });
+
+      // 5. Verify Settings Autosave toggle persists
+      await page.getByTestId('nav-settings').click();
+      const autosaveToggle = page.getByTestId('settings-autosave-toggle');
+      await expect(autosaveToggle).toBeChecked();
+      await autosaveToggle.uncheck();
+      await expect(page.getByTestId('settings-notice')).toContainText('Weekly autosave disabled.');
+      await expect(autosaveToggle).not.toBeChecked();
+      await autosaveToggle.check();
+      await expect(page.getByTestId('settings-notice')).toContainText('Weekly autosave enabled.');
+
+      // 6. Toggle en -> zh-CN across Save / Load modal and Exit Game warning dialog
+      await page.locator('#language-select').selectOption('zh-CN');
+      await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+
+      await page.getByTestId('header-save-load-btn').click();
+      await expect(page.getByTestId('save-load-modal')).toContainText('存档 / 读档');
+      await expect(page.getByTestId('save-load-modal')).toContainText('手动存档');
+      await page.getByTestId('save-load-close-btn').click();
+
+      await page.getByTestId('header-exit-game-btn').click();
+      await expect(page.getByTestId('exit-game-dialog')).toBeVisible();
+      await expect(page.getByTestId('exit-game-warning')).toContainText(
+        '确定要退出游戏吗？未保存的游戏进度可能会丢失。',
+      );
+      const zhDialogText = (await page.getByTestId('exit-game-dialog').textContent()) ?? '';
+      expect(zhDialogText.includes('服务器')).toBe(false);
+      await page.getByTestId('exit-cancel-btn').click();
+
+      // Switch back to English and verify English Exit dialog copy
+      await page.locator('#language-select').selectOption('en');
+      await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+      await page.getByTestId('header-exit-game-btn').click();
+      await expect(page.getByTestId('exit-game-warning')).toContainText(
+        'Are you sure you want to exit? Any unsaved progress may be lost.',
+      );
+      const enDialogText = (await page.getByTestId('exit-game-dialog').textContent()) ?? '';
+      expect(enDialogText.toLowerCase().includes('server')).toBe(false);
+
+      // 7. Intercept POST /api/v1/system/exit so the harness stays alive while asserting
+      // Save & Exit fires POST /worlds/:id/saves strictly before POST /api/v1/system/exit
+      const exitSequence: string[] = [];
+      let postExitApiRequests = 0;
+      let exitTriggered = false;
+
+      page.on('request', (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (exitTriggered && pathname.startsWith('/api/v1/')) {
+          postExitApiRequests += 1;
+        }
+        if (req.method() === 'POST' && /^\/api\/v1\/worlds\/[^/]+\/saves$/.test(pathname)) {
+          exitSequence.push('save');
+        }
+      });
+
+      await page.route('**/api/v1/system/exit', async (route) => {
+        exitSequence.push('exit');
+        exitTriggered = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ status: 'exiting' }),
+        });
+      });
+
+      await page.getByTestId('exit-save-and-exit-btn').click();
+      await expect(page.getByTestId('exited-screen')).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId('exited-screen-title')).toHaveText('Game Saved & Exited');
+      expect(exitSequence).toEqual(['save', 'exit']);
+
+      // Click around the static exited screen and confirm zero trailing /api/v1 calls or errors
+      await page.getByTestId('exited-screen-title').click();
+      await page.waitForTimeout(300);
+      expect(postExitApiRequests).toBe(0);
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);

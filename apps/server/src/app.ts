@@ -27,6 +27,7 @@ import {
 } from './persistence/index.js';
 import { registerWorldRoutes } from './routes/worlds.js';
 import { ApiHttpError, WorldService } from './services/worldService.js';
+import { resolveStaticWebDistDir, tryServeStaticWebRequest } from './staticWeb.js';
 import type { FencedWorldAdvanceCoordinator } from './workers/index.js';
 
 /** Default JSON body size limit for standard API routes (1 MiB); /worlds/import has its own bounded limit. */
@@ -44,6 +45,8 @@ export interface ServerAppOptions {
   readonly deploymentMode?: DeploymentMode;
   readonly onRequestExit?: () => Promise<void> | void;
   readonly exitBusyWaitMs?: number;
+  readonly staticWebDistDir?: string | null;
+  readonly serveStaticWeb?: boolean;
 }
 
 const APP_WORLD_SERVICES = new WeakMap<FastifyInstance, WorldService>();
@@ -73,7 +76,41 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
     await worldService.close();
   });
 
-  app.setNotFoundHandler((request, reply) => {
+  const staticWebDistDir = resolveStaticWebDistDir({
+    ...(options.staticWebDistDir !== undefined ? { staticWebDistDir: options.staticWebDistDir } : {}),
+    ...(options.serveStaticWeb !== undefined ? { serveStaticWeb: options.serveStaticWeb } : {}),
+  });
+
+  app.setNotFoundHandler(async (request, reply) => {
+    if (staticWebDistDir !== null) {
+      const outcome = await tryServeStaticWebRequest(request, reply, staticWebDistDir);
+      if (outcome.handled) {
+        if (outcome.statusCode === 200) {
+          return reply;
+        }
+        const errorCode: ErrorCode =
+          outcome.reason === 'FORBIDDEN'
+            ? 'FORBIDDEN'
+            : outcome.reason === 'INVALID_PATH'
+              ? 'INVALID_INPUT'
+              : 'NOT_FOUND';
+        const message =
+          outcome.reason === 'FORBIDDEN'
+            ? 'Access to requested path is forbidden'
+            : outcome.reason === 'INVALID_PATH'
+              ? 'Malformed request path'
+              : `Asset ${request.method} ${request.url} not found`;
+        const body = ApiErrorEnvelopeSchema.parse({
+          error: {
+            code: errorCode,
+            message,
+          },
+          requestId: request.id,
+        });
+        return reply.status(outcome.statusCode).send(body);
+      }
+    }
+
     const body = ApiErrorEnvelopeSchema.parse({
       error: {
         code: 'NOT_FOUND',

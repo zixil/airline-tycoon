@@ -19,6 +19,7 @@
     "bench:scale": "tsx --expose-gc --tsconfig benchmarks/tsconfig.json benchmarks/runScaleProfile.ts",
     "bench:m5": "tsx --expose-gc --max-old-space-size=1184 --tsconfig benchmarks/tsconfig.json benchmarks/runM5BenchmarkSuite.ts",
     "build": "pnpm -r --if-present build",
+    "start:game": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/launch-game.ps1",
     "db:generate": "pnpm --filter @airline-tycoon/database db:generate"
   },
   "devDependencies": {

@@ -1,22 +1,31 @@
 import {
   AdvanceWorldResponseSchema,
   ApiErrorEnvelopeSchema,
+  CreateWorldSaveResponseSchema,
   DefaultCatalogResponseSchema,
+  DeleteWorldSaveResponseSchema,
   ForecastResponseSchema,
   GetFleetResponseSchema,
   GetJobResponseSchema,
   GetReportsResponseSchema,
   ListAirportsResponseSchema,
   ListRoutesResponseSchema,
+  ListSavesResponseSchema,
   ListWorldsResponseSchema,
   SubmitCommandBatchResponseSchema,
+  SystemExitResponseSchema,
+  SystemRuntimeResponseSchema,
+  UpdateWorldSettingsResponseSchema,
   WorldSummaryResponseSchema,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
   type ApiErrorEnvelope,
   type CommandBatch,
   type CreateWorldRequest,
+  type CreateWorldSaveRequest,
+  type CreateWorldSaveResponse,
   type DefaultCatalogResponse,
+  type DeleteWorldSaveResponse,
   type ErrorCode,
   type ForecastResponse,
   type GetFleetResponse,
@@ -25,8 +34,14 @@ import {
   type JobId,
   type ListAirportsResponse,
   type ListRoutesResponse,
+  type ListSavesResponse,
   type ListWorldsResponse,
+  type SaveId,
   type SubmitCommandBatchResponse,
+  type SystemExitResponse,
+  type SystemRuntimeResponse,
+  type UpdateWorldSettingsRequest,
+  type UpdateWorldSettingsResponse,
   type WorldId,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
@@ -237,4 +252,82 @@ export async function importWorldSave(bundle: unknown): Promise<WorldSummaryResp
     method: 'POST',
     body: JSON.stringify(bundle),
   });
+}
+
+export async function getSystemRuntime(): Promise<SystemRuntimeResponse> {
+  return requestJson('/api/v1/system/runtime', SystemRuntimeResponseSchema);
+}
+
+export async function listAllSaves(): Promise<ListSavesResponse> {
+  return requestJson('/api/v1/saves', ListSavesResponseSchema);
+}
+
+export async function listWorldSaves(worldId: WorldId): Promise<ListSavesResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/saves`,
+    ListSavesResponseSchema,
+  );
+}
+
+export async function createWorldSave(
+  worldId: WorldId,
+  payload: CreateWorldSaveRequest,
+): Promise<CreateWorldSaveResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/saves`,
+    CreateWorldSaveResponseSchema,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function loadWorldSave(saveId: SaveId): Promise<WorldSummaryResponse> {
+  return requestJson(
+    `/api/v1/saves/${encodeURIComponent(saveId)}/load`,
+    WorldSummaryResponseSchema,
+    {
+      method: 'POST',
+    },
+  );
+}
+
+export async function deleteWorldSave(saveId: SaveId): Promise<DeleteWorldSaveResponse> {
+  return requestJson(
+    `/api/v1/saves/${encodeURIComponent(saveId)}`,
+    DeleteWorldSaveResponseSchema,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export async function updateWorldSettings(
+  worldId: WorldId,
+  payload: UpdateWorldSettingsRequest,
+): Promise<UpdateWorldSettingsResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/settings`,
+    UpdateWorldSettingsResponseSchema,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function requestSystemExit(): Promise<SystemExitResponse> {
+  try {
+    return await requestJson('/api/v1/system/exit', SystemExitResponseSchema, {
+      method: 'POST',
+    });
+  } catch (err) {
+    // Re-throw explicit HTTP errors (403 FORBIDDEN, 409 WORLD_BUSY, etc.).
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
+    // An early socket reset right after the local process flushes shutdown is expected and safe.
+    return { status: 'exiting' };
+  }
 }

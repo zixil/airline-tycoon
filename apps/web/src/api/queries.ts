@@ -3,28 +3,42 @@ import type {
   AdvanceWorldRequest,
   CommandBatch,
   CreateWorldRequest,
+  CreateWorldSaveRequest,
   JobId,
+  SaveId,
+  UpdateWorldSettingsRequest,
   WorldId,
+  WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import {
   advanceWorld,
   createWorld,
+  createWorldSave,
+  deleteWorldSave,
   fetchDefaultCatalog,
   forecastBatch,
   getFleet,
   getJob,
   getReports,
+  getSystemRuntime,
   getWorldSummary,
   importWorldSave,
   listAirports,
+  listAllSaves,
   listRoutes,
+  listWorldSaves,
   listWorlds,
+  loadWorldSave,
   submitCommandBatch,
+  updateWorldSettings,
 } from './client.js';
 
 export const queryKeys = {
+  systemRuntime: ['system', 'runtime'] as const,
   defaultCatalog: ['catalog', 'default'] as const,
   worlds: ['worlds'] as const,
+  allSaves: ['saves', 'all'] as const,
+  worldSaves: (worldId: WorldId) => ['saves', 'world', worldId] as const,
   worldSummary: (worldId: WorldId) => ['world', worldId, 'summary'] as const,
   airports: (worldId: WorldId, version: number) => ['world', worldId, version, 'airports'] as const,
   routes: (worldId: WorldId, version: number, scope: 'public' | 'own') =>
@@ -33,6 +47,34 @@ export const queryKeys = {
   reports: (worldId: WorldId, version: number) => ['world', worldId, version, 'reports'] as const,
   job: (worldId: WorldId, jobId: JobId) => ['world', worldId, 'job', jobId] as const,
 };
+
+export function useSystemRuntimeQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.systemRuntime,
+    queryFn: getSystemRuntime,
+    enabled,
+    staleTime: Infinity,
+  });
+}
+
+export function useAllSavesQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.allSaves,
+    queryFn: listAllSaves,
+    enabled,
+  });
+}
+
+export function useWorldSavesQuery(worldId: WorldId | null, enabled = true) {
+  return useQuery({
+    queryKey: worldId ? queryKeys.worldSaves(worldId) : ['saves', 'world', 'none'],
+    queryFn: () => {
+      if (!worldId) throw new Error('No world selected');
+      return listWorldSaves(worldId);
+    },
+    enabled: enabled && worldId !== null,
+  });
+}
 
 export function useDefaultCatalogQuery() {
   return useQuery({
@@ -191,6 +233,74 @@ export function useAdvanceWorldMutation(worldId: WorldId | null) {
     },
     onSuccess: () => {
       if (worldId) {
+        void qc.invalidateQueries({ queryKey: queryKeys.worldSummary(worldId) });
+      }
+    },
+  });
+}
+
+export function useCreateWorldSaveMutation(worldId: WorldId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: CreateWorldSaveRequest) => {
+      if (!worldId) throw new Error('No world selected');
+      return createWorldSave(worldId, payload);
+    },
+    onSuccess: () => {
+      if (worldId) {
+        void qc.invalidateQueries({ queryKey: queryKeys.worldSummary(worldId) });
+        void qc.invalidateQueries({ queryKey: queryKeys.worldSaves(worldId) });
+      }
+      void qc.invalidateQueries({ queryKey: queryKeys.allSaves });
+    },
+  });
+}
+
+export function useLoadWorldSaveMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (saveId: SaveId) => loadWorldSave(saveId),
+    onSuccess: (restored) => {
+      // Drop any cached routes/fleet/reports/airports/jobs for this world so rewinding
+      // to an earlier stateVersion never surfaces stale future reports or routes.
+      qc.removeQueries({
+        queryKey: ['world', restored.worldId],
+        predicate: (query) => query.queryKey[2] !== 'summary',
+      });
+      qc.setQueryData(queryKeys.worldSummary(restored.worldId), restored);
+      void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+      void qc.invalidateQueries({ queryKey: queryKeys.allSaves });
+      void qc.invalidateQueries({ queryKey: queryKeys.worldSaves(restored.worldId) });
+    },
+  });
+}
+
+export function useDeleteWorldSaveMutation(worldId: WorldId | null = null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (saveId: SaveId) => deleteWorldSave(saveId),
+    onSuccess: () => {
+      if (worldId) {
+        void qc.invalidateQueries({ queryKey: queryKeys.worldSummary(worldId) });
+        void qc.invalidateQueries({ queryKey: queryKeys.worldSaves(worldId) });
+      }
+      void qc.invalidateQueries({ queryKey: queryKeys.allSaves });
+    },
+  });
+}
+
+export function useUpdateWorldSettingsMutation(worldId: WorldId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: UpdateWorldSettingsRequest) => {
+      if (!worldId) throw new Error('No world selected');
+      return updateWorldSettings(worldId, payload);
+    },
+    onSuccess: (updated) => {
+      if (worldId) {
+        qc.setQueryData<WorldSummaryResponse>(queryKeys.worldSummary(worldId), (prev) =>
+          prev ? { ...prev, autosaveEnabled: updated.autosaveEnabled } : prev,
+        );
         void qc.invalidateQueries({ queryKey: queryKeys.worldSummary(worldId) });
       }
     },

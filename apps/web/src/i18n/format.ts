@@ -101,6 +101,23 @@ export function formatWeekNumber(simMinute: number): number {
   return Math.floor(Math.max(0, simMinute) / MINUTES_PER_WEEK) + 1;
 }
 
+/**
+ * Formats an ISO-8601 timestamp string for save-slot display according to the active UI locale.
+ */
+export function formatSaveTimestamp(isoString: string, locale: SupportedLocale): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return isoString;
+  }
+  return new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
 export function formatFixedUtcOffset(utcOffsetMinutes: UtcOffsetMinutes): string {
   const sign = utcOffsetMinutes >= 0 ? '+' : '-';
   const abs = Math.abs(utcOffsetMinutes);
