@@ -35,6 +35,7 @@ import {
   type ShadowVault,
   type VerifiedWorldSaveEnvelope,
 } from './shadowVault.js';
+import { emitPerfLog, nowMs, roundMs } from '../telemetry/perf.js';
 
 const BOOT_UTF8_ENCODER = new TextEncoder();
 
@@ -62,8 +63,18 @@ export interface BootServerPersistenceResult extends StartupRecoveryResult {
   readonly shadowVault: ShadowVault;
 }
 
+interface BootRecoveryTimings {
+  dbOpenAndMigrateMs: number;
+  catalogLoadAndZodMs: number;
+  catalogIndexBuildMs: number;
+  dbReadAndParseMs: number;
+  stateHashMs: number;
+  dbPersistMs: number;
+}
+
 function buildKnownCatalogMap(
-  extra?: readonly LoadedCatalogFixture[],
+  extra: readonly LoadedCatalogFixture[] | undefined,
+  timings: BootRecoveryTimings,
 ): ReadonlyMap<CatalogId, LoadedCatalogFixture> {
   const map = new Map<CatalogId, LoadedCatalogFixture>();
   const builtIns: readonly (() => LoadedCatalogFixture)[] = [
@@ -72,6 +83,7 @@ function buildKnownCatalogMap(
     () => loadCatalogFixture(resolveDefaultCatalogFixturePath()),
   ];
 
+  const tLoad = nowMs();
   for (const loadFn of builtIns) {
     try {
       const loaded = loadFn();
@@ -80,6 +92,7 @@ function buildKnownCatalogMap(
       // Ignore if optional fixture path is unavailable in custom test working directory.
     }
   }
+  timings.catalogLoadAndZodMs += nowMs() - tLoad;
 
   if (extra) {
     for (const item of extra) {
@@ -95,27 +108,34 @@ async function ensureCatalogForRecoveredWorld(params: {
   readonly catalogVersion: string;
   readonly knownCatalogs: ReadonlyMap<CatalogId, LoadedCatalogFixture>;
   readonly indexCache: Map<string, CatalogIndex>;
+  readonly timings: BootRecoveryTimings;
 }): Promise<CatalogIndex | null> {
-  const { repo, catalogId, catalogVersion, knownCatalogs, indexCache } = params;
+  const { repo, catalogId, catalogVersion, knownCatalogs, indexCache, timings } = params;
   const cacheKey = `${catalogId}@${catalogVersion}`;
   const cachedIndex = indexCache.get(cacheKey);
   if (cachedIndex) {
     return cachedIndex;
   }
 
+  const tRead = nowMs();
   let persisted = await repo.getCatalogBundle(catalogId);
+  timings.dbReadAndParseMs += nowMs() - tRead;
   if (!persisted) {
     const known = knownCatalogs.get(catalogId);
     if (!known || known.bundle.version !== catalogVersion) {
       return null;
     }
+    const tUpsert = nowMs();
     await repo.upsertCatalog(known.bundle, known.contentHash);
+    timings.dbPersistMs += nowMs() - tUpsert;
     persisted = { bundle: known.bundle, contentHash: known.contentHash };
   } else if (persisted.bundle.version !== catalogVersion) {
     return null;
   }
 
+  const tIdx = nowMs();
   const index = createCatalogIndex(persisted.bundle);
+  timings.catalogIndexBuildMs += nowMs() - tIdx;
   indexCache.set(cacheKey, index);
   return index;
 }
@@ -137,11 +157,23 @@ export async function runServerStartupRecovery(params: {
   readonly persistence: Persistence;
   readonly shadowVault: ShadowVault;
   readonly catalogFixtures?: readonly LoadedCatalogFixture[];
+  readonly bootStartMs?: number;
+  readonly dbOpenAndMigrateMs?: number;
 }): Promise<StartupRecoveryResult> {
   const { persistence, shadowVault } = params;
+  const totalStart = params.bootStartMs ?? nowMs();
+  const timings: BootRecoveryTimings = {
+    dbOpenAndMigrateMs: params.dbOpenAndMigrateMs ?? 0,
+    catalogLoadAndZodMs: 0,
+    catalogIndexBuildMs: 0,
+    dbReadAndParseMs: 0,
+    stateHashMs: 0,
+    dbPersistMs: 0,
+  };
+
   await shadowVault.init();
 
-  const knownCatalogs = buildKnownCatalogMap(params.catalogFixtures);
+  const knownCatalogs = buildKnownCatalogMap(params.catalogFixtures, timings);
   const catalogIndexCache = new Map<string, CatalogIndex>();
 
   if (persistence.quarantinedCorruptDir !== null) {
@@ -150,7 +182,9 @@ export async function runServerStartupRecovery(params: {
     let recoveredWorlds = 0;
 
     for (const worldId of worldIds) {
+      const tRead = nowMs();
       const verified = await shadowVault.readVerifiedWorldSnapshot(worldId);
+      timings.dbReadAndParseMs += nowMs() - tRead;
       if (!verified) {
         continue;
       }
@@ -161,6 +195,7 @@ export async function runServerStartupRecovery(params: {
         catalogVersion: verified.state.catalogVersion,
         knownCatalogs,
         indexCache: catalogIndexCache,
+        timings,
       });
       if (!catalogIndex) {
         continue;
@@ -174,6 +209,7 @@ export async function runServerStartupRecovery(params: {
         continue;
       }
 
+      const tPersist = nowMs();
       await persistence.worlds.createWorld({
         id: verified.state.worldId,
         ownerId: verified.state.ownerId,
@@ -189,6 +225,7 @@ export async function runServerStartupRecovery(params: {
         simMinute: asSimMinute(Number(verified.state.clock.simMinute)),
         eventCursor: formatEventCursor(verified.state.clock),
       });
+      timings.dbPersistMs += nowMs() - tPersist;
       restoredWorldVersions.set(verified.state.worldId, verified.state.currentVersion);
       recoveredWorlds += 1;
     }
@@ -204,7 +241,9 @@ export async function runServerStartupRecovery(params: {
       } catch {
         continue;
       }
+      const tRead = nowMs();
       const envelope = await shadowVault.readVerifiedWorldSaveEnvelope(saveId);
+      timings.dbReadAndParseMs += nowMs() - tRead;
       if (!envelope) {
         continue;
       }
@@ -214,6 +253,7 @@ export async function runServerStartupRecovery(params: {
         catalogVersion: envelope.state.catalogVersion,
         knownCatalogs,
         indexCache: catalogIndexCache,
+        timings,
       });
       if (!catalogIndex) {
         continue;
@@ -258,6 +298,7 @@ export async function runServerStartupRecovery(params: {
         continue;
       }
 
+      const tPersist = nowMs();
       await persistence.worlds.restoreWorldFromSave({
         worldId: primary.worldId,
         ownerId: primary.state.ownerId,
@@ -284,6 +325,7 @@ export async function runServerStartupRecovery(params: {
           canonicalStateBytes: primary.canonicalStateBytes,
         });
       }
+      timings.dbPersistMs += nowMs() - tPersist;
 
       restoredWorldVersions.set(worldId, primary.state.currentVersion);
       recoveredWorlds += 1;
@@ -292,6 +334,7 @@ export async function runServerStartupRecovery(params: {
     let recoveredSaves = 0;
     const bestManualVersionByWorld = new Map<WorldId, number>();
 
+    const tPersistSaves = nowMs();
     for (const env of verifiedSaves) {
       const worldVersion = restoredWorldVersions.get(env.worldId);
       if (worldVersion === undefined) {
@@ -330,6 +373,32 @@ export async function runServerStartupRecovery(params: {
     }
 
     await persistence.checkpoint();
+    timings.dbPersistMs += nowMs() - tPersistSaves;
+
+    emitPerfLog({
+      perfOp: 'boot.recovery',
+      totalMs: nowMs() - totalStart,
+      stagesMs: {
+        dbOpenAndMigrateMs: timings.dbOpenAndMigrateMs,
+        catalogLoadAndZodMs: timings.catalogLoadAndZodMs,
+        catalogIndexBuildMs: timings.catalogIndexBuildMs,
+        odPoolSpawnMs: 0,
+        odMatrixComputeMs: 0,
+        initialWorldSeedMs: 0,
+        dbReadAndParseMs: timings.dbReadAndParseMs,
+        workerHydrateMs: 0,
+        stateHashMs: timings.stateHashMs,
+        dbPersistMs: timings.dbPersistMs,
+      },
+      meta: {
+        driver: persistence.driver,
+        corruptVaultRecovery: true,
+        recoveredWorlds,
+        recoveredSaves,
+        resetWorldCount: 0,
+        interruptedJobCount: 0,
+      },
+    });
 
     return {
       recoveryNotice: {
@@ -343,11 +412,15 @@ export async function runServerStartupRecovery(params: {
   }
 
   // Normal DB open: sweep any interrupted RUNNING / PENDING jobs & worlds back to last durable READY checkpoint.
+  const tSweep = nowMs();
   const swept = await persistence.worlds.recoverInterruptedRunningState();
+  timings.dbReadAndParseMs += nowMs() - tSweep;
 
   for (const item of swept.resetWorlds) {
     try {
+      const tWorldRow = nowMs();
       const worldRow = await persistence.worlds.getWorld(item.worldId);
+      timings.dbReadAndParseMs += nowMs() - tWorldRow;
       if (!worldRow) continue;
 
       const catalogIndex = await ensureCatalogForRecoveredWorld({
@@ -356,6 +429,7 @@ export async function runServerStartupRecovery(params: {
         catalogVersion: worldRow.catalogVersion,
         knownCatalogs,
         indexCache: catalogIndexCache,
+        timings,
       });
 
       const recovered = await recoverAuthoritativeWorldState({
@@ -363,11 +437,17 @@ export async function runServerStartupRecovery(params: {
         worldId: item.worldId,
         ...(catalogIndex ? { catalog: catalogIndex } : {}),
       });
+      timings.dbReadAndParseMs += recovered.perf.dbReadAndParseMs;
+      timings.catalogIndexBuildMs += recovered.perf.catalogIndexBuildMs;
+      timings.stateHashMs += recovered.perf.stateHashMs;
 
+      const tHash = nowMs();
       const canonicalJson = serializeCanonicalWorldState(recovered.state);
       const canonicalStateBytes = BOOT_UTF8_ENCODER.encode(canonicalJson);
       const stateHash = sha256Bytes(canonicalStateBytes);
+      timings.stateHashMs += nowMs() - tHash;
 
+      const tPersist = nowMs();
       if (recovered.replayedChunks > 0) {
         await persistence.worlds.materializeSnapshot({
           worldId: item.worldId,
@@ -386,20 +466,28 @@ export async function runServerStartupRecovery(params: {
           canonicalStateBytes,
         });
       }
+      timings.dbPersistMs += nowMs() - tPersist;
     } catch {
       // If post-checkpoint intermediate rows were incomplete/unreplayable, roll back cleanly
       // to the latest verified durable snapshot row.
       if (item.latestSnapshotVersion !== null) {
         try {
+          const tReadCp = nowMs();
           const cp = await persistence.worlds.loadCheckpoint(item.worldId);
           const cpState = deserializeWorldStateFromJson(cp.stateJson);
-          if (computeWorldStateHash(cpState) === cp.stateHash) {
+          timings.dbReadAndParseMs += nowMs() - tReadCp;
+          const tHash = nowMs();
+          const cpHash = computeWorldStateHash(cpState);
+          timings.stateHashMs += nowMs() - tHash;
+          if (cpHash === cp.stateHash) {
+            const tPersist = nowMs();
             await persistence.worlds.rollbackWorldToSnapshotVersion({
               worldId: item.worldId,
               snapshotVersion: cp.version,
               simMinute: cpState.clock.simMinute,
               eventCursor: formatEventCursor(cpState.clock),
             });
+            timings.dbPersistMs += nowMs() - tPersist;
           }
         } catch {
           // Leave world reset if synthetic non-domain stateJson was used in low-level DB unit tests.
@@ -409,8 +497,35 @@ export async function runServerStartupRecovery(params: {
   }
 
   if (swept.failedJobIds.length > 0 || swept.resetWorlds.length > 0) {
+    const tPersist = nowMs();
     await persistence.checkpoint();
+    timings.dbPersistMs += nowMs() - tPersist;
   }
+
+  emitPerfLog({
+    perfOp: 'boot.recovery',
+    totalMs: nowMs() - totalStart,
+    stagesMs: {
+      dbOpenAndMigrateMs: timings.dbOpenAndMigrateMs,
+      catalogLoadAndZodMs: timings.catalogLoadAndZodMs,
+      catalogIndexBuildMs: timings.catalogIndexBuildMs,
+      odPoolSpawnMs: 0,
+      odMatrixComputeMs: 0,
+      initialWorldSeedMs: 0,
+      dbReadAndParseMs: timings.dbReadAndParseMs,
+      workerHydrateMs: 0,
+      stateHashMs: timings.stateHashMs,
+      dbPersistMs: timings.dbPersistMs,
+    },
+    meta: {
+      driver: persistence.driver,
+      corruptVaultRecovery: false,
+      recoveredWorlds: 0,
+      recoveredSaves: 0,
+      resetWorldCount: swept.resetWorlds.length,
+      interruptedJobCount: swept.failedJobIds.length,
+    },
+  });
 
   return {
     recoveryNotice: null,
@@ -422,15 +537,19 @@ export async function runServerStartupRecovery(params: {
 export async function bootServerPersistence(
   options?: BootServerPersistenceOptions,
 ): Promise<BootServerPersistenceResult> {
+  const bootStartMs = nowMs();
   const config = options?.config ?? resolvePersistenceConfigFromEnv(options?.env ?? process.env);
   const persistence = await createPersistence(config);
   try {
     await persistence.migrate();
+    const dbOpenAndMigrateMs = roundMs(nowMs() - bootStartMs);
     const shadowVault = options?.shadowVault ?? createShadowVaultForPersistence(persistence);
     const startup = await runServerStartupRecovery({
       persistence,
       shadowVault,
       ...(options?.catalogFixtures ? { catalogFixtures: options.catalogFixtures } : {}),
+      bootStartMs,
+      dbOpenAndMigrateMs,
     });
     return {
       persistence,

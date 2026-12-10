@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
+import type { FastifyBaseLogger } from 'fastify';
 import {
   MINUTES_PER_WEEK,
   asAirlineId,
@@ -97,6 +98,7 @@ import {
   WorldWorkerClient,
   type TurnCommittedHookContext,
 } from '../workers/index.js';
+import { emitPerfLog, nowMs, roundMs } from '../telemetry/perf.js';
 
 export const DEFAULT_LOCAL_ACTOR_ID = 'local-player';
 export const PLAYER_AIRLINE_ID: AirlineId = asAirlineId('AIRLINE_PLAYER');
@@ -165,6 +167,17 @@ export interface WorldServiceOptions {
   readonly coordinator?: FencedWorldAdvanceCoordinator;
   readonly shadowVault?: ShadowVault;
   readonly recoveryNotice?: RecoveryNotice | null;
+  readonly logger?: FastifyBaseLogger;
+}
+
+interface CatalogResolvePerf {
+  readonly catalogLoadAndZodMs: number;
+  readonly catalogIndexBuildMs: number;
+  readonly odPoolSpawnMs: number;
+  readonly odMatrixComputeMs: number;
+  readonly dbReadAndParseMs: number;
+  readonly dbPersistMs: number;
+  readonly cacheHit: boolean;
 }
 
 interface VerifiedWorldReadCacheEntry {
@@ -188,6 +201,7 @@ export class WorldService {
   private readonly localActorId: string;
   private readonly shadowVault: ShadowVault;
   private readonly recoveryNotice: RecoveryNotice | null;
+  private readonly logger: FastifyBaseLogger | undefined;
   private readonly coordinator: FencedWorldAdvanceCoordinator;
   private readonly inFlightJobs = new Set<Promise<void>>();
   private readonly inFlightJobsById = new Map<JobId, Promise<void>>();
@@ -204,6 +218,7 @@ export class WorldService {
     this.defaultCatalogCache = options.defaultCatalog ?? null;
     this.shadowVault = options.shadowVault ?? createShadowVaultForPersistence(options.persistence);
     this.recoveryNotice = options.recoveryNotice ?? null;
+    this.logger = options.logger;
     const computePoolSize = Math.min(8, Math.max(1, os.availableParallelism()));
     this.coordinator =
       options.coordinator ??
@@ -215,6 +230,7 @@ export class WorldService {
         }),
         shadowVault: this.shadowVault,
         onTurnCommitted: (ctx) => this.handleTurnCommitted(ctx),
+        ...(options.logger ? { logger: options.logger } : {}),
         ...(options.defaultCatalog ? { catalogBundles: [options.defaultCatalog.bundle] } : {}),
       });
     if (options.coordinator) {
@@ -357,12 +373,24 @@ export class WorldService {
     return this.recoveryNotice;
   }
 
-  private getDefaultCatalog(): { readonly bundle: CatalogBundle; readonly contentHash: string } {
+  private getDefaultCatalogWithPerf(): {
+    readonly bundle: CatalogBundle;
+    readonly contentHash: string;
+    readonly catalogLoadAndZodMs: number;
+  } {
     if (!this.defaultCatalogCache) {
+      const tLoad = nowMs();
       this.defaultCatalogCache = loadCatalogFixture(ACTIVE_GAME_CATALOG_FIXTURE_PATH);
+      const catalogLoadAndZodMs = roundMs(nowMs() - tLoad);
       this.coordinator.registerCatalogBundle(this.defaultCatalogCache.bundle);
+      return { ...this.defaultCatalogCache, catalogLoadAndZodMs };
     }
-    return this.defaultCatalogCache;
+    return { ...this.defaultCatalogCache, catalogLoadAndZodMs: 0 };
+  }
+
+  private getDefaultCatalog(): { readonly bundle: CatalogBundle; readonly contentHash: string } {
+    const res = this.getDefaultCatalogWithPerf();
+    return { bundle: res.bundle, contentHash: res.contentHash };
   }
 
   public getDefaultCatalogSummary(): DefaultCatalogResponse {
@@ -375,27 +403,64 @@ export class WorldService {
     };
   }
 
-  private getOrCreateCatalogIndex(bundle: CatalogBundle): CatalogIndex {
+  private getOrCreateCatalogIndexWithPerf(bundle: CatalogBundle): {
+    readonly catalogIndex: CatalogIndex;
+    readonly catalogIndexBuildMs: number;
+    readonly odPoolSpawnMs: number;
+    readonly odMatrixComputeMs: number;
+    readonly cacheHit: boolean;
+  } {
     const key = `${bundle.catalogId}@${bundle.version}`;
     const existing = this.catalogIndexCache.get(key);
     if (existing) {
-      return existing;
+      return {
+        catalogIndex: existing,
+        catalogIndexBuildMs: 0,
+        odPoolSpawnMs: 0,
+        odMatrixComputeMs: 0,
+        cacheHit: true,
+      };
     }
+
+    const tIdx = nowMs();
     const baseIndex = createCatalogIndex(bundle);
+    let catalogIndexBuildMs = nowMs() - tIdx;
+    let odPoolSpawnMs = 0;
+    let odMatrixComputeMs = 0;
     let resolved = baseIndex;
-    if (bundle.airports.length >= 120 && !peekStaticCatalogOdDemandTable(baseIndex, RULES_VERSION)) {
+    const hasCachedOd = Boolean(peekStaticCatalogOdDemandTable(baseIndex, RULES_VERSION));
+    let cacheHit = hasCachedOd;
+
+    if (bundle.airports.length >= 120 && !hasCachedOd) {
       const workerCount = Math.min(8, Math.max(1, os.availableParallelism()));
       if (workerCount > 1) {
+        const tPool = nowMs();
         const pool = new SharedMemoryComputePool({ workerCount });
+        odPoolSpawnMs += nowMs() - tPool;
         try {
-          resolved = pool.prepareCatalogAndStaticDemand(bundle, RULES_VERSION).catalog;
+          const prepared = pool.prepareCatalogAndStaticDemand(bundle, RULES_VERSION);
+          resolved = prepared.catalog;
+          catalogIndexBuildMs += prepared.perf.catalogIndexBuildMs;
+          odPoolSpawnMs += prepared.perf.odPoolSpawnMs;
+          odMatrixComputeMs += prepared.perf.odMatrixComputeMs;
+          cacheHit = prepared.perf.cacheHit;
         } finally {
           void pool.close();
         }
       }
     }
     this.catalogIndexCache.set(key, resolved);
-    return resolved;
+    return {
+      catalogIndex: resolved,
+      catalogIndexBuildMs: roundMs(catalogIndexBuildMs),
+      odPoolSpawnMs: roundMs(odPoolSpawnMs),
+      odMatrixComputeMs: roundMs(odMatrixComputeMs),
+      cacheHit,
+    };
+  }
+
+  private getOrCreateCatalogIndex(bundle: CatalogBundle): CatalogIndex {
+    return this.getOrCreateCatalogIndexWithPerf(bundle).catalogIndex;
   }
 
   private rememberVerifiedWorldState(
@@ -415,22 +480,58 @@ export class WorldService {
     this.verifiedReadCache.set(worldId, { version, eventCursor, state, catalog });
   }
 
-  private async ensureCatalogAvailable(
+  private async ensureCatalogAvailableWithPerf(
     requestedCatalogId?: CatalogId,
-  ): Promise<{ readonly bundle: CatalogBundle; readonly catalogIndex: CatalogIndex }> {
+  ): Promise<{
+    readonly bundle: CatalogBundle;
+    readonly catalogIndex: CatalogIndex;
+    readonly perf: CatalogResolvePerf;
+  }> {
+    let catalogLoadAndZodMs = 0;
+    let dbReadAndParseMs = 0;
+    let dbPersistMs = 0;
+
     if (requestedCatalogId) {
+      const tRead = nowMs();
       const existing = await this.persistence.worlds.getCatalogBundle(requestedCatalogId);
+      dbReadAndParseMs += nowMs() - tRead;
       if (existing) {
         this.coordinator.registerCatalogBundle(existing.bundle);
+        const idx = this.getOrCreateCatalogIndexWithPerf(existing.bundle);
         return {
           bundle: existing.bundle,
-          catalogIndex: this.getOrCreateCatalogIndex(existing.bundle),
+          catalogIndex: idx.catalogIndex,
+          perf: {
+            catalogLoadAndZodMs,
+            catalogIndexBuildMs: idx.catalogIndexBuildMs,
+            odPoolSpawnMs: idx.odPoolSpawnMs,
+            odMatrixComputeMs: idx.odMatrixComputeMs,
+            dbReadAndParseMs: roundMs(dbReadAndParseMs),
+            dbPersistMs: roundMs(dbPersistMs),
+            cacheHit: idx.cacheHit,
+          },
         };
       }
-      const def = this.getDefaultCatalog();
+      const def = this.getDefaultCatalogWithPerf();
+      catalogLoadAndZodMs += def.catalogLoadAndZodMs;
       if (def.bundle.catalogId === requestedCatalogId) {
+        const tUpsert = nowMs();
         await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
-        return { bundle: def.bundle, catalogIndex: this.getOrCreateCatalogIndex(def.bundle) };
+        dbPersistMs += nowMs() - tUpsert;
+        const idx = this.getOrCreateCatalogIndexWithPerf(def.bundle);
+        return {
+          bundle: def.bundle,
+          catalogIndex: idx.catalogIndex,
+          perf: {
+            catalogLoadAndZodMs: roundMs(catalogLoadAndZodMs),
+            catalogIndexBuildMs: idx.catalogIndexBuildMs,
+            odPoolSpawnMs: idx.odPoolSpawnMs,
+            odMatrixComputeMs: idx.odMatrixComputeMs,
+            dbReadAndParseMs: roundMs(dbReadAndParseMs),
+            dbPersistMs: roundMs(dbPersistMs),
+            cacheHit: idx.cacheHit,
+          },
+        };
       }
       throw new ApiHttpError({
         statusCode: 404,
@@ -440,13 +541,38 @@ export class WorldService {
       });
     }
 
-    const def = this.getDefaultCatalog();
+    const def = this.getDefaultCatalogWithPerf();
+    catalogLoadAndZodMs += def.catalogLoadAndZodMs;
+    const tRead = nowMs();
     const existing = await this.persistence.worlds.getCatalogBundle(def.bundle.catalogId);
+    dbReadAndParseMs += nowMs() - tRead;
     if (!existing) {
+      const tUpsert = nowMs();
       await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
+      dbPersistMs += nowMs() - tUpsert;
     }
     this.coordinator.registerCatalogBundle(def.bundle);
-    return { bundle: def.bundle, catalogIndex: this.getOrCreateCatalogIndex(def.bundle) };
+    const idx = this.getOrCreateCatalogIndexWithPerf(def.bundle);
+    return {
+      bundle: def.bundle,
+      catalogIndex: idx.catalogIndex,
+      perf: {
+        catalogLoadAndZodMs: roundMs(catalogLoadAndZodMs),
+        catalogIndexBuildMs: idx.catalogIndexBuildMs,
+        odPoolSpawnMs: idx.odPoolSpawnMs,
+        odMatrixComputeMs: idx.odMatrixComputeMs,
+        dbReadAndParseMs: roundMs(dbReadAndParseMs),
+        dbPersistMs: roundMs(dbPersistMs),
+        cacheHit: idx.cacheHit,
+      },
+    };
+  }
+
+  private async ensureCatalogAvailable(
+    requestedCatalogId?: CatalogId,
+  ): Promise<{ readonly bundle: CatalogBundle; readonly catalogIndex: CatalogIndex }> {
+    const res = await this.ensureCatalogAvailableWithPerf(requestedCatalogId);
+    return { bundle: res.bundle, catalogIndex: res.catalogIndex };
   }
 
   private findPlayerAirline(state: WorldState): AirlineState {
@@ -482,12 +608,29 @@ export class WorldService {
     return world;
   }
 
-  private async resolveCatalogForWorldRecord(catalogId: CatalogId): Promise<CatalogIndex> {
+  private async resolveCatalogForWorldRecordWithPerf(catalogId: CatalogId): Promise<{
+    readonly catalog: CatalogIndex;
+    readonly dbReadAndParseMs: number;
+    readonly catalogIndexBuildMs: number;
+    readonly odPoolSpawnMs: number;
+    readonly odMatrixComputeMs: number;
+    readonly cacheHit: boolean;
+  }> {
     const def = this.defaultCatalogCache;
     if (def && def.bundle.catalogId === catalogId) {
-      return this.getOrCreateCatalogIndex(def.bundle);
+      const idx = this.getOrCreateCatalogIndexWithPerf(def.bundle);
+      return {
+        catalog: idx.catalogIndex,
+        dbReadAndParseMs: 0,
+        catalogIndexBuildMs: idx.catalogIndexBuildMs,
+        odPoolSpawnMs: idx.odPoolSpawnMs,
+        odMatrixComputeMs: idx.odMatrixComputeMs,
+        cacheHit: idx.cacheHit,
+      };
     }
+    const tRead = nowMs();
     const persisted = await this.persistence.worlds.getCatalogBundle(catalogId);
+    const dbReadAndParseMs = roundMs(nowMs() - tRead);
     if (!persisted) {
       throw new ApiHttpError({
         statusCode: 404,
@@ -497,11 +640,28 @@ export class WorldService {
       });
     }
     this.coordinator.registerCatalogBundle(persisted.bundle);
-    return this.getOrCreateCatalogIndex(persisted.bundle);
+    const idx = this.getOrCreateCatalogIndexWithPerf(persisted.bundle);
+    return {
+      catalog: idx.catalogIndex,
+      dbReadAndParseMs,
+      catalogIndexBuildMs: idx.catalogIndexBuildMs,
+      odPoolSpawnMs: idx.odPoolSpawnMs,
+      odMatrixComputeMs: idx.odMatrixComputeMs,
+      cacheHit: idx.cacheHit,
+    };
+  }
+
+  private async resolveCatalogForWorldRecord(catalogId: CatalogId): Promise<CatalogIndex> {
+    const res = await this.resolveCatalogForWorldRecordWithPerf(catalogId);
+    return res.catalog;
   }
 
   private async loadOwnedWorld(worldId: WorldId) {
+    const totalStart = nowMs();
+    const tWorld = nowMs();
     const world = await this.assertOwnedWorldRecord(worldId);
+    const worldRowMs = nowMs() - tWorld;
+
     const cached = this.verifiedReadCache.get(worldId);
     if (
       cached &&
@@ -517,11 +677,11 @@ export class WorldService {
       };
     }
 
-    const catalog = await this.resolveCatalogForWorldRecord(world.catalogId);
+    const catRes = await this.resolveCatalogForWorldRecordWithPerf(world.catalogId);
     const recovered = await recoverAuthoritativeWorldState({
       repo: this.persistence.worlds,
       worldId,
-      catalog,
+      catalog: catRes.catalog,
     });
     this.rememberVerifiedWorldState(
       worldId,
@@ -530,6 +690,30 @@ export class WorldService {
       recovered.state,
       recovered.catalog,
     );
+
+    emitPerfLog({
+      logger: this.logger,
+      perfOp: 'world.load',
+      totalMs: nowMs() - totalStart,
+      stagesMs: {
+        catalogLoadAndZodMs: 0,
+        catalogIndexBuildMs: catRes.catalogIndexBuildMs + recovered.perf.catalogIndexBuildMs,
+        odPoolSpawnMs: catRes.odPoolSpawnMs,
+        odMatrixComputeMs: catRes.odMatrixComputeMs,
+        initialWorldSeedMs: 0,
+        dbReadAndParseMs: worldRowMs + catRes.dbReadAndParseMs + recovered.perf.dbReadAndParseMs,
+        workerHydrateMs: 0,
+        stateHashMs: recovered.perf.stateHashMs,
+        dbPersistMs: 0,
+      },
+      meta: {
+        worldId,
+        source: 'read_cache_miss',
+        cacheHit: catRes.cacheHit,
+        replayedChunks: recovered.replayedChunks,
+      },
+    });
+
     const playerAirline = this.findPlayerAirline(recovered.state);
     return {
       world: recovered.world,
@@ -711,7 +895,10 @@ export class WorldService {
   }
 
   public async createWorld(request: CreateWorldRequest): Promise<WorldSummaryResponse> {
-    const { bundle, catalogIndex } = await this.ensureCatalogAvailable(request.catalogId);
+    const totalStart = nowMs();
+    const { bundle, catalogIndex, perf: catPerf } = await this.ensureCatalogAvailableWithPerf(
+      request.catalogId,
+    );
     const homeAirport = catalogIndex.airports.get(request.homeAirportId);
     if (!homeAirport) {
       throw new ApiHttpError({
@@ -836,7 +1023,32 @@ export class WorldService {
       bytes: created.canonicalStateBytes,
     });
 
-    return this.buildWorldSummaryResponse(worldId, created.state, created.world);
+    const summary = await this.buildWorldSummaryResponse(worldId, created.state, created.world);
+
+    emitPerfLog({
+      logger: this.logger,
+      perfOp: 'world.create',
+      totalMs: nowMs() - totalStart,
+      stagesMs: {
+        catalogLoadAndZodMs: catPerf.catalogLoadAndZodMs,
+        catalogIndexBuildMs: catPerf.catalogIndexBuildMs,
+        odPoolSpawnMs: catPerf.odPoolSpawnMs,
+        odMatrixComputeMs: catPerf.odMatrixComputeMs,
+        initialWorldSeedMs: created.perf.initialWorldSeedMs,
+        dbReadAndParseMs: catPerf.dbReadAndParseMs,
+        workerHydrateMs: 0,
+        stateHashMs: created.perf.stateHashMs,
+        dbPersistMs: catPerf.dbPersistMs + created.perf.dbPersistMs,
+      },
+      meta: {
+        worldId,
+        catalogId: bundle.catalogId,
+        airportCount: bundle.airports.length,
+        cacheHit: catPerf.cacheHit,
+      },
+    });
+
+    return summary;
   }
 
   public async listWorlds(): Promise<ListWorldsResponse> {
@@ -1453,12 +1665,14 @@ export class WorldService {
     }
 
     if (!submitted.deduplicated) {
+      const enqueuedAtMs = nowMs();
       const targetMinute =
         request.targetMinute !== undefined ? asSimMinute(request.targetMinute) : undefined;
       const runPromise = this.coordinator
         .executeAdvanceJob({
           worldId,
           jobId: submitted.job.id,
+          enqueuedAtMs,
           ...(targetMinute !== undefined ? { targetMinute } : {}),
         })
         .then(() => undefined)
@@ -1882,6 +2096,8 @@ export class WorldService {
   }
 
   public async loadSaveSlot(saveId: SaveId): Promise<WorldSummaryResponse> {
+    const totalStart = nowMs();
+    const tRead1 = nowMs();
     const meta = await this.persistence.worlds.getWorldSave(saveId);
     if (!meta) {
       throw new ApiHttpError({
@@ -1912,6 +2128,7 @@ export class WorldService {
     }
 
     const envelope = await this.shadowVault.readVerifiedWorldSaveEnvelope(saveId);
+    const readSaveMs = nowMs() - tRead1;
     if (!envelope) {
       throw new ApiHttpError({
         statusCode: 422,
@@ -1937,9 +2154,8 @@ export class WorldService {
       });
     }
 
-    const { bundle: catalogBundle, catalogIndex } = await this.ensureCatalogAvailable(
-      envelope.state.catalogId,
-    );
+    const { bundle: catalogBundle, catalogIndex, perf: catPerf } =
+      await this.ensureCatalogAvailableWithPerf(envelope.state.catalogId);
     if (catalogBundle.version !== envelope.state.catalogVersion) {
       throw new ApiHttpError({
         statusCode: 422,
@@ -1962,6 +2178,7 @@ export class WorldService {
       });
     }
 
+    const tPersist = nowMs();
     const restoredWorld = await this.persistence.worlds.restoreWorldFromSave({
       worldId: envelope.worldId,
       ownerId: envelope.state.ownerId,
@@ -1980,16 +2197,42 @@ export class WorldService {
       lastManualSaveVersion: envelope.stateVersion,
       weeklyReports: envelope.weeklyReports,
     });
+    const dbPersistMs = nowMs() - tPersist;
 
     // Evict and re-hydrate WorldWorker + refresh read cache and shadow vault world snapshot.
     this.verifiedReadCache.delete(envelope.worldId);
     this.latestCanonicalBuffers.delete(envelope.worldId);
+    const tHydrate = nowMs();
     await this.coordinator.rehydrateWorldAfterRestore({
       worldId: envelope.worldId,
       catalogBundle,
       stateJson: envelope.stateJson,
       stateHash: envelope.stateHash,
       version: envelope.state.currentVersion,
+    });
+    const workerHydrateMs = nowMs() - tHydrate;
+
+    emitPerfLog({
+      logger: this.logger,
+      perfOp: 'world.load',
+      totalMs: nowMs() - totalStart,
+      stagesMs: {
+        catalogLoadAndZodMs: catPerf.catalogLoadAndZodMs,
+        catalogIndexBuildMs: catPerf.catalogIndexBuildMs,
+        odPoolSpawnMs: catPerf.odPoolSpawnMs,
+        odMatrixComputeMs: catPerf.odMatrixComputeMs,
+        initialWorldSeedMs: 0,
+        dbReadAndParseMs: readSaveMs + catPerf.dbReadAndParseMs,
+        workerHydrateMs,
+        stateHashMs: 0,
+        dbPersistMs: catPerf.dbPersistMs + dbPersistMs,
+      },
+      meta: {
+        worldId: envelope.worldId,
+        saveId,
+        source: 'save_slot',
+        cacheHit: catPerf.cacheHit,
+      },
     });
 
     this.rememberVerifiedWorldState(

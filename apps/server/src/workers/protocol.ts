@@ -8,7 +8,33 @@ import type {
   SimMinute,
   WorldId,
 } from '@airline-tycoon/shared';
-import type { EventPriorityCode } from '@airline-tycoon/simulation';
+import type { EventPriorityCode, SimulationProfileStage } from '@airline-tycoon/simulation';
+import type { RivalAiPerfEntry } from '../telemetry/perf.js';
+
+export interface WorkerHydratePerf {
+  readonly catalogIndexBuildMs: number;
+  readonly odPoolSpawnMs: number;
+  readonly odMatrixComputeMs: number;
+  readonly cacheHit: boolean;
+  readonly deserializeMs: number;
+  readonly stateHashMs: number;
+  readonly ipcToWorkerMs?: number;
+  readonly ipcFromWorkerMs?: number;
+}
+
+export interface WorkerChunkPerf {
+  readonly simulationTotalMs: number;
+  readonly aiPlanningTotalMs: number;
+  readonly simulationStagesMs: Readonly<Record<SimulationProfileStage, number>>;
+  readonly simulationCounters: Readonly<Record<string, number>>;
+  readonly aiRivals: readonly RivalAiPerfEntry[];
+  readonly stateHashMs: number;
+  readonly checkpointSerializeMs: number;
+  readonly activeRouteCount: number;
+  readonly activeFlightCount: number;
+  readonly ipcToWorkerMs?: number;
+  readonly ipcFromWorkerMs?: number;
+}
 
 export interface SerializedLedgerEntry {
   readonly entryId: string;
@@ -67,6 +93,7 @@ export type HostToWorkerMessage =
   | {
       readonly kind: 'HydrateWorld';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly catalog: CatalogBundle;
       readonly stateJson: Record<string, unknown>;
@@ -77,6 +104,7 @@ export type HostToWorkerMessage =
   | {
       readonly kind: 'ComputeChunk';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId: string;
       readonly inputVersion: number;
@@ -90,6 +118,7 @@ export type HostToWorkerMessage =
   | {
       readonly kind: 'CommitAccepted';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId: string;
       readonly committedVersion: number;
@@ -98,6 +127,7 @@ export type HostToWorkerMessage =
   | {
       readonly kind: 'CommitRejected';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId: string;
       readonly fencingToken: string;
@@ -106,16 +136,19 @@ export type HostToWorkerMessage =
   | {
       readonly kind: 'EvictWorld';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
     }
   | {
       readonly kind: 'InspectSlot';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
     }
   | {
       readonly kind: 'Shutdown';
       readonly requestId: string;
+      readonly sentAtAbsMs?: number;
     };
 
 export type HostToWorkerRequest = HostToWorkerMessage extends infer M
@@ -128,15 +161,18 @@ export type WorkerToHostMessage =
   | {
       readonly kind: 'WorldHydrated';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly version: number;
       readonly eventCursor: string;
       readonly stateHash: string;
       readonly canonicalStateBytes?: Uint8Array;
+      readonly hydratePerf?: WorkerHydratePerf;
     }
   | {
       readonly kind: 'ChunkComputed';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId: string;
       readonly inputVersion: number;
@@ -160,10 +196,12 @@ export type WorkerToHostMessage =
       readonly ledgerEntries: readonly SerializedLedgerEntry[];
       readonly weeklyReports: readonly ComputedWeeklyReportDelta[];
       readonly batchOutcomes: readonly ComputedBatchOutcomeDelta[];
+      readonly chunkPerf?: WorkerChunkPerf;
     }
   | {
       readonly kind: 'CommitAcknowledged';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId: string;
       readonly committedVersion: number;
@@ -172,12 +210,14 @@ export type WorkerToHostMessage =
   | {
       readonly kind: 'CandidateDiscarded';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId?: string;
     }
   | {
       readonly kind: 'SlotInspected';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly mode: 'absent' | 'committed' | 'unacknowledged_candidate';
       readonly version: number | null;
@@ -186,10 +226,12 @@ export type WorkerToHostMessage =
   | {
       readonly kind: 'ShutdownAck';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
     }
   | {
       readonly kind: 'WorkerError';
       readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
       readonly worldId?: WorldId;
       readonly code:
         | 'COLD_WORKER'

@@ -17,6 +17,14 @@ import {
   type StaticCatalogOdDemandTable,
 } from '@airline-tycoon/simulation';
 import type { ComputePoolWorkerTaskMessage } from './computePoolWorkerEntry.js';
+import { nowMs, roundMs } from '../telemetry/perf.js';
+
+export interface PrepareCatalogStaticDemandPerf {
+  readonly catalogIndexBuildMs: number;
+  readonly odPoolSpawnMs: number;
+  readonly odMatrixComputeMs: number;
+  readonly cacheHit: boolean;
+}
 
 export interface SharedMemoryComputePoolOptions {
   /** Total parallel slices (`1` = inline single-thread, `N >= 2` = coordinator + `N - 1` persistent OS workers). */
@@ -129,14 +137,30 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
   ): {
     readonly catalog: CatalogIndex;
     readonly demandTable: StaticCatalogOdDemandTable;
+    readonly perf: PrepareCatalogStaticDemandPerf;
   } {
     const A = bundle.airports.length;
     if (!this.useSharedMemory || this.workerCount <= 1 || A < 120) {
+      const tIdx = nowMs();
       const catalog = createCatalogIndex(bundle);
+      const catalogIndexBuildMs = roundMs(nowMs() - tIdx);
+      const cacheHit = Boolean(peekStaticCatalogOdDemandTable(catalog, rulesVersion));
+      const tOd = nowMs();
       const demandTable = getStaticCatalogOdDemandTable(catalog, rulesVersion);
-      return { catalog, demandTable };
+      const odMatrixComputeMs = roundMs(nowMs() - tOd);
+      return {
+        catalog,
+        demandTable,
+        perf: {
+          catalogIndexBuildMs,
+          odPoolSpawnMs: 0,
+          odMatrixComputeMs,
+          cacheHit,
+        },
+      };
     }
 
+    const tIdx = nowMs();
     const totalCells = A * A;
     const sharedDistanceMatrix = new Int32Array(
       new SharedArrayBuffer(totalCells * Int32Array.BYTES_PER_ELEMENT),
@@ -144,18 +168,44 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
     const catalog = createCatalogIndex(bundle, undefined, {
       prebuiltDistanceMatrix: sharedDistanceMatrix,
     });
+    const catalogIndexBuildMs = roundMs(nowMs() - tIdx);
 
     const cached = peekStaticCatalogOdDemandTable(catalog, rulesVersion);
     if (cached) {
-      return { catalog, demandTable: cached };
+      return {
+        catalog,
+        demandTable: cached,
+        perf: {
+          catalogIndexBuildMs,
+          odPoolSpawnMs: 0,
+          odMatrixComputeMs: 0,
+          cacheHit: true,
+        },
+      };
     }
 
     const ranges = partitionUpperTriangleRowRanges(A, this.workerCount);
     if (ranges.length <= 1) {
+      const tOd = nowMs();
       const demandTable = getStaticCatalogOdDemandTable(catalog, rulesVersion);
-      return { catalog, demandTable };
+      const odMatrixComputeMs = roundMs(nowMs() - tOd);
+      return {
+        catalog,
+        demandTable,
+        perf: {
+          catalogIndexBuildMs,
+          odPoolSpawnMs: 0,
+          odMatrixComputeMs,
+          cacheHit: false,
+        },
+      };
     }
 
+    const tSpawn = nowMs();
+    const workers = this.ensureBgWorkers();
+    const odPoolSpawnMs = roundMs(nowMs() - tSpawn);
+
+    const tOd = nowMs();
     const weeklyDemandMatrix = new Int32Array(
       new SharedArrayBuffer(totalCells * Int32Array.BYTES_PER_ELEMENT),
     );
@@ -169,7 +219,6 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
       new SharedArrayBuffer(totalCells * Int32Array.BYTES_PER_ELEMENT),
     );
 
-    const workers = this.ensureBgWorkers();
     const bgSlices = ranges.length - 1;
     Atomics.store(this.metaI32, 0, 0);
     Atomics.store(this.metaI32, 1, 0);
@@ -247,8 +296,18 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
       },
       rulesVersion,
     );
+    const odMatrixComputeMs = roundMs(nowMs() - tOd);
 
-    return { catalog, demandTable };
+    return {
+      catalog,
+      demandTable,
+      perf: {
+        catalogIndexBuildMs,
+        odPoolSpawnMs,
+        odMatrixComputeMs,
+        cacheHit: false,
+      },
+    };
   }
 
   public evaluateRecaptureRound(

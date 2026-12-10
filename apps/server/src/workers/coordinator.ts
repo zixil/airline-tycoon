@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { FastifyBaseLogger } from 'fastify';
 import {
   MINUTES_PER_WEEK,
   asJobId,
@@ -25,11 +26,19 @@ import {
   parseEventCursor,
   serializeWorldStateToJson,
   type EventPriorityCode,
+  type SimulationProfileStage,
 } from '@airline-tycoon/simulation';
 import { CheckpointCorruptionError, recoverAuthoritativeWorldState } from '../persistence/recovery.js';
 import type { ShadowVault } from '../persistence/shadowVault.js';
 import type { CommittedWorldProjection, PlayerSaveSummary } from './protocol.js';
 import { WorldWorkerClient } from './workerClient.js';
+import {
+  emitPerfLog,
+  nowMs,
+  roundMs,
+  startEventLoopLagMonitor,
+  type RivalAiPerfEntry,
+} from '../telemetry/perf.js';
 
 export type CheckpointPolicy = 'week_boundaries' | 'every_chunk';
 
@@ -73,6 +82,8 @@ export interface ExecuteAdvanceJobOptions {
   readonly leaseDurationMs?: number;
   readonly alreadyReclaimedFencingToken?: string;
   readonly faultHooks?: AdvanceCoordinatorFaultHooks;
+  /** Optional `performance.now()` timestamp when the job was submitted, used to compute `queueWaitMs`. */
+  readonly enqueuedAtMs?: number;
 }
 
 export interface AdvanceExecutionResult {
@@ -96,6 +107,7 @@ export class FencedWorldAdvanceCoordinator {
   private readonly repo: WorldRepository;
   private readonly workerClient: WorldWorkerClient;
   private readonly shadowVault: ShadowVault | undefined;
+  private readonly logger: FastifyBaseLogger | undefined;
   private onTurnCommitted: ((ctx: TurnCommittedHookContext) => Promise<void> | void) | undefined;
   private readonly catalogBundles = new Map<string, CatalogBundle>();
   private readonly publishedProjections = new Map<WorldId, CommittedWorldProjection>();
@@ -107,6 +119,7 @@ export class FencedWorldAdvanceCoordinator {
     readonly repo: WorldRepository;
     readonly workerClient?: WorldWorkerClient;
     readonly shadowVault?: ShadowVault;
+    readonly logger?: FastifyBaseLogger;
     readonly onTurnCommitted?: (ctx: TurnCommittedHookContext) => Promise<void> | void;
     readonly catalogBundles?: readonly CatalogBundle[];
     readonly defaultLeaseDurationMs?: number;
@@ -114,6 +127,7 @@ export class FencedWorldAdvanceCoordinator {
     this.repo = params.repo;
     this.workerClient = params.workerClient ?? new WorldWorkerClient();
     this.shadowVault = params.shadowVault;
+    this.logger = params.logger;
     this.onTurnCommitted = params.onTurnCommitted;
     this.defaultLeaseDurationMs = params.defaultLeaseDurationMs ?? 30_000;
     if (params.catalogBundles) {
@@ -265,12 +279,19 @@ export class FencedWorldAdvanceCoordinator {
   private async reconcileAndHydrateWorker(
     worldId: WorldId,
     fencingToken: string,
-  ): Promise<{ readonly world: WorldRecord; readonly catalogBundle: CatalogBundle }> {
+  ): Promise<{
+    readonly world: WorldRecord;
+    readonly catalogBundle: CatalogBundle;
+    readonly workerHydrateMs: number;
+  }> {
+    const totalStart = nowMs();
     await this.safeEvictWorkerWorld(worldId);
 
+    const tDbRead = nowMs();
     const checkpoint = await this.repo.loadCheckpoint(worldId);
     const worldMeta = checkpoint.world;
     const catalogBundle = await this.resolveCatalogBundle(worldMeta.catalogId);
+    let dbReadAndParseMs = nowMs() - tDbRead;
     if (catalogBundle.version !== worldMeta.catalogVersion) {
       throw new PersistenceConflictError(
         'INVARIANT_VIOLATION',
@@ -313,6 +334,7 @@ export class FencedWorldAdvanceCoordinator {
         );
       }
 
+      const tHydrate = nowMs();
       const hydrated = await this.workerClient.request({
         kind: 'HydrateWorld',
         worldId,
@@ -322,6 +344,7 @@ export class FencedWorldAdvanceCoordinator {
         version: worldMeta.currentVersion,
         fencingToken,
       });
+      const workerHydrateMs = nowMs() - tHydrate;
 
       if (hydrated.kind !== 'WorldHydrated') {
         if (hydrated.kind === 'WorkerError' && hydrated.code === 'HASH_MISMATCH') {
@@ -340,31 +363,63 @@ export class FencedWorldAdvanceCoordinator {
         );
       }
 
+      let dbPersistMs = 0;
       if (
         this.shadowVault &&
         hydrated.canonicalStateBytes &&
         !(await this.shadowVault.hasWorldSnapshot(worldId))
       ) {
+        const tVault = nowMs();
         await this.shadowVault.writeWorldSnapshot({
           worldId,
           version: hydrated.version,
           stateHash: hydrated.stateHash,
           canonicalStateBytes: hydrated.canonicalStateBytes,
         });
+        dbPersistMs = nowMs() - tVault;
       }
 
-      return { world: worldMeta, catalogBundle };
+      const hp = hydrated.hydratePerf;
+      emitPerfLog({
+        logger: this.logger,
+        perfOp: 'world.load',
+        totalMs: nowMs() - totalStart,
+        stagesMs: {
+          catalogLoadAndZodMs: 0,
+          catalogIndexBuildMs: hp?.catalogIndexBuildMs ?? 0,
+          odPoolSpawnMs: hp?.odPoolSpawnMs ?? 0,
+          odMatrixComputeMs: hp?.odMatrixComputeMs ?? 0,
+          initialWorldSeedMs: 0,
+          dbReadAndParseMs,
+          workerHydrateMs,
+          stateHashMs: hp?.stateHashMs ?? 0,
+          dbPersistMs,
+        },
+        meta: {
+          worldId,
+          source: 'worker_hydrate',
+          cacheHit: hp?.cacheHit ?? false,
+          ipcToWorkerMs: hp?.ipcToWorkerMs ?? 0,
+          ipcFromWorkerMs: hp?.ipcFromWorkerMs ?? 0,
+        },
+      });
+
+      return { world: worldMeta, catalogBundle, workerHydrateMs };
     }
 
     // Post-checkpoint replay path (`checkpoint.version < worldMeta.currentVersion`).
+    const tCatIdx = nowMs();
     const catalogIndex = createCatalogIndex(catalogBundle);
+    const catalogIndexBuildMs = nowMs() - tCatIdx;
     const recovered = await recoverAuthoritativeWorldState({
       repo: this.repo,
       worldId,
       catalog: catalogIndex,
     });
+    dbReadAndParseMs += recovered.perf.dbReadAndParseMs;
 
     const stateJson = serializeWorldStateToJson(recovered.state);
+    const tHydrate = nowMs();
     const hydrated = await this.workerClient.request({
       kind: 'HydrateWorld',
       worldId,
@@ -374,6 +429,7 @@ export class FencedWorldAdvanceCoordinator {
       version: recovered.world.currentVersion,
       fencingToken,
     });
+    const workerHydrateMs = nowMs() - tHydrate;
 
     if (hydrated.kind !== 'WorldHydrated') {
       throw new Error(
@@ -381,20 +437,47 @@ export class FencedWorldAdvanceCoordinator {
       );
     }
 
+    let dbPersistMs = 0;
     if (
       this.shadowVault &&
       hydrated.canonicalStateBytes &&
       !(await this.shadowVault.hasWorldSnapshot(worldId))
     ) {
+      const tVault = nowMs();
       await this.shadowVault.writeWorldSnapshot({
         worldId,
         version: hydrated.version,
         stateHash: hydrated.stateHash,
         canonicalStateBytes: hydrated.canonicalStateBytes,
       });
+      dbPersistMs = nowMs() - tVault;
     }
 
-    return { world: recovered.world, catalogBundle };
+    const hp = hydrated.hydratePerf;
+    emitPerfLog({
+      logger: this.logger,
+      perfOp: 'world.load',
+      totalMs: nowMs() - totalStart,
+      stagesMs: {
+        catalogLoadAndZodMs: 0,
+        catalogIndexBuildMs: catalogIndexBuildMs + (hp?.catalogIndexBuildMs ?? 0),
+        odPoolSpawnMs: hp?.odPoolSpawnMs ?? 0,
+        odMatrixComputeMs: hp?.odMatrixComputeMs ?? 0,
+        initialWorldSeedMs: 0,
+        dbReadAndParseMs,
+        workerHydrateMs,
+        stateHashMs: recovered.perf.stateHashMs + (hp?.stateHashMs ?? 0),
+        dbPersistMs,
+      },
+      meta: {
+        worldId,
+        source: 'worker_hydrate_replay',
+        cacheHit: hp?.cacheHit ?? false,
+        replayedChunks: recovered.replayedChunks,
+      },
+    });
+
+    return { world: recovered.world, catalogBundle, workerHydrateMs };
   }
 
   /**
@@ -413,307 +496,418 @@ export class FencedWorldAdvanceCoordinator {
     options: ExecuteAdvanceJobOptions,
   ): Promise<AdvanceExecutionResult> {
     const { worldId, jobId } = options;
-    const checkpointPolicy = options.checkpointPolicy ?? 'week_boundaries';
-    const leaseMs = options.leaseDurationMs ?? this.defaultLeaseDurationMs;
+    const totalStart = nowMs();
+    const queueWaitMs =
+      options.enqueuedAtMs !== undefined ? Math.max(0, totalStart - options.enqueuedAtMs) : 0;
+    const lagMonitor = startEventLoopLagMonitor();
 
-    const existingJob = await this.repo.getJob(worldId, jobId);
-    if (!existingJob) {
-      throw new PersistenceNotFoundError(`Advance job "${jobId}" not found for world "${worldId}"`);
-    }
+    try {
+      const checkpointPolicy = options.checkpointPolicy ?? 'week_boundaries';
+      const leaseMs = options.leaseDurationMs ?? this.defaultLeaseDurationMs;
 
-    // Duplicate/idempotent advance handling: already-succeeded job returns immediately with zero mutation.
-    if (existingJob.status === 'SUCCEEDED') {
-      const worldNow = await this.repo.getWorld(worldId);
-      if (!worldNow) {
-        throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+      const existingJob = await this.repo.getJob(worldId, jobId);
+      if (!existingJob) {
+        throw new PersistenceNotFoundError(`Advance job "${jobId}" not found for world "${worldId}"`);
       }
-      return {
-        world: worldNow,
-        job: existingJob,
-        chunksCommitted: 0,
-        deduplicatedCompletedJob: true,
-        latestProjection: this.publishedProjections.get(worldId) ?? null,
-      };
-    }
 
-    if (existingJob.status === 'FAILED') {
-      throw new PersistenceConflictError(
-        'INVARIANT_VIOLATION',
-        `Advance job "${jobId}" is already in terminal FAILED state`,
-      );
-    }
-
-    const fencingToken = options.alreadyReclaimedFencingToken ?? existingJob.fencingToken;
-
-    let claimedWorld: WorldRecord;
-    if (options.alreadyReclaimedFencingToken) {
-      const w = await this.repo.getWorld(worldId);
-      if (!w) {
-        throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+      // Duplicate/idempotent advance handling: already-succeeded job returns immediately with zero mutation.
+      if (existingJob.status === 'SUCCEEDED') {
+        const worldNow = await this.repo.getWorld(worldId);
+        if (!worldNow) {
+          throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+        }
+        return {
+          world: worldNow,
+          job: existingJob,
+          chunksCommitted: 0,
+          deduplicatedCompletedJob: true,
+          latestProjection: this.publishedProjections.get(worldId) ?? null,
+        };
       }
-      claimedWorld = w;
-    } else {
-      claimedWorld = await this.repo.claimWorld({
-        worldId,
-        expectedVersion: existingJob.inputVersion,
-        claimToken: fencingToken,
-      });
-    }
 
-    const startWeek = Math.floor(Number(claimedWorld.simMinute) / MINUTES_PER_WEEK);
-    const defaultTargetMinute = asSimMinute((startWeek + 1) * MINUTES_PER_WEEK);
-    const targetMinute = options.targetMinute ?? defaultTargetMinute;
-    const targetPhase = options.targetPhase ?? EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING;
-
-    // Check whether worker already holds committed hot state at (currentVersion, fencingToken);
-    // if not, reconcile from durable checkpoint + replay log.
-    const inspected = await this.workerClient.request({ kind: 'InspectSlot', worldId });
-    let activeWorld = claimedWorld;
-    if (
-      inspected.kind !== 'SlotInspected' ||
-      inspected.mode !== 'committed' ||
-      inspected.version !== claimedWorld.currentVersion ||
-      inspected.fencingToken !== fencingToken
-    ) {
-      const reconciled = await this.reconcileAndHydrateWorker(worldId, fencingToken);
-      activeWorld = reconciled.world;
-    }
-
-    // If a reclaimed job already reached target before the crash/lost-ack, finalize the job cleanly!
-    const currentCursor = parseEventCursor(activeWorld.eventCursor);
-    if (
-      compareClockPositions(currentCursor, { simMinute: targetMinute, phase: targetPhase }) >= 0
-    ) {
-      const settledWorld = await this.repo.commitChunk({
-        worldId,
-        claimToken: fencingToken,
-        fencingToken,
-        expectedVersion: activeWorld.currentVersion,
-        newVersion: activeWorld.currentVersion,
-        simMinute: activeWorld.simMinute,
-        eventCursor: activeWorld.eventCursor,
-        keepClaimed: false,
-        jobId,
-        jobStatus: 'SUCCEEDED',
-      });
-      const finalJob = await this.repo.getJob(worldId, jobId);
-      if (!finalJob) {
-        throw new Error(`Job "${jobId}" disappeared after finalization`);
+      if (existingJob.status === 'FAILED') {
+        throw new PersistenceConflictError(
+          'INVARIANT_VIOLATION',
+          `Advance job "${jobId}" is already in terminal FAILED state`,
+        );
       }
-      return {
-        world: settledWorld,
-        job: finalJob,
-        chunksCommitted: 0,
-        deduplicatedCompletedJob: false,
-        latestProjection: this.publishedProjections.get(worldId) ?? null,
-      };
-    }
 
-    let chunksCommitted = 0;
-    let latestProjection: CommittedWorldProjection | null =
-      this.publishedProjections.get(worldId) ?? null;
-    let chunkIndex = 0;
+      const fencingToken = options.alreadyReclaimedFencingToken ?? existingJob.fencingToken;
 
-    for (;;) {
-      // Freeze any still-PENDING command batches matching current committed version.
-      const pendingBatches: readonly CommandBatch[] = await this.repo.listPendingCommandBatches(
-        worldId,
-        activeWorld.currentVersion,
-      );
-
-      const chunkId = `${jobId}:chunk-${String(chunkIndex)}:${randomUUID().slice(0, 8)}`;
-      const inputVersion = activeWorld.currentVersion;
-
-      let computed;
-      try {
-        computed = await this.workerClient.request({
-          kind: 'ComputeChunk',
+      let claimedWorld: WorldRecord;
+      if (options.alreadyReclaimedFencingToken) {
+        const w = await this.repo.getWorld(worldId);
+        if (!w) {
+          throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+        }
+        claimedWorld = w;
+      } else {
+        claimedWorld = await this.repo.claimWorld({
           worldId,
-          chunkId,
-          inputVersion,
-          fencingToken,
-          targetMinute,
-          targetPhase,
-          ...(options.maxEventsPerChunk !== undefined
-            ? { maxEvents: options.maxEventsPerChunk }
-            : {}),
-          ...(pendingBatches.length > 0 ? { commandBatches: pendingBatches } : {}),
-          emitSnapshot: checkpointPolicy === 'every_chunk',
-        });
-      } catch (workerErr) {
-        // Worker crashed or timed out during compute (no DB transaction ran yet):
-        // mark job failed or leave previous committed chunk completely intact.
-        await this.safeEvictWorkerWorld(worldId);
-        throw workerErr;
-      }
-
-      if (computed.kind !== 'ChunkComputed') {
-        await this.safeEvictWorkerWorld(worldId);
-        const errMessage =
-          computed.kind === 'WorkerError'
-            ? `${computed.code}: ${computed.message}`
-            : `Unexpected worker response "${computed.kind}"`;
-        await this.repo.failAdvanceJob({
-          worldId,
-          jobId,
+          expectedVersion: existingJob.inputVersion,
           claimToken: fencingToken,
-          error: { message: errMessage },
-          markWorldFailed: false,
         });
-        throw new Error(errMessage);
       }
 
-      const isFinalChunk = computed.reachedTarget || computed.stoppedByBankruptcy;
+      const startWeek = Math.floor(Number(claimedWorld.simMinute) / MINUTES_PER_WEEK);
+      const defaultTargetMinute = asSimMinute((startWeek + 1) * MINUTES_PER_WEEK);
+      const targetMinute = options.targetMinute ?? defaultTargetMinute;
+      const targetPhase = options.targetPhase ?? EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING;
 
-      let committedWorld: WorldRecord;
-      try {
-        if (options.faultHooks?.onBeforeHostCommit) {
-          await options.faultHooks.onBeforeHostCommit({
-            chunkIndex,
+      // Check whether worker already holds committed hot state at (currentVersion, fencingToken);
+      // if not, reconcile from durable checkpoint + replay log.
+      const inspected = await this.workerClient.request({ kind: 'InspectSlot', worldId });
+      let activeWorld = claimedWorld;
+      let workerHydrateMs = 0;
+      if (
+        inspected.kind !== 'SlotInspected' ||
+        inspected.mode !== 'committed' ||
+        inspected.version !== claimedWorld.currentVersion ||
+        inspected.fencingToken !== fencingToken
+      ) {
+        const reconciled = await this.reconcileAndHydrateWorker(worldId, fencingToken);
+        activeWorld = reconciled.world;
+        workerHydrateMs += reconciled.workerHydrateMs;
+      }
+
+      // If a reclaimed job already reached target before the crash/lost-ack, finalize the job cleanly!
+      const currentCursor = parseEventCursor(activeWorld.eventCursor);
+      if (
+        compareClockPositions(currentCursor, { simMinute: targetMinute, phase: targetPhase }) >= 0
+      ) {
+        const settledWorld = await this.repo.commitChunk({
+          worldId,
+          claimToken: fencingToken,
+          fencingToken,
+          expectedVersion: activeWorld.currentVersion,
+          newVersion: activeWorld.currentVersion,
+          simMinute: activeWorld.simMinute,
+          eventCursor: activeWorld.eventCursor,
+          keepClaimed: false,
+          jobId,
+          jobStatus: 'SUCCEEDED',
+        });
+        const finalJob = await this.repo.getJob(worldId, jobId);
+        if (!finalJob) {
+          throw new Error(`Job "${jobId}" disappeared after finalization`);
+        }
+        return {
+          world: settledWorld,
+          job: finalJob,
+          chunksCommitted: 0,
+          deduplicatedCompletedJob: false,
+          latestProjection: this.publishedProjections.get(worldId) ?? null,
+        };
+      }
+
+      let chunksCommitted = 0;
+      let latestProjection: CommittedWorldProjection | null =
+        this.publishedProjections.get(worldId) ?? null;
+      let chunkIndex = 0;
+
+      // Aggregate per-advance telemetry across all chunks.
+      let ipcToWorkerMs = 0;
+      let ipcFromWorkerMs = 0;
+      let aiPlanningTotalMs = 0;
+      let simulationTotalMs = 0;
+      let stateHashMs = 0;
+      let checkpointSerializeMs = 0;
+      let dbCommitMs = 0;
+      let totalEventsProcessed = 0;
+      let activeRouteCount = 0;
+      let activeFlightCount = 0;
+      const simStagesMs: Record<SimulationProfileStage, number> = {
+        occurrenceMaterialization: 0,
+        itineraryPoolBuild: 0,
+        cohortGeneration: 0,
+        recaptureAllocation: 0,
+        manifestCreation: 0,
+        flightDeparturesAndArrivals: 0,
+        lifecycleAndCommands: 0,
+        accountingClose: 0,
+        bookingPruning: 0,
+        aiPlanning: 0,
+      };
+      const simCounters: Record<string, number> = {};
+      const aiRivals: RivalAiPerfEntry[] = [];
+
+      for (;;) {
+        // Freeze any still-PENDING command batches matching current committed version.
+        const pendingBatches: readonly CommandBatch[] = await this.repo.listPendingCommandBatches(
+          worldId,
+          activeWorld.currentVersion,
+        );
+
+        const chunkId = `${jobId}:chunk-${String(chunkIndex)}:${randomUUID().slice(0, 8)}`;
+        const inputVersion = activeWorld.currentVersion;
+
+        let computed;
+        try {
+          computed = await this.workerClient.request({
+            kind: 'ComputeChunk',
+            worldId,
             chunkId,
             inputVersion,
-            proposedVersion: computed.proposedVersion,
             fencingToken,
-          });
-        }
-
-        // If this is the final chunk of the job and checkpointPolicy didn't already emit a snapshot
-        // (e.g., sub-week target), we still have replay logs; week-boundary targets always carry computed.snapshot.
-        committedWorld = await this.repo.commitChunk({
-          worldId,
-          claimToken: fencingToken,
-          fencingToken,
-          expectedVersion: inputVersion,
-          newVersion: computed.proposedVersion,
-          simMinute: computed.simMinute,
-          eventCursor: computed.eventCursor,
-          keepClaimed: !isFinalChunk,
-          jobId,
-          ...(isFinalChunk
-            ? { jobStatus: 'SUCCEEDED' }
-            : {
-                jobStage: `CHUNK_${String(chunkIndex + 1)}`,
-                jobLeaseUntil: new Date(Date.now() + leaseMs),
-              }),
-          ...(computed.snapshot ? { snapshot: computed.snapshot } : {}),
-          events: computed.events,
-          ledgerEntries: computed.ledgerEntries.map((e) => ({
-            entryId: e.entryId,
-            airlineId: e.airlineId,
-            account: e.account,
-            debitCents: BigInt(e.debitCents),
-            creditCents: BigInt(e.creditCents),
-            transactionId: e.transactionId,
-            settlementId: e.settlementId,
-          })),
-          weeklyReports: computed.weeklyReports,
-          batchOutcomes: computed.batchOutcomes,
-        });
-      } catch (commitErr) {
-        // CommitRejected path: discard candidate state in worker immediately!
-        try {
-          await this.workerClient.request(
-            {
-              kind: 'CommitRejected',
-              worldId,
-              chunkId,
-              fencingToken,
-              reason: commitErr instanceof Error ? commitErr.message : String(commitErr),
-            },
-            2_000,
-          );
-        } catch {
-          await this.safeEvictWorkerWorld(worldId);
-        }
-        throw commitErr;
-      }
-
-      chunksCommitted += 1;
-      activeWorld = committedWorld;
-
-      if (
-        isFinalChunk &&
-        computed.canonicalStateBytes &&
-        computed.canonicalStateHash
-      ) {
-        if (this.shadowVault) {
-          await this.shadowVault.writeWorldSnapshot({
-            worldId,
-            version: committedWorld.currentVersion,
-            stateHash: computed.canonicalStateHash,
-            canonicalStateBytes: computed.canonicalStateBytes,
-          });
-        }
-        if (this.onTurnCommitted && committedWorld.status === 'READY') {
-          await this.onTurnCommitted({
-            world: committedWorld,
-            stateHash: computed.canonicalStateHash,
-            canonicalStateBytes: computed.canonicalStateBytes,
-            ...(computed.playerSaveSummary
-              ? { playerSaveSummary: computed.playerSaveSummary }
+            targetMinute,
+            targetPhase,
+            ...(options.maxEventsPerChunk !== undefined
+              ? { maxEvents: options.maxEventsPerChunk }
               : {}),
+            ...(pendingBatches.length > 0 ? { commandBatches: pendingBatches } : {}),
+            emitSnapshot: checkpointPolicy === 'every_chunk',
           });
+        } catch (workerErr) {
+          // Worker crashed or timed out during compute (no DB transaction ran yet):
+          // mark job failed or leave previous committed chunk completely intact.
+          await this.safeEvictWorkerWorld(worldId);
+          throw workerErr;
         }
-      }
 
-      // Fault-injection / lost CommitAccepted acknowledgement check:
-      let ackDisposition: 'deliver' | 'drop_ack' = 'deliver';
-      if (options.faultHooks?.onBeforeCommitAck) {
-        ackDisposition = await options.faultHooks.onBeforeCommitAck({
-          chunkIndex,
-          chunkId,
-          committedVersion: computed.proposedVersion,
-          fencingToken,
-        });
-      }
-
-      if (ackDisposition === 'drop_ack') {
-        // Lost acknowledgement after durable commit!
-        // Never advance unacknowledged candidate state: discard candidate and reconcile from durable DB cursor.
-        await this.reconcileAndHydrateWorker(worldId, fencingToken);
-      } else {
-        try {
-          const ack = await this.workerClient.request({
-            kind: 'CommitAccepted',
+        if (computed.kind !== 'ChunkComputed') {
+          await this.safeEvictWorkerWorld(worldId);
+          const errMessage =
+            computed.kind === 'WorkerError'
+              ? `${computed.code}: ${computed.message}`
+              : `Unexpected worker response "${computed.kind}"`;
+          await this.repo.failAdvanceJob({
             worldId,
+            jobId,
+            claimToken: fencingToken,
+            error: { message: errMessage },
+            markWorldFailed: false,
+          });
+          throw new Error(errMessage);
+        }
+
+        totalEventsProcessed += computed.eventsProcessed;
+        if (computed.chunkPerf) {
+          const cp = computed.chunkPerf;
+          ipcToWorkerMs += cp.ipcToWorkerMs ?? 0;
+          ipcFromWorkerMs += cp.ipcFromWorkerMs ?? 0;
+          aiPlanningTotalMs += cp.aiPlanningTotalMs;
+          simulationTotalMs += cp.simulationTotalMs;
+          stateHashMs += cp.stateHashMs;
+          checkpointSerializeMs += cp.checkpointSerializeMs;
+          activeRouteCount = cp.activeRouteCount;
+          activeFlightCount = cp.activeFlightCount;
+          for (const [stage, ms] of Object.entries(cp.simulationStagesMs) as [
+            SimulationProfileStage,
+            number,
+          ][]) {
+            simStagesMs[stage] += ms;
+          }
+          for (const [counterKey, val] of Object.entries(cp.simulationCounters)) {
+            simCounters[counterKey] = (simCounters[counterKey] ?? 0) + val;
+          }
+          aiRivals.push(...cp.aiRivals);
+        }
+
+        const isFinalChunk = computed.reachedTarget || computed.stoppedByBankruptcy;
+
+        let committedWorld: WorldRecord;
+        const tCommitStart = nowMs();
+        try {
+          if (options.faultHooks?.onBeforeHostCommit) {
+            await options.faultHooks.onBeforeHostCommit({
+              chunkIndex,
+              chunkId,
+              inputVersion,
+              proposedVersion: computed.proposedVersion,
+              fencingToken,
+            });
+          }
+
+          // If this is the final chunk of the job and checkpointPolicy didn't already emit a snapshot
+          // (e.g., sub-week target), we still have replay logs; week-boundary targets always carry computed.snapshot.
+          committedWorld = await this.repo.commitChunk({
+            worldId,
+            claimToken: fencingToken,
+            fencingToken,
+            expectedVersion: inputVersion,
+            newVersion: computed.proposedVersion,
+            simMinute: computed.simMinute,
+            eventCursor: computed.eventCursor,
+            keepClaimed: !isFinalChunk,
+            jobId,
+            ...(isFinalChunk
+              ? { jobStatus: 'SUCCEEDED' }
+              : {
+                  jobStage: `CHUNK_${String(chunkIndex + 1)}`,
+                  jobLeaseUntil: new Date(Date.now() + leaseMs),
+                }),
+            ...(computed.snapshot ? { snapshot: computed.snapshot } : {}),
+            events: computed.events,
+            ledgerEntries: computed.ledgerEntries.map((e) => ({
+              entryId: e.entryId,
+              airlineId: e.airlineId,
+              account: e.account,
+              debitCents: BigInt(e.debitCents),
+              creditCents: BigInt(e.creditCents),
+              transactionId: e.transactionId,
+              settlementId: e.settlementId,
+            })),
+            weeklyReports: computed.weeklyReports,
+            batchOutcomes: computed.batchOutcomes,
+          });
+        } catch (commitErr) {
+          // CommitRejected path: discard candidate state in worker immediately!
+          try {
+            await this.workerClient.request(
+              {
+                kind: 'CommitRejected',
+                worldId,
+                chunkId,
+                fencingToken,
+                reason: commitErr instanceof Error ? commitErr.message : String(commitErr),
+              },
+              2_000,
+            );
+          } catch {
+            await this.safeEvictWorkerWorld(worldId);
+          }
+          throw commitErr;
+        }
+        dbCommitMs += nowMs() - tCommitStart;
+
+        chunksCommitted += 1;
+        activeWorld = committedWorld;
+
+        if (
+          isFinalChunk &&
+          computed.canonicalStateBytes &&
+          computed.canonicalStateHash
+        ) {
+          const tPostCommit = nowMs();
+          if (this.shadowVault) {
+            await this.shadowVault.writeWorldSnapshot({
+              worldId,
+              version: committedWorld.currentVersion,
+              stateHash: computed.canonicalStateHash,
+              canonicalStateBytes: computed.canonicalStateBytes,
+            });
+          }
+          if (this.onTurnCommitted && committedWorld.status === 'READY') {
+            await this.onTurnCommitted({
+              world: committedWorld,
+              stateHash: computed.canonicalStateHash,
+              canonicalStateBytes: computed.canonicalStateBytes,
+              ...(computed.playerSaveSummary
+                ? { playerSaveSummary: computed.playerSaveSummary }
+                : {}),
+            });
+          }
+          dbCommitMs += nowMs() - tPostCommit;
+        }
+
+        // Fault-injection / lost CommitAccepted acknowledgement check:
+        let ackDisposition: 'deliver' | 'drop_ack' = 'deliver';
+        if (options.faultHooks?.onBeforeCommitAck) {
+          ackDisposition = await options.faultHooks.onBeforeCommitAck({
+            chunkIndex,
             chunkId,
             committedVersion: computed.proposedVersion,
             fencingToken,
           });
-          if (ack.kind !== 'CommitAcknowledged') {
-            await this.reconcileAndHydrateWorker(worldId, fencingToken);
-          } else {
-            latestProjection = ack.projection;
-            this.publishedProjections.set(worldId, ack.projection);
+        }
+
+        if (ackDisposition === 'drop_ack') {
+          // Lost acknowledgement after durable commit!
+          // Never advance unacknowledged candidate state: discard candidate and reconcile from durable DB cursor.
+          const reconciled = await this.reconcileAndHydrateWorker(worldId, fencingToken);
+          workerHydrateMs += reconciled.workerHydrateMs;
+        } else {
+          try {
+            const ack = await this.workerClient.request({
+              kind: 'CommitAccepted',
+              worldId,
+              chunkId,
+              committedVersion: computed.proposedVersion,
+              fencingToken,
+            });
+            if (ack.kind !== 'CommitAcknowledged') {
+              const reconciled = await this.reconcileAndHydrateWorker(worldId, fencingToken);
+              workerHydrateMs += reconciled.workerHydrateMs;
+            } else {
+              latestProjection = ack.projection;
+              this.publishedProjections.set(worldId, ack.projection);
+            }
+          } catch {
+            // Ambiguous / timed-out CommitAccepted response: discard candidate and reconcile from durable DB state!
+            if (!isFinalChunk) {
+              const reconciled = await this.reconcileAndHydrateWorker(worldId, fencingToken);
+              workerHydrateMs += reconciled.workerHydrateMs;
+            } else {
+              await this.safeEvictWorkerWorld(worldId);
+            }
           }
-        } catch {
-          // Ambiguous / timed-out CommitAccepted response: discard candidate and reconcile from durable DB state!
-          if (!isFinalChunk) {
-            await this.reconcileAndHydrateWorker(worldId, fencingToken);
-          } else {
-            await this.safeEvictWorkerWorld(worldId);
-          }
+        }
+
+        chunkIndex += 1;
+        if (isFinalChunk) {
+          break;
         }
       }
 
-      chunkIndex += 1;
-      if (isFinalChunk) {
-        break;
+      const completedJob = await this.repo.getJob(worldId, jobId);
+      if (!completedJob) {
+        throw new Error(`Advance job "${jobId}" missing after completion`);
       }
-    }
 
-    const completedJob = await this.repo.getJob(worldId, jobId);
-    if (!completedJob) {
-      throw new Error(`Advance job "${jobId}" missing after completion`);
-    }
+      const eventLoopLagMaxMs = lagMonitor.stopAndGetMaxMs();
+      emitPerfLog({
+        logger: this.logger,
+        perfOp: 'world.advance',
+        totalMs: nowMs() - totalStart,
+        stagesMs: {
+          queueWaitMs,
+          workerHydrateMs,
+          ipcToWorkerMs,
+          aiPlanningTotalMs,
+          simulationTotalMs,
+          occurrenceMaterialization: simStagesMs.occurrenceMaterialization,
+          itineraryPoolBuild: simStagesMs.itineraryPoolBuild,
+          cohortGeneration: simStagesMs.cohortGeneration,
+          recaptureAllocation: simStagesMs.recaptureAllocation,
+          manifestCreation: simStagesMs.manifestCreation,
+          flightDeparturesAndArrivals: simStagesMs.flightDeparturesAndArrivals,
+          lifecycleAndCommands: simStagesMs.lifecycleAndCommands,
+          accountingClose: simStagesMs.accountingClose,
+          bookingPruning: simStagesMs.bookingPruning,
+          stateHashMs,
+          checkpointSerializeMs,
+          ipcFromWorkerMs,
+          dbCommitMs,
+        },
+        meta: {
+          worldId,
+          jobId,
+          week: Math.floor(Number(activeWorld.simMinute) / MINUTES_PER_WEEK),
+          chunksCommitted,
+          eventsProcessed: totalEventsProcessed,
+          activeRouteCount,
+          activeFlightCount,
+          eventLoopLagMaxMs,
+          aiRivals: aiRivals.map((r) => ({
+            airlineId: r.airlineId,
+            durationMs: roundMs(r.durationMs),
+            candidateCount: r.candidateCount,
+            acceptedBatchCount: r.acceptedBatchCount,
+          })),
+          simulationCounters: simCounters,
+        },
+      });
 
-    return {
-      world: activeWorld,
-      job: completedJob,
-      chunksCommitted,
-      deduplicatedCompletedJob: false,
-      latestProjection,
-    };
+      return {
+        world: activeWorld,
+        job: completedJob,
+        chunksCommitted,
+        deduplicatedCompletedJob: false,
+        latestProjection,
+      };
+    } finally {
+      lagMonitor.stopAndGetMaxMs();
+    }
   }
 
   public async close(): Promise<void> {

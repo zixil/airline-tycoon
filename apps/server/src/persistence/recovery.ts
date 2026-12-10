@@ -37,6 +37,7 @@ import {
   type WorldState,
 } from '@airline-tycoon/simulation';
 import type { ShadowVault } from './shadowVault.js';
+import { nowMs, roundMs } from '../telemetry/perf.js';
 
 const RECOVERY_UTF8_ENCODER = new TextEncoder();
 
@@ -52,11 +53,18 @@ export class CheckpointCorruptionError extends Error {
   }
 }
 
+export interface PersistedWorldCreationPerf {
+  readonly initialWorldSeedMs: number;
+  readonly stateHashMs: number;
+  readonly dbPersistMs: number;
+}
+
 export interface PersistedWorldCreationResult {
   readonly world: WorldRecord;
   readonly state: WorldState;
   readonly stateHash: string;
   readonly canonicalStateBytes: Uint8Array;
+  readonly perf: PersistedWorldCreationPerf;
 }
 
 /**
@@ -74,16 +82,22 @@ export async function createPersistedWorld(params: {
   ) => InitialWorldStateResult;
 }): Promise<PersistedWorldCreationResult> {
   const { repo, input, shadowVault, autosaveEnabled, transformInitialState } = params;
+  const tSeed = nowMs();
   const baseInitial = createInitialWorldState(input);
   const { state, ledgerEntries } = transformInitialState
     ? transformInitialState(baseInitial)
     : baseInitial;
+  const initialWorldSeedMs = roundMs(nowMs() - tSeed);
+
+  const tHash = nowMs();
   const canonicalJson = serializeCanonicalWorldState(state);
   const canonicalStateBytes = RECOVERY_UTF8_ENCODER.encode(canonicalJson);
   const stateHash = sha256Bytes(canonicalStateBytes);
   const stateJson = JSON.parse(canonicalJson) as Record<string, unknown>;
   const eventCursor = formatEventCursor(state.clock);
+  const stateHashMs = roundMs(nowMs() - tHash);
 
+  const tPersist = nowMs();
   const world = await repo.createWorld({
     id: state.worldId,
     ownerId: state.ownerId,
@@ -118,8 +132,26 @@ export async function createPersistedWorld(params: {
       canonicalStateBytes,
     });
   }
+  const dbPersistMs = roundMs(nowMs() - tPersist);
 
-  return { world, state, stateHash, canonicalStateBytes };
+  return {
+    world,
+    state,
+    stateHash,
+    canonicalStateBytes,
+    perf: {
+      initialWorldSeedMs,
+      stateHashMs,
+      dbPersistMs,
+    },
+  };
+}
+
+export interface RecoveredWorldPerf {
+  readonly dbReadAndParseMs: number;
+  readonly catalogIndexBuildMs: number;
+  readonly stateHashMs: number;
+  readonly replayMs: number;
 }
 
 export interface RecoveredWorldResult {
@@ -130,6 +162,7 @@ export interface RecoveredWorldResult {
   readonly stateHash: string;
   readonly checkpointVersion: number;
   readonly replayedChunks: number;
+  readonly perf: RecoveredWorldPerf;
 }
 
 async function resolveWorldCatalog(
@@ -175,10 +208,36 @@ export async function recoverAuthoritativeWorldState(params: {
   readonly catalog?: CatalogIndex;
 }): Promise<RecoveredWorldResult> {
   const { repo, worldId } = params;
+  const tDbLoad = nowMs();
   const checkpoint = await repo.loadCheckpoint(worldId);
-  const catalog = await resolveWorldCatalog(repo, checkpoint.world, params.catalog);
+  let dbReadAndParseMs = nowMs() - tDbLoad;
+
+  let catalogIndexBuildMs = 0;
+  let catalog: CatalogIndex;
+  if (params.catalog) {
+    catalog = await resolveWorldCatalog(repo, checkpoint.world, params.catalog);
+  } else {
+    const tCatDb = nowMs();
+    const persistedCatalog = await repo.getCatalogBundle(checkpoint.world.catalogId);
+    dbReadAndParseMs += nowMs() - tCatDb;
+    if (!persistedCatalog) {
+      throw new PersistenceNotFoundError(
+        `Catalog "${checkpoint.world.catalogId}" required by world "${checkpoint.world.id}" is missing from persistence`,
+      );
+    }
+    if (persistedCatalog.bundle.version !== checkpoint.world.catalogVersion) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `Catalog "${checkpoint.world.catalogId}" version mismatch: world pinned "${checkpoint.world.catalogVersion}", database holds "${persistedCatalog.bundle.version}"`,
+      );
+    }
+    const tCatIdx = nowMs();
+    catalog = createCatalogIndex(persistedCatalog.bundle);
+    catalogIndexBuildMs = nowMs() - tCatIdx;
+  }
 
   let checkpointState: WorldState;
+  const tParse = nowMs();
   try {
     checkpointState = deserializeWorldStateFromJson(checkpoint.stateJson);
   } catch (err) {
@@ -187,8 +246,11 @@ export async function recoverAuthoritativeWorldState(params: {
       `Failed to deserialize checkpoint v${String(checkpoint.version)} for world "${worldId}": ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  dbReadAndParseMs += nowMs() - tParse;
 
+  const tHash = nowMs();
   const computedHash = computeWorldStateHash(checkpointState);
+  let stateHashMs = nowMs() - tHash;
   if (computedHash !== checkpoint.stateHash) {
     throw new CheckpointCorruptionError(
       worldId,
@@ -242,11 +304,20 @@ export async function recoverAuthoritativeWorldState(params: {
       stateHash: computedHash,
       checkpointVersion: checkpoint.version,
       replayedChunks: 0,
+      perf: {
+        dbReadAndParseMs: roundMs(dbReadAndParseMs),
+        catalogIndexBuildMs: roundMs(catalogIndexBuildMs),
+        stateHashMs: roundMs(stateHashMs),
+        replayMs: 0,
+      },
     };
   }
 
   // Post-checkpoint replay from (checkpoint.version + 1 .. checkpoint.world.currentVersion).
+  const tReplayDb = nowMs();
   const replayLog = await repo.loadReplayLog(worldId, checkpoint.version);
+  dbReadAndParseMs += nowMs() - tReplayDb;
+  const tReplayStart = nowMs();
 
   const commandsByBatch = new Map<string, PersistedCommandRecord[]>();
   for (const cmdRow of replayLog.commands) {
@@ -416,6 +487,7 @@ export async function recoverAuthoritativeWorldState(params: {
     replayedChunks += 1;
   }
 
+  const replayMs = nowMs() - tReplayStart;
   const finalCursorStr = formatEventCursor(workingState.clock);
   if (finalCursorStr !== checkpoint.world.eventCursor) {
     throw new CheckpointCorruptionError(
@@ -424,7 +496,9 @@ export async function recoverAuthoritativeWorldState(params: {
     );
   }
 
+  const tFinalHash = nowMs();
   const finalHash = computeWorldStateHash(workingState);
+  stateHashMs += nowMs() - tFinalHash;
 
   return {
     world: checkpoint.world,
@@ -434,5 +508,11 @@ export async function recoverAuthoritativeWorldState(params: {
     stateHash: finalHash,
     checkpointVersion: checkpoint.version,
     replayedChunks,
+    perf: {
+      dbReadAndParseMs: roundMs(dbReadAndParseMs),
+      catalogIndexBuildMs: roundMs(catalogIndexBuildMs),
+      stateHashMs: roundMs(stateHashMs),
+      replayMs: roundMs(replayMs),
+    },
   };
 }

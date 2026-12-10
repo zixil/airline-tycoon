@@ -2,7 +2,7 @@ import {
   MINUTES_PER_WEEK,
   type WorldId,
 } from '@airline-tycoon/shared';
-import { createWorldAiPlanningHook } from '@airline-tycoon/ai';
+import { createWorldAiPlanningHook, type AiPlanningProfiler } from '@airline-tycoon/ai';
 import {
   EVENT_PRIORITY,
   advanceTo,
@@ -25,6 +25,7 @@ import type {
   WorkerToHostMessage,
 } from './protocol.js';
 import { SharedMemoryComputePool } from './computePool.js';
+import { WorkerStageProfiler, nowMs, roundMs } from '../telemetry/perf.js';
 
 type HotWorldSlot =
   | {
@@ -50,11 +51,18 @@ function encodeAndHashCanonicalWorldState(state: WorldState): {
   readonly canonicalJson: string;
   readonly canonicalStateBytes: Uint8Array;
   readonly stateHash: string;
+  readonly serializeMs: number;
+  readonly stateHashMs: number;
 } {
+  const tSer = nowMs();
   const canonicalJson = serializeCanonicalWorldState(state);
   const canonicalStateBytes = WORKER_UTF8_ENCODER.encode(canonicalJson);
+  const serializeMs = nowMs() - tSer;
+
+  const tHash = nowMs();
   const stateHash = sha256Bytes(canonicalStateBytes);
-  return { canonicalJson, canonicalStateBytes, stateHash };
+  const stateHashMs = nowMs() - tHash;
+  return { canonicalJson, canonicalStateBytes, stateHash, serializeMs, stateHashMs };
 }
 
 function buildPlayerSaveSummary(state: WorldState): PlayerSaveSummary | undefined {
@@ -157,7 +165,13 @@ export interface WorldComputeWorkerEngineOptions {
 export class WorldComputeWorkerEngine {
   private readonly slots = new Map<WorldId, HotWorldSlot>();
   private readonly catalogs = new Map<string, CatalogIndex>();
-  private readonly aiPlanningHook = createWorldAiPlanningHook();
+  private activeAiProfiler: AiPlanningProfiler | undefined;
+  private readonly aiPlanningHook = createWorldAiPlanningHook({
+    profiler: {
+      startRival: (airlineId) =>
+        this.activeAiProfiler?.startRival?.(airlineId) ?? (() => undefined),
+    },
+  });
   private readonly computePool: SharedMemoryComputePool | null;
 
   public constructor(options?: WorldComputeWorkerEngineOptions) {
@@ -180,15 +194,34 @@ export class WorldComputeWorkerEngine {
         try {
           const catKey = `${msg.catalog.catalogId}@${msg.catalog.version}`;
           let catalog = this.catalogs.get(catKey);
+          let catalogIndexBuildMs = 0;
+          let odPoolSpawnMs = 0;
+          let odMatrixComputeMs = 0;
+          let cacheHit = true;
+
           if (!catalog) {
-            catalog = this.computePool
-              ? this.computePool.prepareCatalogAndStaticDemand(msg.catalog).catalog
-              : createCatalogIndex(msg.catalog);
+            if (this.computePool) {
+              const prepared = this.computePool.prepareCatalogAndStaticDemand(msg.catalog);
+              catalog = prepared.catalog;
+              catalogIndexBuildMs = prepared.perf.catalogIndexBuildMs;
+              odPoolSpawnMs = prepared.perf.odPoolSpawnMs;
+              odMatrixComputeMs = prepared.perf.odMatrixComputeMs;
+              cacheHit = prepared.perf.cacheHit;
+            } else {
+              const tIdx = nowMs();
+              catalog = createCatalogIndex(msg.catalog);
+              catalogIndexBuildMs = roundMs(nowMs() - tIdx);
+              cacheHit = false;
+            }
             this.catalogs.set(catKey, catalog);
           }
 
+          const tDeser = nowMs();
           const state = deserializeWorldStateFromJson(msg.stateJson);
+          const deserializeMs = roundMs(nowMs() - tDeser);
+
           const initialEncoded = encodeAndHashCanonicalWorldState(state);
+          let totalStateHashMs = initialEncoded.serializeMs + initialEncoded.stateHashMs;
           if (initialEncoded.stateHash !== msg.stateHash) {
             this.slots.delete(msg.worldId);
             return {
@@ -211,6 +244,9 @@ export class WorldComputeWorkerEngine {
             state.currentVersion === msg.version
               ? initialEncoded
               : encodeAndHashCanonicalWorldState(syncedState);
+          if (state.currentVersion !== msg.version) {
+            totalStateHashMs += syncedEncoded.serializeMs + syncedEncoded.stateHashMs;
+          }
 
           this.slots.set(msg.worldId, {
             mode: 'committed',
@@ -228,6 +264,14 @@ export class WorldComputeWorkerEngine {
             eventCursor: formatEventCursor(syncedState.clock),
             stateHash: syncedEncoded.stateHash,
             canonicalStateBytes: syncedEncoded.canonicalStateBytes,
+            hydratePerf: {
+              catalogIndexBuildMs: roundMs(catalogIndexBuildMs),
+              odPoolSpawnMs: roundMs(odPoolSpawnMs),
+              odMatrixComputeMs: roundMs(odMatrixComputeMs),
+              cacheHit,
+              deserializeMs,
+              stateHashMs: roundMs(totalStateHashMs),
+            },
           };
         } catch (err) {
           this.slots.delete(msg.worldId);
@@ -277,21 +321,32 @@ export class WorldComputeWorkerEngine {
         }
 
         try {
-          const step = advanceTo({
-            state: {
-              ...slot.state,
-              currentVersion: msg.inputVersion,
-            },
-            catalog: slot.catalog,
-            targetMinute: msg.targetMinute,
-            targetPhase: msg.targetPhase,
-            ...(msg.maxEvents !== undefined ? { maxEvents: msg.maxEvents } : {}),
-            ...(msg.commandBatches && msg.commandBatches.length > 0
-              ? { commandBatches: msg.commandBatches }
-              : {}),
-            ...(this.computePool ? { parallelExecutor: this.computePool } : {}),
-            aiPlanningHook: this.aiPlanningHook,
-          });
+          const stageProfiler = new WorkerStageProfiler();
+          this.activeAiProfiler = stageProfiler;
+          const tAdvance = nowMs();
+          let step;
+          try {
+            step = advanceTo({
+              state: {
+                ...slot.state,
+                currentVersion: msg.inputVersion,
+              },
+              catalog: slot.catalog,
+              targetMinute: msg.targetMinute,
+              targetPhase: msg.targetPhase,
+              ...(msg.maxEvents !== undefined ? { maxEvents: msg.maxEvents } : {}),
+              ...(msg.commandBatches && msg.commandBatches.length > 0
+                ? { commandBatches: msg.commandBatches }
+                : {}),
+              ...(this.computePool ? { parallelExecutor: this.computePool } : {}),
+              aiPlanningHook: this.aiPlanningHook,
+              profiler: stageProfiler,
+            });
+          } finally {
+            this.activeAiProfiler = undefined;
+          }
+          const advanceTotalMs = nowMs() - tAdvance;
+          const profile = stageProfiler.snapshot();
 
           const proposedVersion = msg.inputVersion + 1;
           const candidateState: WorldState = {
@@ -321,6 +376,10 @@ export class WorldComputeWorkerEngine {
             ? encodeAndHashCanonicalWorldState(candidateState)
             : undefined;
 
+          let checkpointSerializeMs = encodedCanonical ? encodedCanonical.serializeMs : 0;
+          const stateHashMs = encodedCanonical ? encodedCanonical.stateHashMs : 0;
+
+          const tSnapParse = nowMs();
           const snapshot =
             shouldSnapshot && encodedCanonical
               ? {
@@ -343,6 +402,15 @@ export class WorldComputeWorkerEngine {
               });
             }
           }
+          checkpointSerializeMs += nowMs() - tSnapParse;
+
+          let activeRouteCount = 0;
+          for (const svc of Object.values(candidateState.services)) {
+            if (svc.lifecycle !== 'discontinued') {
+              activeRouteCount += 1;
+            }
+          }
+          const activeFlightCount = Object.keys(candidateState.occurrences).length;
 
           const playerSaveSummary = encodedCanonical
             ? buildPlayerSaveSummary(candidateState)
@@ -388,6 +456,17 @@ export class WorldComputeWorkerEngine {
             })),
             weeklyReports,
             batchOutcomes: mapBatchOutcomes(step.batchOutcomes),
+            chunkPerf: {
+              simulationTotalMs: roundMs(Math.max(0, advanceTotalMs - profile.aiPlanningTotalMs)),
+              aiPlanningTotalMs: profile.aiPlanningTotalMs,
+              simulationStagesMs: profile.simulationStagesMs,
+              simulationCounters: profile.simulationCounters,
+              aiRivals: profile.aiRivals,
+              stateHashMs: roundMs(stateHashMs),
+              checkpointSerializeMs: roundMs(checkpointSerializeMs),
+              activeRouteCount,
+              activeFlightCount,
+            },
           };
         } catch (err) {
           this.slots.delete(msg.worldId);

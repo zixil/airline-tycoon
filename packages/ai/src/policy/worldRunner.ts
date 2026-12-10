@@ -1,6 +1,7 @@
 import {
   asSimMinute,
   compareCodepoint,
+  type AirlineId,
   type AirportId,
   type BatchId,
   type CommandBatch,
@@ -27,6 +28,19 @@ import {
 import { planRivalAirlineWeek } from './planner.js';
 import { buildAiPlanningSnapshot } from './snapshot.js';
 
+export interface AiRivalPlanSummary {
+  readonly airlineId: AirlineId;
+  readonly candidateCount: number;
+  readonly acceptedBatchCount: number;
+}
+
+/**
+ * Pure dependency-inverted rival planning profiler hook (`packages/ai` never calls wall-clock APIs).
+ */
+export interface AiPlanningProfiler {
+  startRival?(airlineId: AirlineId): (summary: AiRivalPlanSummary) => void;
+}
+
 export interface CreateWorldAiPlanningHookOptions {
   /** Override world difficulty (defaults to `state.settings.difficulty ?? 'normal'`). */
   readonly difficulty?: Difficulty;
@@ -34,6 +48,8 @@ export interface CreateWorldAiPlanningHookOptions {
   readonly minScoreThresholdCost?: CostFixed;
   readonly economicConfig?: Partial<SimulationEconomicConfig>;
   readonly personalityOverrides?: Readonly<Record<string, AiPersonalityId>>;
+  /** Optional wall-clock-free passive profiler for per-rival timing & candidate counts. */
+  readonly profiler?: AiPlanningProfiler;
 }
 
 /**
@@ -87,30 +103,45 @@ export function createWorldAiPlanningHook(
     };
 
     for (const rival of aiAirlines) {
-      const snapshot = buildAiPlanningSnapshot(planningBaseState, rival.id, {
-        catalog,
-        recentWeekReports: [weekReport],
-        ...(options.economicConfig ? { economicConfig: options.economicConfig } : {}),
-      });
-      const personality = resolveWorldAiPersonality(
-        state,
-        rival.id,
-        options.personalityOverrides?.[rival.id],
-      );
-      const plan = planRivalAirlineWeek({
-        snapshot,
-        catalog,
-        difficulty,
-        customPersonality: personality,
-        ...(options.customBudget ? { customBudget: options.customBudget } : {}),
-        ...(options.minScoreThresholdCost !== undefined
-          ? { minScoreThresholdCost: options.minScoreThresholdCost }
-          : {}),
-        ...(options.economicConfig ? { economicConfig: options.economicConfig } : {}),
-        batchExpectedVersion: 0,
-      });
-      commandBatches.push(...plan.acceptedBatches);
-      decisionLogs.push(plan.decisionLog);
+      const stopRival = options.profiler?.startRival?.(rival.id);
+      try {
+        const snapshot = buildAiPlanningSnapshot(planningBaseState, rival.id, {
+          catalog,
+          recentWeekReports: [weekReport],
+          ...(options.economicConfig ? { economicConfig: options.economicConfig } : {}),
+        });
+        const personality = resolveWorldAiPersonality(
+          state,
+          rival.id,
+          options.personalityOverrides?.[rival.id],
+        );
+        const plan = planRivalAirlineWeek({
+          snapshot,
+          catalog,
+          difficulty,
+          customPersonality: personality,
+          ...(options.customBudget ? { customBudget: options.customBudget } : {}),
+          ...(options.minScoreThresholdCost !== undefined
+            ? { minScoreThresholdCost: options.minScoreThresholdCost }
+            : {}),
+          ...(options.economicConfig ? { economicConfig: options.economicConfig } : {}),
+          batchExpectedVersion: 0,
+        });
+        commandBatches.push(...plan.acceptedBatches);
+        decisionLogs.push(plan.decisionLog);
+        stopRival?.({
+          airlineId: rival.id,
+          candidateCount: plan.decisionLog.evaluations.length,
+          acceptedBatchCount: plan.acceptedBatches.length,
+        });
+      } catch (err) {
+        stopRival?.({
+          airlineId: rival.id,
+          candidateCount: 0,
+          acceptedBatchCount: 0,
+        });
+        throw err;
+      }
     }
 
     return {

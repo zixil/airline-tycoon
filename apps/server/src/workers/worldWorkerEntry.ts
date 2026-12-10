@@ -52,6 +52,7 @@ if (!port) {
 }
 
 const { WorldComputeWorkerEngine } = await import('./worldWorkerCore.js');
+const { absoluteTimeMs, roundMs } = await import('../telemetry/perf.js');
 const rawWorkerData = workerData as { readonly computePoolSize?: number } | null | undefined;
 const engine = new WorldComputeWorkerEngine({
   ...(typeof rawWorkerData?.computePoolSize === 'number'
@@ -60,10 +61,32 @@ const engine = new WorldComputeWorkerEngine({
 });
 
 port.on('message', (msg: HostToWorkerMessage) => {
-  const response = engine.handleMessage(msg);
+  const receivedAtAbsMs = absoluteTimeMs();
+  const ipcToWorkerMs =
+    typeof msg.sentAtAbsMs === 'number' ? roundMs(receivedAtAbsMs - msg.sentAtAbsMs) : 0;
+
+  let response = engine.handleMessage(msg);
+  if (response.kind === 'WorldHydrated' && response.hydratePerf) {
+    response = {
+      ...response,
+      hydratePerf: {
+        ...response.hydratePerf,
+        ipcToWorkerMs,
+      },
+    };
+  } else if (response.kind === 'ChunkComputed' && response.chunkPerf) {
+    response = {
+      ...response,
+      chunkPerf: {
+        ...response.chunkPerf,
+        ipcToWorkerMs,
+      },
+    };
+  }
+
   if (msg.kind === 'Shutdown') {
     void engine.close().finally(() => {
-      port.postMessage(response);
+      port.postMessage({ ...response, workerSentAtAbsMs: absoluteTimeMs() });
     });
     return;
   }
@@ -77,5 +100,5 @@ port.on('message', (msg: HostToWorkerMessage) => {
   ) {
     transferList.push(response.canonicalStateBytes.buffer);
   }
-  port.postMessage(response, transferList);
+  port.postMessage({ ...response, workerSentAtAbsMs: absoluteTimeMs() }, transferList);
 });

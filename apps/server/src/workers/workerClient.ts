@@ -5,6 +5,7 @@ import type {
   HostToWorkerRequest,
   WorkerToHostMessage,
 } from './protocol.js';
+import { absoluteTimeMs, roundMs } from '../telemetry/perf.js';
 
 export class WorkerCommunicationError extends Error {
   public readonly code: 'WORKER_CRASHED' | 'WORKER_TIMEOUT' | 'WORKER_PROTOCOL';
@@ -61,13 +62,38 @@ export class WorldWorkerClient {
     });
 
     w.on('message', (msg: WorkerToHostMessage) => {
+      const hostReceivedAtAbsMs = absoluteTimeMs();
       const req = this.pending.get(msg.requestId);
       if (!req) {
         return;
       }
       clearTimeout(req.timer);
       this.pending.delete(msg.requestId);
-      req.resolve(msg);
+
+      const ipcFromWorkerMs =
+        typeof msg.workerSentAtAbsMs === 'number'
+          ? roundMs(hostReceivedAtAbsMs - msg.workerSentAtAbsMs)
+          : 0;
+      let enrichedMsg: WorkerToHostMessage = msg;
+      if (msg.kind === 'WorldHydrated' && msg.hydratePerf) {
+        enrichedMsg = {
+          ...msg,
+          hydratePerf: {
+            ...msg.hydratePerf,
+            ipcFromWorkerMs,
+          },
+        };
+      } else if (msg.kind === 'ChunkComputed' && msg.chunkPerf) {
+        enrichedMsg = {
+          ...msg,
+          chunkPerf: {
+            ...msg.chunkPerf,
+            ipcFromWorkerMs,
+          },
+        };
+      }
+
+      req.resolve(enrichedMsg);
     });
 
     const failAllPending = (reason: string) => {
@@ -108,6 +134,7 @@ export class WorldWorkerClient {
     const message = {
       ...payload,
       requestId,
+      sentAtAbsMs: absoluteTimeMs(),
     } as HostToWorkerMessage;
 
     return new Promise<WorkerToHostMessage>((resolve, reject) => {

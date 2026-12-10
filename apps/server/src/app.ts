@@ -29,6 +29,7 @@ import { registerWorldRoutes } from './routes/worlds.js';
 import { ApiHttpError, WorldService } from './services/worldService.js';
 import { resolveStaticWebDistDir, tryServeStaticWebRequest } from './staticWeb.js';
 import type { FencedWorldAdvanceCoordinator } from './workers/index.js';
+import { emitPerfLog, isPerfLoggingEnabled, roundMs } from './telemetry/perf.js';
 
 /** Default JSON body size limit for standard API routes (1 MiB); /worlds/import has its own bounded limit. */
 export const DEFAULT_API_BODY_LIMIT_BYTES = 1_048_576;
@@ -64,6 +65,7 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
 
   const worldService = new WorldService({
     persistence: options.persistence,
+    logger: app.log,
     ...(options.localActorId !== undefined ? { localActorId: options.localActorId } : {}),
     ...(options.defaultCatalog !== undefined ? { defaultCatalog: options.defaultCatalog } : {}),
     ...(options.coordinator !== undefined ? { coordinator: options.coordinator } : {}),
@@ -71,6 +73,38 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
     ...(options.recoveryNotice !== undefined ? { recoveryNotice: options.recoveryNotice } : {}),
   });
   APP_WORLD_SERVICES.set(app, worldService);
+
+  app.addHook('onResponse', (request, reply, done) => {
+    const elapsedMs = roundMs(reply.elapsedTime);
+    const url = request.url;
+    const isLifecycleRoute =
+      (url.includes('/worlds') && !url.includes('/jobs/')) || url.includes('/advance');
+    if (elapsedMs >= 100 || (isLifecycleRoute && isPerfLoggingEnabled())) {
+      const rawContentLength = reply.getHeader('content-length');
+      const parsedLength =
+        typeof rawContentLength === 'number'
+          ? rawContentLength
+          : typeof rawContentLength === 'string' && rawContentLength.length > 0
+            ? Number.parseInt(rawContentLength, 10)
+            : null;
+      const contentLength =
+        typeof parsedLength === 'number' && Number.isFinite(parsedLength) ? parsedLength : null;
+      emitPerfLog({
+        logger: app.log,
+        perfOp: 'http.slow',
+        totalMs: elapsedMs,
+        stagesMs: { responseMs: elapsedMs },
+        meta: {
+          method: request.method,
+          url,
+          statusCode: reply.statusCode,
+          elapsedMs,
+          contentLength,
+        },
+      });
+    }
+    done();
+  });
 
   app.addHook('onClose', async () => {
     await worldService.close();
