@@ -1,8 +1,32 @@
 import os from 'node:os';
 import type { FastifyInstance } from 'fastify';
+import { DeploymentModeSchema, type DeploymentMode } from '@airline-tycoon/shared';
 import type { Persistence } from '@airline-tycoon/database';
 
 export type ServerShutdownSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP' | 'SIGBREAK';
+
+export function resolveDeploymentModeFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): DeploymentMode {
+  const raw = env.DEPLOYMENT_MODE?.trim();
+  if (!raw) {
+    return 'local_singleplayer';
+  }
+  return DeploymentModeSchema.parse(raw);
+}
+
+export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) {
+    return false;
+  }
+  const normalized = remoteAddress.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1' ||
+    normalized === 'localhost'
+  );
+}
 
 export function getSupportedShutdownSignals(
   platform: NodeJS.Platform = process.platform,

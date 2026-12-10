@@ -4,7 +4,10 @@ import {
   AdvanceWorldResponseSchema,
   CommandBatchSchema,
   CreateWorldRequestSchema,
+  CreateWorldSaveRequestSchema,
+  CreateWorldSaveResponseSchema,
   DefaultCatalogResponseSchema,
+  DeleteWorldSaveResponseSchema,
   FleetQuerySchema,
   ForecastRequestSchema,
   ForecastResponseSchema,
@@ -16,9 +19,13 @@ import {
   ListAirportsResponseSchema,
   ListRoutesQuerySchema,
   ListRoutesResponseSchema,
+  ListSavesResponseSchema,
   ListWorldsResponseSchema,
   ReportsQuerySchema,
+  SaveIdSchema,
   SubmitCommandBatchResponseSchema,
+  UpdateWorldSettingsRequestSchema,
+  UpdateWorldSettingsResponseSchema,
   WorldIdSchema,
   WorldSummaryResponseSchema,
 } from '@airline-tycoon/shared';
@@ -141,5 +148,53 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     const worldId = WorldIdSchema.parse(id);
     const bundle = await worldService.exportSaveBundle(worldId);
     return reply.status(200).send(bundle);
+  });
+
+  // GET /api/v1/saves (all save slots across worlds ordered updatedAt desc)
+  app.get('/api/v1/saves', async (_request, reply) => {
+    const listed = await worldService.listAllSaves();
+    return reply.status(200).send(ListSavesResponseSchema.parse(listed));
+  });
+
+  // GET /api/v1/worlds/:id/saves (save slots for one world)
+  app.get('/api/v1/worlds/:id/saves', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const listed = await worldService.listWorldSaves(worldId);
+    return reply.status(200).send(ListSavesResponseSchema.parse(listed));
+  });
+
+  // POST /api/v1/worlds/:id/saves (create named manual save or overwrite manual slot)
+  app.post('/api/v1/worlds/:id/saves', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const body = CreateWorldSaveRequestSchema.parse(request.body);
+    const created = await worldService.createWorldSave(worldId, body);
+    return reply.status(201).send(CreateWorldSaveResponseSchema.parse(created));
+  });
+
+  // POST /api/v1/saves/:saveId/load (ACID rewind + worker rehydration + vault sync)
+  app.post('/api/v1/saves/:saveId/load', async (request, reply) => {
+    const { saveId } = request.params as { saveId: string };
+    const parsedSaveId = SaveIdSchema.parse(saveId);
+    const restored = await worldService.loadSaveSlot(parsedSaveId);
+    return reply.status(200).send(WorldSummaryResponseSchema.parse(restored));
+  });
+
+  // DELETE /api/v1/saves/:saveId (delete SQL row + compressed vault blob)
+  app.delete('/api/v1/saves/:saveId', async (request, reply) => {
+    const { saveId } = request.params as { saveId: string };
+    const parsedSaveId = SaveIdSchema.parse(saveId);
+    const deleted = await worldService.deleteSaveSlot(parsedSaveId);
+    return reply.status(200).send(DeleteWorldSaveResponseSchema.parse(deleted));
+  });
+
+  // PATCH /api/v1/worlds/:id/settings (toggle operational preferences such as autosaveEnabled)
+  app.patch('/api/v1/worlds/:id/settings', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const body = UpdateWorldSettingsRequestSchema.parse(request.body);
+    const updated = await worldService.updateWorldSettings(worldId, body);
+    return reply.status(200).send(UpdateWorldSettingsResponseSchema.parse(updated));
   });
 }

@@ -47,6 +47,13 @@ export interface ComputedBatchOutcomeDelta {
   }[];
 }
 
+export interface PlayerSaveSummary {
+  readonly airlineName: string;
+  readonly cashCents: string;
+  readonly fleetCount: number;
+  readonly routeCount: number;
+}
+
 export interface CommittedWorldProjection {
   readonly worldId: WorldId;
   readonly committedVersion: number;
@@ -148,6 +155,7 @@ export type WorkerToHostMessage =
       };
       readonly canonicalStateBytes?: Uint8Array;
       readonly canonicalStateHash?: string;
+      readonly playerSaveSummary?: PlayerSaveSummary;
       readonly events: readonly ComputedEventDelta[];
       readonly ledgerEntries: readonly SerializedLedgerEntry[];
       readonly weeklyReports: readonly ComputedWeeklyReportDelta[];

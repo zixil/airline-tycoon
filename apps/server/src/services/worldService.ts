@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   MINUTES_PER_WEEK,
   asAirlineId,
+  asSaveId,
   asSimMinute,
   asWorldId,
   compareCodepoint,
@@ -13,7 +14,10 @@ import {
   type CatalogId,
   type CommandBatch,
   type CreateWorldRequest,
+  type CreateWorldSaveRequest,
+  type CreateWorldSaveResponse,
   type DefaultCatalogResponse,
+  type DeleteWorldSaveResponse,
   type ErrorCode,
   type FleetQuery,
   type ForecastResponse,
@@ -25,6 +29,7 @@ import {
   type ListAirportsResponse,
   type ListRoutesQuery,
   type ListRoutesResponse,
+  type ListSavesResponse,
   type ListWorldsResponse,
   type OwnPartnershipOfferView,
   type PublicPartnershipView,
@@ -34,8 +39,12 @@ import {
   type ReportsQuery,
   type RouteServiceView,
   type RouteThroughServiceView,
+  type SaveId,
   type SubmitCommandBatchResponse,
+  type UpdateWorldSettingsRequest,
+  type UpdateWorldSettingsResponse,
   type WorldId,
+  type WorldSaveSlot,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { seedInitialRivalNetworks } from '@airline-tycoon/ai';
@@ -44,6 +53,7 @@ import {
   PersistenceNotFoundError,
   loadCatalogFixture,
   resolveMvp100CatalogFixturePath,
+  type PersistedWorldSaveRecord,
   type Persistence,
 } from '@airline-tycoon/database';
 import {
@@ -55,9 +65,13 @@ import {
   countActivePartnershipsForAirline,
   createCatalogIndex,
   forecastCommandBatch,
+  formatEventCursor,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   normalizeDomainErrorDetails,
+  serializeCanonicalWorldState,
+  sha256Bytes,
+  validateWorldStateInvariants,
   type AirlineState,
   type CatalogIndex,
   type WorldState,
@@ -70,13 +84,40 @@ import {
   importWorld,
   recoverAuthoritativeWorldState,
   type RecoveryNotice,
+  type SaveEnvelopeWeeklyReport,
   type ShadowVault,
   type WorldSaveBundle,
 } from '../persistence/index.js';
-import { FencedWorldAdvanceCoordinator } from '../workers/index.js';
+import {
+  FencedWorldAdvanceCoordinator,
+  type TurnCommittedHookContext,
+} from '../workers/index.js';
 
 export const DEFAULT_LOCAL_ACTOR_ID = 'local-player';
 export const PLAYER_AIRLINE_ID: AirlineId = asAirlineId('AIRLINE_PLAYER');
+export const MAX_ROLLING_AUTOSAVE_SLOTS = 3;
+
+const SERVICE_UTF8_ENCODER = new TextEncoder();
+
+function mapPersistedSaveSlot(record: PersistedWorldSaveRecord): WorldSaveSlot {
+  return {
+    saveId: record.saveId,
+    worldId: record.worldId,
+    slotKind: record.slotKind,
+    name: record.name,
+    airlineName: record.airlineName,
+    simMinute: Number(record.simMinute),
+    weekNumber: record.weekNumber,
+    cashCents: record.cashCents.toString(10),
+    fleetCount: record.fleetCount,
+    routeCount: record.routeCount,
+    stateVersion: record.stateVersion,
+    stateHash: record.stateHash,
+    compressedByteLength: record.compressedByteLength,
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
 
 export const RIVAL_AI_SEEDS: readonly { readonly id: AirlineId; readonly name: string }[] = [
   { id: asAirlineId('AIRLINE_AI_1'), name: 'Meridian Aero' },
@@ -128,6 +169,13 @@ interface VerifiedWorldReadCacheEntry {
   readonly catalog: CatalogIndex;
 }
 
+interface CachedCanonicalStateBuffer {
+  readonly version: number;
+  readonly eventCursor: string;
+  readonly stateHash: string;
+  readonly bytes: Uint8Array;
+}
+
 const MAX_VERIFIED_WORLD_READ_CACHE = 16;
 
 export class WorldService {
@@ -140,6 +188,7 @@ export class WorldService {
   private readonly inFlightJobsById = new Map<JobId, Promise<void>>();
   private readonly catalogIndexCache = new Map<string, CatalogIndex>();
   private readonly verifiedReadCache = new Map<WorldId, VerifiedWorldReadCacheEntry>();
+  private readonly latestCanonicalBuffers = new Map<WorldId, CachedCanonicalStateBuffer>();
   private defaultCatalogCache: { readonly bundle: CatalogBundle; readonly contentHash: string } | null;
   private closing = false;
   private closePromise: Promise<void> | null = null;
@@ -155,8 +204,139 @@ export class WorldService {
       new FencedWorldAdvanceCoordinator({
         repo: options.persistence.worlds,
         shadowVault: this.shadowVault,
+        onTurnCommitted: (ctx) => this.handleTurnCommitted(ctx),
         ...(options.defaultCatalog ? { catalogBundles: [options.defaultCatalog.bundle] } : {}),
       });
+    if (options.coordinator) {
+      options.coordinator.setOnTurnCommitted((ctx) => this.handleTurnCommitted(ctx));
+    }
+  }
+
+  private rememberCanonicalBuffer(
+    worldId: WorldId,
+    entry: CachedCanonicalStateBuffer,
+  ): void {
+    this.latestCanonicalBuffers.delete(worldId);
+    if (this.latestCanonicalBuffers.size >= MAX_VERIFIED_WORLD_READ_CACHE) {
+      const oldest = this.latestCanonicalBuffers.keys().next().value;
+      if (oldest !== undefined) {
+        this.latestCanonicalBuffers.delete(oldest);
+      }
+    }
+    this.latestCanonicalBuffers.set(worldId, entry);
+  }
+
+  private async snapshotWeeklyReportsForSave(
+    worldId: WorldId,
+  ): Promise<readonly SaveEnvelopeWeeklyReport[]> {
+    const persistedReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    return persistedReports.map((r) => ({
+      week: r.week,
+      airlineId: r.airlineId,
+      metricsJson:
+        typeof r.metricsJson === 'object' &&
+        r.metricsJson !== null &&
+        !Array.isArray(r.metricsJson)
+          ? (r.metricsJson as Record<string, unknown>)
+          : {},
+    }));
+  }
+
+  private async handleTurnCommitted(ctx: TurnCommittedHookContext): Promise<void> {
+    const { world, stateHash, canonicalStateBytes, playerSaveSummary } = ctx;
+    this.rememberCanonicalBuffer(world.id, {
+      version: world.currentVersion,
+      eventCursor: world.eventCursor,
+      stateHash,
+      bytes: canonicalStateBytes,
+    });
+
+    if (!world.autosaveEnabled) {
+      return;
+    }
+
+    let summary = playerSaveSummary;
+    if (!summary) {
+      const recovered = await recoverAuthoritativeWorldState({
+        repo: this.persistence.worlds,
+        worldId: world.id,
+      });
+      const player = this.findPlayerAirline(recovered.state);
+      let fleetCount = 0;
+      for (const ac of Object.values(recovered.state.fleet)) {
+        if (ac.ownerAirlineId === player.id && ac.lifecycle !== 'sold') {
+          fleetCount += 1;
+        }
+      }
+      let routeCount = 0;
+      for (const svc of Object.values(recovered.state.services)) {
+        if (svc.airlineId === player.id && svc.lifecycle !== 'discontinued') {
+          routeCount += 1;
+        }
+      }
+      summary = {
+        airlineName: player.name,
+        cashCents: player.ledger.cash.toString(10),
+        fleetCount,
+        routeCount,
+      };
+    }
+
+    const weekNumber = Math.floor(Number(world.simMinute) / MINUTES_PER_WEEK);
+    const saveId = asSaveId(
+      `auto-${world.id}-v${String(world.currentVersion)}-${randomUUID().slice(0, 8)}`,
+    );
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const weeklyReports = await this.snapshotWeeklyReportsForSave(world.id);
+
+    const receipt = await this.shadowVault.writeWorldSaveEnvelope({
+      saveId,
+      worldId: world.id,
+      slotKind: 'autosave',
+      name: `Week ${String(weekNumber)}`,
+      airlineName: summary.airlineName,
+      simMinute: world.simMinute,
+      weekNumber,
+      cashCents: BigInt(summary.cashCents),
+      fleetCount: summary.fleetCount,
+      routeCount: summary.routeCount,
+      stateVersion: world.currentVersion,
+      stateHash,
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+      canonicalStateBytes,
+      weeklyReports,
+    });
+
+    await this.persistence.worlds.upsertWorldSave({
+      saveId,
+      worldId: world.id,
+      slotKind: 'autosave',
+      name: `Week ${String(weekNumber)}`,
+      airlineName: summary.airlineName,
+      simMinute: world.simMinute,
+      weekNumber,
+      cashCents: BigInt(summary.cashCents),
+      fleetCount: summary.fleetCount,
+      routeCount: summary.routeCount,
+      stateVersion: world.currentVersion,
+      stateHash,
+      compressedByteLength: receipt.compressedBytes,
+      createdAt: now,
+      updatedAt: now,
+      updateLastManualSaveVersion: false,
+    });
+
+    const prunedIds = await this.persistence.worlds.pruneAutosaveSlots(
+      world.id,
+      MAX_ROLLING_AUTOSAVE_SLOTS,
+    );
+    for (const prunedId of prunedIds) {
+      await this.shadowVault.deleteSaveBlob(prunedId);
+    }
+
+    await this.persistence.checkpoint();
   }
 
   public getShadowVault(): ShadowVault {
@@ -345,6 +525,8 @@ export class WorldService {
       readonly simMinute: number;
       readonly eventCursor: string;
       readonly status: WorldState['status'];
+      readonly autosaveEnabled: boolean;
+      readonly lastManualSaveVersion: number | null;
     },
   ): Promise<WorldSummaryResponse> {
     const playerAirline = this.findPlayerAirline(state);
@@ -448,6 +630,8 @@ export class WorldService {
     }
 
     const persistedBatches = await this.persistence.worlds.listCommandBatches(worldId, 25);
+    const persistedSaves = await this.persistence.worlds.listWorldSavesByWorld(worldId);
+    const latestSaveRecord = persistedSaves[0] ?? null;
 
     return {
       worldId: state.worldId,
@@ -462,9 +646,18 @@ export class WorldService {
       eventCursor: worldRecord.eventCursor,
       status: worldRecord.status,
       pausedForBankruptcy: Boolean(state.pausedForBankruptcy),
+      autosaveEnabled: worldRecord.autosaveEnabled,
+      lastManualSaveVersion: worldRecord.lastManualSaveVersion,
+      latestSave: latestSaveRecord ? mapPersistedSaveSlot(latestSaveRecord) : null,
       settings: {
         maxPartnersPerAirline: state.settings.maxPartnersPerAirline,
         effectivePartnerCap,
+        ...(state.settings.pruneCompletedBookings !== undefined
+          ? { pruneCompletedBookings: state.settings.pruneCompletedBookings }
+          : {}),
+        ...(state.settings.coalesceEpochManifests !== undefined
+          ? { coalesceEpochManifests: state.settings.coalesceEpochManifests }
+          : {}),
       },
       playerAirlineId: playerAirline.id,
       player: {
@@ -579,6 +772,7 @@ export class WorldService {
     const created = await createPersistedWorld({
       repo: this.persistence.worlds,
       shadowVault: this.shadowVault,
+      autosaveEnabled: request.autosaveEnabled ?? true,
       input: {
         worldId,
         ownerId: this.localActorId,
@@ -588,6 +782,8 @@ export class WorldService {
         catalogVersion: bundle.version,
         maxPartnersPerAirline: request.maxPartnersPerAirline,
         difficulty: request.difficulty,
+        pruneCompletedBookings: request.pruneCompletedBookings ?? true,
+        coalesceEpochManifests: request.coalesceEpochManifests ?? true,
         airlines,
       },
       transformInitialState: (initial) => {
@@ -611,6 +807,12 @@ export class WorldService {
       created.state,
       catalogIndex,
     );
+    this.rememberCanonicalBuffer(worldId, {
+      version: created.world.currentVersion,
+      eventCursor: created.world.eventCursor,
+      stateHash: created.stateHash,
+      bytes: created.canonicalStateBytes,
+    });
 
     return this.buildWorldSummaryResponse(worldId, created.state, created.world);
   }
@@ -1467,6 +1669,12 @@ export class WorldService {
         imported.state,
         importedCatalog,
       );
+      this.rememberCanonicalBuffer(imported.world.id, {
+        version: imported.world.currentVersion,
+        eventCursor: imported.world.eventCursor,
+        stateHash: imported.stateHash,
+        bytes: imported.canonicalStateBytes,
+      });
       return await this.buildWorldSummaryResponse(imported.world.id, imported.state, imported.world);
     } catch (err) {
       if (err instanceof SaveImportValidationError) {
@@ -1488,6 +1696,355 @@ export class WorldService {
       }
       throw err;
     }
+  }
+
+  public async listAllSaves(): Promise<ListSavesResponse> {
+    const rows = await this.persistence.worlds.listWorldSaves(this.localActorId);
+    return {
+      saves: rows.map(mapPersistedSaveSlot),
+    };
+  }
+
+  public async listWorldSaves(worldId: WorldId): Promise<ListSavesResponse> {
+    await this.assertOwnedWorldRecord(worldId);
+    const rows = await this.persistence.worlds.listWorldSavesByWorld(worldId);
+    return {
+      saves: rows.map(mapPersistedSaveSlot),
+    };
+  }
+
+  public async createWorldSave(
+    worldId: WorldId,
+    request: CreateWorldSaveRequest,
+  ): Promise<CreateWorldSaveResponse> {
+    const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
+
+    if (world.status !== 'READY') {
+      throw new ApiHttpError({
+        statusCode: 409,
+        code: 'WORLD_BUSY',
+        message: `World "${worldId}" is currently ${world.status} and cannot be saved while advancing`,
+        details: { worldId, status: world.status },
+        params: { worldId },
+      });
+    }
+
+    let targetSaveId: SaveId;
+    let createdAt = new Date();
+    const updatedAt = new Date();
+
+    if (request.overwriteSaveId !== undefined) {
+      const existing = await this.persistence.worlds.getWorldSave(request.overwriteSaveId);
+      if (!existing) {
+        throw new ApiHttpError({
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          message: `Save slot "${request.overwriteSaveId}" not found`,
+          details: { saveId: request.overwriteSaveId },
+        });
+      }
+      if (existing.worldId !== worldId) {
+        throw new ApiHttpError({
+          statusCode: 422,
+          code: 'INVALID_INPUT',
+          message: `Save slot "${request.overwriteSaveId}" belongs to world "${existing.worldId}", not "${worldId}"`,
+          details: {
+            reason: 'SAVE_WORLD_MISMATCH',
+            saveId: request.overwriteSaveId,
+            targetWorldId: worldId,
+            actualWorldId: existing.worldId,
+          },
+        });
+      }
+      if (existing.slotKind !== 'manual') {
+        throw new ApiHttpError({
+          statusCode: 422,
+          code: 'INVALID_INPUT',
+          message: `Cannot overwrite non-manual (${existing.slotKind}) save slot "${request.overwriteSaveId}"`,
+          details: {
+            reason: 'CANNOT_OVERWRITE_AUTOSAVE',
+            saveId: request.overwriteSaveId,
+            slotKind: existing.slotKind,
+          },
+        });
+      }
+      targetSaveId = existing.saveId;
+      createdAt = existing.createdAt;
+    } else {
+      targetSaveId = asSaveId(`save-${randomUUID().slice(0, 12)}`);
+    }
+
+    // Reuse cached canonical UTF-8 buffer when stateVersion & eventCursor match to avoid re-serializing.
+    const cachedBuffer = this.latestCanonicalBuffers.get(worldId);
+    let canonicalStateBytes: Uint8Array;
+    let stateHash: string;
+    if (
+      cachedBuffer &&
+      cachedBuffer.version === world.currentVersion &&
+      cachedBuffer.eventCursor === world.eventCursor
+    ) {
+      canonicalStateBytes = cachedBuffer.bytes;
+      stateHash = cachedBuffer.stateHash;
+    } else {
+      const canonicalJson = serializeCanonicalWorldState(state);
+      canonicalStateBytes = SERVICE_UTF8_ENCODER.encode(canonicalJson);
+      stateHash = sha256Bytes(canonicalStateBytes);
+      this.rememberCanonicalBuffer(worldId, {
+        version: world.currentVersion,
+        eventCursor: world.eventCursor,
+        stateHash,
+        bytes: canonicalStateBytes,
+      });
+    }
+
+    let fleetCount = 0;
+    for (const ac of Object.values(state.fleet)) {
+      if (ac.ownerAirlineId === playerAirline.id && ac.lifecycle !== 'sold') {
+        fleetCount += 1;
+      }
+    }
+    let routeCount = 0;
+    for (const svc of Object.values(state.services)) {
+      if (svc.airlineId === playerAirline.id && svc.lifecycle !== 'discontinued') {
+        routeCount += 1;
+      }
+    }
+
+    const weekNumber = Math.floor(Number(world.simMinute) / MINUTES_PER_WEEK);
+    const weeklyReports = await this.snapshotWeeklyReportsForSave(worldId);
+
+    const receipt = await this.shadowVault.writeWorldSaveEnvelope({
+      saveId: targetSaveId,
+      worldId,
+      slotKind: 'manual',
+      name: request.name,
+      airlineName: playerAirline.name,
+      simMinute: world.simMinute,
+      weekNumber,
+      cashCents: playerAirline.ledger.cash,
+      fleetCount,
+      routeCount,
+      stateVersion: world.currentVersion,
+      stateHash,
+      createdAtIso: createdAt.toISOString(),
+      updatedAtIso: updatedAt.toISOString(),
+      canonicalStateBytes,
+      weeklyReports,
+    });
+
+    const persisted = await this.persistence.worlds.upsertWorldSave({
+      saveId: targetSaveId,
+      worldId,
+      slotKind: 'manual',
+      name: request.name,
+      airlineName: playerAirline.name,
+      simMinute: world.simMinute,
+      weekNumber,
+      cashCents: playerAirline.ledger.cash,
+      fleetCount,
+      routeCount,
+      stateVersion: world.currentVersion,
+      stateHash,
+      compressedByteLength: receipt.compressedBytes,
+      createdAt,
+      updatedAt,
+      updateLastManualSaveVersion: true,
+    });
+
+    await this.persistence.checkpoint();
+
+    return {
+      save: mapPersistedSaveSlot(persisted),
+      lastManualSaveVersion: world.currentVersion,
+    };
+  }
+
+  public async loadSaveSlot(saveId: SaveId): Promise<WorldSummaryResponse> {
+    const meta = await this.persistence.worlds.getWorldSave(saveId);
+    if (!meta) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Save slot "${saveId}" not found`,
+        details: { saveId },
+      });
+    }
+
+    const existingWorld = await this.persistence.worlds.getWorld(meta.worldId);
+    if (existingWorld && existingWorld.ownerId !== this.localActorId) {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: `Actor "${this.localActorId}" does not own world "${meta.worldId}"`,
+        details: { worldId: meta.worldId, saveId },
+      });
+    }
+    if (existingWorld && existingWorld.status === 'RUNNING') {
+      throw new ApiHttpError({
+        statusCode: 409,
+        code: 'WORLD_BUSY',
+        message: `World "${meta.worldId}" is currently RUNNING and cannot load a save slot`,
+        details: { worldId: meta.worldId, saveId },
+        params: { worldId: meta.worldId },
+      });
+    }
+
+    const envelope = await this.shadowVault.readVerifiedWorldSaveEnvelope(saveId);
+    if (!envelope) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Save slot "${saveId}" payload is missing or failed integrity verification`,
+        details: { reason: 'SAVE_BLOB_CORRUPT_OR_MISSING', saveId },
+      });
+    }
+    if (envelope.worldId !== meta.worldId || envelope.stateHash !== meta.stateHash) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Save slot "${saveId}" metadata disagrees with compressed save envelope`,
+        details: { reason: 'SAVE_METADATA_MISMATCH', saveId },
+      });
+    }
+    if (envelope.state.ownerId !== this.localActorId) {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: `Actor "${this.localActorId}" does not own save "${saveId}"`,
+        details: { saveId },
+      });
+    }
+
+    const { bundle: catalogBundle, catalogIndex } = await this.ensureCatalogAvailable(
+      envelope.state.catalogId,
+    );
+    if (catalogBundle.version !== envelope.state.catalogVersion) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Save "${saveId}" requires catalog ${envelope.state.catalogId}@${envelope.state.catalogVersion}, host holds ${catalogBundle.version}`,
+        details: { reason: 'CATALOG_VERSION_MISMATCH', saveId },
+      });
+    }
+
+    const invariantCheck = validateWorldStateInvariants({
+      state: envelope.state,
+      catalog: catalogIndex,
+    });
+    if (!invariantCheck.ok) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Save "${saveId}" failed invariant (${invariantCheck.violation.category}): ${invariantCheck.violation.message}`,
+        details: { reason: invariantCheck.violation.category, saveId },
+      });
+    }
+
+    const restoredWorld = await this.persistence.worlds.restoreWorldFromSave({
+      worldId: envelope.worldId,
+      ownerId: envelope.state.ownerId,
+      name: envelope.state.name,
+      seed: envelope.state.seed,
+      rulesVersion: envelope.state.rulesVersion,
+      catalogId: envelope.state.catalogId,
+      catalogVersion: envelope.state.catalogVersion,
+      schemaVersion: envelope.state.schemaVersion,
+      stateVersion: envelope.state.currentVersion,
+      simMinute: asSimMinute(Number(envelope.state.clock.simMinute)),
+      eventCursor: formatEventCursor(envelope.state.clock),
+      stateJson: envelope.stateJson,
+      stateHash: envelope.stateHash,
+      // Always align lastManualSaveVersion to the loaded slot's stateVersion so loading a save never looks dirty.
+      lastManualSaveVersion: envelope.stateVersion,
+      weeklyReports: envelope.weeklyReports,
+    });
+
+    // Evict and re-hydrate WorldWorker + refresh read cache and shadow vault world snapshot.
+    this.verifiedReadCache.delete(envelope.worldId);
+    this.latestCanonicalBuffers.delete(envelope.worldId);
+    await this.coordinator.rehydrateWorldAfterRestore({
+      worldId: envelope.worldId,
+      catalogBundle,
+      stateJson: envelope.stateJson,
+      stateHash: envelope.stateHash,
+      version: envelope.state.currentVersion,
+    });
+
+    this.rememberVerifiedWorldState(
+      envelope.worldId,
+      restoredWorld.currentVersion,
+      restoredWorld.eventCursor,
+      envelope.state,
+      catalogIndex,
+    );
+    this.rememberCanonicalBuffer(envelope.worldId, {
+      version: restoredWorld.currentVersion,
+      eventCursor: restoredWorld.eventCursor,
+      stateHash: envelope.stateHash,
+      bytes: envelope.canonicalStateBytes,
+    });
+
+    await this.shadowVault.writeWorldSnapshot({
+      worldId: envelope.worldId,
+      version: restoredWorld.currentVersion,
+      stateHash: envelope.stateHash,
+      canonicalStateBytes: envelope.canonicalStateBytes,
+    });
+    await this.persistence.checkpoint();
+
+    return this.buildWorldSummaryResponse(envelope.worldId, envelope.state, restoredWorld);
+  }
+
+  public async deleteSaveSlot(saveId: SaveId): Promise<DeleteWorldSaveResponse> {
+    const existing = await this.persistence.worlds.getWorldSave(saveId);
+    if (!existing) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Save slot "${saveId}" not found`,
+        details: { saveId },
+      });
+    }
+    await this.assertOwnedWorldRecord(existing.worldId);
+    await this.persistence.worlds.deleteWorldSave(saveId);
+    await this.shadowVault.deleteSaveBlob(saveId);
+    await this.persistence.checkpoint();
+    return {
+      saveId,
+      deleted: true,
+    };
+  }
+
+  public async updateWorldSettings(
+    worldId: WorldId,
+    request: UpdateWorldSettingsRequest,
+  ): Promise<UpdateWorldSettingsResponse> {
+    await this.assertOwnedWorldRecord(worldId);
+    const updated = await this.persistence.worlds.updateWorldAutosaveEnabled(
+      worldId,
+      request.autosaveEnabled,
+    );
+    return {
+      worldId: updated.id,
+      autosaveEnabled: updated.autosaveEnabled,
+    };
+  }
+
+  public async hasActiveAdvanceJobs(): Promise<boolean> {
+    if (this.inFlightJobs.size > 0) {
+      return true;
+    }
+    return this.persistence.worlds.hasRunningAdvanceActivity();
+  }
+
+  public async waitForIdleAdvanceJobs(timeoutMs = 150): Promise<boolean> {
+    if (this.inFlightJobs.size > 0 && timeoutMs > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.inFlightJobs]),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
+    }
+    return !(await this.hasActiveAdvanceJobs());
   }
 
   public async close(): Promise<void> {

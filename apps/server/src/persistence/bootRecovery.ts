@@ -1,5 +1,7 @@
 import {
+  asSaveId,
   asSimMinute,
+  compareCodepoint,
   type CatalogBundle,
   type CatalogId,
   type JobId,
@@ -30,10 +32,10 @@ import { recoverAuthoritativeWorldState } from './recovery.js';
 import {
   createShadowVaultForPersistence,
   type ShadowVault,
+  type VerifiedWorldSaveEnvelope,
 } from './shadowVault.js';
 
 const BOOT_UTF8_ENCODER = new TextEncoder();
-const BOOT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 export interface RecoveryNotice {
   readonly recoveredWorlds: number;
@@ -121,8 +123,10 @@ async function ensureCatalogForRecoveredWorld(params: {
  * 1. Always initializes `shadowVault` (sweeping orphaned `*.tmp` files).
  * 2. If `persistence.quarantinedCorruptDir !== null` (disk PGlite had fatal WAL / `pg_control` corruption):
  *    - Scans `<dataDir>-vault/worlds/`, decompresses & verifies SHA-256 `stateHash` + domain invariants
- *      (`.latest.json.gz` with automatic fallback to `.prev.json.gz`), re-persists all valid worlds into
- *      the fresh database, verifies any `saves/*.json.gz` blobs, runs `CHECKPOINT;`, and records `recoveryNotice`.
+ *      (`.latest.json.gz` with automatic fallback to `.prev.json.gz`), re-persisting all valid worlds.
+ *    - Scans `<dataDir>-vault/saves/*.json.gz`, verifies each save envelope + `stateHash` + domain invariants,
+ *      restores any world referenced only by a save slot if missing from `worlds/`, inserts all `world_saves`
+ *      metadata rows, updates `last_manual_save_version`, runs `CHECKPOINT;`, and records `recoveryNotice`.
  * 3. When PGlite opens normally:
  *    - Sweeps any `worlds` or `jobs` (`advance_jobs`) row left in `RUNNING` / `PENDING` after an abrupt
  *      power loss back to a verified durable `READY` checkpoint and runs `CHECKPOINT;`.
@@ -140,6 +144,7 @@ export async function runServerStartupRecovery(params: {
 
   if (persistence.quarantinedCorruptDir !== null) {
     const worldIds = await shadowVault.listWorldIds();
+    const restoredWorldVersions = new Map<WorldId, number>();
     let recoveredWorlds = 0;
 
     for (const worldId of worldIds) {
@@ -182,21 +187,144 @@ export async function runServerStartupRecovery(params: {
         simMinute: asSimMinute(Number(verified.state.clock.simMinute)),
         eventCursor: formatEventCursor(verified.state.clock),
       });
+      restoredWorldVersions.set(verified.state.worldId, verified.state.currentVersion);
       recoveredWorlds += 1;
     }
 
-    const saveIds = await shadowVault.listSaveBlobs();
-    let recoveredSaves = 0;
-    for (const saveId of saveIds) {
+    // Scan `saves/*.json.gz`: verify every save envelope + SHA-256 + invariants, restore any world
+    // referenced ONLY by a save slot if missing from `worlds/`, and re-insert `world_saves` rows!
+    const rawSaveIds = await shadowVault.listSaveBlobs();
+    const verifiedSaves: VerifiedWorldSaveEnvelope[] = [];
+    for (const rawSaveId of rawSaveIds) {
+      let saveId;
       try {
-        const rawBytes = await shadowVault.readSaveBlob(saveId);
-        if (rawBytes) {
-          JSON.parse(BOOT_UTF8_DECODER.decode(rawBytes));
-          recoveredSaves += 1;
-        }
+        saveId = asSaveId(rawSaveId);
       } catch {
-        // Skip corrupt save blob during self-healing scan.
+        continue;
       }
+      const envelope = await shadowVault.readVerifiedWorldSaveEnvelope(saveId);
+      if (!envelope) {
+        continue;
+      }
+      const catalogIndex = await ensureCatalogForRecoveredWorld({
+        repo: persistence.worlds,
+        catalogId: envelope.state.catalogId,
+        catalogVersion: envelope.state.catalogVersion,
+        knownCatalogs,
+        indexCache: catalogIndexCache,
+      });
+      if (!catalogIndex) {
+        continue;
+      }
+      const invariantCheck = validateWorldStateInvariants({
+        state: envelope.state,
+        catalog: catalogIndex,
+      });
+      if (!invariantCheck.ok) {
+        continue;
+      }
+      verifiedSaves.push(envelope);
+    }
+
+    // Group verified saves by worldId so any world missing from `worlds/` is restored from its
+    // highest-version save slot BEFORE inserting its `world_saves` metadata rows.
+    const savesByWorld = new Map<WorldId, VerifiedWorldSaveEnvelope[]>();
+    for (const env of verifiedSaves) {
+      const list = savesByWorld.get(env.worldId) ?? [];
+      list.push(env);
+      savesByWorld.set(env.worldId, list);
+    }
+
+    for (const [worldId, worldSavesList] of [...savesByWorld.entries()].sort((a, b) =>
+      compareCodepoint(a[0], b[0]),
+    )) {
+      if (restoredWorldVersions.has(worldId)) {
+        continue;
+      }
+      const sortedByNewest = [...worldSavesList].sort((a, b) => {
+        if (a.stateVersion !== b.stateVersion) {
+          return b.stateVersion - a.stateVersion;
+        }
+        const tDiff = b.updatedAt.getTime() - a.updatedAt.getTime();
+        if (tDiff !== 0) {
+          return tDiff;
+        }
+        return compareCodepoint(a.saveId, b.saveId);
+      });
+      const primary = sortedByNewest[0];
+      if (!primary) {
+        continue;
+      }
+
+      await persistence.worlds.restoreWorldFromSave({
+        worldId: primary.worldId,
+        ownerId: primary.state.ownerId,
+        name: primary.state.name,
+        seed: primary.state.seed,
+        rulesVersion: primary.state.rulesVersion,
+        catalogId: primary.state.catalogId,
+        catalogVersion: primary.state.catalogVersion,
+        schemaVersion: primary.state.schemaVersion,
+        stateVersion: primary.state.currentVersion,
+        simMinute: asSimMinute(Number(primary.state.clock.simMinute)),
+        eventCursor: formatEventCursor(primary.state.clock),
+        stateJson: primary.stateJson,
+        stateHash: primary.stateHash,
+        lastManualSaveVersion: primary.slotKind === 'manual' ? primary.stateVersion : null,
+        weeklyReports: primary.weeklyReports,
+      });
+
+      if (!(await shadowVault.hasWorldSnapshot(worldId))) {
+        await shadowVault.writeWorldSnapshot({
+          worldId: primary.worldId,
+          version: primary.state.currentVersion,
+          stateHash: primary.stateHash,
+          canonicalStateBytes: primary.canonicalStateBytes,
+        });
+      }
+
+      restoredWorldVersions.set(worldId, primary.state.currentVersion);
+      recoveredWorlds += 1;
+    }
+
+    let recoveredSaves = 0;
+    const bestManualVersionByWorld = new Map<WorldId, number>();
+
+    for (const env of verifiedSaves) {
+      const worldVersion = restoredWorldVersions.get(env.worldId);
+      if (worldVersion === undefined) {
+        continue;
+      }
+      await persistence.worlds.upsertWorldSave({
+        saveId: env.saveId,
+        worldId: env.worldId,
+        slotKind: env.slotKind,
+        name: env.name,
+        airlineName: env.airlineName,
+        simMinute: env.simMinute,
+        weekNumber: env.weekNumber,
+        cashCents: env.cashCents,
+        fleetCount: env.fleetCount,
+        routeCount: env.routeCount,
+        stateVersion: env.stateVersion,
+        stateHash: env.stateHash,
+        compressedByteLength: env.compressedByteLength,
+        createdAt: env.createdAt,
+        updatedAt: env.updatedAt,
+        updateLastManualSaveVersion: false,
+      });
+      recoveredSaves += 1;
+
+      if (env.slotKind === 'manual' && env.stateVersion <= worldVersion) {
+        const prevBest = bestManualVersionByWorld.get(env.worldId);
+        if (prevBest === undefined || env.stateVersion > prevBest) {
+          bestManualVersionByWorld.set(env.worldId, env.stateVersion);
+        }
+      }
+    }
+
+    for (const [worldId, manualVersion] of bestManualVersionByWorld.entries()) {
+      await persistence.worlds.updateWorldLastManualSaveVersion(worldId, manualVersion);
     }
 
     await persistence.checkpoint();

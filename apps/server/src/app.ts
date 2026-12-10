@@ -9,10 +9,17 @@ import {
 import {
   ApiErrorEnvelopeSchema,
   HealthResponseSchema,
+  SystemExitResponseSchema,
+  SystemRuntimeResponseSchema,
   type CatalogBundle,
+  type DeploymentMode,
   type ErrorCode,
 } from '@airline-tycoon/shared';
 import { RULES_VERSION } from '@airline-tycoon/simulation';
+import {
+  createIdempotentServerShutdown,
+  isLoopbackAddress,
+} from './lifecycle.js';
 import {
   CheckpointCorruptionError,
   type RecoveryNotice,
@@ -34,6 +41,9 @@ export interface ServerAppOptions {
   readonly coordinator?: FencedWorldAdvanceCoordinator;
   readonly shadowVault?: ShadowVault;
   readonly recoveryNotice?: RecoveryNotice | null;
+  readonly deploymentMode?: DeploymentMode;
+  readonly onRequestExit?: () => Promise<void> | void;
+  readonly exitBusyWaitMs?: number;
 }
 
 const APP_WORLD_SERVICES = new WeakMap<FastifyInstance, WorldService>();
@@ -200,10 +210,80 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
     return reply.status(200).send(payload);
   });
 
+  const deploymentMode: DeploymentMode = options.deploymentMode ?? 'local_singleplayer';
+  const exitBusyWaitMs = options.exitBusyWaitMs ?? 150;
+  const fallbackSafeExit = createIdempotentServerShutdown({
+    app,
+    persistence: options.persistence,
+    worldService,
+    log: () => {
+      // Quiet default in embedded/Vitest server instances.
+    },
+    exit: () => {
+      // Never kill the host/Vitest process unless main.ts injects process.exit(0).
+    },
+  });
+
   app.get('/api/v1/recovery-status', (_request, reply) => {
     return reply.status(200).send({
       recoveryNotice: worldService.getRecoveryNotice(),
     });
+  });
+
+  app.get('/api/v1/system/runtime', (_request, reply) => {
+    const payload = SystemRuntimeResponseSchema.parse({
+      deploymentMode,
+      recoveryNotice: worldService.getRecoveryNotice(),
+    });
+    return reply.status(200).send(payload);
+  });
+
+  app.post('/api/v1/system/exit', async (request, reply) => {
+    if (deploymentMode !== 'local_singleplayer') {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Server exit endpoint is disabled in online deployment mode',
+        details: { reason: 'EXIT_FORBIDDEN_IN_ONLINE_MODE', deploymentMode },
+      });
+    }
+
+    const remoteAddr = request.socket.remoteAddress;
+    const isLoopback =
+      isLoopbackAddress(request.ip) &&
+      (remoteAddr === undefined || remoteAddr === '' || isLoopbackAddress(remoteAddr));
+    if (!isLoopback) {
+      throw new ApiHttpError({
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'Server exit endpoint only accepts loopback requests',
+        details: { reason: 'NON_LOOPBACK_REQUEST', ip: request.ip },
+      });
+    }
+
+    const idle = await worldService.waitForIdleAdvanceJobs(exitBusyWaitMs);
+    if (!idle) {
+      throw new ApiHttpError({
+        statusCode: 409,
+        code: 'WORLD_BUSY',
+        message: 'Cannot exit while an advance job is actively running',
+        details: { reason: 'ADVANCE_IN_PROGRESS' },
+      });
+    }
+
+    const triggerExit = () => {
+      if (options.onRequestExit) {
+        void Promise.resolve(options.onRequestExit());
+      } else {
+        void fallbackSafeExit('API_EXIT');
+      }
+    };
+
+    reply.raw.once('finish', () => {
+      setImmediate(triggerExit);
+    });
+
+    return reply.status(200).send(SystemExitResponseSchema.parse({ status: 'exiting' }));
   });
 
   registerWorldRoutes(app, worldService);

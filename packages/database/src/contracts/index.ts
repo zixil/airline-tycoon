@@ -10,6 +10,8 @@ import type {
   CommandStatus,
   JobId,
   JobStatus,
+  SaveId,
+  SaveSlotKind,
   SimMinute,
   WorldId,
   WorldStatus,
@@ -69,6 +71,8 @@ export interface WorldRecord {
   readonly eventCursor: string;
   readonly status: WorldStatus;
   readonly claimToken: string | null;
+  readonly autosaveEnabled: boolean;
+  readonly lastManualSaveVersion: number | null;
 }
 
 export interface CheckpointRecord {
@@ -183,6 +187,8 @@ export interface CreateWorldInput {
   readonly initialVersion?: number;
   readonly simMinute?: SimMinute;
   readonly eventCursor?: string;
+  readonly autosaveEnabled?: boolean;
+  readonly lastManualSaveVersion?: number | null;
   readonly initialLedgerEntries?: readonly LedgerEntryInput[];
 }
 
@@ -274,6 +280,62 @@ export interface RollbackWorldToSnapshotInput {
   readonly eventCursor: string;
 }
 
+export interface PersistedWorldSaveRecord {
+  readonly saveId: SaveId;
+  readonly worldId: WorldId;
+  readonly slotKind: SaveSlotKind;
+  readonly name: string;
+  readonly airlineName: string;
+  readonly simMinute: SimMinute;
+  readonly weekNumber: number;
+  readonly cashCents: bigint;
+  readonly fleetCount: number;
+  readonly routeCount: number;
+  readonly stateVersion: number;
+  readonly stateHash: string;
+  readonly compressedByteLength: number;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface UpsertWorldSaveInput {
+  readonly saveId: SaveId;
+  readonly worldId: WorldId;
+  readonly slotKind: SaveSlotKind;
+  readonly name: string;
+  readonly airlineName: string;
+  readonly simMinute: SimMinute;
+  readonly weekNumber: number;
+  readonly cashCents: bigint;
+  readonly fleetCount: number;
+  readonly routeCount: number;
+  readonly stateVersion: number;
+  readonly stateHash: string;
+  readonly compressedByteLength: number;
+  readonly createdAt?: Date;
+  readonly updatedAt?: Date;
+  readonly updateLastManualSaveVersion?: boolean;
+}
+
+export interface RestoreWorldFromSaveInput {
+  readonly worldId: WorldId;
+  readonly ownerId: string;
+  readonly name: string;
+  readonly seed: string;
+  readonly rulesVersion: string;
+  readonly catalogId: CatalogId;
+  readonly catalogVersion: string;
+  readonly schemaVersion: number;
+  readonly stateVersion: number;
+  readonly simMinute: SimMinute;
+  readonly eventCursor: string;
+  readonly stateJson: unknown;
+  readonly stateHash: string;
+  readonly lastManualSaveVersion: number | null;
+  readonly autosaveEnabled?: boolean;
+  readonly weeklyReports?: readonly WeeklyReportInput[];
+}
+
 export interface WorldRepository {
   upsertCatalog(bundle: CatalogBundle, contentHash: string): Promise<void>;
   getCatalogBundle(catalogId: CatalogId): Promise<{ bundle: CatalogBundle; contentHash: string } | null>;
@@ -299,6 +361,16 @@ export interface WorldRepository {
   commitChunk(input: CommitChunkInput): Promise<WorldRecord>;
   recoverInterruptedRunningState(now?: Date): Promise<InterruptedRecoverySweepResult>;
   rollbackWorldToSnapshotVersion(input: RollbackWorldToSnapshotInput): Promise<WorldRecord>;
+  upsertWorldSave(input: UpsertWorldSaveInput): Promise<PersistedWorldSaveRecord>;
+  getWorldSave(saveId: SaveId): Promise<PersistedWorldSaveRecord | null>;
+  listWorldSaves(ownerId: string): Promise<PersistedWorldSaveRecord[]>;
+  listWorldSavesByWorld(worldId: WorldId): Promise<PersistedWorldSaveRecord[]>;
+  deleteWorldSave(saveId: SaveId): Promise<boolean>;
+  pruneAutosaveSlots(worldId: WorldId, keepCount: number): Promise<SaveId[]>;
+  updateWorldAutosaveEnabled(worldId: WorldId, autosaveEnabled: boolean): Promise<WorldRecord>;
+  updateWorldLastManualSaveVersion(worldId: WorldId, version: number | null): Promise<WorldRecord>;
+  hasRunningAdvanceActivity(): Promise<boolean>;
+  restoreWorldFromSave(input: RestoreWorldFromSaveInput): Promise<WorldRecord>;
 }
 
 export interface Persistence {

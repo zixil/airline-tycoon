@@ -13,6 +13,7 @@ import {
   PartnershipIdSchema,
   RevisionIdSchema,
   RotationIdSchema,
+  SaveIdSchema,
   ServiceIdSchema,
   ThroughServiceIdSchema,
   WorldIdSchema,
@@ -48,6 +49,9 @@ export const CreateWorldRequestSchema = z.object({
   maxPartnersPerAirline: z.number().int().min(0).max(5).default(3),
   startingCashCents: DecimalBigIntStringSchema.optional(),
   catalogId: CatalogIdSchema.optional(),
+  pruneCompletedBookings: z.boolean().optional(),
+  coalesceEpochManifests: z.boolean().optional(),
+  autosaveEnabled: z.boolean().optional(),
 });
 export type CreateWorldRequest = z.infer<typeof CreateWorldRequestSchema>;
 
@@ -109,6 +113,28 @@ export const OwnPartnershipOfferViewSchema = z.object({
 });
 export type OwnPartnershipOfferView = z.infer<typeof OwnPartnershipOfferViewSchema>;
 
+export const SaveSlotKindSchema = z.enum(['manual', 'autosave']);
+export type SaveSlotKind = z.infer<typeof SaveSlotKindSchema>;
+
+export const WorldSaveSlotSchema = z.object({
+  saveId: SaveIdSchema,
+  worldId: WorldIdSchema,
+  slotKind: SaveSlotKindSchema,
+  name: z.string().min(1).max(160),
+  airlineName: z.string().min(1).max(160),
+  simMinute: z.number().int().min(0),
+  weekNumber: z.number().int().min(0),
+  cashCents: DecimalBigIntStringSchema,
+  fleetCount: z.number().int().min(0),
+  routeCount: z.number().int().min(0),
+  stateVersion: z.number().int().min(0),
+  stateHash: z.string().regex(/^[a-f0-9]{64}$/),
+  compressedByteLength: z.number().int().min(0),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type WorldSaveSlot = z.infer<typeof WorldSaveSlotSchema>;
+
 export const WorldSummaryResponseSchema = z.object({
   worldId: WorldIdSchema,
   ownerId: z.string().min(1),
@@ -122,9 +148,14 @@ export const WorldSummaryResponseSchema = z.object({
   eventCursor: z.string().min(1),
   status: WorldStatusSchema,
   pausedForBankruptcy: z.boolean(),
+  autosaveEnabled: z.boolean().optional(),
+  lastManualSaveVersion: z.number().int().min(0).nullable().optional(),
+  latestSave: WorldSaveSlotSchema.nullable().optional(),
   settings: z.object({
     maxPartnersPerAirline: z.number().int().min(0),
     effectivePartnerCap: z.number().int().min(0),
+    pruneCompletedBookings: z.boolean().optional(),
+    coalesceEpochManifests: z.boolean().optional(),
   }),
   playerAirlineId: AirlineIdSchema,
   player: PlayerAirlineSummarySchema,
@@ -536,3 +567,66 @@ export const DefaultCatalogResponseSchema = z.object({
   aircraftTypes: z.array(AircraftTypeFixtureSchema),
 });
 export type DefaultCatalogResponse = z.infer<typeof DefaultCatalogResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Save Slots & World Operational Preferences (Post-M5 Pass 2)
+// ---------------------------------------------------------------------------
+
+export const ListSavesResponseSchema = z.object({
+  saves: z.array(WorldSaveSlotSchema),
+});
+export type ListSavesResponse = z.infer<typeof ListSavesResponseSchema>;
+
+export const CreateWorldSaveRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  overwriteSaveId: SaveIdSchema.optional(),
+});
+export type CreateWorldSaveRequest = z.infer<typeof CreateWorldSaveRequestSchema>;
+
+export const CreateWorldSaveResponseSchema = z.object({
+  save: WorldSaveSlotSchema,
+  lastManualSaveVersion: z.number().int().min(0).nullable(),
+});
+export type CreateWorldSaveResponse = z.infer<typeof CreateWorldSaveResponseSchema>;
+
+export const DeleteWorldSaveResponseSchema = z.object({
+  saveId: SaveIdSchema,
+  deleted: z.literal(true),
+});
+export type DeleteWorldSaveResponse = z.infer<typeof DeleteWorldSaveResponseSchema>;
+
+export const UpdateWorldSettingsRequestSchema = z.object({
+  autosaveEnabled: z.boolean(),
+});
+export type UpdateWorldSettingsRequest = z.infer<typeof UpdateWorldSettingsRequestSchema>;
+
+export const UpdateWorldSettingsResponseSchema = z.object({
+  worldId: WorldIdSchema,
+  autosaveEnabled: z.boolean(),
+});
+export type UpdateWorldSettingsResponse = z.infer<typeof UpdateWorldSettingsResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// System Runtime & Loopback Exit (Post-M5 Pass 2)
+// ---------------------------------------------------------------------------
+
+export const DeploymentModeSchema = z.enum(['local_singleplayer', 'online']);
+export type DeploymentMode = z.infer<typeof DeploymentModeSchema>;
+
+export const RecoveryNoticeSchema = z.object({
+  recoveredWorlds: z.number().int().min(0),
+  recoveredSaves: z.number().int().min(0),
+  quarantinedDir: z.string().min(1),
+});
+export type RecoveryNoticeContract = z.infer<typeof RecoveryNoticeSchema>;
+
+export const SystemRuntimeResponseSchema = z.object({
+  deploymentMode: DeploymentModeSchema,
+  recoveryNotice: RecoveryNoticeSchema.nullable(),
+});
+export type SystemRuntimeResponse = z.infer<typeof SystemRuntimeResponseSchema>;
+
+export const SystemExitResponseSchema = z.object({
+  status: z.literal('exiting'),
+});
+export type SystemExitResponse = z.infer<typeof SystemExitResponseSchema>;

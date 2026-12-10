@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   bigint,
+  boolean,
   check,
   foreignKey,
   index,
@@ -120,6 +121,8 @@ export const worlds = pgTable(
     eventCursor: text('event_cursor').notNull().default('0:0:0'),
     status: text('status').notNull().default('READY'),
     claimToken: text('claim_token'),
+    autosaveEnabled: boolean('autosave_enabled').notNull().default(true),
+    lastManualSaveVersion: integer('last_manual_save_version'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -127,6 +130,10 @@ export const worlds = pgTable(
     check('worlds_status_chk', sql`${table.status} IN ('READY', 'RUNNING', 'FAILED')`),
     check('worlds_version_chk', sql`${table.currentVersion} >= 0`),
     check('worlds_sim_minute_chk', sql`${table.simMinute} >= 0`),
+    check(
+      'worlds_last_manual_save_version_chk',
+      sql`${table.lastManualSaveVersion} IS NULL OR ${table.lastManualSaveVersion} >= 0`,
+    ),
   ],
 );
 
@@ -282,5 +289,39 @@ export const weeklyReports = pgTable(
   (table) => [
     primaryKey({ columns: [table.worldId, table.week, table.airlineId] }),
     index('weekly_reports_world_airline_week_idx').on(table.worldId, table.airlineId, table.week),
+  ],
+);
+
+export const worldSaves = pgTable(
+  'world_saves',
+  {
+    saveId: text('save_id').primaryKey(),
+    worldId: text('world_id')
+      .notNull()
+      .references(() => worlds.id, { onDelete: 'cascade' }),
+    slotKind: text('slot_kind').notNull(),
+    name: text('name').notNull(),
+    airlineName: text('airline_name').notNull(),
+    simMinute: integer('sim_minute').notNull(),
+    weekNumber: integer('week_number').notNull(),
+    cashCents: bigint('cash_cents', { mode: 'bigint' }).notNull(),
+    fleetCount: integer('fleet_count').notNull(),
+    routeCount: integer('route_count').notNull(),
+    stateVersion: integer('state_version').notNull(),
+    stateHash: text('state_hash').notNull(),
+    compressedByteLength: integer('compressed_byte_length').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('world_saves_world_kind_updated_idx').on(table.worldId, table.slotKind, table.updatedAt),
+    index('world_saves_updated_idx').on(table.updatedAt),
+    check('world_saves_slot_kind_chk', sql`${table.slotKind} IN ('manual', 'autosave')`),
+    check('world_saves_sim_minute_chk', sql`${table.simMinute} >= 0`),
+    check('world_saves_week_number_chk', sql`${table.weekNumber} >= 0`),
+    check('world_saves_fleet_count_chk', sql`${table.fleetCount} >= 0`),
+    check('world_saves_route_count_chk', sql`${table.routeCount} >= 0`),
+    check('world_saves_state_version_chk', sql`${table.stateVersion} >= 0`),
+    check('world_saves_compressed_bytes_chk', sql`${table.compressedByteLength} >= 0`),
   ],
 );

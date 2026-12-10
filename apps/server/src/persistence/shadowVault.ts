@@ -2,13 +2,24 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { asWorldId, compareCodepoint, type WorldId } from '@airline-tycoon/shared';
+import {
+  asSaveId,
+  asSimMinute,
+  asWorldId,
+  compareCodepoint,
+  type SaveId,
+  type SaveSlotKind,
+  type SimMinute,
+  type WorldId,
+} from '@airline-tycoon/shared';
 import type { Persistence } from '@airline-tycoon/database';
 import {
   RULES_VERSION,
   STATE_SCHEMA_VERSION,
   computeWorldStateHash,
   deserializeWorldStateFromJson,
+  serializeCanonicalWorldState,
+  sha256Bytes,
   type WorldState,
 } from '@airline-tycoon/simulation';
 
@@ -16,6 +27,7 @@ const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
 
 export const SHADOW_VAULT_WORLD_FORMAT = 'airline-tycoon-vault-world' as const;
+export const SHADOW_VAULT_SAVE_FORMAT = 'airline-tycoon-vault-save' as const;
 export const SHADOW_VAULT_VERSION = 1 as const;
 export const SHADOW_VAULT_GZIP_LEVEL = 1 as const;
 
@@ -54,6 +66,53 @@ export interface SaveBlobWriteReceipt {
   readonly compressedBytes: number;
 }
 
+export interface SaveEnvelopeWeeklyReport {
+  readonly week: number;
+  readonly airlineId: string;
+  readonly metricsJson: Record<string, unknown>;
+}
+
+export interface WriteWorldSaveEnvelopeInput {
+  readonly saveId: SaveId;
+  readonly worldId: WorldId;
+  readonly slotKind: SaveSlotKind;
+  readonly name: string;
+  readonly airlineName: string;
+  readonly simMinute: SimMinute;
+  readonly weekNumber: number;
+  readonly cashCents: bigint;
+  readonly fleetCount: number;
+  readonly routeCount: number;
+  readonly stateVersion: number;
+  readonly stateHash: string;
+  readonly createdAtIso: string;
+  readonly updatedAtIso: string;
+  readonly canonicalStateBytes: Uint8Array;
+  readonly weeklyReports?: readonly SaveEnvelopeWeeklyReport[];
+}
+
+export interface VerifiedWorldSaveEnvelope {
+  readonly saveId: SaveId;
+  readonly worldId: WorldId;
+  readonly slotKind: SaveSlotKind;
+  readonly name: string;
+  readonly airlineName: string;
+  readonly simMinute: SimMinute;
+  readonly weekNumber: number;
+  readonly cashCents: bigint;
+  readonly fleetCount: number;
+  readonly routeCount: number;
+  readonly stateVersion: number;
+  readonly stateHash: string;
+  readonly compressedByteLength: number;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+  readonly stateJson: Record<string, unknown>;
+  readonly state: WorldState;
+  readonly canonicalStateBytes: Uint8Array;
+  readonly weeklyReports: readonly SaveEnvelopeWeeklyReport[];
+}
+
 export interface ShadowVault {
   readonly vaultDir: string | null;
   init(): Promise<void>;
@@ -63,6 +122,8 @@ export interface ShadowVault {
   listWorldIds(): Promise<readonly WorldId[]>;
   writeSaveBlob(saveId: string, jsonPayload: Uint8Array | string): Promise<SaveBlobWriteReceipt>;
   readSaveBlob(saveId: string): Promise<Uint8Array | null>;
+  writeWorldSaveEnvelope(input: WriteWorldSaveEnvelopeInput): Promise<SaveBlobWriteReceipt>;
+  readVerifiedWorldSaveEnvelope(saveId: SaveId): Promise<VerifiedWorldSaveEnvelope | null>;
   deleteSaveBlob(saveId: string): Promise<boolean>;
   listSaveBlobs(): Promise<readonly string[]>;
   flush(): Promise<void>;
@@ -139,6 +200,197 @@ function buildWorldEnvelopePrefixBytes(input: {
   }
   const prefix = `{"format":${JSON.stringify(SHADOW_VAULT_WORLD_FORMAT)},"vaultVersion":${String(SHADOW_VAULT_VERSION)},"worldId":${JSON.stringify(input.worldId)},"version":${String(input.version)},"stateHash":${JSON.stringify(input.stateHash)},"state":`;
   return UTF8_ENCODER.encode(prefix);
+}
+
+function buildWorldSaveEnvelopePrefixBytes(input: WriteWorldSaveEnvelopeInput): Uint8Array {
+  if (!SHA256_HEX_REGEX.test(input.stateHash)) {
+    throw new RangeError(`Invalid SHA-256 stateHash "${input.stateHash}" for vault save`);
+  }
+  const reportsPart =
+    input.weeklyReports && input.weeklyReports.length > 0
+      ? `,"weeklyReports":${JSON.stringify(input.weeklyReports)}`
+      : '';
+  const prefix =
+    `{"format":${JSON.stringify(SHADOW_VAULT_SAVE_FORMAT)}` +
+    `,"vaultVersion":${String(SHADOW_VAULT_VERSION)}` +
+    `,"saveId":${JSON.stringify(input.saveId)}` +
+    `,"worldId":${JSON.stringify(input.worldId)}` +
+    `,"slotKind":${JSON.stringify(input.slotKind)}` +
+    `,"name":${JSON.stringify(input.name)}` +
+    `,"airlineName":${JSON.stringify(input.airlineName)}` +
+    `,"simMinute":${String(Number(input.simMinute))}` +
+    `,"weekNumber":${String(input.weekNumber)}` +
+    `,"cashCents":${JSON.stringify(input.cashCents.toString(10))}` +
+    `,"fleetCount":${String(input.fleetCount)}` +
+    `,"routeCount":${String(input.routeCount)}` +
+    `,"stateVersion":${String(input.stateVersion)}` +
+    `,"stateHash":${JSON.stringify(input.stateHash)}` +
+    `,"createdAtIso":${JSON.stringify(input.createdAtIso)}` +
+    `,"updatedAtIso":${JSON.stringify(input.updatedAtIso)}` +
+    reportsPart +
+    `,"state":`;
+  return UTF8_ENCODER.encode(prefix);
+}
+
+function parseEnvelopeWeeklyReports(raw: unknown): readonly SaveEnvelopeWeeklyReport[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const reports: SaveEnvelopeWeeklyReport[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.week === 'number' &&
+      Number.isInteger(rec.week) &&
+      rec.week >= 0 &&
+      typeof rec.airlineId === 'string' &&
+      rec.airlineId.length > 0 &&
+      typeof rec.metricsJson === 'object' &&
+      rec.metricsJson !== null &&
+      !Array.isArray(rec.metricsJson)
+    ) {
+      reports.push({
+        week: rec.week,
+        airlineId: rec.airlineId,
+        metricsJson: rec.metricsJson as Record<string, unknown>,
+      });
+    }
+  }
+  return reports;
+}
+
+async function decodeAndVerifyWorldSaveGzipBytes(
+  expectedSaveId: SaveId,
+  compressedBytes: Uint8Array,
+): Promise<VerifiedWorldSaveEnvelope> {
+  const decompressed = await gunzipAsync(compressedBytes);
+  const jsonText = UTF8_DECODER.decode(decompressed);
+  const parsed: unknown = JSON.parse(jsonText);
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('Vault save envelope JSON must be an object');
+  }
+  const record = parsed as Record<string, unknown>;
+  if (
+    record.format !== SHADOW_VAULT_SAVE_FORMAT ||
+    record.vaultVersion !== SHADOW_VAULT_VERSION
+  ) {
+    throw new Error('Unrecognized vault save envelope format');
+  }
+  if (typeof record.saveId !== 'string' || record.saveId !== expectedSaveId) {
+    throw new Error(`Vault saveId mismatch: expected "${expectedSaveId}"`);
+  }
+  if (typeof record.worldId !== 'string' || record.worldId.length === 0) {
+    throw new Error('Missing worldId in vault save envelope');
+  }
+  if (record.slotKind !== 'manual' && record.slotKind !== 'autosave') {
+    throw new Error(`Invalid slotKind "${String(record.slotKind)}" in vault save envelope`);
+  }
+  if (typeof record.name !== 'string' || record.name.length === 0) {
+    throw new Error('Missing save name in vault save envelope');
+  }
+  if (typeof record.airlineName !== 'string' || record.airlineName.length === 0) {
+    throw new Error('Missing airlineName in vault save envelope');
+  }
+  if (
+    typeof record.simMinute !== 'number' ||
+    !Number.isSafeInteger(record.simMinute) ||
+    record.simMinute < 0 ||
+    typeof record.weekNumber !== 'number' ||
+    !Number.isSafeInteger(record.weekNumber) ||
+    record.weekNumber < 0 ||
+    typeof record.fleetCount !== 'number' ||
+    !Number.isSafeInteger(record.fleetCount) ||
+    record.fleetCount < 0 ||
+    typeof record.routeCount !== 'number' ||
+    !Number.isSafeInteger(record.routeCount) ||
+    record.routeCount < 0 ||
+    typeof record.stateVersion !== 'number' ||
+    !Number.isSafeInteger(record.stateVersion) ||
+    record.stateVersion < 0
+  ) {
+    throw new Error('Invalid numeric metadata in vault save envelope');
+  }
+  if (typeof record.cashCents !== 'string' || !/^-?[0-9]+$/.test(record.cashCents)) {
+    throw new Error('Invalid decimal cashCents in vault save envelope');
+  }
+  if (typeof record.stateHash !== 'string' || !SHA256_HEX_REGEX.test(record.stateHash)) {
+    throw new Error('Invalid stateHash in vault save envelope');
+  }
+  if (
+    typeof record.state !== 'object' ||
+    record.state === null ||
+    Array.isArray(record.state)
+  ) {
+    throw new Error('Missing state object in vault save envelope');
+  }
+
+  const createdAt =
+    typeof record.createdAtIso === 'string' && !Number.isNaN(Date.parse(record.createdAtIso))
+      ? new Date(record.createdAtIso)
+      : new Date();
+  const updatedAt =
+    typeof record.updatedAtIso === 'string' && !Number.isNaN(Date.parse(record.updatedAtIso))
+      ? new Date(record.updatedAtIso)
+      : createdAt;
+
+  const stateObj = record.state as Record<string, unknown>;
+  const state = deserializeWorldStateFromJson(stateObj);
+  const worldId = asWorldId(record.worldId);
+  if (state.worldId !== worldId) {
+    throw new Error(
+      `Vault save worldId mismatch: header="${worldId}", state="${state.worldId}"`,
+    );
+  }
+  if (state.currentVersion !== record.stateVersion) {
+    throw new Error(
+      `Vault save stateVersion mismatch: header=${String(record.stateVersion)}, state=${String(state.currentVersion)}`,
+    );
+  }
+  if (state.schemaVersion !== STATE_SCHEMA_VERSION) {
+    throw new Error(
+      `Unsupported vault save schemaVersion ${String(state.schemaVersion)} (expected ${String(STATE_SCHEMA_VERSION)})`,
+    );
+  }
+  if (state.rulesVersion !== RULES_VERSION) {
+    throw new Error(
+      `Incompatible vault save rulesVersion "${state.rulesVersion}" (expected "${RULES_VERSION}")`,
+    );
+  }
+
+  const canonicalJson = serializeCanonicalWorldState(state);
+  const canonicalStateBytes = UTF8_ENCODER.encode(canonicalJson);
+  const computedHash = sha256Bytes(canonicalStateBytes);
+  if (computedHash !== record.stateHash) {
+    throw new Error(
+      `Vault save SHA-256 mismatch on "${expectedSaveId}": expected ${record.stateHash}, computed ${computedHash}`,
+    );
+  }
+
+  return {
+    saveId: asSaveId(record.saveId),
+    worldId,
+    slotKind: record.slotKind,
+    name: record.name,
+    airlineName: record.airlineName,
+    simMinute: asSimMinute(record.simMinute),
+    weekNumber: record.weekNumber,
+    cashCents: BigInt(record.cashCents),
+    fleetCount: record.fleetCount,
+    routeCount: record.routeCount,
+    stateVersion: record.stateVersion,
+    stateHash: computedHash,
+    compressedByteLength: compressedBytes.byteLength,
+    createdAt,
+    updatedAt,
+    stateJson: stateObj,
+    state,
+    canonicalStateBytes,
+    weeklyReports: parseEnvelopeWeeklyReports(record.weeklyReports),
+  };
 }
 
 async function decodeAndVerifyWorldGzipBytes(
@@ -498,6 +750,54 @@ export class DiskShadowVault implements ShadowVault {
     return gunzipAsync(compressed);
   }
 
+  public async writeWorldSaveEnvelope(
+    input: WriteWorldSaveEnvelopeInput,
+  ): Promise<SaveBlobWriteReceipt> {
+    await this.init();
+    const { targetPath, tmpPath } = this.resolveSavePaths(input.saveId);
+    const prefixBytes = buildWorldSaveEnvelopePrefixBytes(input);
+    const uncompressedBytes =
+      prefixBytes.byteLength +
+      input.canonicalStateBytes.byteLength +
+      ENVELOPE_CLOSING_BRACE.byteLength;
+
+    return this.enqueueKeyOp(`save:${input.saveId}`, async () => {
+      const compressed = await compressGzipChunksAsync([
+        prefixBytes,
+        input.canonicalStateBytes,
+        ENVELOPE_CLOSING_BRACE,
+      ]);
+      await writeFullFileHandleAndSync(tmpPath, compressed);
+      await renameAsyncWithWindowsRetry(tmpPath, targetPath);
+      return {
+        saveId: input.saveId,
+        uncompressedBytes,
+        compressedBytes: compressed.byteLength,
+      };
+    });
+  }
+
+  public async readVerifiedWorldSaveEnvelope(
+    saveId: SaveId,
+  ): Promise<VerifiedWorldSaveEnvelope | null> {
+    await this.init();
+    const { targetPath } = this.resolveSavePaths(saveId);
+    let compressed: Buffer;
+    try {
+      compressed = await fsp.readFile(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+    try {
+      return await decodeAndVerifyWorldSaveGzipBytes(saveId, compressed);
+    } catch {
+      return null;
+    }
+  }
+
   public async deleteSaveBlob(saveId: string): Promise<boolean> {
     await this.init();
     const { targetPath, tmpPath } = this.resolveSavePaths(saveId);
@@ -661,6 +961,47 @@ export class InMemoryShadowVault implements ShadowVault {
       return null;
     }
     return gunzipAsync(compressed);
+  }
+
+  public writeWorldSaveEnvelope(
+    input: WriteWorldSaveEnvelopeInput,
+  ): Promise<SaveBlobWriteReceipt> {
+    assertSafeVaultIdentifier(input.saveId, 'saveId');
+    const prefixBytes = buildWorldSaveEnvelopePrefixBytes(input);
+    const uncompressedBytes =
+      prefixBytes.byteLength +
+      input.canonicalStateBytes.byteLength +
+      ENVELOPE_CLOSING_BRACE.byteLength;
+    return this.trackOp(
+      (async () => {
+        const compressed = await compressGzipChunksAsync([
+          prefixBytes,
+          input.canonicalStateBytes,
+          ENVELOPE_CLOSING_BRACE,
+        ]);
+        this.saves.set(input.saveId, compressed);
+        return {
+          saveId: input.saveId,
+          uncompressedBytes,
+          compressedBytes: compressed.byteLength,
+        };
+      })(),
+    );
+  }
+
+  public async readVerifiedWorldSaveEnvelope(
+    saveId: SaveId,
+  ): Promise<VerifiedWorldSaveEnvelope | null> {
+    assertSafeVaultIdentifier(saveId, 'saveId');
+    const compressed = this.saves.get(saveId);
+    if (!compressed) {
+      return null;
+    }
+    try {
+      return await decodeAndVerifyWorldSaveGzipBytes(saveId, compressed);
+    } catch {
+      return null;
+    }
   }
 
   public deleteSaveBlob(saveId: string): Promise<boolean> {

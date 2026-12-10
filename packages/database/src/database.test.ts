@@ -6,6 +6,7 @@ import {
   asBatchId,
   asCommandId,
   asJobId,
+  asSaveId,
   asServiceId,
   asAirportId,
   asSimMinute,
@@ -611,6 +612,130 @@ function defineParitySuite(label: string, factory: () => Promise<Persistence>) {
           leaseUntil: new Date(Date.now() + 60_000),
         });
         expect(job2.deduplicated).toBe(false);
+
+        // Complete job2 so world is READY, then test world_saves CRUD, rolling-3 autosave pruning, and rewind cleanup.
+        await persistence.worlds.claimWorld({
+          worldId,
+          expectedVersion: 1,
+          claimToken: 'fence-next',
+        });
+        await persistence.worlds.commitChunk({
+          worldId,
+          claimToken: 'fence-next',
+          fencingToken: 'fence-next',
+          expectedVersion: 1,
+          newVersion: 2,
+          simMinute: asSimMinute(20_160),
+          eventCursor: '20160:30:0',
+          jobId: job2.job.id,
+          jobStatus: 'SUCCEEDED',
+          snapshot: {
+            schemaVersion: 1,
+            stateJson: { version: 2 },
+            stateHash: 'sha256-v2',
+          },
+          weeklyReports: [
+            {
+              week: 2,
+              airlineId: 'AIRLINE_PLAYER',
+              metricsJson: { profitCents: '50000' },
+            },
+          ],
+        });
+
+        // Toggle autosaveEnabled preference
+        const toggledOff = await persistence.worlds.updateWorldAutosaveEnabled(worldId, false);
+        expect(toggledOff.autosaveEnabled).toBe(false);
+        const toggledOn = await persistence.worlds.updateWorldAutosaveEnabled(worldId, true);
+        expect(toggledOn.autosaveEnabled).toBe(true);
+
+        // Manual save updates worlds.lastManualSaveVersion
+        const manualSaveId = asSaveId(`save-man-${suffix}`);
+        const createdManual = await persistence.worlds.upsertWorldSave({
+          saveId: manualSaveId,
+          worldId,
+          slotKind: 'manual',
+          name: 'Week 1 Checkpoint',
+          airlineName: 'Parity Air',
+          simMinute: asSimMinute(10_080),
+          weekNumber: 1,
+          cashCents: 100_000_000n,
+          fleetCount: 1,
+          routeCount: 2,
+          stateVersion: 1,
+          stateHash: 'a'.repeat(64),
+          compressedByteLength: 4096,
+        });
+        expect(createdManual.saveId).toBe(manualSaveId);
+        const worldAfterManual = await persistence.worlds.getWorld(worldId);
+        expect(worldAfterManual?.lastManualSaveVersion).toBe(1);
+
+        // Create 5 autosaves with strictly increasing updatedAt timestamps and verify rolling-3 pruning
+        const baseTime = Date.now();
+        for (let w = 1; w <= 5; w += 1) {
+          await persistence.worlds.upsertWorldSave({
+            saveId: asSaveId(`auto-w${String(w)}-${suffix}`),
+            worldId,
+            slotKind: 'autosave',
+            name: `Week ${String(w)}`,
+            airlineName: 'Parity Air',
+            simMinute: asSimMinute(w * 10_080),
+            weekNumber: w,
+            cashCents: 100_000_000n,
+            fleetCount: 1,
+            routeCount: 2,
+            stateVersion: w,
+            stateHash: String(w).repeat(64),
+            compressedByteLength: 4096,
+            createdAt: new Date(baseTime + w * 1_000),
+            updatedAt: new Date(baseTime + w * 1_000),
+          });
+        }
+        const pruned = await persistence.worlds.pruneAutosaveSlots(worldId, 3);
+        expect(pruned).toHaveLength(2);
+        expect(pruned).toContain(asSaveId(`auto-w1-${suffix}`));
+        expect(pruned).toContain(asSaveId(`auto-w2-${suffix}`));
+
+        const remainingSaves = await persistence.worlds.listWorldSavesByWorld(worldId);
+        expect(remainingSaves.filter((s) => s.slotKind === 'autosave')).toHaveLength(3);
+        expect(remainingSaves.filter((s) => s.slotKind === 'manual')).toHaveLength(1);
+        const ownerSaves = await persistence.worlds.listWorldSaves('player-1');
+        expect(ownerSaves.some((s) => s.saveId === manualSaveId)).toBe(true);
+
+        // ACID rewind via restoreWorldFromSave purges future Week 2 report while preserving all world_saves rows
+        const rewound = await persistence.worlds.restoreWorldFromSave({
+          worldId,
+          ownerId: 'player-1',
+          name: 'Parity World',
+          seed: 'parity-seed',
+          rulesVersion: '0.3.4-m0',
+          catalogId: bundle.catalogId,
+          catalogVersion: bundle.version,
+          schemaVersion: 1,
+          stateVersion: 1,
+          simMinute: asSimMinute(10_080),
+          eventCursor: '10080:30:0',
+          stateJson: { version: 1 },
+          stateHash: 'sha256-v1',
+          lastManualSaveVersion: 1,
+          weeklyReports: [
+            {
+              week: 1,
+              airlineId: 'AIRLINE_PLAYER',
+              metricsJson: { profitCents: '0' },
+            },
+          ],
+        });
+        expect(rewound.currentVersion).toBe(1);
+        expect(rewound.lastManualSaveVersion).toBe(1);
+
+        const reportsAfterRewind = await persistence.worlds.listWeeklyReports(worldId);
+        expect(reportsAfterRewind.map((r) => r.week)).toEqual([1]);
+        expect(await persistence.worlds.listWorldSavesByWorld(worldId)).toHaveLength(4);
+
+        // Delete a save slot
+        expect(await persistence.worlds.deleteWorldSave(manualSaveId)).toBe(true);
+        expect(await persistence.worlds.getWorldSave(manualSaveId)).toBeNull();
       } finally {
         await persistence.close();
       }

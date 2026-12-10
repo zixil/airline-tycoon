@@ -21,6 +21,7 @@ import type {
   ComputedBatchOutcomeDelta,
   ComputedWeeklyReportDelta,
   HostToWorkerMessage,
+  PlayerSaveSummary,
   WorkerToHostMessage,
 } from './protocol.js';
 import { SharedMemoryComputePool } from './computePool.js';
@@ -54,6 +55,31 @@ function encodeAndHashCanonicalWorldState(state: WorldState): {
   const canonicalStateBytes = WORKER_UTF8_ENCODER.encode(canonicalJson);
   const stateHash = sha256Bytes(canonicalStateBytes);
   return { canonicalJson, canonicalStateBytes, stateHash };
+}
+
+function buildPlayerSaveSummary(state: WorldState): PlayerSaveSummary | undefined {
+  const player = Object.values(state.airlines).find((a) => a.isHuman);
+  if (!player) {
+    return undefined;
+  }
+  let fleetCount = 0;
+  for (const ac of Object.values(state.fleet)) {
+    if (ac.ownerAirlineId === player.id && ac.lifecycle !== 'sold') {
+      fleetCount += 1;
+    }
+  }
+  let routeCount = 0;
+  for (const svc of Object.values(state.services)) {
+    if (svc.airlineId === player.id && svc.lifecycle !== 'discontinued') {
+      routeCount += 1;
+    }
+  }
+  return {
+    airlineName: player.name,
+    cashCents: player.ledger.cash.toString(10),
+    fleetCount,
+    routeCount,
+  };
 }
 
 function buildProjection(state: WorldState, committedVersion: number): CommittedWorldProjection {
@@ -318,6 +344,10 @@ export class WorldComputeWorkerEngine {
             }
           }
 
+          const playerSaveSummary = encodedCanonical
+            ? buildPlayerSaveSummary(candidateState)
+            : undefined;
+
           return {
             kind: 'ChunkComputed',
             requestId: msg.requestId,
@@ -339,6 +369,7 @@ export class WorldComputeWorkerEngine {
                   canonicalStateHash: encodedCanonical.stateHash,
                 }
               : {}),
+            ...(playerSaveSummary ? { playerSaveSummary } : {}),
             events: step.executedEvents.map((ev) => ({
               sequence: ev.sequence,
               eventId: ev.id,

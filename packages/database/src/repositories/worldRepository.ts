@@ -9,6 +9,7 @@ import {
   asCatalogId,
   asCommandId,
   asJobId,
+  asSaveId,
   asSimMinute,
   asWorldId,
   type AircraftTypeFixture,
@@ -22,6 +23,8 @@ import {
   type CommandStatus,
   type JobId,
   type JobStatus,
+  type SaveId,
+  type SaveSlotKind,
   type WorldId,
   type WorldStatus,
 } from '@airline-tycoon/shared';
@@ -44,9 +47,12 @@ import {
   type PersistedJobRecord,
   type PersistedLedgerEntryRecord,
   type PersistedWeeklyReportRecord,
+  type PersistedWorldSaveRecord,
   type ReclaimExpiredJobInput,
   type ReplayLog,
+  type RestoreWorldFromSaveInput,
   type RollbackWorldToSnapshotInput,
+  type UpsertWorldSaveInput,
   type WorldRecord,
   type WorldRepository,
 } from '../contracts/index.js';
@@ -68,6 +74,28 @@ function mapWorldRow(row: typeof schema.worlds.$inferSelect): WorldRecord {
     eventCursor: row.eventCursor,
     status: row.status as WorldStatus,
     claimToken: row.claimToken,
+    autosaveEnabled: row.autosaveEnabled,
+    lastManualSaveVersion: row.lastManualSaveVersion,
+  };
+}
+
+function mapWorldSaveRow(row: typeof schema.worldSaves.$inferSelect): PersistedWorldSaveRecord {
+  return {
+    saveId: asSaveId(row.saveId),
+    worldId: asWorldId(row.worldId),
+    slotKind: row.slotKind as SaveSlotKind,
+    name: row.name,
+    airlineName: row.airlineName,
+    simMinute: asSimMinute(row.simMinute),
+    weekNumber: row.weekNumber,
+    cashCents: row.cashCents,
+    fleetCount: row.fleetCount,
+    routeCount: row.routeCount,
+    stateVersion: row.stateVersion,
+    stateHash: row.stateHash,
+    compressedByteLength: row.compressedByteLength,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   };
 }
 
@@ -437,6 +465,8 @@ export class DrizzleWorldRepository implements WorldRepository {
               eventCursor,
               status: 'READY',
               claimToken: null,
+              autosaveEnabled: input.autosaveEnabled ?? true,
+              lastManualSaveVersion: input.lastManualSaveVersion ?? null,
             })
             .returning();
 
@@ -1466,6 +1496,350 @@ export class DrizzleWorldRepository implements WorldRepository {
 
       await this.onDurableCommit?.();
       return world;
+    });
+  }
+
+  public async upsertWorldSave(input: UpsertWorldSaveInput): Promise<PersistedWorldSaveRecord> {
+    return this.serialize(async () => {
+      const saved = await this.db.transaction(async (tx) => {
+        const now = input.updatedAt ?? new Date();
+        const createdAt = input.createdAt ?? now;
+
+        const [row] = await tx
+          .insert(schema.worldSaves)
+          .values({
+            saveId: input.saveId,
+            worldId: input.worldId,
+            slotKind: input.slotKind,
+            name: input.name,
+            airlineName: input.airlineName,
+            simMinute: Number(input.simMinute),
+            weekNumber: input.weekNumber,
+            cashCents: input.cashCents,
+            fleetCount: input.fleetCount,
+            routeCount: input.routeCount,
+            stateVersion: input.stateVersion,
+            stateHash: input.stateHash,
+            compressedByteLength: input.compressedByteLength,
+            createdAt,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: schema.worldSaves.saveId,
+            set: {
+              name: input.name,
+              airlineName: input.airlineName,
+              simMinute: Number(input.simMinute),
+              weekNumber: input.weekNumber,
+              cashCents: input.cashCents,
+              fleetCount: input.fleetCount,
+              routeCount: input.routeCount,
+              stateVersion: input.stateVersion,
+              stateHash: input.stateHash,
+              compressedByteLength: input.compressedByteLength,
+              updatedAt: now,
+            },
+          })
+          .returning();
+
+        if (!row) {
+          throw new Error(`Failed to upsert world_saves row "${input.saveId}"`);
+        }
+
+        if (input.slotKind === 'manual' && input.updateLastManualSaveVersion !== false) {
+          await tx
+            .update(schema.worlds)
+            .set({
+              lastManualSaveVersion: input.stateVersion,
+              updatedAt: now,
+            })
+            .where(eq(schema.worlds.id, input.worldId));
+        }
+
+        return mapWorldSaveRow(row);
+      });
+
+      await this.onDurableCommit?.();
+      return saved;
+    });
+  }
+
+  public async getWorldSave(saveId: SaveId): Promise<PersistedWorldSaveRecord | null> {
+    return this.serialize(async () => {
+      const [row] = await this.db
+        .select()
+        .from(schema.worldSaves)
+        .where(eq(schema.worldSaves.saveId, saveId));
+      return row ? mapWorldSaveRow(row) : null;
+    });
+  }
+
+  public async listWorldSaves(ownerId: string): Promise<PersistedWorldSaveRecord[]> {
+    return this.serialize(async () => {
+      const rows = await this.db
+        .select({ save: schema.worldSaves })
+        .from(schema.worldSaves)
+        .innerJoin(schema.worlds, eq(schema.worldSaves.worldId, schema.worlds.id))
+        .where(eq(schema.worlds.ownerId, ownerId))
+        .orderBy(desc(schema.worldSaves.updatedAt), asc(schema.worldSaves.saveId));
+      return rows.map((r) => mapWorldSaveRow(r.save));
+    });
+  }
+
+  public async listWorldSavesByWorld(worldId: WorldId): Promise<PersistedWorldSaveRecord[]> {
+    return this.serialize(async () => {
+      const rows = await this.db
+        .select()
+        .from(schema.worldSaves)
+        .where(eq(schema.worldSaves.worldId, worldId))
+        .orderBy(desc(schema.worldSaves.updatedAt), asc(schema.worldSaves.saveId));
+      return rows.map(mapWorldSaveRow);
+    });
+  }
+
+  public async deleteWorldSave(saveId: SaveId): Promise<boolean> {
+    return this.serialize(async () => {
+      const deleted = await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .delete(schema.worldSaves)
+          .where(eq(schema.worldSaves.saveId, saveId))
+          .returning({ saveId: schema.worldSaves.saveId });
+        return rows.length > 0;
+      });
+      if (deleted) {
+        await this.onDurableCommit?.();
+      }
+      return deleted;
+    });
+  }
+
+  public async pruneAutosaveSlots(worldId: WorldId, keepCount: number): Promise<SaveId[]> {
+    const retain = Math.max(0, Math.trunc(keepCount));
+    return this.serialize(async () => {
+      const prunedIds = await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .select({ saveId: schema.worldSaves.saveId })
+          .from(schema.worldSaves)
+          .where(
+            and(
+              eq(schema.worldSaves.worldId, worldId),
+              eq(schema.worldSaves.slotKind, 'autosave'),
+            ),
+          )
+          .orderBy(
+            desc(schema.worldSaves.updatedAt),
+            desc(schema.worldSaves.stateVersion),
+            desc(schema.worldSaves.saveId),
+          );
+
+        if (rows.length <= retain) {
+          return [] as SaveId[];
+        }
+        const toDelete = rows.slice(retain).map((r) => asSaveId(r.saveId));
+        await tx
+          .delete(schema.worldSaves)
+          .where(inArray(schema.worldSaves.saveId, toDelete));
+        return toDelete;
+      });
+
+      if (prunedIds.length > 0) {
+        await this.onDurableCommit?.();
+      }
+      return prunedIds;
+    });
+  }
+
+  public async updateWorldAutosaveEnabled(
+    worldId: WorldId,
+    autosaveEnabled: boolean,
+  ): Promise<WorldRecord> {
+    return this.serialize(async () => {
+      const world = await this.db.transaction(async (tx) => {
+        const [updated] = await tx
+          .update(schema.worlds)
+          .set({
+            autosaveEnabled,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.worlds.id, worldId))
+          .returning();
+        if (!updated) {
+          throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+        }
+        return mapWorldRow(updated);
+      });
+      await this.onDurableCommit?.();
+      return world;
+    });
+  }
+
+  public async updateWorldLastManualSaveVersion(
+    worldId: WorldId,
+    version: number | null,
+  ): Promise<WorldRecord> {
+    return this.serialize(async () => {
+      const world = await this.db.transaction(async (tx) => {
+        const [updated] = await tx
+          .update(schema.worlds)
+          .set({
+            lastManualSaveVersion: version,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.worlds.id, worldId))
+          .returning();
+        if (!updated) {
+          throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+        }
+        return mapWorldRow(updated);
+      });
+      await this.onDurableCommit?.();
+      return world;
+    });
+  }
+
+  public async hasRunningAdvanceActivity(): Promise<boolean> {
+    return this.serialize(async () => {
+      const [runningWorld] = await this.db
+        .select({ id: schema.worlds.id })
+        .from(schema.worlds)
+        .where(eq(schema.worlds.status, 'RUNNING'))
+        .limit(1);
+      if (runningWorld) {
+        return true;
+      }
+
+      const [activeJob] = await this.db
+        .select({ id: schema.jobs.id })
+        .from(schema.jobs)
+        .where(inArray(schema.jobs.status, ['PENDING', 'RUNNING']))
+        .limit(1);
+      return activeJob !== undefined;
+    });
+  }
+
+  public async restoreWorldFromSave(input: RestoreWorldFromSaveInput): Promise<WorldRecord> {
+    return this.serialize(async () => {
+      const restoredWorld = await this.db.transaction(async (tx) => {
+        const [existingWorld] = await tx
+          .select()
+          .from(schema.worlds)
+          .where(eq(schema.worlds.id, input.worldId))
+          .for('update');
+
+        if (existingWorld && existingWorld.status === 'RUNNING') {
+          throw new PersistenceConflictError(
+            'WORLD_BUSY',
+            `World "${input.worldId}" is currently RUNNING and cannot load a save slot`,
+          );
+        }
+
+        const [activeJob] = await tx
+          .select({ id: schema.jobs.id })
+          .from(schema.jobs)
+          .where(
+            and(
+              eq(schema.jobs.worldId, input.worldId),
+              inArray(schema.jobs.status, ['PENDING', 'RUNNING']),
+            ),
+          )
+          .limit(1);
+        if (activeJob) {
+          throw new PersistenceConflictError(
+            'WORLD_BUSY',
+            `World "${input.worldId}" has an active advance job "${activeJob.id}"`,
+          );
+        }
+
+        const now = new Date();
+        const [upsertedWorld] = await tx
+          .insert(schema.worlds)
+          .values({
+            id: input.worldId,
+            ownerId: input.ownerId,
+            name: input.name,
+            seed: input.seed,
+            rulesVersion: input.rulesVersion,
+            catalogId: input.catalogId,
+            catalogVersion: input.catalogVersion,
+            currentVersion: input.stateVersion,
+            simMinute: Number(input.simMinute),
+            eventCursor: input.eventCursor,
+            status: 'READY',
+            claimToken: null,
+            autosaveEnabled: input.autosaveEnabled ?? existingWorld?.autosaveEnabled ?? true,
+            lastManualSaveVersion: input.lastManualSaveVersion,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: schema.worlds.id,
+            set: {
+              name: input.name,
+              seed: input.seed,
+              rulesVersion: input.rulesVersion,
+              catalogId: input.catalogId,
+              catalogVersion: input.catalogVersion,
+              currentVersion: input.stateVersion,
+              simMinute: Number(input.simMinute),
+              eventCursor: input.eventCursor,
+              status: 'READY',
+              claimToken: null,
+              lastManualSaveVersion: input.lastManualSaveVersion,
+              ...(input.autosaveEnabled !== undefined
+                ? { autosaveEnabled: input.autosaveEnabled }
+                : {}),
+              updatedAt: now,
+            },
+          })
+          .returning();
+
+        if (!upsertedWorld) {
+          throw new Error(`Failed to restore world row "${input.worldId}"`);
+        }
+
+        // Purge all stale/divergent per-world rows while preserving `world_saves` rows!
+        await tx.delete(schema.snapshots).where(eq(schema.snapshots.worldId, input.worldId));
+        await tx.delete(schema.events).where(eq(schema.events.worldId, input.worldId));
+        await tx.delete(schema.ledgerEntries).where(eq(schema.ledgerEntries.worldId, input.worldId));
+        await tx.delete(schema.weeklyReports).where(eq(schema.weeklyReports.worldId, input.worldId));
+        await tx.delete(schema.commands).where(eq(schema.commands.worldId, input.worldId));
+        await tx.delete(schema.commandBatches).where(eq(schema.commandBatches.worldId, input.worldId));
+        await tx.delete(schema.jobs).where(eq(schema.jobs.worldId, input.worldId));
+
+        await tx.insert(schema.snapshots).values({
+          worldId: input.worldId,
+          version: input.stateVersion,
+          schemaVersion: input.schemaVersion,
+          stateJson: input.stateJson,
+          stateHash: input.stateHash,
+        });
+
+        if (input.weeklyReports && input.weeklyReports.length > 0) {
+          for (const report of input.weeklyReports) {
+            await tx
+              .insert(schema.weeklyReports)
+              .values({
+                worldId: input.worldId,
+                week: report.week,
+                airlineId: report.airlineId,
+                metricsJson: report.metricsJson,
+              })
+              .onConflictDoUpdate({
+                target: [
+                  schema.weeklyReports.worldId,
+                  schema.weeklyReports.week,
+                  schema.weeklyReports.airlineId,
+                ],
+                set: { metricsJson: report.metricsJson },
+              });
+          }
+        }
+
+        return mapWorldRow(upsertedWorld);
+      });
+
+      await this.onDurableCommit?.();
+      return restoredWorld;
     });
   }
 }

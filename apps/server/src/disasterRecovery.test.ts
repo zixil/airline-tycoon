@@ -5,7 +5,9 @@ import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AdvanceWorldResponseSchema,
+  CreateWorldSaveResponseSchema,
   GetJobResponseSchema,
+  ListSavesResponseSchema,
   MINUTES_PER_WEEK,
   SubmitCommandBatchResponseSchema,
   WorldSummaryResponseSchema,
@@ -273,13 +275,19 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
         v1Hash = v1Recovered.stateHash;
         expect(v1Hash).not.toBe(v0Hash);
 
-        // Verify .latest.json.gz (v1) AND rotated .prev.json.gz (v0) exist on disk, plus write a save slot blob.
+        // Verify .latest.json.gz (v1) AND rotated .prev.json.gz (v0) exist on disk, plus create a real manual save slot.
+        // Note: advancing Week 0 -> Week 1 also automatically wrote 1 rolling autosave slot!
         expect(fs.existsSync(latestPath)).toBe(true);
         expect(fs.existsSync(prevPath)).toBe(true);
-        await boot1.shadowVault.writeSaveBlob(
-          'slot-manual-w1',
-          JSON.stringify({ saveId: 'slot-manual-w1', worldId, version: 1 }),
-        );
+
+        const saveRes = await app1.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/saves`,
+          payload: { name: 'Disaster Recovery Manual W1' },
+        });
+        expect(saveRes.statusCode).toBe(201);
+        const createdSave = CreateWorldSaveResponseSchema.parse(saveRes.json());
+        expect(createdSave.lastManualSaveVersion).toBe(1);
       } finally {
         await app1.close();
         await boot1.persistence.close();
@@ -308,7 +316,8 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
       try {
         expect(boot2.recoveryNotice).not.toBeNull();
         expect(boot2.recoveryNotice?.recoveredWorlds).toBe(1);
-        expect(boot2.recoveryNotice?.recoveredSaves).toBe(1);
+        // Both the manual save AND the rolling Week 1 autosave must be recovered into `world_saves`!
+        expect(boot2.recoveryNotice?.recoveredSaves).toBe(2);
         expect(path.basename(boot2.recoveryNotice?.quarantinedDir ?? '')).not.toContain(':');
         expect(fs.existsSync(boot2.recoveryNotice?.quarantinedDir ?? '')).toBe(true);
         expect(fs.existsSync(orphanWorldTmp)).toBe(false);
@@ -320,6 +329,16 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
         });
         expect(recStatusRes.statusCode).toBe(200);
         expect(recStatusRes.json()).toEqual({ recoveryNotice: boot2.recoveryNotice });
+
+        const recoveredSavesRes = await app2.inject({
+          method: 'GET',
+          url: '/api/v1/saves',
+        });
+        expect(recoveredSavesRes.statusCode).toBe(200);
+        const recoveredSaves = ListSavesResponseSchema.parse(recoveredSavesRes.json());
+        expect(recoveredSaves.saves).toHaveLength(2);
+        expect(recoveredSaves.saves.some((s) => s.slotKind === 'manual')).toBe(true);
+        expect(recoveredSaves.saves.some((s) => s.slotKind === 'autosave')).toBe(true);
 
         const restoredV1 = await recoverAuthoritativeWorldState({
           repo: boot2.persistence.worlds,
@@ -336,6 +355,7 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
         expect(summaryRes.statusCode).toBe(200);
         const summary = WorldSummaryResponseSchema.parse(summaryRes.json());
         expect(summary.stateVersion).toBe(1);
+        expect(summary.lastManualSaveVersion).toBe(1);
         expect(summary.player.fleetCount).toBe(1);
       } finally {
         await app2.close();
@@ -388,6 +408,7 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
       });
       try {
         expect(boot4.recoveryNotice?.recoveredWorlds).toBe(1);
+        expect(boot4.recoveryNotice?.recoveredSaves).toBe(2);
         const restoredAfterHashReject = await recoverAuthoritativeWorldState({
           repo: boot4.persistence.worlds,
           worldId,
@@ -396,6 +417,30 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
         expect(restoredAfterHashReject.stateHash).toBe(v0Hash);
       } finally {
         await boot4.persistence.close();
+      }
+
+      // 6. Save-only world recovery: remove BOTH .latest.json.gz and .prev.json.gz from `worlds/`
+      //    so the world exists ONLY inside `saves/*.json.gz`, corrupt DB, and verify boot recovery
+      //    restores both the world AND its `world_saves` rows!
+      fs.rmSync(latestPath, { force: true });
+      fs.rmSync(path.join(vaultDir, 'worlds', `${worldId}.prev.json.gz`), { force: true });
+      zeroPgliteWalAndControlFiles(dataDir);
+
+      const boot5 = await bootServerPersistence({
+        config: { driver: 'pglite', pgliteDataDir: dataDir },
+      });
+      try {
+        expect(boot5.recoveryNotice?.recoveredWorlds).toBe(1);
+        expect(boot5.recoveryNotice?.recoveredSaves).toBe(2);
+        const restoredFromSaveOnly = await recoverAuthoritativeWorldState({
+          repo: boot5.persistence.worlds,
+          worldId,
+        });
+        expect(restoredFromSaveOnly.world.currentVersion).toBe(1);
+        expect(restoredFromSaveOnly.stateHash).toBe(v1Hash);
+        expect(await boot5.persistence.worlds.listWorldSavesByWorld(worldId)).toHaveLength(2);
+      } finally {
+        await boot5.persistence.close();
       }
     },
     180_000,

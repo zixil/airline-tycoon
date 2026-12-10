@@ -4,10 +4,12 @@ import { buildServerApp, getServerWorldService } from './app.js';
 import {
   createIdempotentServerShutdown,
   registerServerShutdownSignals,
+  resolveDeploymentModeFromEnv,
 } from './lifecycle.js';
 import { bootServerPersistence } from './persistence/index.js';
 
 export async function startServerMain(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const deploymentMode = resolveDeploymentModeFromEnv(env);
   const booted = await bootServerPersistence({ env });
 
   if (booted.recoveryNotice) {
@@ -21,10 +23,14 @@ export async function startServerMain(env: NodeJS.ProcessEnv = process.env): Pro
     );
   }
 
+  let shutdownOnceRef: ((signal: string) => Promise<void>) | null = null;
+
   const app = buildServerApp({
     persistence: booted.persistence,
     shadowVault: booted.shadowVault,
     recoveryNotice: booted.recoveryNotice,
+    deploymentMode,
+    onRequestExit: () => shutdownOnceRef?.('API_EXIT'),
     logger: true,
   });
 
@@ -33,6 +39,7 @@ export async function startServerMain(env: NodeJS.ProcessEnv = process.env): Pro
     persistence: booted.persistence,
     worldService: getServerWorldService(app),
   });
+  shutdownOnceRef = shutdownOnce;
   registerServerShutdownSignals(shutdownOnce);
 
   const host = env.HOST ?? '127.0.0.1';

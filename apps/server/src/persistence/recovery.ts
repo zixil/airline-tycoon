@@ -68,11 +68,12 @@ export async function createPersistedWorld(params: {
   readonly repo: WorldRepository;
   readonly input: CreateInitialWorldStateInput;
   readonly shadowVault?: ShadowVault;
+  readonly autosaveEnabled?: boolean;
   readonly transformInitialState?: (
     initial: InitialWorldStateResult,
   ) => InitialWorldStateResult;
 }): Promise<PersistedWorldCreationResult> {
-  const { repo, input, shadowVault, transformInitialState } = params;
+  const { repo, input, shadowVault, autosaveEnabled, transformInitialState } = params;
   const baseInitial = createInitialWorldState(input);
   const { state, ledgerEntries } = transformInitialState
     ? transformInitialState(baseInitial)
@@ -97,6 +98,7 @@ export async function createPersistedWorld(params: {
     initialVersion: 0,
     simMinute: state.clock.simMinute,
     eventCursor,
+    ...(autosaveEnabled !== undefined ? { autosaveEnabled } : {}),
     initialLedgerEntries: ledgerEntries.map((entry) => ({
       entryId: entry.entryId,
       airlineId: entry.airlineId,

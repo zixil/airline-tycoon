@@ -27,8 +27,10 @@ export type PartnershipId = Brand<string, 'PartnershipId'>;
 export type SettlementId = Brand<string, 'SettlementId'>;
 export type TransactionId = Brand<string, 'TransactionId'>;
 export type ActorId = Brand<string, 'ActorId'>;
+export type SaveId = Brand<string, 'SaveId'>;
 
 const STABLE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SAFE_SAVE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export function isValidStableId(value: string): boolean {
   return STABLE_ID_REGEX.test(value);
@@ -72,6 +74,14 @@ export const PartnershipIdSchema = createStableIdSchema('PartnershipId');
 export const SettlementIdSchema = createStableIdSchema('SettlementId');
 export const TransactionIdSchema = createStableIdSchema('TransactionId');
 export const ActorIdSchema = createStableIdSchema('ActorId');
+export const SaveIdSchema = z
+  .string()
+  .trim()
+  .regex(
+    SAFE_SAVE_ID_REGEX,
+    'SaveId must be 1..128 characters of [A-Za-z0-9._-] starting with alphanumeric (Windows-safe)',
+  )
+  .transform((value) => value as SaveId);
 
 export const asWorldId = (v: string): WorldId => parseBrandedId(v, 'WorldId');
 export const asAirlineId = (v: string): AirlineId => parseBrandedId(v, 'AirlineId');
@@ -96,3 +106,9 @@ export const asPartnershipId = (v: string): PartnershipId => parseBrandedId(v, '
 export const asSettlementId = (v: string): SettlementId => parseBrandedId(v, 'SettlementId');
 export const asTransactionId = (v: string): TransactionId => parseBrandedId(v, 'TransactionId');
 export const asActorId = (v: string): ActorId => parseBrandedId(v, 'ActorId');
+export const asSaveId = (v: string): SaveId => {
+  if (!SAFE_SAVE_ID_REGEX.test(v)) {
+    throw new RangeError(`Invalid SaveId: "${v}"`);
+  }
+  return v as SaveId;
+};

@@ -8,6 +8,13 @@
       "when": 1796344669442,
       "tag": "0000_parched_the_hand",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796871507497,
+      "tag": "0001_wide_grim_reaper",
+      "breakpoints": true
     }
   ]
 }

@@ -28,10 +28,17 @@ import {
 } from '@airline-tycoon/simulation';
 import { CheckpointCorruptionError, recoverAuthoritativeWorldState } from '../persistence/recovery.js';
 import type { ShadowVault } from '../persistence/shadowVault.js';
-import type { CommittedWorldProjection } from './protocol.js';
+import type { CommittedWorldProjection, PlayerSaveSummary } from './protocol.js';
 import { WorldWorkerClient } from './workerClient.js';
 
 export type CheckpointPolicy = 'week_boundaries' | 'every_chunk';
+
+export interface TurnCommittedHookContext {
+  readonly world: WorldRecord;
+  readonly stateHash: string;
+  readonly canonicalStateBytes: Uint8Array;
+  readonly playerSaveSummary?: PlayerSaveSummary;
+}
 
 /**
  * Deterministic test hooks for fault-injection verification of ARCHITECTURE.md §3:
@@ -89,6 +96,7 @@ export class FencedWorldAdvanceCoordinator {
   private readonly repo: WorldRepository;
   private readonly workerClient: WorldWorkerClient;
   private readonly shadowVault: ShadowVault | undefined;
+  private onTurnCommitted: ((ctx: TurnCommittedHookContext) => Promise<void> | void) | undefined;
   private readonly catalogBundles = new Map<string, CatalogBundle>();
   private readonly publishedProjections = new Map<WorldId, CommittedWorldProjection>();
   private readonly activeExecutions = new Set<Promise<AdvanceExecutionResult>>();
@@ -99,17 +107,53 @@ export class FencedWorldAdvanceCoordinator {
     readonly repo: WorldRepository;
     readonly workerClient?: WorldWorkerClient;
     readonly shadowVault?: ShadowVault;
+    readonly onTurnCommitted?: (ctx: TurnCommittedHookContext) => Promise<void> | void;
     readonly catalogBundles?: readonly CatalogBundle[];
     readonly defaultLeaseDurationMs?: number;
   }) {
     this.repo = params.repo;
     this.workerClient = params.workerClient ?? new WorldWorkerClient();
     this.shadowVault = params.shadowVault;
+    this.onTurnCommitted = params.onTurnCommitted;
     this.defaultLeaseDurationMs = params.defaultLeaseDurationMs ?? 30_000;
     if (params.catalogBundles) {
       for (const bundle of params.catalogBundles) {
         this.catalogBundles.set(bundle.catalogId, bundle);
       }
+    }
+  }
+
+  public setOnTurnCommitted(
+    hook: ((ctx: TurnCommittedHookContext) => Promise<void> | void) | undefined,
+  ): void {
+    this.onTurnCommitted = hook;
+  }
+
+  public async rehydrateWorldAfterRestore(params: {
+    readonly worldId: WorldId;
+    readonly catalogBundle: CatalogBundle;
+    readonly stateJson: Record<string, unknown>;
+    readonly stateHash: string;
+    readonly version: number;
+  }): Promise<void> {
+    this.catalogBundles.set(params.catalogBundle.catalogId, params.catalogBundle);
+    this.publishedProjections.delete(params.worldId);
+    await this.safeEvictWorkerWorld(params.worldId);
+
+    const hydrated = await this.workerClient.request({
+      kind: 'HydrateWorld',
+      worldId: params.worldId,
+      catalog: params.catalogBundle,
+      stateJson: params.stateJson,
+      stateHash: params.stateHash,
+      version: params.version,
+      fencingToken: `restore-${params.worldId}-${randomUUID().slice(0, 8)}`,
+    });
+
+    if (hydrated.kind !== 'WorldHydrated') {
+      throw new Error(
+        `Failed to re-hydrate worker after loading save for world "${params.worldId}": ${hydrated.kind === 'WorkerError' ? hydrated.message : hydrated.kind}`,
+      );
     }
   }
 
@@ -589,16 +633,27 @@ export class FencedWorldAdvanceCoordinator {
 
       if (
         isFinalChunk &&
-        this.shadowVault &&
         computed.canonicalStateBytes &&
         computed.canonicalStateHash
       ) {
-        await this.shadowVault.writeWorldSnapshot({
-          worldId,
-          version: committedWorld.currentVersion,
-          stateHash: computed.canonicalStateHash,
-          canonicalStateBytes: computed.canonicalStateBytes,
-        });
+        if (this.shadowVault) {
+          await this.shadowVault.writeWorldSnapshot({
+            worldId,
+            version: committedWorld.currentVersion,
+            stateHash: computed.canonicalStateHash,
+            canonicalStateBytes: computed.canonicalStateBytes,
+          });
+        }
+        if (this.onTurnCommitted && committedWorld.status === 'READY') {
+          await this.onTurnCommitted({
+            world: committedWorld,
+            stateHash: computed.canonicalStateHash,
+            canonicalStateBytes: computed.canonicalStateBytes,
+            ...(computed.playerSaveSummary
+              ? { playerSaveSummary: computed.playerSaveSummary }
+              : {}),
+          });
+        }
       }
 
       // Fault-injection / lost CommitAccepted acknowledgement check:
