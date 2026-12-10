@@ -65,9 +65,12 @@ import {
 import {
   SaveImportValidationError,
   createPersistedWorld,
+  createShadowVaultForPersistence,
   exportWorld,
   importWorld,
   recoverAuthoritativeWorldState,
+  type RecoveryNotice,
+  type ShadowVault,
   type WorldSaveBundle,
 } from '../persistence/index.js';
 import { FencedWorldAdvanceCoordinator } from '../workers/index.js';
@@ -114,6 +117,8 @@ export interface WorldServiceOptions {
   readonly localActorId?: string;
   readonly defaultCatalog?: { readonly bundle: CatalogBundle; readonly contentHash: string };
   readonly coordinator?: FencedWorldAdvanceCoordinator;
+  readonly shadowVault?: ShadowVault;
+  readonly recoveryNotice?: RecoveryNotice | null;
 }
 
 interface VerifiedWorldReadCacheEntry {
@@ -128,22 +133,38 @@ const MAX_VERIFIED_WORLD_READ_CACHE = 16;
 export class WorldService {
   private readonly persistence: Persistence;
   private readonly localActorId: string;
+  private readonly shadowVault: ShadowVault;
+  private readonly recoveryNotice: RecoveryNotice | null;
   private readonly coordinator: FencedWorldAdvanceCoordinator;
   private readonly inFlightJobs = new Set<Promise<void>>();
+  private readonly inFlightJobsById = new Map<JobId, Promise<void>>();
   private readonly catalogIndexCache = new Map<string, CatalogIndex>();
   private readonly verifiedReadCache = new Map<WorldId, VerifiedWorldReadCacheEntry>();
   private defaultCatalogCache: { readonly bundle: CatalogBundle; readonly contentHash: string } | null;
+  private closing = false;
+  private closePromise: Promise<void> | null = null;
 
   public constructor(options: WorldServiceOptions) {
     this.persistence = options.persistence;
     this.localActorId = options.localActorId ?? DEFAULT_LOCAL_ACTOR_ID;
     this.defaultCatalogCache = options.defaultCatalog ?? null;
+    this.shadowVault = options.shadowVault ?? createShadowVaultForPersistence(options.persistence);
+    this.recoveryNotice = options.recoveryNotice ?? null;
     this.coordinator =
       options.coordinator ??
       new FencedWorldAdvanceCoordinator({
         repo: options.persistence.worlds,
+        shadowVault: this.shadowVault,
         ...(options.defaultCatalog ? { catalogBundles: [options.defaultCatalog.bundle] } : {}),
       });
+  }
+
+  public getShadowVault(): ShadowVault {
+    return this.shadowVault;
+  }
+
+  public getRecoveryNotice(): RecoveryNotice | null {
+    return this.recoveryNotice;
   }
 
   private getDefaultCatalog(): { readonly bundle: CatalogBundle; readonly contentHash: string } {
@@ -557,6 +578,7 @@ export class WorldService {
 
     const created = await createPersistedWorld({
       repo: this.persistence.worlds,
+      shadowVault: this.shadowVault,
       input: {
         worldId,
         ownerId: this.localActorId,
@@ -1149,6 +1171,15 @@ export class WorldService {
     worldId: WorldId,
     request: AdvanceWorldRequest,
   ): Promise<AdvanceWorldResponse> {
+    if (this.closing) {
+      throw new ApiHttpError({
+        statusCode: 409,
+        code: 'WORLD_BUSY',
+        message: 'Server is shutting down and cannot start new advance jobs',
+        details: { worldId, reason: 'SERVER_SHUTTING_DOWN' },
+        params: { worldId },
+      });
+    }
     const { world, state } = await this.loadOwnedWorld(worldId);
 
     if (state.pausedForBankruptcy) {
@@ -1228,9 +1259,11 @@ export class WorldService {
         })
         .finally(() => {
           this.inFlightJobs.delete(runPromise);
+          this.inFlightJobsById.delete(submitted.job.id);
         });
 
       this.inFlightJobs.add(runPromise);
+      this.inFlightJobsById.set(submitted.job.id, runPromise);
     }
 
     return {
@@ -1254,6 +1287,12 @@ export class WorldService {
         message: `Job "${jobId}" not found on world "${worldId}"`,
         details: { worldId, jobId },
       });
+    }
+    if (job.status === 'SUCCEEDED' || job.status === 'FAILED') {
+      const pendingTail = this.inFlightJobsById.get(jobId);
+      if (pendingTail) {
+        await pendingTail;
+      }
     }
     return {
       jobId: job.id,
@@ -1415,6 +1454,7 @@ export class WorldService {
     try {
       const imported = await importWorld({
         repo: this.persistence.worlds,
+        shadowVault: this.shadowVault,
         bundleInput: candidateBundle,
         newWorldId,
         ownerId: this.localActorId,
@@ -1451,9 +1491,17 @@ export class WorldService {
   }
 
   public async close(): Promise<void> {
-    if (this.inFlightJobs.size > 0) {
-      await Promise.allSettled([...this.inFlightJobs]);
+    if (this.closePromise !== null) {
+      return this.closePromise;
     }
-    await this.coordinator.close();
+    this.closing = true;
+    this.closePromise = (async () => {
+      if (this.inFlightJobs.size > 0) {
+        await Promise.allSettled([...this.inFlightJobs]);
+      }
+      await this.coordinator.close();
+      await this.shadowVault.flush();
+    })();
+    return this.closePromise;
   }
 }

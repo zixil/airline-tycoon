@@ -939,7 +939,7 @@ runApiSuite('pglite-memory', async () =>
 );
 
 runApiSuite('pglite-disk', async () => {
-  const dir = makeTempDir('airline-tycoon-m2b-api-');
+  const dir = path.join(makeTempDir('airline-tycoon-m2b-api-'), 'pgdata');
   return createPersistence({
     driver: 'pglite',
     pgliteDataDir: dir,

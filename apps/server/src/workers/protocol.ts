@@ -125,6 +125,7 @@ export type WorkerToHostMessage =
       readonly version: number;
       readonly eventCursor: string;
       readonly stateHash: string;
+      readonly canonicalStateBytes?: Uint8Array;
     }
   | {
       readonly kind: 'ChunkComputed';
@@ -145,6 +146,8 @@ export type WorkerToHostMessage =
         readonly stateJson: Record<string, unknown>;
         readonly stateHash: string;
       };
+      readonly canonicalStateBytes?: Uint8Array;
+      readonly canonicalStateHash?: string;
       readonly events: readonly ComputedEventDelta[];
       readonly ledgerEntries: readonly SerializedLedgerEntry[];
       readonly weeklyReports: readonly ComputedWeeklyReportDelta[];

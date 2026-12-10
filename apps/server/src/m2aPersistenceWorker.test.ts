@@ -995,7 +995,7 @@ runM2aDriverSuite('pglite-memory', async () => ({
 }));
 
 runM2aDriverSuite('pglite-disk', async () => {
-  const dir = makeTempDir('airline-tycoon-m2a-pglite-');
+  const dir = path.join(makeTempDir('airline-tycoon-m2a-pglite-'), 'pgdata');
   const first = await createPersistence({
     driver: 'pglite',
     pgliteDataDir: dir,

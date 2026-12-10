@@ -28,13 +28,17 @@ import {
   deserializeWorldStateFromJson,
   formatEventCursor,
   parseEventCursor,
-  serializeWorldStateToJson,
+  serializeCanonicalWorldState,
+  sha256Bytes,
   type CatalogIndex,
   type CreateInitialWorldStateInput,
   type EventPriorityCode,
   type InitialWorldStateResult,
   type WorldState,
 } from '@airline-tycoon/simulation';
+import type { ShadowVault } from './shadowVault.js';
+
+const RECOVERY_UTF8_ENCODER = new TextEncoder();
 
 const RECOVERY_AI_PLANNING_HOOK = createWorldAiPlanningHook();
 
@@ -52,26 +56,31 @@ export interface PersistedWorldCreationResult {
   readonly world: WorldRecord;
   readonly state: WorldState;
   readonly stateHash: string;
+  readonly canonicalStateBytes: Uint8Array;
 }
 
 /**
  * Creates a new authoritative WorldState at (0, 30, 0) and persists the world row,
  * version-0 verified checkpoint, and initial equity funding ledger entries atomically.
+ * Encodes canonical UTF-8 state bytes once for both SHA-256 and zero-copy shadow vault persistence.
  */
 export async function createPersistedWorld(params: {
   readonly repo: WorldRepository;
   readonly input: CreateInitialWorldStateInput;
+  readonly shadowVault?: ShadowVault;
   readonly transformInitialState?: (
     initial: InitialWorldStateResult,
   ) => InitialWorldStateResult;
 }): Promise<PersistedWorldCreationResult> {
-  const { repo, input, transformInitialState } = params;
+  const { repo, input, shadowVault, transformInitialState } = params;
   const baseInitial = createInitialWorldState(input);
   const { state, ledgerEntries } = transformInitialState
     ? transformInitialState(baseInitial)
     : baseInitial;
-  const stateJson = serializeWorldStateToJson(state);
-  const stateHash = computeWorldStateHash(state);
+  const canonicalJson = serializeCanonicalWorldState(state);
+  const canonicalStateBytes = RECOVERY_UTF8_ENCODER.encode(canonicalJson);
+  const stateHash = sha256Bytes(canonicalStateBytes);
+  const stateJson = JSON.parse(canonicalJson) as Record<string, unknown>;
   const eventCursor = formatEventCursor(state.clock);
 
   const world = await repo.createWorld({
@@ -99,7 +108,16 @@ export async function createPersistedWorld(params: {
     })),
   });
 
-  return { world, state, stateHash };
+  if (shadowVault) {
+    await shadowVault.writeWorldSnapshot({
+      worldId: world.id,
+      version: world.currentVersion,
+      stateHash,
+      canonicalStateBytes,
+    });
+  }
+
+  return { world, state, stateHash, canonicalStateBytes };
 }
 
 export interface RecoveredWorldResult {

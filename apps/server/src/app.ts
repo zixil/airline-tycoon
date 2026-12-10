@@ -13,7 +13,11 @@ import {
   type ErrorCode,
 } from '@airline-tycoon/shared';
 import { RULES_VERSION } from '@airline-tycoon/simulation';
-import { CheckpointCorruptionError } from './persistence/index.js';
+import {
+  CheckpointCorruptionError,
+  type RecoveryNotice,
+  type ShadowVault,
+} from './persistence/index.js';
 import { registerWorldRoutes } from './routes/worlds.js';
 import { ApiHttpError, WorldService } from './services/worldService.js';
 import type { FencedWorldAdvanceCoordinator } from './workers/index.js';
@@ -28,6 +32,14 @@ export interface ServerAppOptions {
   readonly bodyLimit?: number;
   readonly defaultCatalog?: { readonly bundle: CatalogBundle; readonly contentHash: string };
   readonly coordinator?: FencedWorldAdvanceCoordinator;
+  readonly shadowVault?: ShadowVault;
+  readonly recoveryNotice?: RecoveryNotice | null;
+}
+
+const APP_WORLD_SERVICES = new WeakMap<FastifyInstance, WorldService>();
+
+export function getServerWorldService(app: FastifyInstance): WorldService | null {
+  return APP_WORLD_SERVICES.get(app) ?? null;
 }
 
 export function buildServerApp(options: ServerAppOptions): FastifyInstance {
@@ -42,7 +54,10 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
     ...(options.localActorId !== undefined ? { localActorId: options.localActorId } : {}),
     ...(options.defaultCatalog !== undefined ? { defaultCatalog: options.defaultCatalog } : {}),
     ...(options.coordinator !== undefined ? { coordinator: options.coordinator } : {}),
+    ...(options.shadowVault !== undefined ? { shadowVault: options.shadowVault } : {}),
+    ...(options.recoveryNotice !== undefined ? { recoveryNotice: options.recoveryNotice } : {}),
   });
+  APP_WORLD_SERVICES.set(app, worldService);
 
   app.addHook('onClose', async () => {
     await worldService.close();
@@ -183,6 +198,12 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
       rulesVersion: RULES_VERSION,
     });
     return reply.status(200).send(payload);
+  });
+
+  app.get('/api/v1/recovery-status', (_request, reply) => {
+    return reply.status(200).send({
+      recoveryNotice: worldService.getRecoveryNotice(),
+    });
   });
 
   registerWorldRoutes(app, worldService);

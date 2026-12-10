@@ -13,16 +13,21 @@ import {
   asAirlineId,
   type CommandBatch,
 } from '@airline-tycoon/shared';
+import { PGlite } from '@electric-sql/pglite';
 import {
   DatabaseConfigError,
   PersistenceConflictError,
   PgliteDirectoryLockedError,
   acquirePgliteDirectoryLock,
+  buildDiskPgliteStartParams,
+  cleanupStalePostmasterPid,
   createPersistence,
+  formatWindowsSafeCorruptTimestamp,
   loadCatalogFixture,
   probePidLiveness,
   resolveMvp100CatalogFixturePath,
   resolvePersistenceConfigFromEnv,
+  resolvePgliteLockPath,
   type Persistence,
 } from './index.js';
 
@@ -37,8 +42,12 @@ function makeTempDir(prefix: string): string {
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir && fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+    if (dir) {
+      for (const candidate of [dir, `${dir}.lock`, `${dir}-vault`]) {
+        if (fs.existsSync(candidate)) {
+          fs.rmSync(candidate, { recursive: true, force: true });
+        }
+      }
     }
   }
 });
@@ -195,6 +204,178 @@ describe('packages/database PGLITE_DATA_DIR exclusive ownership lock', () => {
       await p1.close();
     }
   });
+
+  it('strips -F and enables full_page_writes=on & synchronous_commit=on on disk PGlite only', () => {
+    // Default PGlite parameters retain -F so pglite-memory stays fast.
+    expect(PGlite.defaultStartParams).toContain('-F');
+
+    const diskParams = buildDiskPgliteStartParams();
+    expect(diskParams).not.toContain('-F');
+    expect(diskParams).toContain('--single');
+    expect(diskParams.join(' ')).toContain('-c full_page_writes=on');
+    expect(diskParams.join(' ')).toContain('-c synchronous_commit=on');
+  });
+
+  it('acquires adjacent <dataDir>.lock and cleans up stale postmaster.pid when PG_VERSION exists', async () => {
+    const sandbox = makeTempDir('airline-tycoon-stale-pid-');
+    const dataDir = path.join(sandbox, 'pgdata');
+
+    // Non-PG directory with a postmaster.pid file must NOT be unlinked when PG_VERSION is absent.
+    fs.mkdirSync(dataDir, { recursive: true });
+    const strayPidFile = path.join(dataDir, 'postmaster.pid');
+    fs.writeFileSync(strayPidFile, '12345\n', 'utf8');
+    expect(cleanupStalePostmasterPid(dataDir)).toBe(false);
+    expect(fs.existsSync(strayPidFile)).toBe(true);
+    fs.unlinkSync(strayPidFile);
+
+    const p1 = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
+    const expectedLockPath = resolvePgliteLockPath(dataDir);
+    expect(expectedLockPath).toBe(`${path.resolve(dataDir)}.lock`);
+    expect(fs.existsSync(expectedLockPath)).toBe(true);
+
+    const { bundle, contentHash } = loadCatalogFixture();
+    await p1.migrate();
+    await p1.worlds.upsertCatalog(bundle, contentHash);
+    const worldId = asWorldId('w-stale-pid-test');
+    await p1.worlds.createWorld({
+      id: worldId,
+      ownerId: 'local-player',
+      name: 'Stale PID World',
+      seed: 'stale-pid-seed',
+      rulesVersion: '0.3.4-m0',
+      catalogId: bundle.catalogId,
+      catalogVersion: bundle.version,
+      schemaVersion: 1,
+      initialStateJson: { tick: 0 },
+      initialStateHash: 'hash-stale-0',
+    });
+    await p1.close();
+    expect(fs.existsSync(expectedLockPath)).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'PG_VERSION'))).toBe(true);
+
+    // Simulate power outage leaving behind a stale postmaster.pid inside <dataDir>.
+    const postmasterPidPath = path.join(dataDir, 'postmaster.pid');
+    fs.writeFileSync(postmasterPidPath, '999999991\n/pglite/base/data\n', 'utf8');
+    expect(fs.existsSync(postmasterPidPath)).toBe(true);
+
+    const p2 = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
+    try {
+      expect(p2.quarantinedCorruptDir).toBeNull();
+      const loaded = await p2.worlds.getWorld(worldId);
+      expect(loaded?.name).toBe('Stale PID World');
+    } finally {
+      await p2.close();
+    }
+    expect(fs.existsSync(postmasterPidPath)).toBe(false);
+  });
+
+  it('survives repeated CHECKPOINT + close/reopen cycles and quarantines corrupt DBs with Windows-safe timestamps (retaining <= 3)', async () => {
+    const ts = formatWindowsSafeCorruptTimestamp(new Date('2026-12-09T18:05:09.000Z'));
+    expect(ts).toBe('20261209-180509Z');
+    expect(ts).not.toContain(':');
+
+    const sandbox = makeTempDir('airline-tycoon-ckpt-quarantine-');
+    const dataDir = path.join(sandbox, 'pgdata');
+    const { bundle, contentHash } = loadCatalogFixture();
+    const worldId = asWorldId('w-ckpt-cycle');
+
+    // Cycle 1: createWorld + explicit checkpoint + close
+    const p1 = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
+    await p1.migrate();
+    await p1.worlds.upsertCatalog(bundle, contentHash);
+    await p1.worlds.createWorld({
+      id: worldId,
+      ownerId: 'player-1',
+      name: 'Checkpoint Cycle World',
+      seed: 'ckpt-seed',
+      rulesVersion: '0.3.4-m0',
+      catalogId: bundle.catalogId,
+      catalogVersion: bundle.version,
+      schemaVersion: 1,
+      initialStateJson: { version: 0 },
+      initialStateHash: 'hash-v0',
+    });
+    await p1.checkpoint();
+    await p1.close();
+
+    // Cycle 2 & 3: reopen, claim + commitChunk (returning to READY) + materializeSnapshot + checkpoint + close
+    for (const nextVersion of [1, 2]) {
+      const pCycle = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
+      try {
+        expect(pCycle.quarantinedCorruptDir).toBeNull();
+        const claimToken = `claim-v${String(nextVersion)}`;
+        await pCycle.worlds.claimWorld({
+          worldId,
+          expectedVersion: nextVersion - 1,
+          claimToken,
+        });
+        await pCycle.worlds.commitChunk({
+          worldId,
+          claimToken,
+          expectedVersion: nextVersion - 1,
+          newVersion: nextVersion,
+          simMinute: asSimMinute(nextVersion * 10_080),
+          eventCursor: `${String(nextVersion * 10_080)}:30:0`,
+        });
+        await pCycle.worlds.materializeSnapshot({
+          worldId,
+          expectedVersion: nextVersion,
+          schemaVersion: 1,
+          stateJson: { version: nextVersion },
+          stateHash: `hash-v${String(nextVersion)}`,
+        });
+        await pCycle.checkpoint();
+      } finally {
+        await pCycle.close();
+      }
+    }
+
+    const pVerify = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
+    try {
+      const cp = await pVerify.worlds.loadCheckpoint(worldId);
+      expect(cp.version).toBe(2);
+      expect(cp.stateHash).toBe('hash-v2');
+    } finally {
+      await pVerify.close();
+    }
+
+    // Now simulate 4 consecutive fatal WAL/pg_control corruptions and verify Windows-safe quarantine + 3-newest retention!
+    for (let round = 1; round <= 4; round += 1) {
+      const pgControlPath = path.join(dataDir, 'global', 'pg_control');
+      expect(fs.existsSync(pgControlPath)).toBe(true);
+      const stat = fs.statSync(pgControlPath);
+      fs.writeFileSync(pgControlPath, Buffer.alloc(stat.size, 0));
+
+      const walDir = path.join(dataDir, 'pg_wal');
+      if (fs.existsSync(walDir)) {
+        for (const entry of fs.readdirSync(walDir, { withFileTypes: true })) {
+          if (entry.isFile()) {
+            const walFile = path.join(walDir, entry.name);
+            fs.writeFileSync(walFile, Buffer.alloc(4096, 0));
+          }
+        }
+      }
+
+      const healed = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
+      try {
+        expect(healed.quarantinedCorruptDir).not.toBeNull();
+        expect(path.basename(healed.quarantinedCorruptDir ?? '')).not.toContain(':');
+        expect(path.basename(healed.quarantinedCorruptDir ?? '')).toMatch(
+          /^pgdata\.corrupt-\d{8}-\d{6}Z(-\d{2})?$/,
+        );
+        expect(await healed.healthCheck()).toBe(true);
+        // Fresh database is already migrated and writable.
+        expect(await healed.worlds.listWorlds('player-1')).toEqual([]);
+      } finally {
+        await healed.close();
+      }
+    }
+
+    const retainedCorruptDirs = fs
+      .readdirSync(sandbox, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.startsWith('pgdata.corrupt-'));
+    expect(retainedCorruptDirs).toHaveLength(3);
+  }, 120_000);
 });
 
 function defineParitySuite(label: string, factory: () => Promise<Persistence>) {
@@ -440,7 +621,7 @@ function defineParitySuite(label: string, factory: () => Promise<Persistence>) {
 defineParitySuite('pglite-memory', () => createPersistence({ driver: 'pglite', pgliteDataDir: 'memory://' }));
 
 defineParitySuite('pglite-disk', () => {
-  const dir = makeTempDir('airline-tycoon-parity-disk-');
+  const dir = path.join(makeTempDir('airline-tycoon-parity-disk-'), 'pgdata');
   return createPersistence({ driver: 'pglite', pgliteDataDir: dir });
 });
 

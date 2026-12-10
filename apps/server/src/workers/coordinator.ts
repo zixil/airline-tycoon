@@ -27,6 +27,7 @@ import {
   type EventPriorityCode,
 } from '@airline-tycoon/simulation';
 import { CheckpointCorruptionError, recoverAuthoritativeWorldState } from '../persistence/recovery.js';
+import type { ShadowVault } from '../persistence/shadowVault.js';
 import type { CommittedWorldProjection } from './protocol.js';
 import { WorldWorkerClient } from './workerClient.js';
 
@@ -87,18 +88,23 @@ export interface AdvanceExecutionResult {
 export class FencedWorldAdvanceCoordinator {
   private readonly repo: WorldRepository;
   private readonly workerClient: WorldWorkerClient;
+  private readonly shadowVault: ShadowVault | undefined;
   private readonly catalogBundles = new Map<string, CatalogBundle>();
   private readonly publishedProjections = new Map<WorldId, CommittedWorldProjection>();
+  private readonly activeExecutions = new Set<Promise<AdvanceExecutionResult>>();
   private readonly defaultLeaseDurationMs: number;
+  private closePromise: Promise<void> | null = null;
 
   public constructor(params: {
     readonly repo: WorldRepository;
     readonly workerClient?: WorldWorkerClient;
+    readonly shadowVault?: ShadowVault;
     readonly catalogBundles?: readonly CatalogBundle[];
     readonly defaultLeaseDurationMs?: number;
   }) {
     this.repo = params.repo;
     this.workerClient = params.workerClient ?? new WorldWorkerClient();
+    this.shadowVault = params.shadowVault;
     this.defaultLeaseDurationMs = params.defaultLeaseDurationMs ?? 30_000;
     if (params.catalogBundles) {
       for (const bundle of params.catalogBundles) {
@@ -290,6 +296,19 @@ export class FencedWorldAdvanceCoordinator {
         );
       }
 
+      if (
+        this.shadowVault &&
+        hydrated.canonicalStateBytes &&
+        !(await this.shadowVault.hasWorldSnapshot(worldId))
+      ) {
+        await this.shadowVault.writeWorldSnapshot({
+          worldId,
+          version: hydrated.version,
+          stateHash: hydrated.stateHash,
+          canonicalStateBytes: hydrated.canonicalStateBytes,
+        });
+      }
+
       return { world: worldMeta, catalogBundle };
     }
 
@@ -318,6 +337,19 @@ export class FencedWorldAdvanceCoordinator {
       );
     }
 
+    if (
+      this.shadowVault &&
+      hydrated.canonicalStateBytes &&
+      !(await this.shadowVault.hasWorldSnapshot(worldId))
+    ) {
+      await this.shadowVault.writeWorldSnapshot({
+        worldId,
+        version: hydrated.version,
+        stateHash: hydrated.stateHash,
+        canonicalStateBytes: hydrated.canonicalStateBytes,
+      });
+    }
+
     return { world: recovered.world, catalogBundle };
   }
 
@@ -326,6 +358,16 @@ export class FencedWorldAdvanceCoordinator {
    * Default target advances cleanly to the next weekly accounting close boundary `((W + 1) * 10080, 30)`.
    */
   public async executeAdvanceJob(options: ExecuteAdvanceJobOptions): Promise<AdvanceExecutionResult> {
+    const execution = this.runExecuteAdvanceJob(options);
+    this.activeExecutions.add(execution);
+    return execution.finally(() => {
+      this.activeExecutions.delete(execution);
+    });
+  }
+
+  private async runExecuteAdvanceJob(
+    options: ExecuteAdvanceJobOptions,
+  ): Promise<AdvanceExecutionResult> {
     const { worldId, jobId } = options;
     const checkpointPolicy = options.checkpointPolicy ?? 'week_boundaries';
     const leaseMs = options.leaseDurationMs ?? this.defaultLeaseDurationMs;
@@ -545,6 +587,20 @@ export class FencedWorldAdvanceCoordinator {
       chunksCommitted += 1;
       activeWorld = committedWorld;
 
+      if (
+        isFinalChunk &&
+        this.shadowVault &&
+        computed.canonicalStateBytes &&
+        computed.canonicalStateHash
+      ) {
+        await this.shadowVault.writeWorldSnapshot({
+          worldId,
+          version: committedWorld.currentVersion,
+          stateHash: computed.canonicalStateHash,
+          canonicalStateBytes: computed.canonicalStateBytes,
+        });
+      }
+
       // Fault-injection / lost CommitAccepted acknowledgement check:
       let ackDisposition: 'deliver' | 'drop_ack' = 'deliver';
       if (options.faultHooks?.onBeforeCommitAck) {
@@ -606,6 +662,18 @@ export class FencedWorldAdvanceCoordinator {
   }
 
   public async close(): Promise<void> {
-    await this.workerClient.close();
+    if (this.closePromise !== null) {
+      return this.closePromise;
+    }
+    this.closePromise = (async () => {
+      if (this.activeExecutions.size > 0) {
+        await Promise.allSettled([...this.activeExecutions]);
+      }
+      if (this.shadowVault) {
+        await this.shadowVault.flush();
+      }
+      await this.workerClient.close();
+    })();
+    return this.closePromise;
   }
 }

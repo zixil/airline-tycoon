@@ -1,40 +1,52 @@
-import { createPersistenceFromEnv } from '@airline-tycoon/database';
-import { buildServerApp } from './app.js';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildServerApp, getServerWorldService } from './app.js';
+import {
+  createIdempotentServerShutdown,
+  registerServerShutdownSignals,
+} from './lifecycle.js';
+import { bootServerPersistence } from './persistence/index.js';
 
-async function main(): Promise<void> {
-  const persistence = await createPersistenceFromEnv(process.env);
-  await persistence.migrate();
+export async function startServerMain(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const booted = await bootServerPersistence({ env });
 
-  const app = buildServerApp({ persistence, logger: true });
+  if (booted.recoveryNotice) {
+    console.warn(
+      `[airline-tycoon-server] Recovered ${String(booted.recoveryNotice.recoveredWorlds)} world(s) and ${String(booted.recoveryNotice.recoveredSaves)} save(s) from shadow vault after quarantining corrupt DB at "${booted.recoveryNotice.quarantinedDir}"`,
+    );
+  }
+  if (booted.interruptedJobIds.length > 0 || booted.resetWorldIds.length > 0) {
+    console.warn(
+      `[airline-tycoon-server] Startup recovery reset ${String(booted.resetWorldIds.length)} interrupted world(s) and ${String(booted.interruptedJobIds.length)} active advance job(s) to last durable READY checkpoint`,
+    );
+  }
 
-  let shuttingDown = false;
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) {
-      return;
-    }
-    shuttingDown = true;
-    console.info(`[airline-tycoon-server] Shutting down on ${signal}`);
-    try {
-      await app.close();
-    } finally {
-      await persistence.close();
-    }
-    process.exit(0);
-  };
-
-  process.on('SIGINT', () => {
-    void shutdown('SIGINT');
+  const app = buildServerApp({
+    persistence: booted.persistence,
+    shadowVault: booted.shadowVault,
+    recoveryNotice: booted.recoveryNotice,
+    logger: true,
   });
-  process.on('SIGTERM', () => {
-    void shutdown('SIGTERM');
-  });
 
-  const host = process.env.HOST ?? '127.0.0.1';
-  const port = Number(process.env.PORT ?? '3001');
+  const shutdownOnce = createIdempotentServerShutdown({
+    app,
+    persistence: booted.persistence,
+    worldService: getServerWorldService(app),
+  });
+  registerServerShutdownSignals(shutdownOnce);
+
+  const host = env.HOST ?? '127.0.0.1';
+  const port = Number(env.PORT ?? '3001');
   await app.listen({ host, port });
 }
 
-main().catch((err: unknown) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  startServerMain().catch((err: unknown) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

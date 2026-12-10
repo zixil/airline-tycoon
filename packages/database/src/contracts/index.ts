@@ -256,6 +256,24 @@ export interface MaterializeSnapshotInput {
   readonly stateHash: string;
 }
 
+export interface InterruptedWorldSweepItem {
+  readonly worldId: WorldId;
+  readonly currentVersion: number;
+  readonly latestSnapshotVersion: number | null;
+}
+
+export interface InterruptedRecoverySweepResult {
+  readonly failedJobIds: readonly JobId[];
+  readonly resetWorlds: readonly InterruptedWorldSweepItem[];
+}
+
+export interface RollbackWorldToSnapshotInput {
+  readonly worldId: WorldId;
+  readonly snapshotVersion: number;
+  readonly simMinute: SimMinute;
+  readonly eventCursor: string;
+}
+
 export interface WorldRepository {
   upsertCatalog(bundle: CatalogBundle, contentHash: string): Promise<void>;
   getCatalogBundle(catalogId: CatalogId): Promise<{ bundle: CatalogBundle; contentHash: string } | null>;
@@ -279,13 +297,17 @@ export interface WorldRepository {
   reclaimExpiredAdvanceJob(input: ReclaimExpiredJobInput): Promise<{ world: WorldRecord; job: PersistedJobRecord }>;
   failAdvanceJob(input: FailAdvanceJobInput): Promise<WorldRecord>;
   commitChunk(input: CommitChunkInput): Promise<WorldRecord>;
+  recoverInterruptedRunningState(now?: Date): Promise<InterruptedRecoverySweepResult>;
+  rollbackWorldToSnapshotVersion(input: RollbackWorldToSnapshotInput): Promise<WorldRecord>;
 }
 
 export interface Persistence {
   readonly driver: DbDriver;
   readonly dataDir: string | null;
+  readonly quarantinedCorruptDir: string | null;
   readonly worlds: WorldRepository;
   migrate(): Promise<void>;
+  checkpoint(): Promise<void>;
   healthCheck(): Promise<boolean>;
   close(): Promise<void>;
 }

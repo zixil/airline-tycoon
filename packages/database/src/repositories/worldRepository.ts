@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import {
   CommandSchema,
@@ -34,6 +34,8 @@ import {
   type CreateAdvanceJobInput,
   type CreateWorldInput,
   type FailAdvanceJobInput,
+  type InterruptedRecoverySweepResult,
+  type InterruptedWorldSweepItem,
   type LedgerEntryInput,
   type MaterializeSnapshotInput,
   type PersistedBatchRecord,
@@ -44,6 +46,7 @@ import {
   type PersistedWeeklyReportRecord,
   type ReclaimExpiredJobInput,
   type ReplayLog,
+  type RollbackWorldToSnapshotInput,
   type WorldRecord,
   type WorldRepository,
 } from '../contracts/index.js';
@@ -185,10 +188,16 @@ const MAX_BULK_INSERT_ROWS = 2_500;
 export class DrizzleWorldRepository implements WorldRepository {
   private readonly db: SharedPgDb;
   private readonly serialize: <T>(fn: () => Promise<T>) => Promise<T>;
+  private readonly onDurableCommit: (() => Promise<void>) | undefined;
 
-  public constructor(db: SharedPgDb, serialize?: <T>(fn: () => Promise<T>) => Promise<T>) {
+  public constructor(
+    db: SharedPgDb,
+    serialize?: <T>(fn: () => Promise<T>) => Promise<T>,
+    onDurableCommit?: () => Promise<void>,
+  ) {
     this.db = db;
     this.serialize = serialize ?? ((fn) => fn());
+    this.onDurableCommit = onDurableCommit;
   }
 
   public async upsertCatalog(bundle: CatalogBundle, contentHash: string): Promise<void> {
@@ -410,8 +419,9 @@ export class DrizzleWorldRepository implements WorldRepository {
     const eventCursor = input.eventCursor ?? '0:0:0';
 
     return this.serialize(async () => {
+      let createdWorld: WorldRecord;
       try {
-        return await this.db.transaction(async (tx) => {
+        createdWorld = await this.db.transaction(async (tx) => {
           const [inserted] = await tx
             .insert(schema.worlds)
             .values({
@@ -473,6 +483,9 @@ export class DrizzleWorldRepository implements WorldRepository {
         }
         throw error;
       }
+
+      await this.onDurableCommit?.();
+      return createdWorld;
     });
   }
 
@@ -590,6 +603,7 @@ export class DrizzleWorldRepository implements WorldRepository {
             target: [schema.snapshots.worldId, schema.snapshots.version],
           });
       });
+      await this.onDurableCommit?.();
     });
   }
 
@@ -1106,7 +1120,7 @@ export class DrizzleWorldRepository implements WorldRepository {
     }
 
     return this.serialize(async () => {
-      return this.db.transaction(async (tx) => {
+      const committed = await this.db.transaction(async (tx) => {
         if (input.jobId) {
           const [jobRow] = await tx
             .select()
@@ -1293,6 +1307,165 @@ export class DrizzleWorldRepository implements WorldRepository {
 
         return mapWorldRow(updatedWorld);
       });
+      if (committed.status === 'READY') {
+        await this.onDurableCommit?.();
+      }
+      return committed;
+    });
+  }
+
+  public async recoverInterruptedRunningState(
+    now: Date = new Date(),
+  ): Promise<InterruptedRecoverySweepResult> {
+    return this.serialize(async () => {
+      const result = await this.db.transaction(async (tx) => {
+        const activeJobs = await tx
+          .select()
+          .from(schema.jobs)
+          .where(inArray(schema.jobs.status, ['PENDING', 'RUNNING']))
+          .orderBy(asc(schema.jobs.id))
+          .for('update');
+
+        const failedJobIds: JobId[] = [];
+        for (const jobRow of activeJobs) {
+          await tx
+            .update(schema.jobs)
+            .set({
+              status: 'FAILED',
+              stage: 'INTERRUPTED',
+              leaseUntil: null,
+              error: {
+                code: 'INTERRUPTED_ON_STARTUP',
+                message:
+                  'Advance job was interrupted by an abrupt shutdown or power loss before completion.',
+              },
+              updatedAt: now,
+            })
+            .where(and(eq(schema.jobs.id, jobRow.id), eq(schema.jobs.worldId, jobRow.worldId)));
+          failedJobIds.push(asJobId(jobRow.id));
+        }
+
+        const runningWorlds = await tx
+          .select()
+          .from(schema.worlds)
+          .where(or(eq(schema.worlds.status, 'RUNNING'), isNotNull(schema.worlds.claimToken)))
+          .orderBy(asc(schema.worlds.id))
+          .for('update');
+
+        const resetWorlds: InterruptedWorldSweepItem[] = [];
+        for (const worldRow of runningWorlds) {
+          const [latestSnap] = await tx
+            .select({ version: schema.snapshots.version })
+            .from(schema.snapshots)
+            .where(eq(schema.snapshots.worldId, worldRow.id))
+            .orderBy(desc(schema.snapshots.version))
+            .limit(1);
+
+          const nextStatus: WorldStatus = worldRow.status === 'FAILED' ? 'FAILED' : 'READY';
+          await tx
+            .update(schema.worlds)
+            .set({
+              status: nextStatus,
+              claimToken: null,
+              updatedAt: now,
+            })
+            .where(eq(schema.worlds.id, worldRow.id));
+
+          resetWorlds.push({
+            worldId: asWorldId(worldRow.id),
+            currentVersion: worldRow.currentVersion,
+            latestSnapshotVersion: latestSnap?.version ?? null,
+          });
+        }
+
+        return { failedJobIds, resetWorlds };
+      });
+
+      if (result.failedJobIds.length > 0 || result.resetWorlds.length > 0) {
+        await this.onDurableCommit?.();
+      }
+      return result;
+    });
+  }
+
+  public async rollbackWorldToSnapshotVersion(
+    input: RollbackWorldToSnapshotInput,
+  ): Promise<WorldRecord> {
+    return this.serialize(async () => {
+      const world = await this.db.transaction(async (tx) => {
+        await tx
+          .delete(schema.snapshots)
+          .where(
+            and(
+              eq(schema.snapshots.worldId, input.worldId),
+              gt(schema.snapshots.version, input.snapshotVersion),
+            ),
+          );
+        await tx
+          .delete(schema.events)
+          .where(
+            and(
+              eq(schema.events.worldId, input.worldId),
+              gt(schema.events.version, input.snapshotVersion),
+            ),
+          );
+        await tx
+          .delete(schema.ledgerEntries)
+          .where(
+            and(
+              eq(schema.ledgerEntries.worldId, input.worldId),
+              gt(schema.ledgerEntries.version, input.snapshotVersion),
+            ),
+          );
+        await tx
+          .update(schema.commandBatches)
+          .set({
+            status: 'PENDING',
+            appliedVersion: null,
+            outcomeJson: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.commandBatches.worldId, input.worldId),
+              gt(schema.commandBatches.appliedVersion, input.snapshotVersion),
+            ),
+          );
+        await tx
+          .update(schema.commands)
+          .set({
+            status: 'PENDING',
+            appliedVersion: null,
+            errorJson: null,
+          })
+          .where(
+            and(
+              eq(schema.commands.worldId, input.worldId),
+              gt(schema.commands.appliedVersion, input.snapshotVersion),
+            ),
+          );
+
+        const [updated] = await tx
+          .update(schema.worlds)
+          .set({
+            currentVersion: input.snapshotVersion,
+            simMinute: Number(input.simMinute),
+            eventCursor: input.eventCursor,
+            status: 'READY',
+            claimToken: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.worlds.id, input.worldId))
+          .returning();
+
+        if (!updated) {
+          throw new PersistenceNotFoundError(`World "${input.worldId}" not found`);
+        }
+        return mapWorldRow(updated);
+      });
+
+      await this.onDurableCommit?.();
+      return world;
     });
   }
 }

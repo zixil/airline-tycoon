@@ -7,11 +7,11 @@ import {
   EVENT_PRIORITY,
   advanceTo,
   canonicalJsonStringify,
-  computeWorldStateHash,
   createCatalogIndex,
   deserializeWorldStateFromJson,
   formatEventCursor,
-  serializeWorldStateToJson,
+  serializeCanonicalWorldState,
+  sha256Bytes,
   type CatalogIndex,
   type CommandBatchStepOutcome,
   type WorldState,
@@ -42,6 +42,19 @@ type HotWorldSlot =
       readonly candidateState: WorldState;
       readonly catalog: CatalogIndex;
     };
+
+const WORKER_UTF8_ENCODER = new TextEncoder();
+
+function encodeAndHashCanonicalWorldState(state: WorldState): {
+  readonly canonicalJson: string;
+  readonly canonicalStateBytes: Uint8Array;
+  readonly stateHash: string;
+} {
+  const canonicalJson = serializeCanonicalWorldState(state);
+  const canonicalStateBytes = WORKER_UTF8_ENCODER.encode(canonicalJson);
+  const stateHash = sha256Bytes(canonicalStateBytes);
+  return { canonicalJson, canonicalStateBytes, stateHash };
+}
 
 function buildProjection(state: WorldState, committedVersion: number): CommittedWorldProjection {
   const airlineCashCents: Record<string, string> = {};
@@ -149,22 +162,29 @@ export class WorldComputeWorkerEngine {
           }
 
           const state = deserializeWorldStateFromJson(msg.stateJson);
-          const computedHash = computeWorldStateHash(state);
-          if (computedHash !== msg.stateHash) {
+          const initialEncoded = encodeAndHashCanonicalWorldState(state);
+          if (initialEncoded.stateHash !== msg.stateHash) {
             this.slots.delete(msg.worldId);
             return {
               kind: 'WorkerError',
               requestId: msg.requestId,
               worldId: msg.worldId,
               code: 'HASH_MISMATCH',
-              message: `Worker hydration hash mismatch for world "${msg.worldId}": expected ${msg.stateHash}, computed ${computedHash}`,
+              message: `Worker hydration hash mismatch for world "${msg.worldId}": expected ${msg.stateHash}, computed ${initialEncoded.stateHash}`,
             };
           }
 
-          const syncedState: WorldState = {
-            ...state,
-            currentVersion: msg.version,
-          };
+          const syncedState: WorldState =
+            state.currentVersion === msg.version
+              ? state
+              : {
+                  ...state,
+                  currentVersion: msg.version,
+                };
+          const syncedEncoded =
+            state.currentVersion === msg.version
+              ? initialEncoded
+              : encodeAndHashCanonicalWorldState(syncedState);
 
           this.slots.set(msg.worldId, {
             mode: 'committed',
@@ -180,7 +200,8 @@ export class WorldComputeWorkerEngine {
             worldId: msg.worldId,
             version: msg.version,
             eventCursor: formatEventCursor(syncedState.clock),
-            stateHash: computeWorldStateHash(syncedState),
+            stateHash: syncedEncoded.stateHash,
+            canonicalStateBytes: syncedEncoded.canonicalStateBytes,
           };
         } catch (err) {
           this.slots.delete(msg.worldId);
@@ -263,19 +284,25 @@ export class WorldComputeWorkerEngine {
             catalog: slot.catalog,
           });
 
+          const isFinalChunk = step.reachedTarget || step.stoppedByBankruptcy;
           const atWeekCloseBoundary =
             Number(candidateState.clock.simMinute) % MINUTES_PER_WEEK === 0 &&
             candidateState.clock.phase === EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING;
           const shouldSnapshot =
             msg.emitSnapshot || atWeekCloseBoundary || step.stoppedByBankruptcy;
-
-          const snapshot = shouldSnapshot
-            ? {
-                schemaVersion: candidateState.schemaVersion,
-                stateJson: serializeWorldStateToJson(candidateState),
-                stateHash: computeWorldStateHash(candidateState),
-              }
+          const shouldEncodeCanonical = shouldSnapshot || isFinalChunk;
+          const encodedCanonical = shouldEncodeCanonical
+            ? encodeAndHashCanonicalWorldState(candidateState)
             : undefined;
+
+          const snapshot =
+            shouldSnapshot && encodedCanonical
+              ? {
+                  schemaVersion: candidateState.schemaVersion,
+                  stateJson: JSON.parse(encodedCanonical.canonicalJson) as Record<string, unknown>,
+                  stateHash: encodedCanonical.stateHash,
+                }
+              : undefined;
 
           const weeklyReports: ComputedWeeklyReportDelta[] = [];
           for (const wr of step.weekReports) {
@@ -306,6 +333,12 @@ export class WorldComputeWorkerEngine {
             stoppedByMaxEvents: step.stoppedByMaxEvents,
             stoppedByBankruptcy: step.stoppedByBankruptcy,
             ...(snapshot ? { snapshot } : {}),
+            ...(encodedCanonical
+              ? {
+                  canonicalStateBytes: encodedCanonical.canonicalStateBytes,
+                  canonicalStateHash: encodedCanonical.stateHash,
+                }
+              : {}),
             events: step.executedEvents.map((ev) => ({
               sequence: ev.sequence,
               eventId: ev.id,

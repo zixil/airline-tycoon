@@ -67,5 +67,15 @@ port.on('message', (msg: HostToWorkerMessage) => {
     });
     return;
   }
-  port.postMessage(response);
+  const transferList: ArrayBuffer[] = [];
+  if (
+    (response.kind === 'WorldHydrated' || response.kind === 'ChunkComputed') &&
+    response.canonicalStateBytes &&
+    response.canonicalStateBytes.buffer instanceof ArrayBuffer &&
+    response.canonicalStateBytes.byteOffset === 0 &&
+    response.canonicalStateBytes.byteLength === response.canonicalStateBytes.buffer.byteLength
+  ) {
+    transferList.push(response.canonicalStateBytes.buffer);
+  }
+  port.postMessage(response, transferList);
 });

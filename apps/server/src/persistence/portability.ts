@@ -22,13 +22,18 @@ import {
   deserializeWorldStateFromJson,
   formatEventCursor,
   parseEventCursor,
+  serializeCanonicalWorldState,
   serializeWorldStateToJson,
+  sha256Bytes,
   validateWorldStateInvariants,
   type CatalogIndex,
   type WorldInvariantCategory,
   type WorldState,
 } from '@airline-tycoon/simulation';
 import { recoverAuthoritativeWorldState } from './recovery.js';
+import type { ShadowVault } from './shadowVault.js';
+
+const PORTABILITY_UTF8_ENCODER = new TextEncoder();
 
 export const SAVE_BUNDLE_FORMAT = 'airline-tycoon-save' as const;
 export const SAVE_BUNDLE_VERSION = 1 as const;
@@ -196,6 +201,7 @@ export interface ImportWorldResult {
   readonly world: WorldRecord;
   readonly state: WorldState;
   readonly stateHash: string;
+  readonly canonicalStateBytes: Uint8Array;
 }
 
 async function resolveImportCatalog(
@@ -248,6 +254,7 @@ export async function importWorld(params: {
   readonly newWorldId?: WorldId;
   readonly ownerId?: string;
   readonly maxBytes?: number;
+  readonly shadowVault?: ShadowVault;
 }): Promise<ImportWorldResult> {
   const { repo, bundleInput } = params;
   const maxBytes = params.maxBytes ?? DEFAULT_MAX_SAVE_BUNDLE_BYTES;
@@ -429,8 +436,10 @@ export async function importWorld(params: {
     status: 'READY',
     eventQueue: remappedEventQueue,
   };
-  const finalStateJson = serializeWorldStateToJson(finalState);
-  const finalStateHash = computeWorldStateHash(finalState);
+  const finalCanonicalJson = serializeCanonicalWorldState(finalState);
+  const canonicalStateBytes = PORTABILITY_UTF8_ENCODER.encode(finalCanonicalJson);
+  const finalStateHash = sha256Bytes(canonicalStateBytes);
+  const finalStateJson = JSON.parse(finalCanonicalJson) as Record<string, unknown>;
   const finalCursor = formatEventCursor(finalState.clock);
 
   const worldRecord = await repo.createWorld({
@@ -449,9 +458,19 @@ export async function importWorld(params: {
     eventCursor: finalCursor,
   });
 
+  if (params.shadowVault) {
+    await params.shadowVault.writeWorldSnapshot({
+      worldId: worldRecord.id,
+      version: worldRecord.currentVersion,
+      stateHash: finalStateHash,
+      canonicalStateBytes,
+    });
+  }
+
   return {
     world: worldRecord,
     state: finalState,
     stateHash: finalStateHash,
+    canonicalStateBytes,
   };
 }

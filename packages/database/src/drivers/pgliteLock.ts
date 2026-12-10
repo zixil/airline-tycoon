@@ -18,7 +18,9 @@ export interface PgliteDirectoryLock {
   release(): void;
 }
 
-const LOCK_FILENAME = '.pglite.lock';
+export function resolvePgliteLockPath(rawDataDir: string): string {
+  return `${path.resolve(rawDataDir)}.lock`;
+}
 
 export type PidLiveness = 'alive' | 'dead';
 
@@ -77,10 +79,11 @@ export function acquirePgliteDirectoryLock(
   options?: { readonly pidProbe?: (pid: number) => PidLiveness },
 ): PgliteDirectoryLock {
   const dataDir = path.resolve(rawDataDir);
-  const lockPath = path.join(dataDir, LOCK_FILENAME);
+  const lockPath = resolvePgliteLockPath(dataDir);
   const currentHost = os.hostname();
   const checkPid = options?.pidProbe ?? probePidLiveness;
 
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
 
   const metadata: LockMetadata = {
