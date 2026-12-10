@@ -57,6 +57,7 @@ export default defineConfig(
       '**/test-results/**',
       '**/playwright-report/**',
       'packages/database/src/migrations/**',
+      'scripts/**',
     ],
   },
   js.configs.recommended,

@@ -191,7 +191,7 @@ export type ListWorldsResponse = z.infer<typeof ListWorldsResponseSchema>;
 
 export const ListAirportsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
-  pageSize: z.coerce.number().int().min(1).max(200).default(100),
+  pageSize: z.coerce.number().int().min(1).max(5_000).default(100),
   region: z.string().trim().min(1).max(32).optional(),
   search: z.string().trim().min(1).max(64).optional(),
 });

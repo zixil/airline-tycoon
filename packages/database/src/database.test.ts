@@ -29,6 +29,8 @@ import {
   resolveMvp100CatalogFixturePath,
   resolvePersistenceConfigFromEnv,
   resolvePgliteLockPath,
+  resolveRealIata5000CatalogFixturePath,
+  ACTIVE_GAME_CATALOG_FIXTURE_PATH,
   type Persistence,
 } from './index.js';
 
@@ -94,6 +96,17 @@ describe('packages/database config and fixtures', () => {
     expect(Math.min(...offsets)).toBe(-720);
     expect(Math.max(...offsets)).toBe(840);
     expect(offsets.some((o) => o % 60 !== 0)).toBe(true);
+  });
+
+  it('loads and validates the real IATA 5000 catalog fixture and active game catalog switch', () => {
+    const resolvedPath = resolveRealIata5000CatalogFixturePath();
+    expect(ACTIVE_GAME_CATALOG_FIXTURE_PATH).toBe(resolvedPath);
+
+    const { bundle, contentHash } = loadCatalogFixture(ACTIVE_GAME_CATALOG_FIXTURE_PATH);
+    expect(contentHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(bundle.catalogId).toBe('cat-real-iata-5000-v1');
+    expect(bundle.airports.length).toBeGreaterThan(3_000);
+    expect(bundle.aircraftTypes).toHaveLength(10);
   });
 });
 

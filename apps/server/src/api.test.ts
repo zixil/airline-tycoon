@@ -31,7 +31,12 @@ import {
   type CommandBatch,
   type WorldId,
 } from '@airline-tycoon/shared';
-import { createPersistence, type Persistence } from '@airline-tycoon/database';
+import {
+  createPersistence,
+  loadCatalogFixture,
+  resolveMvp100CatalogFixturePath,
+  type Persistence,
+} from '@airline-tycoon/database';
 import {
   applyCommandBatch,
   computeWorldStateHash,
@@ -185,7 +190,8 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
     it('executes full create -> forecast -> commands -> advance -> reports -> export/import flow with strict error envelopes and rival redaction', async () => {
       const persistence = await openPersistence();
       await persistence.migrate();
-      const app = buildServerApp({ persistence });
+      const mvpCatalog = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      const app = buildServerApp({ persistence, defaultCatalog: mvpCatalog });
 
       try {
         // 1. POST /api/v1/worlds (defaults to 100-airport MVP catalog, seeds player + 5 AI rivals with $100m)

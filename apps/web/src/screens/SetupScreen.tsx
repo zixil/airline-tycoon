@@ -60,11 +60,31 @@ export function SetupScreen({
   const loadSaveMutation = useLoadWorldSaveMutation();
   const deleteSaveMutation = useDeleteWorldSaveMutation();
 
+  const catalogAirports = useMemo(
+    () => catalogQuery.data?.airports ?? [],
+    [catalogQuery.data?.airports],
+  );
+  const defaultHomeAirportId = useMemo(
+    () =>
+      catalogAirports.find((ap) => ap.runwayCount > 0 && ap.movementsPerHour > 0)?.id ??
+      catalogAirports[0]?.id ??
+      '',
+    [catalogAirports],
+  );
+  const selectedHomeAirportId = useMemo(() => {
+    if (
+      setupDraft.homeAirportId &&
+      catalogAirports.some((ap) => ap.id === setupDraft.homeAirportId)
+    ) {
+      return setupDraft.homeAirportId;
+    }
+    return defaultHomeAirportId;
+  }, [catalogAirports, defaultHomeAirportId, setupDraft.homeAirportId]);
+
   const filteredAirports = useMemo(() => {
-    const all = catalogQuery.data?.airports ?? [];
     const q = airportSearch.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter(
+    if (!q) return catalogAirports;
+    return catalogAirports.filter(
       (ap) =>
         ap.iataCode.toLowerCase().includes(q) ||
         ap.name.toLowerCase().includes(q) ||
@@ -72,10 +92,21 @@ export function SetupScreen({
         ap.region.toLowerCase().includes(q) ||
         ap.id.toLowerCase().includes(q),
     );
-  }, [catalogQuery.data?.airports, airportSearch]);
+  }, [catalogAirports, airportSearch]);
+
+  const effectiveHomeAirportId = useMemo(() => {
+    if (
+      selectedHomeAirportId &&
+      filteredAirports.some((ap) => ap.id === selectedHomeAirportId)
+    ) {
+      return selectedHomeAirportId;
+    }
+    return filteredAirports[0]?.id ?? selectedHomeAirportId;
+  }, [filteredAirports, selectedHomeAirportId]);
 
   const handleCreateSubmit = async (evt: SyntheticEvent<HTMLFormElement>) => {
     evt.preventDefault();
+    if (!effectiveHomeAirportId) return;
     setLastError(null);
     setImportNotice(null);
     try {
@@ -83,7 +114,7 @@ export function SetupScreen({
         seed: setupDraft.seed.trim() || 'skyline-2026',
         name: setupDraft.name.trim() || 'Airline Sandbox',
         airlineName: setupDraft.airlineName.trim() || 'Skyline Air',
-        homeAirportId: asAirportId(setupDraft.homeAirportId || 'APT_WST'),
+        homeAirportId: asAirportId(effectiveHomeAirportId),
         difficulty: setupDraft.difficulty,
         maxPartnersPerAirline: setupDraft.maxPartnersPerAirline,
       });
@@ -248,13 +279,15 @@ export function SetupScreen({
             <select
               id="setup-home-airport"
               data-testid="setup-home-airport"
-              value={setupDraft.homeAirportId}
+              value={effectiveHomeAirportId}
               onChange={(e) => {
                 patchSetupDraft({ homeAirportId: e.target.value });
               }}
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
             >
-              {catalogQuery.isLoading && <option value={setupDraft.homeAirportId}>{t('states.loading')}</option>}
+              {catalogQuery.isLoading && (
+                <option value={effectiveHomeAirportId}>{t('states.loading')}</option>
+              )}
               {filteredAirports.map((ap) => (
                 <option key={ap.id} value={ap.id}>
                   {ap.iataCode} — {ap.name} ({ap.region}, UTC{formatFixedUtcOffset(asUtcOffsetMinutes(ap.utcOffsetMinutes))})
@@ -306,7 +339,7 @@ export function SetupScreen({
           <button
             type="submit"
             data-testid="setup-create-submit"
-            disabled={createWorldMutation.isPending}
+            disabled={createWorldMutation.isPending || !effectiveHomeAirportId}
             className="w-full rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {createWorldMutation.isPending ? t('setup.creating') : t('setup.createAction')}

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import {
   MINUTES_PER_WEEK,
   asAirlineId,
@@ -49,15 +50,16 @@ import {
 } from '@airline-tycoon/shared';
 import { seedInitialRivalNetworks } from '@airline-tycoon/ai';
 import {
+  ACTIVE_GAME_CATALOG_FIXTURE_PATH,
   PersistenceConflictError,
   PersistenceNotFoundError,
   loadCatalogFixture,
-  resolveMvp100CatalogFixturePath,
   type PersistedWorldSaveRecord,
   type Persistence,
 } from '@airline-tycoon/database';
 import {
   DEFAULT_STARTING_CASH_CENTS,
+  RULES_VERSION,
   applyCommandBatch,
   computeEarliestUnfrozenTransitionMinute,
   computeEffectivePartnerCap,
@@ -69,6 +71,7 @@ import {
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   normalizeDomainErrorDetails,
+  peekStaticCatalogOdDemandTable,
   serializeCanonicalWorldState,
   sha256Bytes,
   validateWorldStateInvariants,
@@ -90,6 +93,8 @@ import {
 } from '../persistence/index.js';
 import {
   FencedWorldAdvanceCoordinator,
+  SharedMemoryComputePool,
+  WorldWorkerClient,
   type TurnCommittedHookContext,
 } from '../workers/index.js';
 
@@ -199,10 +204,15 @@ export class WorldService {
     this.defaultCatalogCache = options.defaultCatalog ?? null;
     this.shadowVault = options.shadowVault ?? createShadowVaultForPersistence(options.persistence);
     this.recoveryNotice = options.recoveryNotice ?? null;
+    const computePoolSize = Math.min(8, Math.max(1, os.availableParallelism()));
     this.coordinator =
       options.coordinator ??
       new FencedWorldAdvanceCoordinator({
         repo: options.persistence.worlds,
+        workerClient: new WorldWorkerClient({
+          computePoolSize,
+          defaultTimeoutMs: 120_000,
+        }),
         shadowVault: this.shadowVault,
         onTurnCommitted: (ctx) => this.handleTurnCommitted(ctx),
         ...(options.defaultCatalog ? { catalogBundles: [options.defaultCatalog.bundle] } : {}),
@@ -349,7 +359,7 @@ export class WorldService {
 
   private getDefaultCatalog(): { readonly bundle: CatalogBundle; readonly contentHash: string } {
     if (!this.defaultCatalogCache) {
-      this.defaultCatalogCache = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      this.defaultCatalogCache = loadCatalogFixture(ACTIVE_GAME_CATALOG_FIXTURE_PATH);
       this.coordinator.registerCatalogBundle(this.defaultCatalogCache.bundle);
     }
     return this.defaultCatalogCache;
@@ -371,9 +381,21 @@ export class WorldService {
     if (existing) {
       return existing;
     }
-    const created = createCatalogIndex(bundle);
-    this.catalogIndexCache.set(key, created);
-    return created;
+    const baseIndex = createCatalogIndex(bundle);
+    let resolved = baseIndex;
+    if (bundle.airports.length >= 120 && !peekStaticCatalogOdDemandTable(baseIndex, RULES_VERSION)) {
+      const workerCount = Math.min(8, Math.max(1, os.availableParallelism()));
+      if (workerCount > 1) {
+        const pool = new SharedMemoryComputePool({ workerCount });
+        try {
+          resolved = pool.prepareCatalogAndStaticDemand(bundle, RULES_VERSION).catalog;
+        } finally {
+          void pool.close();
+        }
+      }
+    }
+    this.catalogIndexCache.set(key, resolved);
+    return resolved;
   }
 
   private rememberVerifiedWorldState(

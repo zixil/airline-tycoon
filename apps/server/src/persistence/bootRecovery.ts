@@ -12,6 +12,7 @@ import {
   loadCatalogFixture,
   resolveDefaultCatalogFixturePath,
   resolveMvp100CatalogFixturePath,
+  resolveRealIata5000CatalogFixturePath,
   resolvePersistenceConfigFromEnv,
   type LoadedCatalogFixture,
   type Persistence,
@@ -66,6 +67,7 @@ function buildKnownCatalogMap(
 ): ReadonlyMap<CatalogId, LoadedCatalogFixture> {
   const map = new Map<CatalogId, LoadedCatalogFixture>();
   const builtIns: readonly (() => LoadedCatalogFixture)[] = [
+    () => loadCatalogFixture(resolveRealIata5000CatalogFixturePath()),
     () => loadCatalogFixture(resolveMvp100CatalogFixturePath()),
     () => loadCatalogFixture(resolveDefaultCatalogFixturePath()),
   ];

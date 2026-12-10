@@ -105,13 +105,38 @@ export function useWorldSummaryQuery(worldId: WorldId | null) {
   });
 }
 
+const AIRPORTS_FETCH_PAGE_SIZE = 5_000;
+
 export function useAirportsQuery(worldId: WorldId | null, version: number | undefined) {
   const safeVersion = version ?? 0;
   return useQuery({
     queryKey: worldId ? queryKeys.airports(worldId, safeVersion) : ['world', 'none', 0, 'airports'],
-    queryFn: () => {
+    queryFn: async () => {
       if (!worldId) throw new Error('No world selected');
-      return listAirports(worldId, { page: 1, pageSize: 200 });
+      const firstPage = await listAirports(worldId, {
+        page: 1,
+        pageSize: AIRPORTS_FETCH_PAGE_SIZE,
+      });
+      if (firstPage.airports.length >= firstPage.total) {
+        return firstPage;
+      }
+      const allAirports = [...firstPage.airports];
+      let page = 2;
+      while (allAirports.length < firstPage.total) {
+        const nextPage = await listAirports(worldId, {
+          page,
+          pageSize: AIRPORTS_FETCH_PAGE_SIZE,
+        });
+        if (nextPage.airports.length === 0) break;
+        allAirports.push(...nextPage.airports);
+        page += 1;
+      }
+      return {
+        ...firstPage,
+        page: 1,
+        pageSize: Math.max(1, allAirports.length),
+        airports: allAirports,
+      };
     },
     enabled: worldId !== null && version !== undefined,
     staleTime: 60_000,

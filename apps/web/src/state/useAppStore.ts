@@ -112,7 +112,7 @@ const DEFAULT_SETUP_DRAFT: SetupDraftState = {
   seed: 'skyline-2026',
   name: 'Global Aviation Sandbox',
   airlineName: 'Pacific Horizon Air',
-  homeAirportId: 'APT_WST',
+  homeAirportId: '',
   difficulty: 'normal',
   maxPartnersPerAirline: 3,
 };

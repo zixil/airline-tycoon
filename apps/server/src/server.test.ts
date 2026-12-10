@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createPersistence } from '@airline-tycoon/database';
-import { ApiErrorEnvelopeSchema, HealthResponseSchema } from '@airline-tycoon/shared';
+import {
+  ApiErrorEnvelopeSchema,
+  DefaultCatalogResponseSchema,
+  HealthResponseSchema,
+} from '@airline-tycoon/shared';
 import { buildServerApp } from './app.js';
 
 describe('apps/server M0 baseline', () => {
@@ -28,6 +32,15 @@ describe('apps/server M0 baseline', () => {
       expect(notFoundRes.statusCode).toBe(404);
       const parsedErr = ApiErrorEnvelopeSchema.parse(notFoundRes.json());
       expect(parsedErr.error.code).toBe('NOT_FOUND');
+
+      const catalogRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/catalog/default',
+      });
+      expect(catalogRes.statusCode).toBe(200);
+      const parsedCatalog = DefaultCatalogResponseSchema.parse(catalogRes.json());
+      expect(parsedCatalog.catalogId).toBe('cat-real-iata-5000-v1');
+      expect(parsedCatalog.airports.length).toBeGreaterThan(3_000);
     } finally {
       await app.close();
       await persistence.close();

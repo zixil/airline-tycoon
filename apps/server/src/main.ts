@@ -1,5 +1,9 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  loadCatalogFixture,
+  resolveMvp100CatalogFixturePath,
+} from '@airline-tycoon/database';
 import { buildServerApp, getServerWorldService } from './app.js';
 import {
   createIdempotentServerShutdown,
@@ -25,11 +29,17 @@ export async function startServerMain(env: NodeJS.ProcessEnv = process.env): Pro
 
   let shutdownOnceRef: ((signal: string) => Promise<void>) | null = null;
 
+  const defaultCatalog =
+    env.AIRLINE_TYCOON_USE_MVP100_TEST_CATALOG === '1'
+      ? loadCatalogFixture(resolveMvp100CatalogFixturePath())
+      : undefined;
+
   const app = buildServerApp({
     persistence: booted.persistence,
     shadowVault: booted.shadowVault,
     recoveryNotice: booted.recoveryNotice,
     deploymentMode,
+    ...(defaultCatalog !== undefined ? { defaultCatalog } : {}),
     onRequestExit: () => shutdownOnceRef?.('API_EXIT'),
     logger: true,
   });

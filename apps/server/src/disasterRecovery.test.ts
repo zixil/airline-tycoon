@@ -23,7 +23,12 @@ import {
   type CommandBatch,
   type WorldId,
 } from '@airline-tycoon/shared';
-import { createPersistence, resolvePgliteLockPath } from '@airline-tycoon/database';
+import {
+  createPersistence,
+  loadCatalogFixture,
+  resolveMvp100CatalogFixturePath,
+  resolvePgliteLockPath,
+} from '@airline-tycoon/database';
 import { sha256Bytes } from '@airline-tycoon/simulation';
 import {
   DiskShadowVault,
@@ -193,10 +198,12 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
         config: { driver: 'pglite', pgliteDataDir: dataDir },
       });
       expect(boot1.recoveryNotice).toBeNull();
+      const mvpCatalog = loadCatalogFixture(resolveMvp100CatalogFixturePath());
       const app1 = buildServerApp({
         persistence: boot1.persistence,
         shadowVault: boot1.shadowVault,
         recoveryNotice: boot1.recoveryNotice,
+        defaultCatalog: mvpCatalog,
       });
 
       let worldId!: WorldId;
@@ -311,6 +318,7 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
         persistence: boot2.persistence,
         shadowVault: boot2.shadowVault,
         recoveryNotice: boot2.recoveryNotice,
+        defaultCatalog: mvpCatalog,
       });
 
       try {
@@ -456,9 +464,11 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
       const boot1 = await bootServerPersistence({
         config: { driver: 'pglite', pgliteDataDir: dataDir },
       });
+      const mvpCatalog = loadCatalogFixture(resolveMvp100CatalogFixturePath());
       const app1 = buildServerApp({
         persistence: boot1.persistence,
         shadowVault: boot1.shadowVault,
+        defaultCatalog: mvpCatalog,
       });
 
       let worldId!: WorldId;
@@ -539,6 +549,7 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
       const app2 = buildServerApp({
         persistence: boot2.persistence,
         shadowVault: boot2.shadowVault,
+        defaultCatalog: mvpCatalog,
       });
 
       try {
@@ -620,7 +631,11 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
     const dataDir = path.join(sandbox, 'shutdown-pgdata');
     const persistence = await createPersistence({ driver: 'pglite', pgliteDataDir: dataDir });
     await persistence.migrate();
-    const app = buildServerApp({ persistence, shadowVault: vault });
+    const app = buildServerApp({
+      persistence,
+      shadowVault: vault,
+      defaultCatalog: loadCatalogFixture(resolveMvp100CatalogFixturePath()),
+    });
     const worldService = getServerWorldService(app);
     expect(worldService).not.toBeNull();
 

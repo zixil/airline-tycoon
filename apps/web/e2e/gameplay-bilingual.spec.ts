@@ -71,6 +71,7 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
       PGLITE_DATA_DIR: pgliteDir,
       HOST: '127.0.0.1',
       PORT: String(apiPort),
+      AIRLINE_TYCOON_USE_MVP100_TEST_CATALOG: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

@@ -27,7 +27,12 @@ import {
   type CommandBatch,
   type WorldId,
 } from '@airline-tycoon/shared';
-import { createPersistence, resolvePgliteLockPath } from '@airline-tycoon/database';
+import {
+  createPersistence,
+  loadCatalogFixture,
+  resolveMvp100CatalogFixturePath,
+  resolvePgliteLockPath,
+} from '@airline-tycoon/database';
 import {
   PLAYER_AIRLINE_ID,
   bootServerPersistence,
@@ -159,7 +164,10 @@ describe('Post-M5 Pass 2: Compact Defaults, Save/Load Slots, Rolling Autosaves &
       pgliteDataDir: 'memory://',
     });
     await persistence.migrate();
-    const app = buildServerApp({ persistence });
+    const app = buildServerApp({
+      persistence,
+      defaultCatalog: loadCatalogFixture(resolveMvp100CatalogFixturePath()),
+    });
 
     try {
       const catRes = await app.inject({ method: 'GET', url: '/api/v1/catalog/default' });
@@ -227,6 +235,7 @@ describe('Post-M5 Pass 2: Compact Defaults, Save/Load Slots, Rolling Autosaves &
       const app = buildServerApp({
         persistence: booted.persistence,
         shadowVault: booted.shadowVault,
+        defaultCatalog: loadCatalogFixture(resolveMvp100CatalogFixturePath()),
       });
 
       try {

@@ -149,15 +149,18 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   ]);
 
   const effectiveStopIds = useMemo(() => {
-    const raw = draft.stopAirportIds.length >= 2 ? [...draft.stopAirportIds] : [effectiveBaseAirportId, 'APT_PAC'];
+    const raw =
+      draft.stopAirportIds.length >= 2
+        ? [...draft.stopAirportIds]
+        : [effectiveBaseAirportId, airports.find((a) => a.id !== effectiveBaseAirportId)?.id ?? ''];
     raw[0] = effectiveBaseAirportId;
-    // Ensure Stop 2 is distinct from Base
-    if (raw[1] === raw[0]) {
-      const alt = airports.find((a) => a.id !== raw[0])?.id ?? 'APT_PAC';
+    // Ensure Stop 2 is distinct from Base and present in the loaded catalog
+    if (!raw[1] || raw[1] === raw[0] || (airportById.size > 0 && !airportById.has(raw[1]))) {
+      const alt = airports.find((a) => a.id !== raw[0])?.id ?? raw[1] ?? '';
       raw[1] = alt;
     }
     return raw.slice(0, 5);
-  }, [airports, draft.stopAirportIds, effectiveBaseAirportId]);
+  }, [airportById, airports, draft.stopAirportIds, effectiveBaseAirportId]);
 
   const expandedLegs = useMemo(() => {
     if (draft.structureMode === 'custom') {
