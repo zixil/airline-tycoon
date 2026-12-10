@@ -5,6 +5,14 @@ import { Map as MapLibreMap, setWorkerUrl } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import type { AirportId } from '@airline-tycoon/shared';
 import {
+  buildMultiAirportCityIndex,
+  collectActiveRouteEndpointIds,
+  computeSpatiallyThinnedDotMinZooms,
+  pickTopVisibleAirportId,
+  selectVisibleAirportLabels,
+  type MultiAirportCityIndex,
+} from './airportLabels.js';
+import {
   buildGreatCircleArcSegments,
   geoToUnitVec3,
   interpolateFlightAtTime,
@@ -219,9 +227,16 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private airplaneAtlasUrl = '';
 
   private cachedRoutesRef: readonly MapRouteView[] | null = null;
+  private cachedActiveRouteEndpointIds: ReadonlySet<string> = new Set();
   private cachedRouteSegments: readonly PrecomputedRouteSegment[] = [];
   private cachedRouteLayer: PathLayer<PrecomputedRouteSegment> | null = null;
   private cachedAirportsRef: readonly MapAirportView[] | null = null;
+  private airportsRefVersion = 0;
+  private cachedAirportsSourceKey = '';
+  private cachedCityIndex: MultiAirportCityIndex = buildMultiAirportCityIndex([]);
+  private cachedDotMinZoomKey = '';
+  private cachedDotMinZooms: ReadonlyMap<string, number> = new Map();
+  private hoveredAirportId: AirportId | null = null;
   private cachedLabelKey = '';
   private cachedLabels: readonly LabelDatum[] = [];
   private cachedLabelLayer: TextLayer<LabelDatum> | null = null;
@@ -263,6 +278,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       }
       this.map.setProjection({ type: this.projection });
     }
+    this.syncAirportGeoJsonSourceIfNeeded();
     this.syncOverlayLayers();
     this.flushTelemetry();
   };
@@ -291,8 +307,38 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleCameraChange = (): void => {
-    if (this.props && (this.props.iconOrientationMode ?? 'billboard-projected') === 'billboard-projected') {
+    if (this.props && this.styleLoaded) {
       this.syncOverlayLayers();
+    }
+  };
+
+  private readonly handleAirportMouseMove = (evt: MapMouseEvent): void => {
+    if (!this.map || !this.styleLoaded) {
+      return;
+    }
+    const features = this.map.queryRenderedFeatures(evt.point, {
+      layers: [AIRPORT_POINT_LAYER_ID],
+    });
+    const pickedId = pickTopVisibleAirportId(features, this.map.getZoom());
+    const nextHovered = pickedId !== null ? (pickedId as AirportId) : null;
+    if (nextHovered !== this.hoveredAirportId) {
+      this.hoveredAirportId = nextHovered;
+      this.map.getCanvas().style.cursor = nextHovered ? 'pointer' : '';
+      this.syncAirportGeoJsonSourceIfNeeded();
+      this.syncOverlayLayers();
+    }
+  };
+
+  private readonly handleMapMouseOut = (): void => {
+    if (this.hoveredAirportId !== null) {
+      this.hoveredAirportId = null;
+      if (this.map) {
+        this.map.getCanvas().style.cursor = '';
+      }
+      if (this.styleLoaded) {
+        this.syncAirportGeoJsonSourceIfNeeded();
+        this.syncOverlayLayers();
+      }
     }
   };
 
@@ -303,10 +349,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const features = this.map.queryRenderedFeatures(evt.point, {
       layers: [AIRPORT_POINT_LAYER_ID],
     });
-    const first = features[0];
-    const airportId: unknown = first?.properties.id;
-    if (typeof airportId === 'string') {
-      this.props.onSelectAirport(airportId as AirportId);
+    const pickedId = pickTopVisibleAirportId(features, this.map.getZoom());
+    if (pickedId !== null) {
+      this.props.onSelectAirport(pickedId as AirportId);
     } else {
       this.props.onSelectAirport(null);
     }
@@ -327,8 +372,20 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.airplaneAtlasUrl = createOfflineAirplaneAtlasDataUrl();
     this.precomputeRoutesIfNeeded(initialProps.routes);
     this.cachedAirportsRef = initialProps.airports;
+    this.cachedCityIndex = buildMultiAirportCityIndex(initialProps.airports);
+    this.ensureDotMinZoomsUpToDate(initialProps);
+    this.cachedAirportsSourceKey = this.computeAirportsSourceKey(initialProps);
 
-    const initialStyle = buildOfflineMapStyle(initialProps.airports, initialProps.projection);
+    const initialStyle = buildOfflineMapStyle(initialProps.airports, initialProps.projection, {
+      cityIndex: this.cachedCityIndex,
+      dotMinZoomByAirportId: this.cachedDotMinZooms,
+      ...(initialProps.baseAirportIds !== undefined
+        ? { baseAirportIds: initialProps.baseAirportIds }
+        : {}),
+      activeRouteEndpointIds: this.cachedActiveRouteEndpointIds,
+      selectedAirportId: initialProps.selectedAirportId ?? null,
+      hoveredAirportId: this.hoveredAirportId,
+    });
     const cam = initialProps.initialCamera ?? {
       centerLon: 15,
       centerLat: 24,
@@ -363,6 +420,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     map.on('error', this.handleMapError);
     map.on('render', this.handleMapRender);
     map.on('move', this.handleCameraChange);
+    map.on('mousemove', this.handleAirportMouseMove);
+    map.on('mouseout', this.handleMapMouseOut);
     map.on('click', this.handleAirportClick);
 
     this.map = map;
@@ -390,12 +449,12 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
     if (this.cachedAirportsRef !== nextProps.airports) {
       this.cachedAirportsRef = nextProps.airports;
-      if (this.styleLoaded) {
-        const src = this.map.getSource<GeoJSONSource>(AIRPORTS_SOURCE_ID);
-        if (src && typeof src.setData === 'function') {
-          void src.setData(buildAirportsGeoJson(nextProps.airports));
-        }
-      }
+      this.airportsRefVersion += 1;
+      this.cachedCityIndex = buildMultiAirportCityIndex(nextProps.airports);
+    }
+
+    if (this.styleLoaded) {
+      this.syncAirportGeoJsonSourceIfNeeded();
     }
 
     if (prevProjection !== nextProps.projection && this.styleLoaded) {
@@ -534,6 +593,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.map.off('error', this.handleMapError);
       this.map.off('render', this.handleMapRender);
       this.map.off('move', this.handleCameraChange);
+      this.map.off('mousemove', this.handleAirportMouseMove);
+      this.map.off('mouseout', this.handleMapMouseOut);
       this.map.off('click', this.handleAirportClick);
     }
     if (this.overlay) {
@@ -551,11 +612,59 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.styleLoaded = false;
   }
 
+  private ensureDotMinZoomsUpToDate(props: MapRendererProps): void {
+    const baseKey = props.baseAirportIds ? [...props.baseAirportIds].sort().join(',') : '';
+    const nextDotKey = `${String(this.airportsRefVersion)}|${baseKey}`;
+    if (nextDotKey === this.cachedDotMinZoomKey) {
+      return;
+    }
+    this.cachedDotMinZoomKey = nextDotKey;
+    this.cachedDotMinZooms = computeSpatiallyThinnedDotMinZooms(
+      props.airports,
+      this.cachedCityIndex,
+      props.baseAirportIds,
+    );
+  }
+
+  private computeAirportsSourceKey(props: MapRendererProps): string {
+    const baseKey = props.baseAirportIds ? [...props.baseAirportIds].sort().join(',') : '';
+    const routeEndKey = [...this.cachedActiveRouteEndpointIds].sort().join(',');
+    return `${String(this.airportsRefVersion)}|${String(props.airports.length)}|${baseKey}|${routeEndKey}|${props.selectedAirportId ?? ''}|${this.hoveredAirportId ?? ''}`;
+  }
+
+  private syncAirportGeoJsonSourceIfNeeded(): void {
+    if (!this.map || !this.props || !this.styleLoaded) {
+      return;
+    }
+    const nextKey = this.computeAirportsSourceKey(this.props);
+    if (nextKey === this.cachedAirportsSourceKey) {
+      return;
+    }
+    this.ensureDotMinZoomsUpToDate(this.props);
+    this.cachedAirportsSourceKey = nextKey;
+    const src = this.map.getSource<GeoJSONSource>(AIRPORTS_SOURCE_ID);
+    if (src && typeof src.setData === 'function') {
+      void src.setData(
+        buildAirportsGeoJson(this.props.airports, {
+          cityIndex: this.cachedCityIndex,
+          dotMinZoomByAirportId: this.cachedDotMinZooms,
+          ...(this.props.baseAirportIds !== undefined
+            ? { baseAirportIds: this.props.baseAirportIds }
+            : {}),
+          activeRouteEndpointIds: this.cachedActiveRouteEndpointIds,
+          selectedAirportId: this.props.selectedAirportId ?? null,
+          hoveredAirportId: this.hoveredAirportId,
+        }),
+      );
+    }
+  }
+
   private precomputeRoutesIfNeeded(routes: readonly MapRouteView[]): void {
     if (this.cachedRoutesRef === routes) {
       return;
     }
     this.cachedRoutesRef = routes;
+    this.cachedActiveRouteEndpointIds = collectActiveRouteEndpointIds(routes);
     const segments: PrecomputedRouteSegment[] = [];
     const isDense = routes.length > 500;
 
@@ -637,11 +746,12 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     });
 
     const hasProbes = positionedFlights.some((f) => f.staticProbe !== undefined);
-    const labelKey = `${locale}|${selectedAirportId ?? ''}|${hasProbes ? `probes:${String(positionedFlights.length)}` : `airports:${String(airports.length)}`}`;
-    if (this.cachedLabelKey !== labelKey) {
-      this.cachedLabelKey = labelKey;
-      const nextLabels: LabelDatum[] = [];
-      if (hasProbes) {
+    const nextLabels: LabelDatum[] = [];
+    let labelSignature: string;
+
+    if (hasProbes) {
+      labelSignature = `probes|${locale}|${String(positionedFlights.length)}`;
+      if (this.cachedLabelKey !== labelSignature) {
         for (const flt of positionedFlights) {
           if (!flt.staticProbe) continue;
           const cLabel =
@@ -657,20 +767,47 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
             size: 12,
           });
         }
-      } else {
-        for (const ap of airports) {
-          if (!ap.isHub && ap.id !== selectedAirportId) continue;
-          const isSelected = ap.id === selectedAirportId;
-          nextLabels.push({
-            id: `ap-lbl-${ap.id}`,
-            lon: ap.lon,
-            lat: ap.lat,
-            text: `${ap.iataCode} ${resolveLocalizedAirportName(ap, locale)}`,
-            color: isSelected ? [253, 224, 71, 255] : [226, 232, 240, 220],
-            size: isSelected ? 13 : 11,
-          });
-        }
       }
+    } else {
+      const labelMode = this.props.labelMode ?? 'city';
+      const zoom = mapRef.getZoom();
+      const canvas = mapRef.getCanvas();
+      const viewportWidth = canvas.clientWidth || canvas.width || 960;
+      const viewportHeight = canvas.clientHeight || canvas.height || 520;
+      const visibleLabels = selectVisibleAirportLabels({
+        airports,
+        cityIndex: this.cachedCityIndex,
+        labelMode,
+        zoom,
+        selectedAirportId: selectedAirportId ?? null,
+        hoveredAirportId: this.hoveredAirportId,
+        ...(this.props.baseAirportIds !== undefined
+          ? { baseAirportIds: this.props.baseAirportIds }
+          : {}),
+        project: (lon, lat) =>
+          computeHemisphereVisibility(mapRef, this.projection, lon, lat)
+            ? projectToScreen(mapRef, lon, lat)
+            : null,
+        viewport: { width: viewportWidth, height: viewportHeight },
+      });
+
+      const parts: string[] = [labelMode];
+      for (const lbl of visibleLabels) {
+        parts.push(`${lbl.id}:${lbl.text}:${lbl.tier}`);
+        nextLabels.push({
+          id: lbl.id,
+          lon: lbl.lon,
+          lat: lbl.lat,
+          text: lbl.text,
+          color: [lbl.color[0], lbl.color[1], lbl.color[2], lbl.color[3]],
+          size: lbl.size,
+        });
+      }
+      labelSignature = parts.join('|');
+    }
+
+    if (this.cachedLabelKey !== labelSignature) {
+      this.cachedLabelKey = labelSignature;
       this.cachedLabels = nextLabels;
       this.cachedLabelLayer = new TextLayer<LabelDatum>({
         id: 'airline-offline-bilingual-labels',
@@ -681,16 +818,17 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         fontSettings: {
           sdf: true,
           fontSize: 48,
-          buffer: 4,
+          buffer: 6,
+          radius: 12,
         },
         getPosition: (d) => [d.lon, d.lat, 12_000],
         getText: (d) => d.text,
         getColor: (d) => d.color,
         getSize: (d) => d.size,
         sizeUnits: 'pixels',
-        getPixelOffset: [0, 14],
-        outlineWidth: 2,
-        outlineColor: [11, 24, 41, 235],
+        getPixelOffset: [0, 12],
+        outlineWidth: 3,
+        outlineColor: [8, 17, 31, 245],
         billboard: true,
         pickable: false,
         parameters: {

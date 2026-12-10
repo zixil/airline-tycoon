@@ -1,5 +1,11 @@
-import type { FeatureCollection, LineString, Point, Polygon } from 'geojson';
-import type { StyleSpecification } from 'maplibre-gl';
+import type { Feature, FeatureCollection, LineString, Point, Polygon } from 'geojson';
+import type { ExpressionSpecification, StyleSpecification } from 'maplibre-gl';
+import {
+  buildMultiAirportCityIndex,
+  computeAirportDotVisualMeta,
+  computeSpatiallyThinnedDotMinZooms,
+  type MultiAirportCityIndex,
+} from './airportLabels.js';
 import type { MapAirportView, MapProjectionMode } from './types.js';
 
 export const BASEMAP_LAND_SOURCE_ID = 'offline-world-land';
@@ -246,26 +252,109 @@ export function buildOfflineGraticuleGeoJson(): FeatureCollection<LineString> {
   return { type: 'FeatureCollection', features };
 }
 
+export interface BuildAirportsGeoJsonOptions {
+  readonly cityIndex?: MultiAirportCityIndex;
+  readonly dotMinZoomByAirportId?: ReadonlyMap<string, number>;
+  readonly baseAirportIds?: ReadonlySet<string>;
+  readonly activeRouteEndpointIds?: ReadonlySet<string>;
+  readonly selectedAirportId?: string | null;
+  readonly hoveredAirportId?: string | null;
+}
+
 export function buildAirportsGeoJson(
   airports: readonly MapAirportView[],
+  options?: BuildAirportsGeoJsonOptions,
 ): FeatureCollection<Point> {
+  const cityIndex = options?.cityIndex ?? buildMultiAirportCityIndex(airports);
+  const dotMinZoomByAirportId =
+    options?.dotMinZoomByAirportId ??
+    computeSpatiallyThinnedDotMinZooms(airports, cityIndex, options?.baseAirportIds);
+  const items: { readonly sortKey: number; readonly id: string; readonly feature: Feature<Point> }[] =
+    airports.map((ap) => {
+      const meta = computeAirportDotVisualMeta({
+        airport: ap,
+        cityIndex,
+        dotMinZoomByAirportId,
+        ...(options?.baseAirportIds !== undefined
+          ? { baseAirportIds: options.baseAirportIds }
+          : {}),
+        ...(options?.activeRouteEndpointIds !== undefined
+          ? { activeRouteEndpointIds: options.activeRouteEndpointIds }
+          : {}),
+        ...(options?.selectedAirportId !== undefined
+          ? { selectedAirportId: options.selectedAirportId }
+          : {}),
+        ...(options?.hoveredAirportId !== undefined
+          ? { hoveredAirportId: options.hoveredAirportId }
+          : {}),
+      });
+      return {
+        sortKey: meta.sortKey,
+        id: ap.id,
+        feature: {
+          type: 'Feature',
+          properties: {
+            id: ap.id,
+            iataCode: ap.iataCode,
+            region: ap.region,
+            isHub: ap.isHub ? 1 : 0,
+            movementsPerHour: ap.movementsPerHour ?? 0,
+            dotTier: meta.dotTier,
+            dotMinZoom: meta.dotMinZoom,
+            isBase: meta.isBase ? 1 : 0,
+            isRouteEndpoint: meta.isRouteEndpoint ? 1 : 0,
+            isSelected: meta.isSelected ? 1 : 0,
+            isHovered: meta.isHovered ? 1 : 0,
+            sortKey: meta.sortKey,
+          },
+          geometry: {
+            type: 'Point',
+            coordinates: [ap.lon, ap.lat],
+          },
+        },
+      };
+    });
+
+  // Sort ascending by sortKey so regional dots always draw underneath hubs, bases, and selected/hovered dots
+  items.sort((a, b) => {
+    if (a.sortKey !== b.sortKey) return a.sortKey - b.sortKey;
+    if (a.id < b.id) return -1;
+    if (a.id > b.id) return 1;
+    return 0;
+  });
+
   return {
     type: 'FeatureCollection',
-    features: airports.map((ap) => ({
-      type: 'Feature',
-      properties: {
-        id: ap.id,
-        iataCode: ap.iataCode,
-        region: ap.region,
-        isHub: ap.isHub ? 1 : 0,
-        movementsPerHour: ap.movementsPerHour ?? 0,
-      },
-      geometry: {
-        type: 'Point',
-        coordinates: [ap.lon, ap.lat],
-      },
-    })),
+    features: items.map((item) => item.feature),
   };
+}
+
+function buildAirportFadeOpacityExpression(
+  targetOpacityExpr: ExpressionSpecification,
+): ExpressionSpecification {
+  return [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    0,
+    ['case', ['<=', ['get', 'dotMinZoom'], 0], targetOpacityExpr, 0],
+    2.0,
+    ['case', ['<=', ['get', 'dotMinZoom'], 0], targetOpacityExpr, 0],
+    2.6,
+    ['case', ['<=', ['get', 'dotMinZoom'], 2.0], targetOpacityExpr, 0],
+    3.4,
+    ['case', ['<=', ['get', 'dotMinZoom'], 2.0], targetOpacityExpr, 0],
+    4.0,
+    ['case', ['<=', ['get', 'dotMinZoom'], 3.4], targetOpacityExpr, 0],
+    4.8,
+    ['case', ['<=', ['get', 'dotMinZoom'], 3.4], targetOpacityExpr, 0],
+    5.4,
+    ['case', ['<=', ['get', 'dotMinZoom'], 4.8], targetOpacityExpr, 0],
+    6.0,
+    ['case', ['<=', ['get', 'dotMinZoom'], 4.8], targetOpacityExpr, 0],
+    6.6,
+    targetOpacityExpr,
+  ];
 }
 
 /**
@@ -275,10 +364,45 @@ export function buildAirportsGeoJson(
 export function buildOfflineMapStyle(
   airports: readonly MapAirportView[],
   projection: MapProjectionMode,
+  airportOptions?: BuildAirportsGeoJsonOptions,
 ): StyleSpecification {
   const landGeoJson: FeatureCollection = buildOfflineWorldLandGeoJson();
   const graticuleGeoJson: FeatureCollection = buildOfflineGraticuleGeoJson();
-  const airportsGeoJson: FeatureCollection = buildAirportsGeoJson(airports);
+  const airportsGeoJson: FeatureCollection = buildAirportsGeoJson(airports, airportOptions);
+
+  const dotTargetFillOpacity: ExpressionSpecification = [
+    'case',
+    ['any', ['==', ['get', 'isSelected'], 1], ['==', ['get', 'isHovered'], 1], ['==', ['get', 'isBase'], 1]],
+    1,
+    [
+      'match',
+      ['get', 'dotTier'],
+      1,
+      0.95,
+      2,
+      0.85,
+      3,
+      0.72,
+      0.62,
+    ],
+  ];
+
+  const dotTargetStrokeOpacity: ExpressionSpecification = [
+    'case',
+    ['any', ['==', ['get', 'isSelected'], 1], ['==', ['get', 'isHovered'], 1], ['==', ['get', 'isBase'], 1]],
+    1,
+    [
+      'match',
+      ['get', 'dotTier'],
+      1,
+      0.95,
+      2,
+      0.88,
+      3,
+      0.78,
+      0.68,
+    ],
+  ];
 
   return {
     version: 8,
@@ -296,9 +420,7 @@ export function buildOfflineMapStyle(
       [AIRPORTS_SOURCE_ID]: {
         type: 'geojson',
         data: airportsGeoJson,
-        cluster: true,
-        clusterMaxZoom: 4,
-        clusterRadius: 28,
+        cluster: false,
       },
     },
     layers: [
@@ -353,48 +475,85 @@ export function buildOfflineMapStyle(
         },
       },
       {
-        id: AIRPORT_CLUSTER_LAYER_ID,
-        type: 'circle',
-        source: AIRPORTS_SOURCE_ID,
-        filter: ['has', 'point_count'],
-        paint: {
-          'circle-color': [
-            'step',
-            ['get', 'point_count'],
-            '#2563eb',
-            8,
-            '#0284c7',
-            20,
-            '#0891b2',
-          ],
-          'circle-radius': ['step', ['get', 'point_count'], 9, 8, 12, 20, 15],
-          'circle-stroke-width': 1.5,
-          'circle-stroke-color': '#bae6fd',
-          'circle-opacity': 0.85,
-        },
-      },
-      {
         id: AIRPORT_HUB_HALO_LAYER_ID,
         type: 'circle',
         source: AIRPORTS_SOURCE_ID,
-        filter: ['all', ['!', ['has', 'point_count']], ['==', ['get', 'isHub'], 1]],
+        filter: ['==', ['get', 'isBase'], 1],
         paint: {
-          'circle-radius': 8,
-          'circle-color': 'rgba(56, 189, 248, 0.28)',
-          'circle-stroke-width': 1,
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 1, 8.2, 7, 11.8],
+          'circle-color': 'rgba(56, 189, 248, 0.22)',
+          'circle-stroke-width': 1.5,
           'circle-stroke-color': '#38bdf8',
+          'circle-stroke-opacity': 0.92,
         },
       },
       {
         id: AIRPORT_POINT_LAYER_ID,
         type: 'circle',
         source: AIRPORTS_SOURCE_ID,
-        filter: ['!', ['has', 'point_count']],
+        layout: {
+          'circle-sort-key': ['get', 'sortKey'],
+        },
         paint: {
-          'circle-radius': ['case', ['==', ['get', 'isHub'], 1], 4.5, 3.2],
-          'circle-color': ['case', ['==', ['get', 'isHub'], 1], '#f8fafc', '#93c5fd'],
-          'circle-stroke-width': 1,
-          'circle-stroke-color': '#0f172a',
+          'circle-radius': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            1,
+            [
+              'case',
+              ['==', ['get', 'isSelected'], 1],
+              5.8,
+              ['==', ['get', 'isHovered'], 1],
+              5.4,
+              ['==', ['get', 'isBase'], 1],
+              4.8,
+              ['match', ['get', 'dotTier'], 1, 3.8, 2, 2.6, 3, 2.0, 1.6],
+            ],
+            3.5,
+            [
+              'case',
+              ['==', ['get', 'isSelected'], 1],
+              6.6,
+              ['==', ['get', 'isHovered'], 1],
+              6.2,
+              ['==', ['get', 'isBase'], 1],
+              5.6,
+              ['match', ['get', 'dotTier'], 1, 4.8, 2, 3.3, 3, 2.5, 2.0],
+            ],
+            7,
+            [
+              'case',
+              ['==', ['get', 'isSelected'], 1],
+              7.5,
+              ['==', ['get', 'isHovered'], 1],
+              7.0,
+              ['==', ['get', 'isBase'], 1],
+              6.8,
+              ['match', ['get', 'dotTier'], 1, 6.4, 2, 4.2, 3, 3.0, 2.4],
+            ],
+          ],
+          'circle-color': [
+            'case',
+            ['==', ['get', 'isSelected'], 1],
+            '#fde047',
+            ['==', ['get', 'isHovered'], 1],
+            '#7dd3fc',
+            ['==', ['get', 'isBase'], 1],
+            '#38bdf8',
+            ['match', ['get', 'dotTier'], 1, '#f8fafc', 2, '#cbd5e1', '#93c5fd'],
+          ],
+          'circle-opacity': buildAirportFadeOpacityExpression(dotTargetFillOpacity),
+          'circle-stroke-width': [
+            'case',
+            ['any', ['==', ['get', 'isSelected'], 1], ['==', ['get', 'isHovered'], 1], ['==', ['get', 'isBase'], 1]],
+            1.5,
+            ['==', ['get', 'dotTier'], 1],
+            1.35,
+            1.0,
+          ],
+          'circle-stroke-color': '#08111f',
+          'circle-stroke-opacity': buildAirportFadeOpacityExpression(dotTargetStrokeOpacity),
         },
       },
     ],

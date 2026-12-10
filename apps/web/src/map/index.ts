@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './geometry.js';
+export * from './airportLabels.js';
 export * from './offlineBasemap.js';
 export * from './maplibreDeckAdapter.js';
 export * from './prototypeFixture.js';

@@ -2,6 +2,8 @@ import type { AirportId, OccurrenceId, ServiceId } from '@airline-tycoon/shared'
 
 export type MapProjectionMode = 'globe' | 'mercator';
 
+export type MapLabelMode = 'city' | 'iata' | 'icao' | 'none';
+
 export type MapLocale = 'en' | 'zh-CN';
 
 export type MapIconOrientationMode = 'billboard-projected' | 'surface-flat';
@@ -16,14 +18,17 @@ export interface MapGeoPoint {
 export interface MapAirportView {
   readonly id: AirportId;
   readonly iataCode: string;
+  readonly icaoCode?: string;
   readonly name: string;
   readonly localizedNames?: Readonly<Record<string, string>>;
   readonly city: string;
+  readonly country?: string;
   readonly region: string;
   readonly lon: number;
   readonly lat: number;
   readonly isHub?: boolean;
   readonly movementsPerHour?: number;
+  readonly populationCatchment?: number;
 }
 
 export interface MapRouteView {
@@ -89,6 +94,8 @@ export interface MapRendererProps {
   readonly simMinute: number;
   readonly projection: MapProjectionMode;
   readonly locale: MapLocale;
+  readonly labelMode?: MapLabelMode;
+  readonly baseAirportIds?: ReadonlySet<string>;
   readonly iconOrientationMode?: MapIconOrientationMode;
   readonly selectedAirportId?: AirportId | null;
   readonly initialCamera?: MapCameraView;

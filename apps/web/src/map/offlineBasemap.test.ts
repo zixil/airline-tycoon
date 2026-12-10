@@ -2,6 +2,9 @@ import { asAirportId } from '@airline-tycoon/shared';
 import { describe, expect, it } from 'vitest';
 import {
   AIRPORTS_SOURCE_ID,
+  AIRPORT_HUB_HALO_LAYER_ID,
+  AIRPORT_POINT_LAYER_ID,
+  buildAirportsGeoJson,
   buildOfflineGraticuleGeoJson,
   buildOfflineMapStyle,
   buildOfflineWorldLandGeoJson,
@@ -38,7 +41,86 @@ describe('apps/web/src/map offline basemap and zero-network style', () => {
     const airportsSource = style.sources[AIRPORTS_SOURCE_ID];
     expect(airportsSource?.type).toBe('geojson');
     if (airportsSource?.type === 'geojson') {
-      expect(airportsSource.cluster).toBe(true);
+      expect(airportsSource.cluster).toBe(false);
+    }
+
+    const pointLayer = style.layers.find((l) => l.id === AIRPORT_POINT_LAYER_ID);
+    expect(pointLayer).toBeDefined();
+    expect(pointLayer?.type).toBe('circle');
+    if (pointLayer?.type === 'circle') {
+      expect(pointLayer.layout?.['circle-sort-key']).toEqual(['get', 'sortKey']);
+      expect(pointLayer.paint?.['circle-stroke-color']).toBe('#08111f');
+    }
+
+    const baseHaloLayer = style.layers.find((l) => l.id === AIRPORT_HUB_HALO_LAYER_ID);
+    expect(baseHaloLayer).toBeDefined();
+    if (baseHaloLayer?.type === 'circle') {
+      expect(baseHaloLayer.filter).toEqual(['==', ['get', 'isBase'], 1]);
+    }
+  });
+
+  it('sorts GeoJSON airport features ascending by sortKey so hubs, bases, and selected draw on top', () => {
+    const regional: MapAirportView = {
+      id: asAirportId('ap-reg'),
+      iataCode: 'REG',
+      name: 'Regional Strip',
+      city: 'Smallville',
+      country: 'US',
+      region: 'NA',
+      lon: -95,
+      lat: 39,
+      movementsPerHour: 12,
+      populationCatchment: 40_000,
+    };
+    const majorHub: MapAirportView = {
+      id: asAirportId('ap-hub'),
+      iataCode: 'HUB',
+      name: 'Global Hub',
+      city: 'Metro',
+      country: 'US',
+      region: 'NA',
+      lon: -74,
+      lat: 40.6,
+      movementsPerHour: 140,
+      populationCatchment: 12_000_000,
+    };
+    const playerBase: MapAirportView = {
+      id: asAirportId('ap-base'),
+      iataCode: 'BAS',
+      name: 'Player Base',
+      city: 'Basetown',
+      country: 'US',
+      region: 'NA',
+      lon: -118,
+      lat: 34,
+      movementsPerHour: 24,
+      populationCatchment: 120_000,
+    };
+    const selectedApt: MapAirportView = {
+      id: asAirportId('ap-sel'),
+      iataCode: 'SEL',
+      name: 'Selected Field',
+      city: 'SelectCity',
+      country: 'US',
+      region: 'NA',
+      lon: -87,
+      lat: 41.9,
+      movementsPerHour: 15,
+      populationCatchment: 50_000,
+    };
+
+    const fc = buildAirportsGeoJson([selectedApt, playerBase, majorHub, regional], {
+      baseAirportIds: new Set([playerBase.id]),
+      selectedAirportId: selectedApt.id,
+    });
+
+    const orderedIds = fc.features.map((f) => String(f.properties?.id));
+    expect(orderedIds).toEqual([regional.id, majorHub.id, playerBase.id, selectedApt.id]);
+    const sortKeys = fc.features.map((f) => Number(f.properties?.sortKey));
+    for (let i = 1; i < sortKeys.length; i += 1) {
+      const curr = sortKeys[i] ?? 0;
+      const prev = sortKeys[i - 1] ?? 0;
+      expect(curr).toBeGreaterThan(prev);
     }
   });
 

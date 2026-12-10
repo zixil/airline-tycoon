@@ -7,7 +7,36 @@ import type {
   WorldId,
 } from '@airline-tycoon/shared';
 import { create } from 'zustand';
-import type { MapProjectionMode } from '../map/types.js';
+import type { MapLabelMode, MapProjectionMode } from '../map/types.js';
+
+const MAP_LABEL_MODE_STORAGE_KEY = 'airline-tycoon.mapLabelMode';
+
+function isValidMapLabelMode(value: unknown): value is MapLabelMode {
+  return value === 'city' || value === 'iata' || value === 'icao' || value === 'none';
+}
+
+function readPersistedMapLabelMode(): MapLabelMode {
+  if (typeof window === 'undefined') {
+    return 'city';
+  }
+  try {
+    const raw = window.localStorage.getItem(MAP_LABEL_MODE_STORAGE_KEY);
+    return isValidMapLabelMode(raw) ? raw : 'city';
+  } catch {
+    return 'city';
+  }
+}
+
+function writePersistedMapLabelMode(mode: MapLabelMode): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(MAP_LABEL_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
 
 export type AppScreenId =
   | 'setup'
@@ -84,6 +113,7 @@ export interface AppUiState {
   readonly selectedAirportId: AirportId | null;
   readonly selectedAircraftId: AircraftId | null;
   readonly mapProjection: MapProjectionMode;
+  readonly mapLabelMode: MapLabelMode;
   readonly mapRouteFilter: MapRouteFilter;
   readonly activeJobId: JobId | null;
   readonly lastError: ApiErrorEnvelope['error'] | null;
@@ -97,6 +127,7 @@ export interface AppUiState {
   setSelectedAirportId: (airportId: AirportId | null) => void;
   setSelectedAircraftId: (aircraftId: AircraftId | null) => void;
   setMapProjection: (projection: MapProjectionMode) => void;
+  setMapLabelMode: (mode: MapLabelMode) => void;
   setMapRouteFilter: (filter: MapRouteFilter) => void;
   setActiveJobId: (jobId: JobId | null) => void;
   setLastError: (error: ApiErrorEnvelope['error'] | null) => void;
@@ -143,6 +174,7 @@ export const useAppStore = create<AppUiState>((set) => ({
   selectedAirportId: null,
   selectedAircraftId: null,
   mapProjection: 'globe',
+  mapLabelMode: readPersistedMapLabelMode(),
   mapRouteFilter: 'all',
   activeJobId: null,
   lastError: null,
@@ -171,6 +203,10 @@ export const useAppStore = create<AppUiState>((set) => ({
   },
   setMapProjection: (mapProjection) => {
     set({ mapProjection });
+  },
+  setMapLabelMode: (mapLabelMode) => {
+    writePersistedMapLabelMode(mapLabelMode);
+    set({ mapLabelMode });
   },
   setMapRouteFilter: (mapRouteFilter) => {
     set({ mapRouteFilter });

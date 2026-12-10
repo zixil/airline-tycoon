@@ -1,14 +1,16 @@
 import type { WorldSummaryResponse } from '@airline-tycoon/shared';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useRoutesQuery } from '../api/index.js';
+import { useAirportsQuery, useFleetQuery, useRoutesQuery } from '../api/index.js';
 import { PanelCard } from '../components/UiPrimitives.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   WorldMapCanvas,
+  derivePlayerBaseAirportIds,
   resolveLocalizedAirportName,
   type MapAirportView,
   type MapFlightView,
+  type MapLabelMode,
   type MapProjectionMode,
   type MapRouteView,
 } from '../map/index.js';
@@ -23,6 +25,8 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
   const { t } = useTranslation('common');
   const mapProjection = useAppStore((s) => s.mapProjection);
   const setMapProjection = useAppStore((s) => s.setMapProjection);
+  const mapLabelMode = useAppStore((s) => s.mapLabelMode);
+  const setMapLabelMode = useAppStore((s) => s.setMapLabelMode);
   const mapRouteFilter = useAppStore((s) => s.mapRouteFilter);
   const setMapRouteFilter = useAppStore((s) => s.setMapRouteFilter);
   const selectedAirportId = useAppStore((s) => s.selectedAirportId);
@@ -31,21 +35,35 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'public');
+  const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
+
+  const fleet = fleetQuery.data?.fleet;
+  const baseAirportIds = useMemo(
+    () =>
+      derivePlayerBaseAirportIds({
+        homeAirportId: world.player.homeAirportId,
+        ...(fleet ? { fleet } : {}),
+      }),
+    [world.player.homeAirportId, fleet],
+  );
 
   const mapAirports: readonly MapAirportView[] = useMemo(() => {
     return (airportsQuery.data?.airports ?? []).map((ap) => ({
       id: ap.id,
       iataCode: ap.iataCode,
+      icaoCode: ap.icaoCode,
       name: ap.name,
       ...(ap.localizedNames ? { localizedNames: ap.localizedNames } : {}),
       city: ap.city,
+      country: ap.country,
       region: ap.region,
       lon: ap.longitudeMicrodeg / 1_000_000,
       lat: ap.latitudeMicrodeg / 1_000_000,
-      isHub: ap.id === world.player.homeAirportId || ap.movementsPerHour >= 90,
+      isHub: baseAirportIds.has(ap.id) || ap.movementsPerHour >= 90,
       movementsPerHour: ap.movementsPerHour,
+      populationCatchment: ap.populationCatchment,
     }));
-  }, [airportsQuery.data?.airports, world.player.homeAirportId]);
+  }, [airportsQuery.data?.airports, baseAirportIds]);
 
   const airportById = useMemo(() => {
     const map = new Map<string, MapAirportView>();
@@ -128,6 +146,50 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
               <option value="mercator">{t('map.projectionMercator')}</option>
             </select>
 
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-300">{t('map.labelsLabel')}</span>
+              <div
+                role="group"
+                aria-label={t('map.labelsLabel')}
+                data-testid="live-map-label-mode"
+                className="inline-flex overflow-hidden rounded border border-slate-700 bg-slate-950"
+              >
+                {(
+                  [
+                    { value: 'city', labelKey: 'map.labelModeCity' },
+                    { value: 'iata', labelKey: 'map.labelModeIata' },
+                    { value: 'icao', labelKey: 'map.labelModeIcao' },
+                    { value: 'none', labelKey: 'map.labelModeOff' },
+                  ] as const satisfies readonly {
+                    readonly value: MapLabelMode;
+                    readonly labelKey: string;
+                  }[]
+                ).map((opt, idx) => {
+                  const active = mapLabelMode === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      data-testid={`map-label-mode-${opt.value}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setMapLabelMode(opt.value);
+                      }}
+                      className={`px-2 py-1 text-xs font-medium transition ${
+                        idx > 0 ? 'border-l border-slate-700' : ''
+                      } ${
+                        active
+                          ? 'bg-sky-600 text-white'
+                          : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
+                      }`}
+                    >
+                      {t(opt.labelKey)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <label htmlFor="live-map-filter" className="text-slate-300">
               {t('map.filterLabel')}
             </label>
@@ -157,6 +219,8 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
             simMinute={world.simMinute}
             projection={mapProjection}
             locale={locale}
+            labelMode={mapLabelMode}
+            baseAirportIds={baseAirportIds}
             selectedAirportId={selectedAirportId}
             onSelectAirport={setSelectedAirportId}
             heightPx={480}
