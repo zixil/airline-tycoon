@@ -1,5 +1,6 @@
-import type { Feature, FeatureCollection, LineString, Point, Polygon } from 'geojson';
+import type { Feature, FeatureCollection, GeoJsonProperties, LineString, Point, Polygon, Position } from 'geojson';
 import type { ExpressionSpecification, StyleSpecification } from 'maplibre-gl';
+import worldBasemapRaw from '../../../../data/fixtures/world-basemap-offline-v1.geojson?raw';
 import {
   buildMultiAirportCityIndex,
   computeAirportDotVisualMeta,
@@ -9,209 +10,357 @@ import {
 import type { MapAirportView, MapProjectionMode } from './types.js';
 
 export const BASEMAP_LAND_SOURCE_ID = 'offline-world-land';
+export const BASEMAP_BORDERS_SOURCE_ID = 'offline-world-borders';
 export const BASEMAP_GRATICULE_SOURCE_ID = 'offline-world-graticule';
+export const COUNTRY_FILL_LAYER_ID = 'country-fill';
+export const COUNTRY_COASTLINE_LAYER_ID = 'country-coastline';
+export const COUNTRY_BORDERS_LAYER_ID = 'country-borders';
 export const AIRPORTS_SOURCE_ID = 'world-airports';
 export const AIRPORT_CLUSTER_LAYER_ID = 'airport-clusters';
 export const AIRPORT_POINT_LAYER_ID = 'airport-points';
 export const AIRPORT_HUB_HALO_LAYER_ID = 'airport-hub-halo';
 
-interface LandFeatureSpec {
+export interface OfflineCountryLabelAnchor {
   readonly id: string;
-  readonly name: string;
-  readonly region: string;
-  readonly ring: readonly (readonly [number, number])[];
+  readonly countryCode: string | null;
+  readonly nameEn: string;
+  readonly nameZh: string;
+  readonly labelRank: number;
+  readonly lon: number;
+  readonly lat: number;
+}
+
+export interface ParsedOfflineBasemap {
+  readonly countries: FeatureCollection<Polygon>;
+  readonly borders: FeatureCollection<LineString>;
+  readonly labels: readonly OfflineCountryLabelAnchor[];
+}
+
+export interface VisibleCountryLabelDatum {
+  readonly id: string;
+  readonly countryCode: string | null;
+  readonly text: string;
+  readonly lon: number;
+  readonly lat: number;
+  readonly labelRank: number;
+  readonly size: number;
+  readonly highlighted: boolean;
+}
+
+export function normalizeIso2CountryCode(country: string | null | undefined): string | null {
+  if (!country) {
+    return null;
+  }
+  const normalized = country.trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(normalized) ? normalized : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseCoord(coord: unknown): Position {
+  if (
+    !Array.isArray(coord) ||
+    coord.length < 2 ||
+    typeof coord[0] !== 'number' ||
+    !Number.isFinite(coord[0]) ||
+    typeof coord[1] !== 'number' ||
+    !Number.isFinite(coord[1])
+  ) {
+    throw new Error('Invalid offline basemap coordinate: expected finite [lon, lat]');
+  }
+  return [coord[0], coord[1]];
+}
+
+function parseRing(ring: unknown): Position[] {
+  if (!Array.isArray(ring) || ring.length < 4) {
+    throw new Error('Invalid offline basemap ring: expected at least 4 coordinates');
+  }
+  return ring.map(parseCoord);
+}
+
+function parseLine(line: unknown): Position[] {
+  if (!Array.isArray(line) || line.length < 2) {
+    throw new Error('Invalid offline basemap line: expected at least 2 coordinates');
+  }
+  return line.map(parseCoord);
+}
+
+function parsePolygonRings(coordinates: unknown): Position[][] {
+  if (!Array.isArray(coordinates) || coordinates.length === 0) {
+    throw new Error('Invalid offline basemap polygon: expected non-empty rings array');
+  }
+  return coordinates.map(parseRing);
 }
 
 /**
- * Project-original offline world landmasses matching `data/fixtures/world-basemap-offline-v1.geojson`
- * (`PROJECT-ORIGINAL-OFFLINE-BASEMAP-V1`). Bundled directly so offline local play makes zero network requests.
+ * Parses and validates an offline world basemap GeoJSON payload, partitioning all three
+ * feature kinds (`country` polygons, `border` lines, and `country_label` points) while
+ * rejecting genuinely invalid or unsupported geometry types.
  */
-const OFFLINE_LAND_SPECS: readonly LandFeatureSpec[] = [
-  {
-    id: 'north-america',
-    name: 'North America',
-    region: 'NA',
-    ring: [
-      [-166, 65], [-162, 55], [-148, 60], [-136, 58], [-128, 50], [-124, 42],
-      [-120, 34], [-112, 24], [-105, 20], [-92, 15], [-83, 9], [-78, 8],
-      [-82, 14], [-88, 21], [-97, 22], [-95, 29], [-82, 25], [-80, 32],
-      [-75, 36], [-70, 42], [-60, 46], [-55, 52], [-64, 60], [-78, 62],
-      [-82, 52], [-94, 58], [-92, 68], [-115, 70], [-140, 70], [-160, 71],
-      [-166, 65],
-    ],
-  },
-  {
-    id: 'greenland',
-    name: 'Greenland',
-    region: 'NA',
-    ring: [
-      [-52, 60], [-44, 60], [-36, 66], [-22, 72], [-18, 80], [-35, 83],
-      [-58, 81], [-70, 76], [-56, 68], [-52, 60],
-    ],
-  },
-  {
-    id: 'cuba-caribbean',
-    name: 'Caribbean',
-    region: 'NA',
-    ring: [
-      [-84, 22], [-75, 20], [-74, 21], [-80, 23], [-84, 22],
-    ],
-  },
-  {
-    id: 'south-america',
-    name: 'South America',
-    region: 'SA',
-    ring: [
-      [-78, 9], [-81, -4], [-77, -12], [-71, -18], [-72, -35], [-74, -48],
-      [-68, -55], [-63, -42], [-57, -35], [-48, -26], [-39, -14], [-35, -6],
-      [-48, 0], [-56, 6], [-65, 11], [-75, 11], [-78, 9],
-    ],
-  },
-  {
-    id: 'europe-asia',
-    name: 'Eurasia',
-    region: 'EU-AS',
-    ring: [
-      [-9, 37], [-5, 36], [3, 43], [12, 42], [16, 38], [23, 37], [28, 41],
-      [26, 36], [36, 36], [35, 31], [39, 21], [44, 13], [54, 17], [59, 22],
-      [51, 26], [56, 27], [66, 25], [73, 19], [77, 8], [80, 14], [88, 22],
-      [96, 16], [100, 7], [103, 1], [104, 10], [109, 13], [107, 21],
-      [116, 22], [122, 31], [120, 38], [126, 35], [129, 36], [131, 43],
-      [141, 48], [142, 55], [156, 51], [162, 60], [178, 66], [170, 70],
-      [145, 72], [115, 74], [95, 76], [70, 72], [50, 69], [36, 69],
-      [28, 71], [18, 69], [10, 64], [5, 59], [11, 56], [18, 60], [22, 64],
-      [28, 60], [18, 54], [9, 54], [4, 52], [-4, 48], [-1, 44], [-9, 43],
-      [-9, 37],
-    ],
-  },
-  {
-    id: 'british-isles',
-    name: 'British Isles',
-    region: 'EU',
-    ring: [
-      [-6, 50], [1, 51], [1, 53], [-2, 58], [-6, 58], [-6, 54], [-10, 52], [-6, 50],
-    ],
-  },
-  {
-    id: 'iceland',
-    name: 'Iceland',
-    region: 'EU',
-    ring: [
-      [-24, 64], [-14, 64], [-14, 66], [-23, 66], [-24, 64],
-    ],
-  },
-  {
-    id: 'africa',
-    name: 'Africa',
-    region: 'AF',
-    ring: [
-      [-17, 15], [-14, 8], [-5, 5], [6, 4], [10, -2], [14, -15], [18, -34],
-      [28, -33], [35, -24], [41, -12], [41, -2], [51, 11], [43, 12],
-      [38, 22], [33, 31], [22, 33], [11, 37], [0, 36], [-6, 35], [-13, 27],
-      [-17, 15],
-    ],
-  },
-  {
-    id: 'madagascar',
-    name: 'Madagascar',
-    region: 'AF',
-    ring: [
-      [44, -25], [47, -25], [50, -15], [49, -12], [44, -18], [44, -25],
-    ],
-  },
-  {
-    id: 'japan',
-    name: 'Japan',
-    region: 'AS',
-    ring: [
-      [130, 31], [134, 34], [140, 35], [142, 41], [145, 44], [141, 45],
-      [139, 39], [135, 36], [130, 34], [130, 31],
-    ],
-  },
-  {
-    id: 'taiwan',
-    name: 'Taiwan',
-    region: 'AS',
-    ring: [
-      [120, 22], [122, 22], [122, 25], [120, 25], [120, 22],
-    ],
-  },
-  {
-    id: 'philippines',
-    name: 'Philippines',
-    region: 'AS',
-    ring: [
-      [120, 14], [123, 12], [126, 7], [125, 13], [122, 18], [120, 18], [120, 14],
-    ],
-  },
-  {
-    id: 'sumatra-java',
-    name: 'Sumatra-Java',
-    region: 'AS',
-    ring: [
-      [95, 5], [101, 0], [106, -6], [114, -8], [114, -7], [105, -5], [99, 2], [95, 5],
-    ],
-  },
-  {
-    id: 'borneo',
-    name: 'Borneo',
-    region: 'AS',
-    ring: [
-      [109, -3], [116, -4], [119, 1], [117, 7], [112, 3], [109, 1], [109, -3],
-    ],
-  },
-  {
-    id: 'new-guinea',
-    name: 'New Guinea',
-    region: 'OC',
-    ring: [
-      [132, -2], [141, -8], [150, -10], [148, -7], [141, -3], [134, -1], [132, -2],
-    ],
-  },
-  {
-    id: 'australia',
-    name: 'Australia',
-    region: 'OC',
-    ring: [
-      [114, -22], [115, -34], [128, -32], [138, -35], [147, -38], [153, -28],
-      [145, -15], [142, -11], [136, -12], [129, -15], [122, -18], [114, -22],
-    ],
-  },
-  {
-    id: 'new-zealand',
-    name: 'New Zealand',
-    region: 'OC',
-    ring: [
-      [167, -46], [171, -44], [176, -39], [174, -35], [172, -40], [167, -45], [167, -46],
-    ],
-  },
-  {
-    id: 'antarctica',
-    name: 'Antarctica',
-    region: 'AQ',
-    ring: [
-      [-180, -84], [180, -84], [180, -72], [140, -67], [90, -67], [40, -68],
-      [0, -70], [-55, -64], [-70, -73], [-120, -74], [-180, -75], [-180, -84],
-    ],
-  },
-];
+export function parseOfflineBasemapGeoJson(rawGeoJson: string): ParsedOfflineBasemap {
+  const parsed: unknown = JSON.parse(rawGeoJson);
+  if (!isRecord(parsed) || parsed.type !== 'FeatureCollection' || !Array.isArray(parsed.features)) {
+    throw new Error('Invalid offline basemap GeoJSON: expected a FeatureCollection');
+  }
 
-export function buildOfflineWorldLandGeoJson(): FeatureCollection<Polygon> {
+  const countries: Feature<Polygon>[] = [];
+  const borders: Feature<LineString>[] = [];
+  const labels: OfflineCountryLabelAnchor[] = [];
+
+  for (let idx = 0; idx < parsed.features.length; idx += 1) {
+    const rawFeature: unknown = parsed.features[idx];
+    if (!isRecord(rawFeature) || rawFeature.type !== 'Feature' || !isRecord(rawFeature.geometry)) {
+      throw new Error('Invalid offline basemap feature: expected Feature with geometry');
+    }
+
+    const properties: GeoJsonProperties = isRecord(rawFeature.properties)
+      ? { ...rawFeature.properties }
+      : null;
+    const featureKind =
+      properties && typeof properties.featureKind === 'string' ? properties.featureKind : null;
+    const { type: geometryType, coordinates } = rawFeature.geometry;
+
+    if (geometryType === 'Polygon') {
+      if (featureKind === null || featureKind === 'country') {
+        countries.push({
+          type: 'Feature',
+          properties,
+          geometry: {
+            type: 'Polygon',
+            coordinates: parsePolygonRings(coordinates),
+          },
+        });
+      }
+    } else if (geometryType === 'MultiPolygon') {
+      if (!Array.isArray(coordinates) || coordinates.length === 0) {
+        throw new Error('Invalid offline basemap MultiPolygon: expected non-empty polygons array');
+      }
+      if (featureKind === null || featureKind === 'country') {
+        for (const polygonCoords of coordinates) {
+          countries.push({
+            type: 'Feature',
+            properties: properties ? { ...properties } : null,
+            geometry: {
+              type: 'Polygon',
+              coordinates: parsePolygonRings(polygonCoords),
+            },
+          });
+        }
+      }
+    } else if (geometryType === 'LineString') {
+      const lineCoords = parseLine(coordinates);
+      if (featureKind === null || featureKind === 'border') {
+        borders.push({
+          type: 'Feature',
+          properties,
+          geometry: {
+            type: 'LineString',
+            coordinates: lineCoords,
+          },
+        });
+      }
+    } else if (geometryType === 'MultiLineString') {
+      if (!Array.isArray(coordinates) || coordinates.length === 0) {
+        throw new Error('Invalid offline basemap MultiLineString: expected non-empty lines array');
+      }
+      for (const lineCoords of coordinates) {
+        const parsedLine = parseLine(lineCoords);
+        if (featureKind === null || featureKind === 'border') {
+          borders.push({
+            type: 'Feature',
+            properties: properties ? { ...properties } : null,
+            geometry: {
+              type: 'LineString',
+              coordinates: parsedLine,
+            },
+          });
+        }
+      }
+    } else if (geometryType === 'Point') {
+      const [lon, lat] = parseCoord(coordinates);
+      if (featureKind === null || featureKind === 'country_label') {
+        const rawCode =
+          properties && typeof properties.countryCode === 'string'
+            ? properties.countryCode
+            : properties && typeof properties.country === 'string'
+              ? properties.country
+              : null;
+        const countryCode = normalizeIso2CountryCode(rawCode);
+        const nameEn =
+          properties && typeof properties.nameEn === 'string'
+            ? properties.nameEn.trim()
+            : properties && typeof properties.name === 'string'
+              ? properties.name.trim()
+              : '';
+        const nameZh =
+          properties && typeof properties.nameZh === 'string' && properties.nameZh.trim().length > 0
+            ? properties.nameZh.trim()
+            : nameEn;
+        const labelRank =
+          properties && typeof properties.labelRank === 'number' && Number.isFinite(properties.labelRank)
+            ? properties.labelRank
+            : 5;
+        if (nameEn.length > 0 || nameZh.length > 0) {
+          labels.push({
+            id: `country-lbl-${countryCode ?? String(idx)}-${String(idx)}`,
+            countryCode,
+            nameEn,
+            nameZh,
+            labelRank,
+            lon: lon ?? 0,
+            lat: lat ?? 0,
+          });
+        }
+      }
+    } else {
+      throw new Error(`Unsupported offline basemap geometry type: ${String(geometryType)}`);
+    }
+  }
+
   return {
-    type: 'FeatureCollection',
-    features: OFFLINE_LAND_SPECS.map((spec) => ({
-      type: 'Feature',
-      properties: {
-        id: spec.id,
-        name: spec.name,
-        region: spec.region,
-      },
-      geometry: {
-        type: 'Polygon',
-        coordinates: [spec.ring.map(([lon, lat]) => [lon, lat])],
-      },
-    })),
+    countries: {
+      type: 'FeatureCollection',
+      features: countries,
+    },
+    borders: {
+      type: 'FeatureCollection',
+      features: borders,
+    },
+    labels,
   };
+}
+
+/**
+ * Parses and validates an offline world landmass GeoJSON payload into `Polygon` features,
+ * normalizing any `MultiPolygon` features so single-polygon consumers remain compatible.
+ */
+export function parseOfflineWorldLandGeoJson(rawGeoJson: string): FeatureCollection<Polygon> {
+  return parseOfflineBasemapGeoJson(rawGeoJson).countries;
+}
+
+let cachedBuiltInBasemap: ParsedOfflineBasemap | null = null;
+
+/**
+ * Returns the parsed built-in offline basemap (`countries`, `borders`, `labels`) sourced from
+ * `data/fixtures/world-basemap-offline-v1.geojson` and bundled inline with zero network requests.
+ */
+export function getOfflineBasemapData(): ParsedOfflineBasemap {
+  cachedBuiltInBasemap ??= parseOfflineBasemapGeoJson(worldBasemapRaw);
+  return cachedBuiltInBasemap;
+}
+
+/**
+ * Offline world country polygons sourced from `data/fixtures/world-basemap-offline-v1.geojson`
+ * and bundled inline so offline local play makes zero network requests.
+ */
+export function buildOfflineWorldLandGeoJson(): FeatureCollection<Polygon> {
+  return getOfflineBasemapData().countries;
+}
+
+/**
+ * Offline international land border lines sourced from `data/fixtures/world-basemap-offline-v1.geojson`.
+ */
+export function buildOfflineWorldBordersGeoJson(): FeatureCollection<LineString> {
+  return getOfflineBasemapData().borders;
+}
+
+/**
+ * Offline bilingual country label anchor points sourced from `data/fixtures/world-basemap-offline-v1.geojson`.
+ */
+export function getOfflineCountryLabels(): readonly OfflineCountryLabelAnchor[] {
+  return getOfflineBasemapData().labels;
+}
+
+export function maxCountryLabelRankForZoom(zoom: number): number {
+  if (zoom < 1.1) return 0;
+  if (zoom < 2.2) return 2;
+  if (zoom < 3.4) return 3;
+  if (zoom < 4.6) return 4;
+  if (zoom < 5.8) return 5;
+  return 7;
+}
+
+export function selectVisibleCountryLabels(
+  anchors: readonly OfflineCountryLabelAnchor[],
+  options: {
+    readonly locale: 'en' | 'zh-CN';
+    readonly zoom: number;
+    readonly highlightedCountryIso2?: string | null;
+    readonly isVisible?: (lon: number, lat: number) => boolean;
+  },
+): readonly VisibleCountryLabelDatum[] {
+  const maxRank = maxCountryLabelRankForZoom(options.zoom);
+  const highlightedIso2 = normalizeIso2CountryCode(options.highlightedCountryIso2);
+  if (maxRank === 0 && !highlightedIso2) {
+    return [];
+  }
+
+  const results: VisibleCountryLabelDatum[] = [];
+  for (const anchor of anchors) {
+    const highlighted =
+      highlightedIso2 !== null &&
+      anchor.countryCode !== null &&
+      anchor.countryCode === highlightedIso2;
+    if (!highlighted && anchor.labelRank > maxRank) {
+      continue;
+    }
+    if (options.isVisible && !options.isVisible(anchor.lon, anchor.lat)) {
+      continue;
+    }
+    const text = options.locale === 'zh-CN' ? anchor.nameZh || anchor.nameEn : anchor.nameEn || anchor.nameZh;
+    if (!text) continue;
+    results.push({
+      id: anchor.id,
+      countryCode: anchor.countryCode,
+      text,
+      lon: anchor.lon,
+      lat: anchor.lat,
+      labelRank: anchor.labelRank,
+      size: highlighted ? 12.5 : anchor.labelRank <= 2 ? 11.5 : anchor.labelRank <= 4 ? 10.5 : 9.5,
+      highlighted,
+    });
+  }
+  return results;
+}
+
+export function buildCountryFillColorExpression(
+  highlightedCountryIso2: string | null,
+): ExpressionSpecification {
+  const baseColorExpr: ExpressionSpecification = [
+    'match',
+    ['get', 'colorGroup'],
+    0,
+    '#16273b',
+    1,
+    '#182b40',
+    2,
+    '#1b2f45',
+    3,
+    '#172a3e',
+    4,
+    '#1a2d42',
+    5,
+    '#152638',
+    '#182b40',
+  ];
+
+  const normalizedIso2 = normalizeIso2CountryCode(highlightedCountryIso2);
+  if (!normalizedIso2) {
+    return baseColorExpr;
+  }
+
+  return [
+    'case',
+    [
+      'any',
+      ['==', ['get', 'country'], normalizedIso2],
+      ['==', ['get', 'countryCode'], normalizedIso2],
+    ],
+    '#274c73',
+    baseColorExpr,
+  ];
 }
 
 /**
@@ -259,6 +408,7 @@ export interface BuildAirportsGeoJsonOptions {
   readonly activeRouteEndpointIds?: ReadonlySet<string>;
   readonly selectedAirportId?: string | null;
   readonly hoveredAirportId?: string | null;
+  readonly selectedCountryIso2?: string | null;
 }
 
 export function buildAirportsGeoJson(
@@ -367,8 +517,18 @@ export function buildOfflineMapStyle(
   airportOptions?: BuildAirportsGeoJsonOptions,
 ): StyleSpecification {
   const landGeoJson: FeatureCollection = buildOfflineWorldLandGeoJson();
+  const bordersGeoJson: FeatureCollection = buildOfflineWorldBordersGeoJson();
   const graticuleGeoJson: FeatureCollection = buildOfflineGraticuleGeoJson();
   const airportsGeoJson: FeatureCollection = buildAirportsGeoJson(airports, airportOptions);
+
+  const selectedAirport =
+    airportOptions?.selectedAirportId !== undefined && airportOptions.selectedAirportId !== null
+      ? airports.find((a) => a.id === airportOptions.selectedAirportId)
+      : undefined;
+  const highlightedCountryIso2 =
+    airportOptions?.selectedCountryIso2 !== undefined
+      ? normalizeIso2CountryCode(airportOptions.selectedCountryIso2)
+      : normalizeIso2CountryCode(selectedAirport?.country);
 
   const dotTargetFillOpacity: ExpressionSpecification = [
     'case',
@@ -412,6 +572,10 @@ export function buildOfflineMapStyle(
       [BASEMAP_LAND_SOURCE_ID]: {
         type: 'geojson',
         data: landGeoJson,
+      },
+      [BASEMAP_BORDERS_SOURCE_ID]: {
+        type: 'geojson',
+        data: bordersGeoJson,
       },
       [BASEMAP_GRATICULE_SOURCE_ID]: {
         type: 'geojson',
@@ -457,21 +621,31 @@ export function buildOfflineMapStyle(
         },
       },
       {
-        id: 'land-fill',
+        id: COUNTRY_FILL_LAYER_ID,
         type: 'fill',
         source: BASEMAP_LAND_SOURCE_ID,
         paint: {
-          'fill-color': '#182b40',
+          'fill-color': buildCountryFillColorExpression(highlightedCountryIso2),
           'fill-antialias': true,
         },
       },
       {
-        id: 'land-coastline',
+        id: COUNTRY_COASTLINE_LAYER_ID,
         type: 'line',
         source: BASEMAP_LAND_SOURCE_ID,
         paint: {
           'line-color': '#35567a',
-          'line-width': 1.1,
+          'line-width': 0.9,
+        },
+      },
+      {
+        id: COUNTRY_BORDERS_LAYER_ID,
+        type: 'line',
+        source: BASEMAP_BORDERS_SOURCE_ID,
+        paint: {
+          'line-color': '#4c7194',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.55, 5, 1.05],
+          'line-opacity': 0.65,
         },
       },
       {

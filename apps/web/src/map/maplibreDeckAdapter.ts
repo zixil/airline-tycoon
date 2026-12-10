@@ -23,8 +23,14 @@ import {
 import {
   AIRPORTS_SOURCE_ID,
   AIRPORT_POINT_LAYER_ID,
+  COUNTRY_FILL_LAYER_ID,
   buildAirportsGeoJson,
+  buildCountryFillColorExpression,
   buildOfflineMapStyle,
+  getOfflineCountryLabels,
+  normalizeIso2CountryCode,
+  selectVisibleCountryLabels,
+  type VisibleCountryLabelDatum,
 } from './offlineBasemap.js';
 import type {
   CardinalProbeScreenMeasurement,
@@ -237,6 +243,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private cachedDotMinZoomKey = '';
   private cachedDotMinZooms: ReadonlyMap<string, number> = new Map();
   private hoveredAirportId: AirportId | null = null;
+  private cachedHighlightedCountryIso2: string | null = null;
+  private cachedCountryLabelKey = '';
+  private cachedCountryLabelLayer: TextLayer<VisibleCountryLabelDatum> | null = null;
   private cachedLabelKey = '';
   private cachedLabels: readonly LabelDatum[] = [];
   private cachedLabelLayer: TextLayer<LabelDatum> | null = null;
@@ -279,6 +288,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.map.setProjection({ type: this.projection });
     }
     this.syncAirportGeoJsonSourceIfNeeded();
+    this.syncCountryHighlightIfNeeded();
     this.syncOverlayLayers();
     this.flushTelemetry();
   };
@@ -375,6 +385,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.cachedCityIndex = buildMultiAirportCityIndex(initialProps.airports);
     this.ensureDotMinZoomsUpToDate(initialProps);
     this.cachedAirportsSourceKey = this.computeAirportsSourceKey(initialProps);
+    this.cachedHighlightedCountryIso2 = this.resolveSelectedCountryIso2(initialProps);
 
     const initialStyle = buildOfflineMapStyle(initialProps.airports, initialProps.projection, {
       cityIndex: this.cachedCityIndex,
@@ -385,6 +396,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       activeRouteEndpointIds: this.cachedActiveRouteEndpointIds,
       selectedAirportId: initialProps.selectedAirportId ?? null,
       hoveredAirportId: this.hoveredAirportId,
+      selectedCountryIso2: this.cachedHighlightedCountryIso2,
     });
     const cam = initialProps.initialCamera ?? {
       centerLon: 15,
@@ -455,6 +467,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
     if (this.styleLoaded) {
       this.syncAirportGeoJsonSourceIfNeeded();
+      this.syncCountryHighlightIfNeeded();
     }
 
     if (prevProjection !== nextProps.projection && this.styleLoaded) {
@@ -632,6 +645,32 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     return `${String(this.airportsRefVersion)}|${String(props.airports.length)}|${baseKey}|${routeEndKey}|${props.selectedAirportId ?? ''}|${this.hoveredAirportId ?? ''}`;
   }
 
+  private resolveSelectedCountryIso2(props: MapRendererProps): string | null {
+    if (!props.selectedAirportId) {
+      return null;
+    }
+    const selected = props.airports.find((ap) => ap.id === props.selectedAirportId);
+    return normalizeIso2CountryCode(selected?.country);
+  }
+
+  private syncCountryHighlightIfNeeded(): void {
+    if (!this.map || !this.props || !this.styleLoaded) {
+      return;
+    }
+    const nextIso2 = this.resolveSelectedCountryIso2(this.props);
+    if (nextIso2 === this.cachedHighlightedCountryIso2) {
+      return;
+    }
+    this.cachedHighlightedCountryIso2 = nextIso2;
+    if (this.map.getLayer(COUNTRY_FILL_LAYER_ID)) {
+      this.map.setPaintProperty(
+        COUNTRY_FILL_LAYER_ID,
+        'fill-color',
+        buildCountryFillColorExpression(nextIso2),
+      );
+    }
+  }
+
   private syncAirportGeoJsonSourceIfNeeded(): void {
     if (!this.map || !this.props || !this.styleLoaded) {
       return;
@@ -746,6 +785,59 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     });
 
     const hasProbes = positionedFlights.some((f) => f.staticProbe !== undefined);
+    const zoom = mapRef.getZoom();
+    const highlightedCountryIso2 = this.resolveSelectedCountryIso2(this.props);
+
+    if (hasProbes) {
+      if (this.cachedCountryLabelKey !== 'probes') {
+        this.cachedCountryLabelKey = 'probes';
+        this.cachedCountryLabelLayer = null;
+      }
+    } else {
+      const visibleCountryLabels = selectVisibleCountryLabels(getOfflineCountryLabels(), {
+        locale,
+        zoom,
+        highlightedCountryIso2,
+        isVisible: (lon, lat) => computeHemisphereVisibility(mapRef, this.projection, lon, lat),
+      });
+      const countrySigParts: string[] = [locale, highlightedCountryIso2 ?? ''];
+      for (const lbl of visibleCountryLabels) {
+        countrySigParts.push(lbl.id);
+      }
+      const countrySignature = countrySigParts.join('|');
+      if (this.cachedCountryLabelKey !== countrySignature) {
+        this.cachedCountryLabelKey = countrySignature;
+        this.cachedCountryLabelLayer =
+          visibleCountryLabels.length > 0
+            ? new TextLayer<VisibleCountryLabelDatum>({
+                id: 'offline-country-labels',
+                data: visibleCountryLabels,
+                characterSet: 'auto',
+                fontFamily: CJK_FALLBACK_FONT_FAMILY,
+                fontWeight: '500',
+                fontSettings: {
+                  sdf: true,
+                  fontSize: 32,
+                  buffer: 4,
+                  radius: 8,
+                },
+                getPosition: (d) => [d.lon, d.lat, 0],
+                getText: (d) => d.text,
+                getColor: (d) => (d.highlighted ? [186, 230, 253, 215] : [148, 179, 209, 145]),
+                getSize: (d) => d.size,
+                sizeUnits: 'pixels',
+                outlineWidth: 2,
+                outlineColor: [11, 24, 41, 205],
+                billboard: true,
+                pickable: false,
+                parameters: {
+                  depthWriteEnabled: false,
+                },
+              })
+            : null;
+      }
+    }
+
     const nextLabels: LabelDatum[] = [];
     let labelSignature: string;
 
@@ -770,7 +862,6 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       }
     } else {
       const labelMode = this.props.labelMode ?? 'city';
-      const zoom = mapRef.getZoom();
       const canvas = mapRef.getCanvas();
       const viewportWidth = canvas.clientWidth || canvas.width || 960;
       const viewportHeight = canvas.clientHeight || canvas.height || 520;
@@ -862,6 +953,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     });
 
     const layers = [];
+    if (this.cachedCountryLabelLayer) {
+      layers.push(this.cachedCountryLabelLayer);
+    }
     if (this.cachedRouteLayer) {
       layers.push(this.cachedRouteLayer);
     }

@@ -1,13 +1,26 @@
 import { asAirportId } from '@airline-tycoon/shared';
 import { describe, expect, it } from 'vitest';
+import worldBasemapRaw from '../../../../data/fixtures/world-basemap-offline-v1.geojson?raw';
 import {
   AIRPORTS_SOURCE_ID,
   AIRPORT_HUB_HALO_LAYER_ID,
   AIRPORT_POINT_LAYER_ID,
+  BASEMAP_BORDERS_SOURCE_ID,
+  BASEMAP_LAND_SOURCE_ID,
+  COUNTRY_BORDERS_LAYER_ID,
+  COUNTRY_COASTLINE_LAYER_ID,
+  COUNTRY_FILL_LAYER_ID,
   buildAirportsGeoJson,
+  buildCountryFillColorExpression,
   buildOfflineGraticuleGeoJson,
   buildOfflineMapStyle,
+  buildOfflineWorldBordersGeoJson,
   buildOfflineWorldLandGeoJson,
+  getOfflineBasemapData,
+  getOfflineCountryLabels,
+  normalizeIso2CountryCode,
+  parseOfflineBasemapGeoJson,
+  selectVisibleCountryLabels,
 } from './offlineBasemap.js';
 import type { MapAirportView } from './types.js';
 
@@ -57,6 +70,19 @@ describe('apps/web/src/map offline basemap and zero-network style', () => {
     if (baseHaloLayer?.type === 'circle') {
       expect(baseHaloLayer.filter).toEqual(['==', ['get', 'isBase'], 1]);
     }
+
+    expect(style.sources[BASEMAP_LAND_SOURCE_ID]?.type).toBe('geojson');
+    expect(style.sources[BASEMAP_BORDERS_SOURCE_ID]?.type).toBe('geojson');
+
+    const layerIds = style.layers.map((l) => l.id);
+    const fillIdx = layerIds.indexOf(COUNTRY_FILL_LAYER_ID);
+    const coastIdx = layerIds.indexOf(COUNTRY_COASTLINE_LAYER_ID);
+    const bordersIdx = layerIds.indexOf(COUNTRY_BORDERS_LAYER_ID);
+    const airportIdx = layerIds.indexOf(AIRPORT_POINT_LAYER_ID);
+    expect(fillIdx).toBeGreaterThan(-1);
+    expect(coastIdx).toBeGreaterThan(fillIdx);
+    expect(bordersIdx).toBeGreaterThan(coastIdx);
+    expect(airportIdx).toBeGreaterThan(bordersIdx);
   });
 
   it('sorts GeoJSON airport features ascending by sortKey so hubs, bases, and selected draw on top', () => {
@@ -124,9 +150,29 @@ describe('apps/web/src/map offline basemap and zero-network style', () => {
     }
   });
 
-  it('builds valid closed world landmass rings and graticule lines within globe/mercator bounds', () => {
+  it('parses compact offline GeoJSON into valid countries, borders, labels, and preserves small sovereign states', () => {
+    const byteLength = new TextEncoder().encode(worldBasemapRaw).byteLength;
+    expect(byteLength).toBeGreaterThan(10_000);
+    expect(byteLength).toBeLessThanOrEqual(2 * 1024 * 1024);
+
+    const parsed = getOfflineBasemapData();
     const land = buildOfflineWorldLandGeoJson();
-    expect(land.features.length).toBeGreaterThanOrEqual(15);
+    const borders = buildOfflineWorldBordersGeoJson();
+    const labels = getOfflineCountryLabels();
+
+    expect(parsed.countries).toBe(land);
+    expect(parsed.borders).toBe(borders);
+    expect(parsed.labels).toBe(labels);
+    expect(land.features.length).toBeGreaterThan(200);
+    expect(borders.features.length).toBeGreaterThan(100);
+    expect(labels.length).toBeGreaterThan(200);
+
+    const countryCodes = new Set(
+      land.features.map((f) => normalizeIso2CountryCode(String(f.properties?.countryCode ?? ''))),
+    );
+    for (const expectedIso2 of ['US', 'CN', 'GB', 'JP', 'AU', 'SG', 'HK', 'BH', 'MT']) {
+      expect(countryCodes.has(expectedIso2)).toBe(true);
+    }
 
     for (const feature of land.features) {
       expect(feature.geometry.type).toBe('Polygon');
@@ -140,13 +186,114 @@ describe('apps/web/src/map offline basemap and zero-network style', () => {
           const lat = coord[1] ?? 0;
           expect(lon).toBeGreaterThanOrEqual(-180);
           expect(lon).toBeLessThanOrEqual(180);
-          expect(lat).toBeGreaterThanOrEqual(-85);
-          expect(lat).toBeLessThanOrEqual(85);
+          expect(lat).toBeGreaterThanOrEqual(-90);
+          expect(lat).toBeLessThanOrEqual(90);
         }
       }
     }
 
+    for (const border of borders.features) {
+      expect(border.geometry.type).toBe('LineString');
+      expect(border.geometry.coordinates.length).toBeGreaterThanOrEqual(2);
+    }
+
     const graticule = buildOfflineGraticuleGeoJson();
     expect(graticule.features.length).toBeGreaterThanOrEqual(15);
+  });
+
+  it('highlights ISO country codes safely and selects bilingual country labels by zoom and labelRank', () => {
+    expect(normalizeIso2CountryCode('cn')).toBe('CN');
+    expect(normalizeIso2CountryCode(' US ')).toBe('US');
+    expect(normalizeIso2CountryCode('Cascadia')).toBeNull();
+    expect(normalizeIso2CountryCode(null)).toBeNull();
+
+    const highlightedExpr = buildCountryFillColorExpression('CN');
+    expect(JSON.stringify(highlightedExpr)).toContain('"CN"');
+
+    const syntheticExpr = buildCountryFillColorExpression('Cascadia');
+    expect(JSON.stringify(syntheticExpr)).not.toContain('Cascadia');
+
+    const labels = getOfflineCountryLabels();
+    const enLowZoom = selectVisibleCountryLabels(labels, { locale: 'en', zoom: 1.5 });
+    const zhLowZoom = selectVisibleCountryLabels(labels, { locale: 'zh-CN', zoom: 1.5 });
+    const enHighZoom = selectVisibleCountryLabels(labels, { locale: 'en', zoom: 6.0 });
+
+    expect(enLowZoom.length).toBeGreaterThan(10);
+    expect(enLowZoom.length).toBeLessThan(enHighZoom.length);
+    const cnEn = enLowZoom.find((l) => l.countryCode === 'CN');
+    const cnZh = zhLowZoom.find((l) => l.countryCode === 'CN');
+    expect(cnEn?.text).toMatch(/China/i);
+    expect(cnZh?.text).toBe('中华人民共和国');
+    expect(cnZh?.text).not.toBe(cnEn?.text);
+
+    const sgHighlighted = selectVisibleCountryLabels(labels, {
+      locale: 'en',
+      zoom: 1.5,
+      highlightedCountryIso2: 'SG',
+    });
+    expect(sgHighlighted.some((l) => l.countryCode === 'SG' && l.highlighted)).toBe(true);
+  });
+
+  it('partitions all three feature kinds and rejects malformed or unsupported geometry types', () => {
+    const mixedRaw = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { featureKind: 'country', country: 'NZ', countryCode: 'NZ', nameEn: 'New Zealand', nameZh: '新西兰' },
+          geometry: {
+            type: 'MultiPolygon',
+            coordinates: [
+              [[[170, -45], [172, -45], [172, -43], [170, -45]]],
+              [[[174, -40], [176, -40], [175, -38], [174, -40]]],
+            ],
+          },
+        },
+        {
+          type: 'Feature',
+          properties: { featureKind: 'border', borderFeatureCla: 'International boundary' },
+          geometry: {
+            type: 'MultiLineString',
+            coordinates: [
+              [[10, 45], [11, 46]],
+              [[12, 46], [13, 47]],
+            ],
+          },
+        },
+        {
+          type: 'Feature',
+          properties: { featureKind: 'country_label', country: 'NZ', countryCode: 'NZ', nameEn: 'New Zealand', nameZh: '新西兰', labelRank: 4 },
+          geometry: {
+            type: 'Point',
+            coordinates: [173, -41],
+          },
+        },
+      ],
+    });
+
+    const parsed = parseOfflineBasemapGeoJson(mixedRaw);
+    expect(parsed.countries.features).toHaveLength(2);
+    expect(parsed.borders.features).toHaveLength(2);
+    expect(parsed.labels).toHaveLength(1);
+    expect(parsed.labels[0]?.countryCode).toBe('NZ');
+    expect(parsed.labels[0]?.nameZh).toBe('新西兰');
+
+    expect(() => parseOfflineBasemapGeoJson('{"type":"Feature"}')).toThrow(
+      /expected a FeatureCollection/i,
+    );
+    expect(() =>
+      parseOfflineBasemapGeoJson(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              properties: {},
+              geometry: { type: 'GeometryCollection', geometries: [] },
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/Unsupported offline basemap geometry type/i);
   });
 });
