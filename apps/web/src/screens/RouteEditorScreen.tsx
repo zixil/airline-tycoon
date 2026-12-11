@@ -138,61 +138,30 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     [world.player.homeAirportId, world.player.operatingBaseIds],
   );
   const ownedBaseSet = useMemo(() => new Set<string>(ownedBaseIds), [ownedBaseIds]);
-  const pendingEstablishBaseSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const change of world.pendingBaseChanges) {
-      if (change.kind === 'EstablishBase') {
-        set.add(change.airportId);
-      }
-    }
-    return set;
-  }, [world.pendingBaseChanges]);
+  const ownedBaseAirports = useMemo(
+    () => airports.filter((ap) => ownedBaseSet.has(ap.id)),
+    [airports, ownedBaseSet]
+  )
 
-  // Effective Stop 1 (Base): locked to aircraft maintenance base in existing-aircraft mode
+  // Effective Stop 1 (Base): locked to aircraft maintenance base in existing-aircraft mode,
+  // and restricted to owned operating bases otherwise.
   const effectiveBaseAirportId = useMemo(() => {
     if (draft.assignmentMode === 'existing' && selectedAircraft) {
       return selectedAircraft.maintenanceBaseId;
     }
     const candidate = draft.stopAirportIds[0];
-    if (candidate && airportById.has(candidate)) {
+    if (candidate && ownedBaseSet.has(candidate)) {
       return candidate;
     }
     return ownedBaseIds[0] ?? world.player.homeAirportId;
   }, [
-    airportById,
     draft.assignmentMode,
     draft.stopAirportIds,
     ownedBaseIds,
+    ownedBaseSet,
     selectedAircraft,
     world.player.homeAirportId,
   ]);
-
-  const effectiveBaseIsOwned = ownedBaseSet.has(effectiveBaseAirportId);
-  const effectiveBaseIsPendingEstablish =
-    !effectiveBaseIsOwned && pendingEstablishBaseSet.has(effectiveBaseAirportId);
-  const effectiveBaseNeedsEstablish =
-    draft.assignmentMode === 'buy_and_schedule' &&
-    !effectiveBaseIsOwned &&
-    !effectiveBaseIsPendingEstablish;
-  const shouldBundleEstablishBase = effectiveBaseNeedsEstablish && draft.bundleEstablishBase;
-  const effectiveBaseIata =
-    airportById.get(effectiveBaseAirportId)?.iataCode ?? effectiveBaseAirportId;
-
-  const groupedBuyBaseAirports = useMemo(() => {
-    const owned: typeof airports = [];
-    const queued: typeof airports = [];
-    const other: typeof airports = [];
-    for (const ap of airports) {
-      if (ownedBaseSet.has(ap.id)) {
-        owned.push(ap);
-      } else if (pendingEstablishBaseSet.has(ap.id)) {
-        queued.push(ap);
-      } else {
-        other.push(ap);
-      }
-    }
-    return { owned, queued, other };
-  }, [airports, ownedBaseSet, pendingEstablishBaseSet]);
 
   const effectiveStopIds = useMemo(() => {
     const raw =
@@ -519,7 +488,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       airlineId: world.playerAirlineId,
       expectedVersion: world.stateVersion,
       aircraftRef,
-      ...(shouldBundleEstablishBase ? { establishBaseAirportId: effectiveBaseAirportId } : {}),
       ...(draft.assignmentMode === 'buy_and_schedule'
         ? {
             buyAircraft: {
@@ -870,33 +838,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   }}
                   className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                 >
-                  {groupedBuyBaseAirports.owned.length > 0 && (
-                    <optgroup label={t('common:routes.buyBaseOwnedGroup')}>
-                      {groupedBuyBaseAirports.owned.map((ap) => (
-                        <option key={ap.id} value={ap.id}>
-                          {ap.iataCode} — {ap.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {groupedBuyBaseAirports.queued.length > 0 && (
-                    <optgroup label={t('common:routes.buyBaseQueuedGroup')}>
-                      {groupedBuyBaseAirports.queued.map((ap) => (
-                        <option key={ap.id} value={ap.id}>
-                          {ap.iataCode} — {ap.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {groupedBuyBaseAirports.other.length > 0 && (
-                    <optgroup label={t('common:routes.buyBaseOtherGroup')}>
-                      {groupedBuyBaseAirports.other.map((ap) => (
-                        <option key={ap.id} value={ap.id}>
-                          {ap.iataCode} — {ap.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
+                  {ownedBaseAirports.map((ap) => (
+                    <option key={ap.id} value={ap.id}>
+                      {ap.iataCode} - {ap.name}
+                    </option>
+                  ))}
                 </select>
               </div>
             </>
@@ -925,48 +871,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             </select>
           </div>
         </div>
-
-        {draft.assignmentMode === 'buy_and_schedule' && effectiveBaseIsPendingEstablish && (
-          <div
-            data-testid="route-pending-establish-badge"
-            className="mt-3 rounded border border-sky-700/60 bg-sky-950/40 px-3 py-2 text-xs text-sky-200"
-          >
-            {t('common:routes.pendingEstablishBaseBadge', { iata: effectiveBaseIata })}
-          </div>
-        )}
-
-        {draft.assignmentMode === 'buy_and_schedule' && effectiveBaseNeedsEstablish && (
-          <div className="mt-3 space-y-1 rounded border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-xs">
-            <label className="flex items-center gap-2 text-slate-100">
-              <input
-                type="checkbox"
-                data-testid="route-bundle-establish-base"
-                checked={draft.bundleEstablishBase}
-                onChange={(e) => {
-                  patchDraft({ bundleEstablishBase: e.target.checked });
-                }}
-              />
-              <span>
-                {t('common:routes.bundleEstablishBaseLabel', {
-                  iata: effectiveBaseIata,
-                  fee: formatDecimalCentsString(
-                    world.settings.baseEstablishmentCostCents,
-                    locale,
-                  ),
-                  overhead: formatDecimalCentsString(
-                    world.settings.extraBaseWeeklyOverheadCents,
-                    locale,
-                  ),
-                })}
-              </span>
-            </label>
-            {!draft.bundleEstablishBase && (
-              <p className="text-[11px] text-amber-300">
-                {t('common:routes.baseNotOwnedHint', { iata: effectiveBaseIata })}
-              </p>
-            )}
-          </div>
-        )}
 
         {/* Stop-Chain Builder (2..5 Airports) OR Custom Rotation Legs Table */}
         {draft.structureMode === 'chain' ? (
@@ -1034,7 +938,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     }}
                     className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 disabled:opacity-70"
                   >
-                    {airports.map((ap) => (
+                    {(idx===0 ? ownedBaseAirports : airports).map((ap) => (
                       <option key={ap.id} value={ap.id}>
                         {ap.iataCode} — {ap.name} ({ap.region})
                       </option>
