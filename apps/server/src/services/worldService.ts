@@ -69,14 +69,12 @@ import {
   computeEffectivePartnerCap,
   computeTotalEquityCents,
   countActivePartnershipsForAirline,
-  createCatalogIndex,
   forecastCommandBatch,
   formatEventCursor,
   getAirlineOperatingBaseIds,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   normalizeDomainErrorDetails,
-  peekStaticCatalogOdDemandTable,
   serializeCanonicalWorldState,
   sha256Bytes,
   validateWorldStateInvariants,
@@ -98,8 +96,9 @@ import {
 } from '../persistence/index.js';
 import {
   FencedWorldAdvanceCoordinator,
-  SharedMemoryComputePool,
   WorldWorkerClient,
+  prepareSharedCatalogMatrices,
+  type SharedCatalogMatricesPayload,
   type TurnCommittedHookContext,
 } from '../workers/index.js';
 import { emitPerfLog, nowMs, roundMs } from '../telemetry/perf.js';
@@ -182,6 +181,12 @@ interface CatalogResolvePerf {
   readonly dbReadAndParseMs: number;
   readonly dbPersistMs: number;
   readonly cacheHit: boolean;
+  readonly diskCacheHit?: boolean;
+}
+
+interface PreparedCatalogCacheEntry {
+  readonly catalogIndex: CatalogIndex;
+  readonly sharedMatrices: SharedCatalogMatricesPayload | undefined;
 }
 
 interface VerifiedWorldReadCacheEntry {
@@ -209,7 +214,11 @@ export class WorldService {
   private readonly coordinator: FencedWorldAdvanceCoordinator;
   private readonly inFlightJobs = new Set<Promise<void>>();
   private readonly inFlightJobsById = new Map<JobId, Promise<void>>();
-  private readonly catalogIndexCache = new Map<string, CatalogIndex>();
+  private readonly catalogIndexCache = new Map<string, PreparedCatalogCacheEntry>();
+  private readonly catalogSha256ByKey = new Map<string, string>();
+  private readonly catalogPrepareInFlight = new Map<string, Promise<PreparedCatalogCacheEntry>>();
+  private prewarmTimer: ReturnType<typeof setImmediate> | null = null;
+  private prewarmPromise: Promise<void> | null = null;
   private readonly verifiedReadCache = new Map<WorldId, VerifiedWorldReadCacheEntry>();
   private readonly latestCanonicalBuffers = new Map<WorldId, CachedCanonicalStateBuffer>();
   private defaultCatalogCache: { readonly bundle: CatalogBundle; readonly contentHash: string } | null;
@@ -240,6 +249,18 @@ export class WorldService {
     if (options.coordinator) {
       options.coordinator.setOnTurnCommitted((ctx) => this.handleTurnCommitted(ctx));
     }
+    this.coordinator.setSharedCatalogMatricesResolver(async (bundle) => {
+      const key = `${bundle.catalogId}@${bundle.version}`;
+      const sha256 =
+        this.catalogSha256ByKey.get(key) ??
+        (this.defaultCatalogCache &&
+        this.defaultCatalogCache.bundle.catalogId === bundle.catalogId &&
+        this.defaultCatalogCache.bundle.version === bundle.version
+          ? this.defaultCatalogCache.contentHash
+          : undefined);
+      const prepared = await this.getOrCreateCatalogIndexWithPerf(bundle, sha256);
+      return prepared.sharedMatrices;
+    });
   }
 
   private rememberCanonicalBuffer(
@@ -407,64 +428,136 @@ export class WorldService {
     };
   }
 
-  private getOrCreateCatalogIndexWithPerf(bundle: CatalogBundle): {
+  /**
+   * Triggers a non-blocking asynchronous pre-warm of the active default catalog on live server
+   * startup so the first `POST /worlds` or `GET /worlds/:id` hits warm in-memory SharedArrayBuffers.
+   * Deduplicated via `catalogPrepareInFlight` so concurrent requests share the same warm-up work.
+   */
+  public startBackgroundCatalogPrewarm(): void {
+    if (this.closing || this.prewarmPromise !== null || this.prewarmTimer !== null) {
+      return;
+    }
+    this.prewarmTimer = setImmediate(() => {
+      this.prewarmTimer = null;
+      if (this.closing) {
+        return;
+      }
+      this.prewarmPromise = (async () => {
+        try {
+          const def = this.getDefaultCatalogWithPerf();
+          await this.getOrCreateCatalogIndexWithPerf(def.bundle, def.contentHash);
+        } catch (err) {
+          this.logger?.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            'Background catalog matrix pre-warm failed (will compute on first request)',
+          );
+        }
+      })();
+    });
+  }
+
+  private async getOrCreateCatalogIndexWithPerf(
+    bundle: CatalogBundle,
+    catalogSha256?: string,
+  ): Promise<{
     readonly catalogIndex: CatalogIndex;
+    readonly sharedMatrices: SharedCatalogMatricesPayload | undefined;
     readonly catalogIndexBuildMs: number;
     readonly odPoolSpawnMs: number;
     readonly odMatrixComputeMs: number;
     readonly cacheHit: boolean;
-  } {
+    readonly diskCacheHit: boolean;
+  }> {
     const key = `${bundle.catalogId}@${bundle.version}`;
+    if (catalogSha256) {
+      this.catalogSha256ByKey.set(key, catalogSha256);
+    }
     const existing = this.catalogIndexCache.get(key);
     if (existing) {
+      if (existing.sharedMatrices) {
+        this.coordinator.registerSharedCatalogMatrices(
+          bundle.catalogId,
+          bundle.version,
+          existing.sharedMatrices,
+        );
+      }
       return {
-        catalogIndex: existing,
+        catalogIndex: existing.catalogIndex,
+        sharedMatrices: existing.sharedMatrices,
         catalogIndexBuildMs: 0,
         odPoolSpawnMs: 0,
         odMatrixComputeMs: 0,
         cacheHit: true,
+        diskCacheHit: false,
       };
     }
 
-    const tIdx = nowMs();
-    const baseIndex = createCatalogIndex(bundle);
-    let catalogIndexBuildMs = nowMs() - tIdx;
-    let odPoolSpawnMs = 0;
-    let odMatrixComputeMs = 0;
-    let resolved = baseIndex;
-    const hasCachedOd = Boolean(peekStaticCatalogOdDemandTable(baseIndex, RULES_VERSION));
-    let cacheHit = hasCachedOd;
-
-    if (bundle.airports.length >= 120 && !hasCachedOd) {
-      const workerCount = Math.min(8, Math.max(1, os.availableParallelism()));
-      if (workerCount > 1) {
-        const tPool = nowMs();
-        const pool = new SharedMemoryComputePool({ workerCount });
-        odPoolSpawnMs += nowMs() - tPool;
-        try {
-          const prepared = pool.prepareCatalogAndStaticDemand(bundle, RULES_VERSION);
-          resolved = prepared.catalog;
-          catalogIndexBuildMs += prepared.perf.catalogIndexBuildMs;
-          odPoolSpawnMs += prepared.perf.odPoolSpawnMs;
-          odMatrixComputeMs += prepared.perf.odMatrixComputeMs;
-          cacheHit = prepared.perf.cacheHit;
-        } finally {
-          void pool.close();
-        }
-      }
+    const inFlight = this.catalogPrepareInFlight.get(key);
+    if (inFlight) {
+      const tWait = nowMs();
+      const entry = await inFlight;
+      return {
+        catalogIndex: entry.catalogIndex,
+        sharedMatrices: entry.sharedMatrices,
+        catalogIndexBuildMs: 0,
+        odPoolSpawnMs: 0,
+        odMatrixComputeMs: roundMs(nowMs() - tWait),
+        cacheHit: true,
+        diskCacheHit: false,
+      };
     }
-    this.catalogIndexCache.set(key, resolved);
-    return {
-      catalogIndex: resolved,
-      catalogIndexBuildMs: roundMs(catalogIndexBuildMs),
-      odPoolSpawnMs: roundMs(odPoolSpawnMs),
-      odMatrixComputeMs: roundMs(odMatrixComputeMs),
-      cacheHit,
-    };
-  }
 
-  private getOrCreateCatalogIndex(bundle: CatalogBundle): CatalogIndex {
-    return this.getOrCreateCatalogIndexWithPerf(bundle).catalogIndex;
+    let perfOut = {
+      catalogIndexBuildMs: 0,
+      odPoolSpawnMs: 0,
+      odMatrixComputeMs: 0,
+      cacheHit: false,
+      diskCacheHit: false,
+    };
+
+    const effectiveSha = catalogSha256 ?? this.catalogSha256ByKey.get(key);
+    const preparePromise = Promise.resolve().then((): PreparedCatalogCacheEntry => {
+      const prepared = prepareSharedCatalogMatrices(bundle, RULES_VERSION, {
+        ...(effectiveSha ? { catalogSha256: effectiveSha } : {}),
+        ...(this.logger ? { logger: this.logger } : {}),
+      });
+      perfOut = {
+        catalogIndexBuildMs: prepared.perf.catalogIndexBuildMs,
+        odPoolSpawnMs: prepared.perf.odPoolSpawnMs,
+        odMatrixComputeMs: prepared.perf.odMatrixComputeMs,
+        cacheHit: prepared.perf.cacheHit,
+        diskCacheHit: Boolean(prepared.perf.diskCacheHit),
+      };
+      const entry: PreparedCatalogCacheEntry = {
+        catalogIndex: prepared.catalog,
+        sharedMatrices: prepared.sharedMatrices,
+      };
+      this.catalogIndexCache.set(key, entry);
+      if (prepared.sharedMatrices) {
+        this.coordinator.registerSharedCatalogMatrices(
+          bundle.catalogId,
+          bundle.version,
+          prepared.sharedMatrices,
+        );
+      }
+      return entry;
+    });
+
+    this.catalogPrepareInFlight.set(key, preparePromise);
+    try {
+      const entry = await preparePromise;
+      return {
+        catalogIndex: entry.catalogIndex,
+        sharedMatrices: entry.sharedMatrices,
+        catalogIndexBuildMs: roundMs(perfOut.catalogIndexBuildMs),
+        odPoolSpawnMs: roundMs(perfOut.odPoolSpawnMs),
+        odMatrixComputeMs: roundMs(perfOut.odMatrixComputeMs),
+        cacheHit: perfOut.cacheHit,
+        diskCacheHit: perfOut.diskCacheHit,
+      };
+    } finally {
+      this.catalogPrepareInFlight.delete(key);
+    }
   }
 
   private rememberVerifiedWorldState(
@@ -501,7 +594,10 @@ export class WorldService {
       dbReadAndParseMs += nowMs() - tRead;
       if (existing) {
         this.coordinator.registerCatalogBundle(existing.bundle);
-        const idx = this.getOrCreateCatalogIndexWithPerf(existing.bundle);
+        const idx = await this.getOrCreateCatalogIndexWithPerf(
+          existing.bundle,
+          existing.contentHash,
+        );
         return {
           bundle: existing.bundle,
           catalogIndex: idx.catalogIndex,
@@ -513,6 +609,7 @@ export class WorldService {
             dbReadAndParseMs: roundMs(dbReadAndParseMs),
             dbPersistMs: roundMs(dbPersistMs),
             cacheHit: idx.cacheHit,
+            diskCacheHit: idx.diskCacheHit,
           },
         };
       }
@@ -522,7 +619,7 @@ export class WorldService {
         const tUpsert = nowMs();
         await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
         dbPersistMs += nowMs() - tUpsert;
-        const idx = this.getOrCreateCatalogIndexWithPerf(def.bundle);
+        const idx = await this.getOrCreateCatalogIndexWithPerf(def.bundle, def.contentHash);
         return {
           bundle: def.bundle,
           catalogIndex: idx.catalogIndex,
@@ -534,6 +631,7 @@ export class WorldService {
             dbReadAndParseMs: roundMs(dbReadAndParseMs),
             dbPersistMs: roundMs(dbPersistMs),
             cacheHit: idx.cacheHit,
+            diskCacheHit: idx.diskCacheHit,
           },
         };
       }
@@ -556,7 +654,7 @@ export class WorldService {
       dbPersistMs += nowMs() - tUpsert;
     }
     this.coordinator.registerCatalogBundle(def.bundle);
-    const idx = this.getOrCreateCatalogIndexWithPerf(def.bundle);
+    const idx = await this.getOrCreateCatalogIndexWithPerf(def.bundle, def.contentHash);
     return {
       bundle: def.bundle,
       catalogIndex: idx.catalogIndex,
@@ -568,6 +666,7 @@ export class WorldService {
         dbReadAndParseMs: roundMs(dbReadAndParseMs),
         dbPersistMs: roundMs(dbPersistMs),
         cacheHit: idx.cacheHit,
+        diskCacheHit: idx.diskCacheHit,
       },
     };
   }
@@ -619,10 +718,11 @@ export class WorldService {
     readonly odPoolSpawnMs: number;
     readonly odMatrixComputeMs: number;
     readonly cacheHit: boolean;
+    readonly diskCacheHit: boolean;
   }> {
     const def = this.defaultCatalogCache;
     if (def && def.bundle.catalogId === catalogId) {
-      const idx = this.getOrCreateCatalogIndexWithPerf(def.bundle);
+      const idx = await this.getOrCreateCatalogIndexWithPerf(def.bundle, def.contentHash);
       return {
         catalog: idx.catalogIndex,
         dbReadAndParseMs: 0,
@@ -630,6 +730,7 @@ export class WorldService {
         odPoolSpawnMs: idx.odPoolSpawnMs,
         odMatrixComputeMs: idx.odMatrixComputeMs,
         cacheHit: idx.cacheHit,
+        diskCacheHit: idx.diskCacheHit,
       };
     }
     const tRead = nowMs();
@@ -644,7 +745,10 @@ export class WorldService {
       });
     }
     this.coordinator.registerCatalogBundle(persisted.bundle);
-    const idx = this.getOrCreateCatalogIndexWithPerf(persisted.bundle);
+    const idx = await this.getOrCreateCatalogIndexWithPerf(
+      persisted.bundle,
+      persisted.contentHash,
+    );
     return {
       catalog: idx.catalogIndex,
       dbReadAndParseMs,
@@ -652,6 +756,7 @@ export class WorldService {
       odPoolSpawnMs: idx.odPoolSpawnMs,
       odMatrixComputeMs: idx.odMatrixComputeMs,
       cacheHit: idx.cacheHit,
+      diskCacheHit: idx.diskCacheHit,
     };
   }
 
@@ -714,6 +819,7 @@ export class WorldService {
         worldId,
         source: 'read_cache_miss',
         cacheHit: catRes.cacheHit,
+        diskCacheHit: catRes.diskCacheHit,
         replayedChunks: recovered.replayedChunks,
       },
     });
@@ -1076,6 +1182,7 @@ export class WorldService {
         catalogId: bundle.catalogId,
         airportCount: bundle.airports.length,
         cacheHit: catPerf.cacheHit,
+        ...(catPerf.diskCacheHit !== undefined ? { diskCacheHit: catPerf.diskCacheHit } : {}),
       },
     });
 
@@ -2348,7 +2455,14 @@ export class WorldService {
       return this.closePromise;
     }
     this.closing = true;
+    if (this.prewarmTimer !== null) {
+      clearImmediate(this.prewarmTimer);
+      this.prewarmTimer = null;
+    }
     this.closePromise = (async () => {
+      if (this.prewarmPromise !== null) {
+        await Promise.allSettled([this.prewarmPromise]);
+      }
       if (this.inFlightJobs.size > 0) {
         await Promise.allSettled([...this.inFlightJobs]);
       }

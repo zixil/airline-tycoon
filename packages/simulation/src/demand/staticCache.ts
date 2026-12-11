@@ -1,5 +1,6 @@
 import {
   MINUTES_PER_WEEK,
+  asSimMinute,
   asUtcOffsetMinutes,
   floorDiv,
   type AirportId,
@@ -8,10 +9,22 @@ import {
   type UtcOffsetMinutes,
 } from '@airline-tycoon/shared';
 import { RULES_VERSION } from '../clock/index.js';
+import { gravityDistanceDenominatorNum, isqrtBigInt } from '../lut/index.js';
 import { makeAirportPairKey, type CatalogIndex } from '../network/catalog.js';
 import type { PassengerSegment } from '../world/index.js';
-import { computeCohortBookingEpoch, splitSegmentInto84LocalAnchors } from './cohorts.js';
-import { computeWeeklyOdDemand, splitDemandBySegment } from './gravity.js';
+import {
+  buildCatalogColonRanks,
+  computeCohortBookingEpoch,
+  get42WindowRemainderTable,
+  splitSegmentInto84LocalAnchors,
+} from './cohorts.js';
+import {
+  SEGMENT_REM100_BUSINESS,
+  SEGMENT_REM100_LEISURE,
+  SEGMENT_REM100_PREMIUM,
+  computeWeeklyOdDemand,
+  splitDemandBySegment,
+} from './gravity.js';
 import {
   SEGMENT_COEFFICIENTS,
   WINDOWS_PER_WEEK,
@@ -36,7 +49,206 @@ export interface PrebuiltStaticOdDemandBuffers {
   readonly businessDemandMatrix: Int32Array;
   readonly premiumDemandMatrix: Int32Array;
   readonly totalCatalogWeeklyPotentialDemand: bigint;
+  /** Precomputed exact `computeEpochTotalPotentialDemand(0, 0)` for O(1) Week 1 cohort generation. */
+  readonly epoch0TotalPotentialDemand?: bigint;
   readonly overflowCells?: readonly OverflowDemandCell[];
+  readonly colonRankByAirportIdx?: Uint16Array;
+  readonly colonAirportIdxByRank?: Uint16Array;
+}
+
+const SLOTS_PER_WEEK = WINDOWS_PER_WEEK * 2; // 84
+const EMPTY_INT32 = new Int32Array(0);
+const ZERO_SIM_MINUTE = asSimMinute(0);
+
+interface BaseSegmentPeriodAnchors {
+  readonly period: number;
+  /** Flat `Uint16Array(period * 84)` storing `splitSegmentInto84LocalAnchors(segment, k)` for `k = 0..period-1`. */
+  readonly anchorsByRem: Uint16Array;
+  readonly windowWeightsNum: readonly number[];
+}
+
+let lazyBasePeriodAnchors: Readonly<Record<PassengerSegment, BaseSegmentPeriodAnchors>> | null = null;
+
+function getBaseSegmentPeriodAnchors(segment: PassengerSegment): BaseSegmentPeriodAnchors {
+  if (!lazyBasePeriodAnchors) {
+    const buildFor = (seg: PassengerSegment): BaseSegmentPeriodAnchors => {
+      const remTable = get42WindowRemainderTable(seg);
+      const W = remTable.weightSumNum;
+      const period = W * 2;
+      const windowWeightsNum = remTable.weights.map((w) => Number(w));
+      const anchorsByRem = new Uint16Array(period * SLOTS_PER_WEEK);
+      for (let k = 1; k < period; k += 1) {
+        const p = k >= W ? 1 : 0;
+        const r = k - p * W;
+        const remBase = r * WINDOWS_PER_WEEK;
+        const outBase = k * SLOTS_PER_WEEK;
+        for (let w = 0; w < WINDOWS_PER_WEEK; w += 1) {
+          const winDemand =
+            p * (windowWeightsNum[w] ?? 0) + (remTable.remainderAlloc[remBase + w] ?? 0);
+          anchorsByRem[outBase + w * 2] = (winDemand + 1) >>> 1;
+          anchorsByRem[outBase + w * 2 + 1] = winDemand >>> 1;
+        }
+      }
+      return { period, anchorsByRem, windowWeightsNum };
+    };
+    lazyBasePeriodAnchors = {
+      leisure: buildFor('leisure'),
+      business: buildFor('business'),
+      premium: buildFor('premium'),
+    };
+  }
+  return lazyBasePeriodAnchors[segment];
+}
+
+interface PeriodicSlotContributionTable {
+  readonly period: number;
+  readonly periodSlope: number;
+  readonly remContrib: Int32Array;
+  readonly coversAll84Once: boolean;
+  readonly totalHits: number;
+}
+
+function buildPeriodicSlotContributionTable(
+  segment: PassengerSegment,
+  slotHits: Int32Array,
+  coversAll84Once: boolean,
+  totalHits: number,
+): PeriodicSlotContributionTable {
+  if (coversAll84Once) {
+    return {
+      period: 1,
+      periodSlope: 1,
+      remContrib: EMPTY_INT32,
+      coversAll84Once: true,
+      totalHits,
+    };
+  }
+  if (totalHits === 0) {
+    return {
+      period: 1,
+      periodSlope: 0,
+      remContrib: EMPTY_INT32,
+      coversAll84Once: false,
+      totalHits: 0,
+    };
+  }
+
+  const base = getBaseSegmentPeriodAnchors(segment);
+  const { period, anchorsByRem, windowWeightsNum } = base;
+  let periodSlope = 0;
+  for (let w = 0; w < WINDOWS_PER_WEEK; w += 1) {
+    const hPair = (slotHits[w * 2] ?? 0) + (slotHits[w * 2 + 1] ?? 0);
+    periodSlope += hPair * (windowWeightsNum[w] ?? 0);
+  }
+
+  // Only slots where slotHits[s] !== 1 deviate from identity sum(anchors[s]) === k.
+  const deltaSlots: number[] = [];
+  const deltaWeights: number[] = [];
+  for (let s = 0; s < SLOTS_PER_WEEK; s += 1) {
+    const d = (slotHits[s] ?? 0) - 1;
+    if (d !== 0) {
+      deltaSlots.push(s);
+      deltaWeights.push(d);
+    }
+  }
+
+  const remContrib = new Int32Array(period);
+  const deltaLen = deltaSlots.length;
+  for (let k = 1; k < period; k += 1) {
+    let val = k;
+    const rowBase = k * SLOTS_PER_WEEK;
+    for (let dIdx = 0; dIdx < deltaLen; dIdx += 1) {
+      val += (deltaWeights[dIdx] ?? 0) * (anchorsByRem[rowBase + (deltaSlots[dIdx] ?? 0)] ?? 0);
+    }
+    remContrib[k] = val;
+  }
+
+  return {
+    period,
+    periodSlope,
+    remContrib,
+    coversAll84Once: false,
+    totalHits,
+  };
+}
+
+function evalPeriodicContributionInt(
+  tbl: PeriodicSlotContributionTable,
+  segTotal: number,
+): number {
+  if (segTotal <= 0 || tbl.totalHits === 0) return 0;
+  if (tbl.coversAll84Once) return segTotal;
+  if (segTotal < tbl.period) return tbl.remContrib[segTotal] ?? 0;
+  const q2 = Math.floor(segTotal / tbl.period);
+  const r2 = segTotal - q2 * tbl.period;
+  return q2 * tbl.periodSlope + (tbl.remContrib[r2] ?? 0);
+}
+
+function evalPeriodicContributionBigInt(
+  tbl: PeriodicSlotContributionTable,
+  segTotal: bigint,
+): bigint {
+  if (segTotal <= 0n || tbl.totalHits === 0) return 0n;
+  if (tbl.coversAll84Once) return segTotal;
+  const periodBig = BigInt(tbl.period);
+  const q2 = segTotal / periodBig;
+  const r2 = Number(segTotal % periodBig);
+  return q2 * BigInt(tbl.periodSlope) + BigInt(tbl.remContrib[r2] ?? 0);
+}
+
+interface OffsetEpochTables {
+  readonly leisure: PeriodicSlotContributionTable;
+  readonly business: PeriodicSlotContributionTable;
+  readonly premium: PeriodicSlotContributionTable;
+}
+
+const epoch0OffsetTableCache = new Map<number, OffsetEpochTables>();
+
+function getEpoch0OffsetTables(originOffset: number): OffsetEpochTables {
+  const hit = epoch0OffsetTableCache.get(originOffset);
+  if (hit) {
+    return hit;
+  }
+  const lPlan = buildSlotHitCountsForOffsetAndSegment(
+    originOffset,
+    'leisure',
+    ZERO_SIM_MINUTE,
+    ZERO_SIM_MINUTE,
+  );
+  const bPlan = buildSlotHitCountsForOffsetAndSegment(
+    originOffset,
+    'business',
+    ZERO_SIM_MINUTE,
+    ZERO_SIM_MINUTE,
+  );
+  const pPlan = buildSlotHitCountsForOffsetAndSegment(
+    originOffset,
+    'premium',
+    ZERO_SIM_MINUTE,
+    ZERO_SIM_MINUTE,
+  );
+  const built: OffsetEpochTables = {
+    leisure: buildPeriodicSlotContributionTable(
+      'leisure',
+      lPlan.slotHits,
+      lPlan.coversAll84Once,
+      lPlan.totalHits,
+    ),
+    business: buildPeriodicSlotContributionTable(
+      'business',
+      bPlan.slotHits,
+      bPlan.coversAll84Once,
+      bPlan.totalHits,
+    ),
+    premium: buildPeriodicSlotContributionTable(
+      'premium',
+      pPlan.slotHits,
+      pPlan.coversAll84Once,
+      pPlan.totalHits,
+    ),
+  };
+  epoch0OffsetTableCache.set(originOffset, built);
+  return built;
 }
 
 /**
@@ -92,6 +304,7 @@ export function computeStaticOdDemandRowRange(params: {
   readonly premiumDemandMatrix: Int32Array;
 }): {
   readonly partialTotalWeeklyDemand: bigint;
+  readonly partialEpoch0TotalDemand: bigint;
   readonly overflowCells: readonly OverflowDemandCell[];
 } {
   const {
@@ -109,77 +322,225 @@ export function computeStaticOdDemandRowRange(params: {
   const clampedEnd = Math.max(clampedStart, Math.min(A, Math.trunc(rowEnd)));
   const overflowCells: OverflowDemandCell[] = [];
   let partialTotalWeeklyDemand = 0n;
+  let partialEpoch0TotalDemand = 0n;
 
-  const storeCell = (
+  // O(N) precomputation outside the O(N^2) pair loop: exact BigInt sqrt(pop * inc) -> Float64 and epoch-0 offset tables.
+  const sqrtPopInc = new Float64Array(A);
+  const epoch0TablesByAirport: OffsetEpochTables[] = new Array<OffsetEpochTables>(A);
+  for (let idx = 0; idx < A; idx += 1) {
+    const apt = sortedAirports[idx];
+    if (apt && apt.populationCatchment > 0 && apt.incomeIndexBps > 0) {
+      const popInc = BigInt(apt.populationCatchment) * BigInt(apt.incomeIndexBps);
+      // Scale by 10^16 inside isqrtBigInt so Number(...) / 1e8 preserves full 53-bit precision without Math.sqrt.
+      const scaledRoot = isqrtBigInt(popInc * 10_000_000_000_000_000n);
+      sqrtPopInc[idx] = Number(scaledRoot) * 1e-8;
+    }
+    epoch0TablesByAirport[idx] = getEpoch0OffsetTables(apt?.utcOffsetMinutes ?? 0);
+  }
+
+  const distMatrix = catalog.distanceMatrix;
+  const hasOverrides = catalog.hasDistanceOverrides;
+  const int32MaxBig = BigInt(INT32_MAX);
+
+  const storeOverflowOrExact = (
     cellIdx: number,
     weekly: bigint,
-    leisure: bigint,
-    business: bigint,
-    premium: bigint,
+    offTbl: OffsetEpochTables,
   ): void => {
-    if (weekly <= BigInt(INT32_MAX)) {
-      weeklyDemandMatrix[cellIdx] = Number(weekly);
-      leisureDemandMatrix[cellIdx] = Number(leisure);
-      businessDemandMatrix[cellIdx] = Number(business);
-      premiumDemandMatrix[cellIdx] = Number(premium);
+    const split = splitDemandBySegment(weekly);
+    if (weekly <= int32MaxBig) {
+      const wNum = Number(weekly);
+      const lNum = Number(split.leisure);
+      const bNum = Number(split.business);
+      const pNum = Number(split.premium);
+      weeklyDemandMatrix[cellIdx] = wNum;
+      leisureDemandMatrix[cellIdx] = lNum;
+      businessDemandMatrix[cellIdx] = bNum;
+      premiumDemandMatrix[cellIdx] = pNum;
+      partialTotalWeeklyDemand += weekly;
+      partialEpoch0TotalDemand += BigInt(
+        evalPeriodicContributionInt(offTbl.leisure, lNum) +
+          evalPeriodicContributionInt(offTbl.business, bNum) +
+          evalPeriodicContributionInt(offTbl.premium, pNum),
+      );
     } else {
       weeklyDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
       leisureDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
       businessDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
       premiumDemandMatrix[cellIdx] = INT32_OVERFLOW_SENTINEL;
-      overflowCells.push({ cellIndex: cellIdx, weekly, leisure, business, premium });
+      overflowCells.push({
+        cellIndex: cellIdx,
+        weekly,
+        leisure: split.leisure,
+        business: split.business,
+        premium: split.premium,
+      });
+      partialTotalWeeklyDemand += weekly;
+      partialEpoch0TotalDemand +=
+        evalPeriodicContributionBigInt(offTbl.leisure, split.leisure) +
+        evalPeriodicContributionBigInt(offTbl.business, split.business) +
+        evalPeriodicContributionBigInt(offTbl.premium, split.premium);
     }
   };
 
   for (let i = clampedStart; i < clampedEnd; i += 1) {
-    const origin = sortedAirports[i];
-    if (!origin || origin.populationCatchment <= 0 || origin.incomeIndexBps <= 0) {
+    const sI = sqrtPopInc[i] ?? 0;
+    if (sI <= 0) {
       continue;
     }
+    const origin = sortedAirports[i];
+    const offI = epoch0TablesByAirport[i];
+    if (!origin || !offI) continue;
+    const offILeisure = offI.leisure;
+    const offIBusiness = offI.business;
+    const offIPremium = offI.premium;
+    const rowBaseI = i * A;
+
+    let rowTotalWeekly = 0;
+    let rowEpoch0 = 0;
 
     for (let j = i + 1; j < A; j += 1) {
-      const dest = sortedAirports[j];
-      if (!dest || dest.populationCatchment <= 0 || dest.incomeIndexBps <= 0) {
+      const sJ = sqrtPopInc[j] ?? 0;
+      if (sJ <= 0) {
         continue;
       }
+      const dest = sortedAirports[j];
+      if (!dest) continue;
 
-      const distIJ = catalog.getPairDistanceByIndex(i, j);
-      const distJI = catalog.getPairDistanceByIndex(j, i);
+      const cellIJ = rowBaseI + j;
+      let distIJ = distMatrix[cellIJ] ?? 0;
+      if (distIJ === 0) {
+        distIJ = catalog.getPairDistanceByIndex(i, j);
+      }
+      const distJI = hasOverrides ? catalog.getPairDistanceByIndex(j, i) : distIJ;
 
-      const weeklyIJ = computeWeeklyOdDemand({
-        origin,
-        destination: dest,
-        distanceMeters: distIJ,
-      });
+      // Zero-allocation gravity fast-path with combined absolute + relative tie-guard around .5.
+      const denomCost6IJ = gravityDistanceDenominatorNum(distIJ);
+      const dApproxIJ = (sI * sJ) / (10 * denomCost6IJ);
+      const flooredIJ = Math.floor(dApproxIJ);
+      const fracIJ = dApproxIJ - flooredIJ;
+      const tieMarginIJ = Math.max(1e-5, dApproxIJ * 1e-11);
 
-      if (weeklyIJ > 0n) {
-        const splitIJ = splitDemandBySegment(weeklyIJ);
-        storeCell(i * A + j, weeklyIJ, splitIJ.leisure, splitIJ.business, splitIJ.premium);
-        partialTotalWeeklyDemand += weeklyIJ;
+      let weeklyIJNum: number;
+      if (dApproxIJ <= 2_147_483_000 && Math.abs(fracIJ - 0.5) >= tieMarginIJ) {
+        weeklyIJNum = fracIJ >= 0.5 ? flooredIJ + 1 : flooredIJ;
+      } else {
+        const weeklyIJBig = computeWeeklyOdDemand({
+          origin,
+          destination: dest,
+          distanceMeters: distIJ as DistanceMeters,
+        });
+        if (weeklyIJBig > int32MaxBig) {
+          storeOverflowOrExact(cellIJ, weeklyIJBig, offI);
+          const offJ = epoch0TablesByAirport[j];
+          if (!offJ) continue;
+          if (distJI === distIJ) {
+            storeOverflowOrExact(j * A + i, weeklyIJBig, offJ);
+            continue;
+          }
+          const weeklyJIBig = computeWeeklyOdDemand({
+            origin: dest,
+            destination: origin,
+            distanceMeters: distJI as DistanceMeters,
+          });
+          if (weeklyJIBig > 0n) {
+            storeOverflowOrExact(j * A + i, weeklyJIBig, offJ);
+          }
+          continue;
+        }
+        weeklyIJNum = Number(weeklyIJBig);
+      }
+
+      if (weeklyIJNum > 0) {
+        const q = Math.floor(weeklyIJNum / 100);
+        const r = weeklyIJNum - q * 100;
+        const l = q * 70 + (SEGMENT_REM100_LEISURE[r] ?? 0);
+        const b = q * 25 + (SEGMENT_REM100_BUSINESS[r] ?? 0);
+        const p = q * 5 + (SEGMENT_REM100_PREMIUM[r] ?? 0);
+
+        weeklyDemandMatrix[cellIJ] = weeklyIJNum;
+        leisureDemandMatrix[cellIJ] = l;
+        businessDemandMatrix[cellIJ] = b;
+        premiumDemandMatrix[cellIJ] = p;
+        rowTotalWeekly += weeklyIJNum;
+        rowEpoch0 +=
+          evalPeriodicContributionInt(offILeisure, l) +
+          evalPeriodicContributionInt(offIBusiness, b) +
+          evalPeriodicContributionInt(offIPremium, p);
 
         if (distJI === distIJ) {
-          storeCell(j * A + i, weeklyIJ, splitIJ.leisure, splitIJ.business, splitIJ.premium);
-          partialTotalWeeklyDemand += weeklyIJ;
+          const cellJI = j * A + i;
+          weeklyDemandMatrix[cellJI] = weeklyIJNum;
+          leisureDemandMatrix[cellJI] = l;
+          businessDemandMatrix[cellJI] = b;
+          premiumDemandMatrix[cellJI] = p;
+          rowTotalWeekly += weeklyIJNum;
+          const offJ = epoch0TablesByAirport[j];
+          if (offJ) {
+            rowEpoch0 +=
+              evalPeriodicContributionInt(offJ.leisure, l) +
+              evalPeriodicContributionInt(offJ.business, b) +
+              evalPeriodicContributionInt(offJ.premium, p);
+          }
           continue;
         }
       } else if (distJI === distIJ) {
         continue;
       }
 
-      const weeklyJI = computeWeeklyOdDemand({
-        origin: dest,
-        destination: origin,
-        distanceMeters: distJI,
-      });
-      if (weeklyJI > 0n) {
-        const splitJI = splitDemandBySegment(weeklyJI);
-        storeCell(j * A + i, weeklyJI, splitJI.leisure, splitJI.business, splitJI.premium);
-        partialTotalWeeklyDemand += weeklyJI;
+      // Asymmetric distance override path for (j, i).
+      const denomCost6JI = gravityDistanceDenominatorNum(distJI);
+      const dApproxJI = (sI * sJ) / (10 * denomCost6JI);
+      const flooredJI = Math.floor(dApproxJI);
+      const fracJI = dApproxJI - flooredJI;
+      const tieMarginJI = Math.max(1e-5, dApproxJI * 1e-11);
+      const offJ = epoch0TablesByAirport[j];
+      if (!offJ) continue;
+      const cellJI = j * A + i;
+
+      let weeklyJINum: number;
+      if (dApproxJI <= 2_147_483_000 && Math.abs(fracJI - 0.5) >= tieMarginJI) {
+        weeklyJINum = fracJI >= 0.5 ? flooredJI + 1 : flooredJI;
+      } else {
+        const weeklyJIBig = computeWeeklyOdDemand({
+          origin: dest,
+          destination: origin,
+          distanceMeters: distJI as DistanceMeters,
+        });
+        if (weeklyJIBig > int32MaxBig) {
+          storeOverflowOrExact(cellJI, weeklyJIBig, offJ);
+          continue;
+        }
+        weeklyJINum = Number(weeklyJIBig);
       }
+
+      if (weeklyJINum > 0) {
+        const q = Math.floor(weeklyJINum / 100);
+        const r = weeklyJINum - q * 100;
+        const l = q * 70 + (SEGMENT_REM100_LEISURE[r] ?? 0);
+        const b = q * 25 + (SEGMENT_REM100_BUSINESS[r] ?? 0);
+        const p = q * 5 + (SEGMENT_REM100_PREMIUM[r] ?? 0);
+        weeklyDemandMatrix[cellJI] = weeklyJINum;
+        leisureDemandMatrix[cellJI] = l;
+        businessDemandMatrix[cellJI] = b;
+        premiumDemandMatrix[cellJI] = p;
+        rowTotalWeekly += weeklyJINum;
+        rowEpoch0 +=
+          evalPeriodicContributionInt(offJ.leisure, l) +
+          evalPeriodicContributionInt(offJ.business, b) +
+          evalPeriodicContributionInt(offJ.premium, p);
+      }
+    }
+
+    if (rowTotalWeekly > 0) {
+      partialTotalWeeklyDemand += BigInt(rowTotalWeekly);
+    }
+    if (rowEpoch0 > 0) {
+      partialEpoch0TotalDemand += BigInt(rowEpoch0);
     }
   }
 
-  return { partialTotalWeeklyDemand, overflowCells };
+  return { partialTotalWeeklyDemand, partialEpoch0TotalDemand, overflowCells };
 }
 
 export interface CachedOdBaseDemandEntry {
@@ -209,6 +570,12 @@ export interface StaticCatalogOdDemandTable {
   readonly premiumDemandMatrix: Int32Array;
   /** Exact static sum of weekly potential demand across all `A * (A - 1)` off-diagonal pairs. */
   readonly totalCatalogWeeklyPotentialDemand: bigint;
+  /** Exact static sum of potential demand assigned to initial boundary epoch `(initialEpoch, initialEpoch)` for any week-aligned `initialEpoch`. */
+  readonly epoch0TotalPotentialDemand: bigint;
+  readonly overflowCells: readonly OverflowDemandCell[];
+  /** Precomputed `compareCodepoint("${id}:")` rank lookup (`Uint16Array(A)`), optionally `SharedArrayBuffer`-backed. */
+  readonly colonRankByAirportIdx: Uint16Array;
+  readonly colonAirportIdxByRank: Uint16Array;
   /**
    * Positive-demand ordered OD pairs sorted canonically by `(originId, destinationId)`.
    * Lazily materialized on access so `A = 3,000` (`8,997,000` pairs) allocates zero per-OD JS heap objects
@@ -290,6 +657,13 @@ function buildSlotHitCountsForOffsetAndSegment(
   return { slotHits, coversAll84Once, totalHits };
 }
 
+export function peekStaticCatalogOdDemandTableByKey(
+  catalogCacheKey: string,
+  rulesVersion: string = RULES_VERSION,
+): StaticCatalogOdDemandTable | undefined {
+  return staticDemandTableCache.get(`${catalogCacheKey}::${rulesVersion}`);
+}
+
 export function peekStaticCatalogOdDemandTable(
   catalog: CatalogIndex,
   rulesVersion: string = RULES_VERSION,
@@ -330,12 +704,27 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
     premiumDemandMatrix,
     totalCatalogWeeklyPotentialDemand,
   } = prebuilt;
+  const overflowCells: readonly OverflowDemandCell[] = prebuilt.overflowCells
+    ? [...prebuilt.overflowCells]
+    : [];
   const overflowByCell = new Map<number, OverflowDemandCell>();
-  if (prebuilt.overflowCells) {
-    for (const cell of prebuilt.overflowCells) {
-      overflowByCell.set(cell.cellIndex, cell);
-    }
+  for (const cell of overflowCells) {
+    overflowByCell.set(cell.cellIndex, cell);
   }
+
+  const useSharedForRanks =
+    typeof SharedArrayBuffer !== 'undefined' &&
+    weeklyDemandMatrix.buffer instanceof SharedArrayBuffer;
+  const colonRanks =
+    prebuilt.colonRankByAirportIdx !== undefined &&
+    prebuilt.colonAirportIdxByRank !== undefined &&
+    prebuilt.colonRankByAirportIdx.length === A &&
+    prebuilt.colonAirportIdxByRank.length === A
+      ? {
+          rankByAirportIdx: prebuilt.colonRankByAirportIdx,
+          airportIdxByRank: prebuilt.colonAirportIdxByRank,
+        }
+      : buildCatalogColonRanks(catalog, useSharedForRanks);
 
   const sortedAirports = catalog.sortedAirports;
   const originOffsets = new Int32Array(A);
@@ -464,28 +853,74 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
 
   const epochTotalCache = new Map<string, bigint>();
 
+  const scanEpochTotalWithPeriodicTables = (
+    tablesByOffset: ReadonlyMap<number, OffsetEpochTables>,
+  ): bigint => {
+    let total = 0n;
+    for (let i = 0; i < A; i += 1) {
+      const offTbl = tablesByOffset.get(originOffsets[i] ?? 0);
+      if (!offTbl) continue;
+      const lTbl = offTbl.leisure;
+      const bTbl = offTbl.business;
+      const pTbl = offTbl.premium;
+      const rowBase = i * A;
+      let rowSum = 0;
+      for (let j = 0; j < A; j += 1) {
+        if (i === j) continue;
+        const cellIdx = rowBase + j;
+        const wRaw = weeklyDemandMatrix[cellIdx] ?? 0;
+        if (wRaw === 0) continue;
+        if (wRaw !== INT32_OVERFLOW_SENTINEL) {
+          rowSum +=
+            evalPeriodicContributionInt(lTbl, leisureDemandMatrix[cellIdx] ?? 0) +
+            evalPeriodicContributionInt(bTbl, businessDemandMatrix[cellIdx] ?? 0) +
+            evalPeriodicContributionInt(pTbl, premiumDemandMatrix[cellIdx] ?? 0);
+        } else {
+          const ov = overflowByCell.get(cellIdx);
+          if (ov) {
+            total +=
+              evalPeriodicContributionBigInt(lTbl, ov.leisure) +
+              evalPeriodicContributionBigInt(bTbl, ov.business) +
+              evalPeriodicContributionBigInt(pTbl, ov.premium);
+          }
+        }
+      }
+      if (rowSum > 0) {
+        total += BigInt(rowSum);
+      }
+    }
+    return total;
+  };
+
+  let resolvedEpoch0Total = prebuilt.epoch0TotalPotentialDemand;
+  if (resolvedEpoch0Total === undefined) {
+    const epoch0ByOffset = new Map<number, OffsetEpochTables>();
+    for (const off of distinctOffsets) {
+      epoch0ByOffset.set(off, getEpoch0OffsetTables(off));
+    }
+    resolvedEpoch0Total = scanEpochTotalWithPeriodicTables(epoch0ByOffset);
+  }
+  const epoch0TotalPotentialDemand = resolvedEpoch0Total;
+
   const computeEpochTotalPotentialDemand = (
     bookingEpochMinute: SimMinute,
     initialEpochMinute: SimMinute,
   ): bigint => {
+    // O(1) fast-path for Week 1 (initial boundary epoch): shift-invariant for any week-aligned initialEpochMinute.
+    if (
+      bookingEpochMinute === initialEpochMinute &&
+      Number(initialEpochMinute) % MINUTES_PER_WEEK === 0
+    ) {
+      return epoch0TotalPotentialDemand;
+    }
+
     const epochKey = `${String(bookingEpochMinute)}:${String(initialEpochMinute)}`;
     const cachedEpochTotal = epochTotalCache.get(epochKey);
     if (cachedEpochTotal !== undefined) {
       return cachedEpochTotal;
     }
 
-    const plansByOffset = new Map<
-      number,
-      Record<
-        PassengerSegment,
-        {
-          readonly slotHits: Int32Array;
-          readonly coversAll84Once: boolean;
-          readonly totalHits: number;
-          readonly sumMemo: Map<bigint, bigint>;
-        }
-      >
-    >();
+    const tablesByOffset = new Map<number, OffsetEpochTables>();
     let allBijective = true;
 
     for (const off of distinctOffsets) {
@@ -514,10 +949,25 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
       ) {
         allBijective = false;
       }
-      plansByOffset.set(off, {
-        leisure: { ...leisurePlan, sumMemo: new Map() },
-        business: { ...businessPlan, sumMemo: new Map() },
-        premium: { ...premiumPlan, sumMemo: new Map() },
+      tablesByOffset.set(off, {
+        leisure: buildPeriodicSlotContributionTable(
+          'leisure',
+          leisurePlan.slotHits,
+          leisurePlan.coversAll84Once,
+          leisurePlan.totalHits,
+        ),
+        business: buildPeriodicSlotContributionTable(
+          'business',
+          businessPlan.slotHits,
+          businessPlan.coversAll84Once,
+          businessPlan.totalHits,
+        ),
+        premium: buildPeriodicSlotContributionTable(
+          'premium',
+          premiumPlan.slotHits,
+          premiumPlan.coversAll84Once,
+          premiumPlan.totalHits,
+        ),
       });
     }
 
@@ -525,57 +975,7 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
       return totalCatalogWeeklyPotentialDemand;
     }
 
-    let total = 0n;
-    const evalSegContribution = (
-      segPlan: {
-        readonly slotHits: Int32Array;
-        readonly coversAll84Once: boolean;
-        readonly totalHits: number;
-        readonly sumMemo: Map<bigint, bigint>;
-      },
-      segment: PassengerSegment,
-      segTotal: bigint,
-    ): bigint => {
-      if (segTotal <= 0n || segPlan.totalHits === 0) return 0n;
-      if (segPlan.coversAll84Once) return segTotal;
-      const memoHit = segPlan.sumMemo.get(segTotal);
-      if (memoHit !== undefined) return memoHit;
-
-      const anchors = getSegment84AnchorsForValue(segment, segTotal);
-      let sum = 0n;
-      const hits = segPlan.slotHits;
-      for (let s = 0; s < 84; s += 1) {
-        const h = hits[s] ?? 0;
-        if (h > 0) {
-          sum += (anchors[s] ?? 0n) * BigInt(h);
-        }
-      }
-      if (segPlan.sumMemo.size < 16_384) {
-        segPlan.sumMemo.set(segTotal, sum);
-      }
-      return sum;
-    };
-
-    for (let i = 0; i < A; i += 1) {
-      const offPlan = plansByOffset.get(originOffsets[i] ?? 0);
-      if (!offPlan) continue;
-      const rowBase = i * A;
-      for (let j = 0; j < A; j += 1) {
-        if (i === j) continue;
-        const wRaw = weeklyDemandMatrix[rowBase + j] ?? 0;
-        if (wRaw === 0) continue;
-
-        const lVal = getSegmentDemandByIndex(i, j, 'leisure');
-        const bVal = getSegmentDemandByIndex(i, j, 'business');
-        const pVal = getSegmentDemandByIndex(i, j, 'premium');
-
-        total +=
-          evalSegContribution(offPlan.leisure, 'leisure', lVal) +
-          evalSegContribution(offPlan.business, 'business', bVal) +
-          evalSegContribution(offPlan.premium, 'premium', pVal);
-      }
-    }
-
+    const total = scanEpochTotalWithPeriodicTables(tablesByOffset);
     if (epochTotalCache.size < 8) {
       epochTotalCache.set(epochKey, total);
     }
@@ -593,6 +993,10 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
     businessDemandMatrix,
     premiumDemandMatrix,
     totalCatalogWeeklyPotentialDemand,
+    epoch0TotalPotentialDemand,
+    overflowCells,
+    colonRankByAirportIdx: colonRanks.rankByAirportIdx,
+    colonAirportIdxByRank: colonRanks.airportIdxByRank,
     get activePairs(): readonly CachedOdBaseDemandEntry[] {
       return ensureMaterializedActivePairs().activePairs;
     },
@@ -641,6 +1045,7 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
 export function getStaticCatalogOdDemandTable(
   catalog: CatalogIndex,
   rulesVersion: string = RULES_VERSION,
+  options?: { readonly useSharedMemory?: boolean },
 ): StaticCatalogOdDemandTable {
   const compositeKey = `${catalog.cacheKey}::${rulesVersion}`;
   const existing = staticDemandTableCache.get(compositeKey);
@@ -650,10 +1055,17 @@ export function getStaticCatalogOdDemandTable(
 
   const A = catalog.airportCount;
   const totalCells = A * A;
-  const weeklyDemandMatrix = new Int32Array(totalCells);
-  const leisureDemandMatrix = new Int32Array(totalCells);
-  const businessDemandMatrix = new Int32Array(totalCells);
-  const premiumDemandMatrix = new Int32Array(totalCells);
+  const useShared =
+    typeof SharedArrayBuffer !== 'undefined' &&
+    (options?.useSharedMemory ?? catalog.distanceMatrix.buffer instanceof SharedArrayBuffer);
+  const allocMat = (): Int32Array =>
+    useShared
+      ? new Int32Array(new SharedArrayBuffer(totalCells * Int32Array.BYTES_PER_ELEMENT))
+      : new Int32Array(totalCells);
+  const weeklyDemandMatrix = allocMat();
+  const leisureDemandMatrix = allocMat();
+  const businessDemandMatrix = allocMat();
+  const premiumDemandMatrix = allocMat();
 
   const computed = computeStaticOdDemandRowRange({
     catalog,
@@ -673,6 +1085,7 @@ export function getStaticCatalogOdDemandTable(
       businessDemandMatrix,
       premiumDemandMatrix,
       totalCatalogWeeklyPotentialDemand: computed.partialTotalWeeklyDemand,
+      epoch0TotalPotentialDemand: computed.partialEpoch0TotalDemand,
       overflowCells: computed.overflowCells,
     },
     rulesVersion,

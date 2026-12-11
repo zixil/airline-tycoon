@@ -77,6 +77,7 @@ export type ComputePoolWorkerTaskMessage =
       readonly metaI32: Int32Array;
       readonly metaSlotOffset: number;
       readonly partialTotalsBig64: BigInt64Array;
+      readonly partialEpoch0Big64: BigInt64Array;
       readonly sliceIndex: number;
       readonly bundle: CatalogBundle;
       readonly rowStart: number;
@@ -164,6 +165,7 @@ port.on('message', (msg: ComputePoolWorkerTaskMessage) => {
         premiumDemandMatrix: msg.premiumDemandMatrix,
       });
       msg.partialTotalsBig64[msg.sliceIndex] = out.partialTotalWeeklyDemand;
+      msg.partialEpoch0Big64[msg.sliceIndex] = out.partialEpoch0TotalDemand;
       metaI32[metaSlotOffset] = out.overflowCells.length;
       metaI32[metaSlotOffset + 1] = 0;
       metaI32[metaSlotOffset + 2] = 0;

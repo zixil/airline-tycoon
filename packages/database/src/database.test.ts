@@ -108,6 +108,64 @@ describe('packages/database config and fixtures', () => {
     expect(bundle.airports.length).toBeGreaterThan(3_000);
     expect(bundle.aircraftTypes).toHaveLength(10);
   });
+
+  it('batches multi-row upsertCatalog inserts (>350 airports), short-circuits unchanged catalogs, and updates on hash change', async () => {
+    const base = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+    const persistence = await createPersistence({
+      driver: 'pglite',
+      pgliteDataDir: 'memory://',
+    });
+    await persistence.migrate();
+    try {
+      // Build a 420-airport catalog to exercise >1 chunk boundary (chunk size = 350).
+      const expandedAirports = [];
+      for (let i = 0; i < 420; i += 1) {
+        const template = base.bundle.airports[i % base.bundle.airports.length];
+        if (!template) {
+          throw new Error('Expected template airport in MVP-100 fixture');
+        }
+        expandedAirports.push({
+          ...template,
+          id: `APT_BULK_${String(i).padStart(4, '0')}` as typeof template.id,
+          iataCode: `B${String(i % 900 + 100).slice(0, 2)}`,
+          icaoCode: `KB${String(i % 90 + 10)}`,
+          name: `Bulk Airport ${String(i)}`,
+        });
+      }
+      const bulkBundle = {
+        ...base.bundle,
+        catalogId: 'cat-bulk-test' as typeof base.bundle.catalogId,
+        airports: expandedAirports,
+      };
+
+      await persistence.worlds.upsertCatalog(bulkBundle, 'a'.repeat(64));
+      const loaded1 = await persistence.worlds.getCatalogBundle(bulkBundle.catalogId);
+      expect(loaded1).not.toBeNull();
+      expect(loaded1?.bundle.airports).toHaveLength(420);
+      expect(loaded1?.bundle.aircraftTypes).toHaveLength(bulkBundle.aircraftTypes.length);
+      expect(loaded1?.contentHash).toBe('a'.repeat(64));
+
+      // Re-upserting identical (catalogId, version, contentHash) with matching row counts short-circuits cleanly.
+      await persistence.worlds.upsertCatalog(bulkBundle, 'a'.repeat(64));
+      const loaded2 = await persistence.worlds.getCatalogBundle(bulkBundle.catalogId);
+      expect(loaded2?.bundle.airports).toHaveLength(420);
+      expect(loaded2?.bundle.airports[0]?.name).toBe('Bulk Airport 0');
+
+      // Updating an airport and bumping contentHash executes multi-row ON CONFLICT DO UPDATE.
+      const updatedBundle = {
+        ...bulkBundle,
+        airports: bulkBundle.airports.map((a, idx) =>
+          idx === 0 ? { ...a, name: 'Bulk Airport 0 Updated' } : a,
+        ),
+      };
+      await persistence.worlds.upsertCatalog(updatedBundle, 'b'.repeat(64));
+      const loaded3 = await persistence.worlds.getCatalogBundle(bulkBundle.catalogId);
+      expect(loaded3?.contentHash).toBe('b'.repeat(64));
+      expect(loaded3?.bundle.airports[0]?.name).toBe('Bulk Airport 0 Updated');
+    } finally {
+      await persistence.close();
+    }
+  });
 });
 
 describe('packages/database PGLITE_DATA_DIR exclusive ownership lock', () => {

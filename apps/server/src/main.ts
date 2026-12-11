@@ -55,6 +55,10 @@ export async function startServerMain(env: NodeJS.ProcessEnv = process.env): Pro
   const host = env.HOST ?? '127.0.0.1';
   const port = Number(env.PORT ?? '3001');
   await app.listen({ host, port });
+
+  // Asynchronously pre-warm the active catalog's SharedArrayBuffer matrices (disk cache hit or compute)
+  // so the first POST /worlds or GET /worlds/:id request hits warm in-memory SharedArrayBuffers.
+  getServerWorldService(app)?.startBackgroundCatalogPrewarm();
 }
 
 const isDirectEntry =

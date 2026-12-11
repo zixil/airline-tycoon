@@ -10,6 +10,7 @@ import {
   createCatalogIndex,
   deserializeWorldStateFromJson,
   formatEventCursor,
+  registerPrebuiltStaticCatalogOdDemandTable,
   serializeCanonicalWorldState,
   sha256Bytes,
   type CatalogIndex,
@@ -200,7 +201,54 @@ export class WorldComputeWorkerEngine {
           let cacheHit = true;
 
           if (!catalog) {
-            if (this.computePool) {
+            const shared = msg.sharedCatalogMatrices;
+            const A = msg.catalog.airports.length;
+            const totalCells = A * A;
+            if (
+              shared &&
+              shared.airportCount === A &&
+              shared.distanceMatrixBuffer.byteLength >= totalCells * Int32Array.BYTES_PER_ELEMENT &&
+              shared.weeklyDemandBuffer.byteLength >= totalCells * Int32Array.BYTES_PER_ELEMENT &&
+              shared.leisureDemandBuffer.byteLength >= totalCells * Int32Array.BYTES_PER_ELEMENT &&
+              shared.businessDemandBuffer.byteLength >= totalCells * Int32Array.BYTES_PER_ELEMENT &&
+              shared.premiumDemandBuffer.byteLength >= totalCells * Int32Array.BYTES_PER_ELEMENT &&
+              shared.colonRankByAirportIdxBuffer.byteLength >= A * Uint16Array.BYTES_PER_ELEMENT &&
+              shared.colonAirportIdxByRankBuffer.byteLength >= A * Uint16Array.BYTES_PER_ELEMENT
+            ) {
+              const tIdx = nowMs();
+              const distanceMatrix = new Int32Array(shared.distanceMatrixBuffer, 0, totalCells);
+              catalog = createCatalogIndex(msg.catalog, undefined, {
+                prebuiltDistanceMatrix: distanceMatrix,
+                prebuiltDistanceMatrixAllComputed: true,
+              });
+              registerPrebuiltStaticCatalogOdDemandTable(
+                catalog,
+                {
+                  weeklyDemandMatrix: new Int32Array(shared.weeklyDemandBuffer, 0, totalCells),
+                  leisureDemandMatrix: new Int32Array(shared.leisureDemandBuffer, 0, totalCells),
+                  businessDemandMatrix: new Int32Array(shared.businessDemandBuffer, 0, totalCells),
+                  premiumDemandMatrix: new Int32Array(shared.premiumDemandBuffer, 0, totalCells),
+                  totalCatalogWeeklyPotentialDemand: BigInt(
+                    shared.totalCatalogWeeklyPotentialDemand,
+                  ),
+                  epoch0TotalPotentialDemand: BigInt(shared.epoch0TotalPotentialDemand),
+                  overflowCells: shared.overflowCells.map((cell) => ({
+                    cellIndex: cell.cellIndex,
+                    weekly: BigInt(cell.weekly),
+                    leisure: BigInt(cell.leisure),
+                    business: BigInt(cell.business),
+                    premium: BigInt(cell.premium),
+                  })),
+                  colonRankByAirportIdx: new Uint16Array(shared.colonRankByAirportIdxBuffer, 0, A),
+                  colonAirportIdxByRank: new Uint16Array(shared.colonAirportIdxByRankBuffer, 0, A),
+                },
+                shared.rulesVersion,
+              );
+              catalogIndexBuildMs = roundMs(nowMs() - tIdx);
+              odPoolSpawnMs = 0;
+              odMatrixComputeMs = 0;
+              cacheHit = true;
+            } else if (this.computePool) {
               const prepared = this.computePool.prepareCatalogAndStaticDemand(msg.catalog);
               catalog = prepared.catalog;
               catalogIndexBuildMs = prepared.perf.catalogIndexBuildMs;

@@ -89,6 +89,28 @@ export interface CommittedWorldProjection {
   readonly airlineCashCents: Readonly<Record<string, string>>;
 }
 
+export interface SharedCatalogMatricesPayload {
+  readonly catalogCacheKey: string;
+  readonly rulesVersion: string;
+  readonly airportCount: number;
+  readonly distanceMatrixBuffer: SharedArrayBuffer;
+  readonly weeklyDemandBuffer: SharedArrayBuffer;
+  readonly leisureDemandBuffer: SharedArrayBuffer;
+  readonly businessDemandBuffer: SharedArrayBuffer;
+  readonly premiumDemandBuffer: SharedArrayBuffer;
+  readonly colonRankByAirportIdxBuffer: SharedArrayBuffer;
+  readonly colonAirportIdxByRankBuffer: SharedArrayBuffer;
+  readonly totalCatalogWeeklyPotentialDemand: string;
+  readonly epoch0TotalPotentialDemand: string;
+  readonly overflowCells: readonly {
+    readonly cellIndex: number;
+    readonly weekly: string;
+    readonly leisure: string;
+    readonly business: string;
+    readonly premium: string;
+  }[];
+}
+
 export type HostToWorkerMessage =
   | {
       readonly kind: 'HydrateWorld';
@@ -96,6 +118,7 @@ export type HostToWorkerMessage =
       readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly catalog: CatalogBundle;
+      readonly sharedCatalogMatrices?: SharedCatalogMatricesPayload;
       readonly stateJson: Record<string, unknown>;
       readonly stateHash: string;
       readonly version: number;

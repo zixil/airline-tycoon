@@ -1,14 +1,18 @@
+import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 import type { CatalogBundle } from '@airline-tycoon/shared';
 import {
   RULES_VERSION,
   RecaptureSliceScratchWorkspace,
+  buildCatalogColonRanks,
+  computeCatalogCacheKey,
   computeStaticOdDemandRowRange,
   createCatalogIndex,
   evaluateRecaptureRoundSlice,
   getStaticCatalogOdDemandTable,
   partitionUpperTriangleRowRanges,
   peekStaticCatalogOdDemandTable,
+  peekStaticCatalogOdDemandTableByKey,
   registerPrebuiltStaticCatalogOdDemandTable,
   type CatalogIndex,
   type OverflowDemandCell,
@@ -16,7 +20,15 @@ import {
   type RoundSliceEvaluationResult,
   type StaticCatalogOdDemandTable,
 } from '@airline-tycoon/simulation';
+import {
+  computeFallbackCatalogSha256,
+  resolveCatalogMatrixCacheDir,
+  tryReadCatalogMatrixCache,
+  tryWriteCatalogMatrixCache,
+  type CatalogMatrixCacheLogger,
+} from './catalogMatrixCache.js';
 import type { ComputePoolWorkerTaskMessage } from './computePoolWorkerEntry.js';
+import type { SharedCatalogMatricesPayload } from './protocol.js';
 import { nowMs, roundMs } from '../telemetry/perf.js';
 
 export interface PrepareCatalogStaticDemandPerf {
@@ -24,6 +36,84 @@ export interface PrepareCatalogStaticDemandPerf {
   readonly odPoolSpawnMs: number;
   readonly odMatrixComputeMs: number;
   readonly cacheHit: boolean;
+  readonly diskCacheHit?: boolean;
+}
+
+export interface BinaryMatrixCacheOptions {
+  readonly catalogSha256?: string;
+  /** Explicit cache directory (`null` disables disk cache; omitted resolves default `.cache/catalog-matrices`). */
+  readonly cacheDir?: string | null;
+  readonly logger?: CatalogMatrixCacheLogger;
+}
+
+export function extractSharedCatalogMatricesPayload(
+  catalog: CatalogIndex,
+  demandTable: StaticCatalogOdDemandTable,
+): SharedCatalogMatricesPayload | undefined {
+  if (typeof SharedArrayBuffer === 'undefined') {
+    return undefined;
+  }
+  const distBuf = catalog.distanceMatrix.buffer;
+  const weeklyBuf = demandTable.weeklyDemandMatrix.buffer;
+  const leisureBuf = demandTable.leisureDemandMatrix.buffer;
+  const businessBuf = demandTable.businessDemandMatrix.buffer;
+  const premiumBuf = demandTable.premiumDemandMatrix.buffer;
+  const rankByIdxBuf = demandTable.colonRankByAirportIdx.buffer;
+  const idxByRankBuf = demandTable.colonAirportIdxByRank.buffer;
+
+  if (
+    !(distBuf instanceof SharedArrayBuffer) ||
+    !(weeklyBuf instanceof SharedArrayBuffer) ||
+    !(leisureBuf instanceof SharedArrayBuffer) ||
+    !(businessBuf instanceof SharedArrayBuffer) ||
+    !(premiumBuf instanceof SharedArrayBuffer) ||
+    !(rankByIdxBuf instanceof SharedArrayBuffer) ||
+    !(idxByRankBuf instanceof SharedArrayBuffer)
+  ) {
+    return undefined;
+  }
+
+  return {
+    catalogCacheKey: catalog.cacheKey,
+    rulesVersion: demandTable.rulesVersion,
+    airportCount: catalog.airportCount,
+    distanceMatrixBuffer: distBuf,
+    weeklyDemandBuffer: weeklyBuf,
+    leisureDemandBuffer: leisureBuf,
+    businessDemandBuffer: businessBuf,
+    premiumDemandBuffer: premiumBuf,
+    colonRankByAirportIdxBuffer: rankByIdxBuf,
+    colonAirportIdxByRankBuffer: idxByRankBuf,
+    totalCatalogWeeklyPotentialDemand: demandTable.totalCatalogWeeklyPotentialDemand.toString(10),
+    epoch0TotalPotentialDemand: demandTable.epoch0TotalPotentialDemand.toString(10),
+    overflowCells: demandTable.overflowCells.map((cell) => ({
+      cellIndex: cell.cellIndex,
+      weekly: cell.weekly.toString(10),
+      leisure: cell.leisure.toString(10),
+      business: cell.business.toString(10),
+      premium: cell.premium.toString(10),
+    })),
+  };
+}
+
+function resolveEffectiveDiskCacheDir(
+  airportCount: number,
+  options?: BinaryMatrixCacheOptions,
+): string | null {
+  if (options?.cacheDir !== undefined) {
+    return options.cacheDir;
+  }
+  const env = process.env;
+  if (env.AIRLINE_TYCOON_MATRIX_CACHE_DIR !== undefined) {
+    return resolveCatalogMatrixCacheDir(env);
+  }
+  if (env.VITEST === 'true' || env.VITEST === '1' || env.NODE_ENV === 'test') {
+    return null;
+  }
+  if (airportCount < 120) {
+    return null;
+  }
+  return resolveCatalogMatrixCacheDir(env);
 }
 
 export interface SharedMemoryComputePoolOptions {
@@ -54,6 +144,7 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
   private readonly bgVarSlabs: Int32Array[] = [];
   private readonly metaI32: Int32Array;
   private readonly partialTotalsBig64: BigInt64Array;
+  private readonly partialEpoch0Big64: BigInt64Array;
   private readonly coordinatorScratch = new RecaptureSliceScratchWorkspace();
   private closed = false;
 
@@ -71,6 +162,11 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
         : new ArrayBuffer(metaInts * Int32Array.BYTES_PER_ELEMENT),
     );
     this.partialTotalsBig64 = new BigInt64Array(
+      this.useSharedMemory
+        ? new SharedArrayBuffer(requested * BigInt64Array.BYTES_PER_ELEMENT)
+        : new ArrayBuffer(requested * BigInt64Array.BYTES_PER_ELEMENT),
+    );
+    this.partialEpoch0Big64 = new BigInt64Array(
       this.useSharedMemory
         ? new SharedArrayBuffer(requested * BigInt64Array.BYTES_PER_ELEMENT)
         : new ArrayBuffer(requested * BigInt64Array.BYTES_PER_ELEMENT),
@@ -134,32 +230,146 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
   public prepareCatalogAndStaticDemand(
     bundle: CatalogBundle,
     rulesVersion: string = RULES_VERSION,
+    cacheOptions?: BinaryMatrixCacheOptions,
   ): {
     readonly catalog: CatalogIndex;
     readonly demandTable: StaticCatalogOdDemandTable;
+    readonly sharedMatrices: SharedCatalogMatricesPayload | undefined;
     readonly perf: PrepareCatalogStaticDemandPerf;
   } {
     const A = bundle.airports.length;
+    const canShare = typeof SharedArrayBuffer !== 'undefined';
+    const effectiveCacheDir = resolveEffectiveDiskCacheDir(A, cacheOptions);
+    const catalogSha256 =
+      effectiveCacheDir !== null
+        ? (cacheOptions?.catalogSha256 ?? computeFallbackCatalogSha256(bundle))
+        : '';
+
+    // 1. Check in-memory cache without allocating any matrix buffer.
+    const tKey = nowMs();
+    const cacheKey = computeCatalogCacheKey(bundle);
+    const memHit = peekStaticCatalogOdDemandTableByKey(cacheKey, rulesVersion);
+    if (memHit) {
+      const catalog = createCatalogIndex(bundle, undefined, { useSharedMemory: canShare });
+      const catalogIndexBuildMs = roundMs(nowMs() - tKey);
+      return {
+        catalog,
+        demandTable: memHit,
+        sharedMatrices: extractSharedCatalogMatricesPayload(catalog, memHit),
+        perf: {
+          catalogIndexBuildMs,
+          odPoolSpawnMs: 0,
+          odMatrixComputeMs: 0,
+          cacheHit: true,
+          diskCacheHit: false,
+        },
+      };
+    }
+
+    // 2. Check binary disk cache straight into SharedArrayBuffers before allocating compute buffers.
+    if (effectiveCacheDir !== null) {
+      const tDisk = nowMs();
+      const diskLoaded = tryReadCatalogMatrixCache({
+        cacheDir: effectiveCacheDir,
+        catalogId: bundle.catalogId,
+        catalogVersion: bundle.version,
+        catalogCacheKey: cacheKey,
+        catalogSha256,
+        rulesVersion,
+        airportCount: A,
+        useSharedMemory: canShare,
+      });
+      if (diskLoaded) {
+        const tIdx = nowMs();
+        const catalog = createCatalogIndex(bundle, undefined, {
+          prebuiltDistanceMatrix: diskLoaded.distanceMatrix,
+          prebuiltDistanceMatrixAllComputed: true,
+        });
+        const demandTable = registerPrebuiltStaticCatalogOdDemandTable(
+          catalog,
+          {
+            weeklyDemandMatrix: diskLoaded.weeklyDemandMatrix,
+            leisureDemandMatrix: diskLoaded.leisureDemandMatrix,
+            businessDemandMatrix: diskLoaded.businessDemandMatrix,
+            premiumDemandMatrix: diskLoaded.premiumDemandMatrix,
+            totalCatalogWeeklyPotentialDemand: diskLoaded.totalCatalogWeeklyPotentialDemand,
+            epoch0TotalPotentialDemand: diskLoaded.epoch0TotalPotentialDemand,
+            overflowCells: diskLoaded.overflowCells,
+            colonRankByAirportIdx: diskLoaded.colonRankByAirportIdx,
+            colonAirportIdxByRank: diskLoaded.colonAirportIdxByRank,
+          },
+          rulesVersion,
+        );
+        const catalogIndexBuildMs = roundMs(nowMs() - tIdx);
+        const odMatrixComputeMs = roundMs(tIdx - tDisk);
+        return {
+          catalog,
+          demandTable,
+          sharedMatrices: extractSharedCatalogMatricesPayload(catalog, demandTable),
+          perf: {
+            catalogIndexBuildMs,
+            odPoolSpawnMs: 0,
+            odMatrixComputeMs,
+            cacheHit: true,
+            diskCacheHit: true,
+          },
+        };
+      }
+    }
+
+    // 3. Inline single-thread build (for small catalogs or workerCount <= 1), still SharedArrayBuffer-backed.
     if (!this.useSharedMemory || this.workerCount <= 1 || A < 120) {
       const tIdx = nowMs();
-      const catalog = createCatalogIndex(bundle);
+      const catalog = createCatalogIndex(bundle, undefined, { useSharedMemory: canShare });
       const catalogIndexBuildMs = roundMs(nowMs() - tIdx);
       const cacheHit = Boolean(peekStaticCatalogOdDemandTable(catalog, rulesVersion));
       const tOd = nowMs();
-      const demandTable = getStaticCatalogOdDemandTable(catalog, rulesVersion);
+      const demandTable = getStaticCatalogOdDemandTable(catalog, rulesVersion, {
+        useSharedMemory: canShare,
+      });
+      if (A > 1) {
+        // Ensure all off-diagonal pair distances are populated (including any zero-population airports)
+        // before marking the matrix complete or persisting to disk cache.
+        catalog.ensureAllPairDistancesComputed();
+      }
       const odMatrixComputeMs = roundMs(nowMs() - tOd);
+      if (effectiveCacheDir !== null && !cacheHit) {
+        tryWriteCatalogMatrixCache({
+          cacheDir: effectiveCacheDir,
+          catalogId: bundle.catalogId,
+          catalogVersion: bundle.version,
+          catalogCacheKey: catalog.cacheKey,
+          catalogSha256,
+          rulesVersion,
+          airportCount: A,
+          distanceMatrix: catalog.distanceMatrix,
+          weeklyDemandMatrix: demandTable.weeklyDemandMatrix,
+          leisureDemandMatrix: demandTable.leisureDemandMatrix,
+          businessDemandMatrix: demandTable.businessDemandMatrix,
+          premiumDemandMatrix: demandTable.premiumDemandMatrix,
+          colonRankByAirportIdx: demandTable.colonRankByAirportIdx,
+          colonAirportIdxByRank: demandTable.colonAirportIdxByRank,
+          totalCatalogWeeklyPotentialDemand: demandTable.totalCatalogWeeklyPotentialDemand,
+          epoch0TotalPotentialDemand: demandTable.epoch0TotalPotentialDemand,
+          overflowCells: demandTable.overflowCells,
+          ...(cacheOptions?.logger ? { logger: cacheOptions.logger } : {}),
+        });
+      }
       return {
         catalog,
         demandTable,
+        sharedMatrices: extractSharedCatalogMatricesPayload(catalog, demandTable),
         perf: {
           catalogIndexBuildMs,
           odPoolSpawnMs: 0,
           odMatrixComputeMs,
           cacheHit,
+          diskCacheHit: false,
         },
       };
     }
 
+    // 4. Multi-threaded SharedArrayBuffer upper-triangle build.
     const tIdx = nowMs();
     const totalCells = A * A;
     const sharedDistanceMatrix = new Int32Array(
@@ -170,37 +380,7 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
     });
     const catalogIndexBuildMs = roundMs(nowMs() - tIdx);
 
-    const cached = peekStaticCatalogOdDemandTable(catalog, rulesVersion);
-    if (cached) {
-      return {
-        catalog,
-        demandTable: cached,
-        perf: {
-          catalogIndexBuildMs,
-          odPoolSpawnMs: 0,
-          odMatrixComputeMs: 0,
-          cacheHit: true,
-        },
-      };
-    }
-
     const ranges = partitionUpperTriangleRowRanges(A, this.workerCount);
-    if (ranges.length <= 1) {
-      const tOd = nowMs();
-      const demandTable = getStaticCatalogOdDemandTable(catalog, rulesVersion);
-      const odMatrixComputeMs = roundMs(nowMs() - tOd);
-      return {
-        catalog,
-        demandTable,
-        perf: {
-          catalogIndexBuildMs,
-          odPoolSpawnMs: 0,
-          odMatrixComputeMs,
-          cacheHit: false,
-        },
-      };
-    }
-
     const tSpawn = nowMs();
     const workers = this.ensureBgWorkers();
     const odPoolSpawnMs = roundMs(nowMs() - tSpawn);
@@ -233,6 +413,7 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
         metaI32: this.metaI32,
         metaSlotOffset: 4 + s * 4,
         partialTotalsBig64: this.partialTotalsBig64,
+        partialEpoch0Big64: this.partialEpoch0Big64,
         sliceIndex: s,
         bundle,
         rowStart: range.rowStart,
@@ -258,13 +439,16 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
       premiumDemandMatrix,
     });
     this.partialTotalsBig64[0] = slice0Out.partialTotalWeeklyDemand;
+    this.partialEpoch0Big64[0] = slice0Out.partialEpoch0TotalDemand;
 
     this.waitForBgWorkers(bgSlices);
 
     const allOverflows: OverflowDemandCell[] = [...slice0Out.overflowCells];
     let totalWeekly = slice0Out.partialTotalWeeklyDemand;
+    let totalEpoch0 = slice0Out.partialEpoch0TotalDemand;
     for (let s = 1; s < ranges.length; s += 1) {
       totalWeekly += this.partialTotalsBig64[s] ?? 0n;
+      totalEpoch0 += this.partialEpoch0Big64[s] ?? 0n;
       const ovCount = this.metaI32[4 + s * 4] ?? 0;
       if (ovCount > 0) {
         // Recompute overflow metadata inline for any rare >2.14B weekly pair slice.
@@ -284,6 +468,10 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
       }
     }
 
+    // Fill any uncomputed distances for zero-population airports (if any) and mark complete.
+    catalog.ensureAllPairDistancesComputed();
+    const colonRanks = buildCatalogColonRanks(catalog, true);
+
     const demandTable = registerPrebuiltStaticCatalogOdDemandTable(
       catalog,
       {
@@ -292,20 +480,49 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
         businessDemandMatrix,
         premiumDemandMatrix,
         totalCatalogWeeklyPotentialDemand: totalWeekly,
+        epoch0TotalPotentialDemand: totalEpoch0,
         overflowCells: allOverflows,
+        colonRankByAirportIdx: colonRanks.rankByAirportIdx,
+        colonAirportIdxByRank: colonRanks.airportIdxByRank,
       },
       rulesVersion,
     );
+
+    if (effectiveCacheDir !== null) {
+      tryWriteCatalogMatrixCache({
+        cacheDir: effectiveCacheDir,
+        catalogId: bundle.catalogId,
+        catalogVersion: bundle.version,
+        catalogCacheKey: catalog.cacheKey,
+        catalogSha256,
+        rulesVersion,
+        airportCount: A,
+        distanceMatrix: sharedDistanceMatrix,
+        weeklyDemandMatrix,
+        leisureDemandMatrix,
+        businessDemandMatrix,
+        premiumDemandMatrix,
+        colonRankByAirportIdx: colonRanks.rankByAirportIdx,
+        colonAirportIdxByRank: colonRanks.airportIdxByRank,
+        totalCatalogWeeklyPotentialDemand: totalWeekly,
+        epoch0TotalPotentialDemand: totalEpoch0,
+        overflowCells: allOverflows,
+        ...(cacheOptions?.logger ? { logger: cacheOptions.logger } : {}),
+      });
+    }
+
     const odMatrixComputeMs = roundMs(nowMs() - tOd);
 
     return {
       catalog,
       demandTable,
+      sharedMatrices: extractSharedCatalogMatricesPayload(catalog, demandTable),
       perf: {
         catalogIndexBuildMs,
         odPoolSpawnMs,
         odMatrixComputeMs,
         cacheHit: false,
+        diskCacheHit: false,
       },
     };
   }
@@ -480,5 +697,124 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
     this.closed = true;
     const workers = this.bgWorkers.splice(0, this.bgWorkers.length);
     await Promise.all(workers.map((w) => w.terminate()));
+  }
+}
+
+/**
+ * Host-side one-shot helper that resolves a `SharedArrayBuffer`-backed `CatalogIndex` +
+ * `StaticCatalogOdDemandTable` in order:
+ *   1. In-memory cache (0 allocations)
+ *   2. Binary disk cache under `.cache/catalog-matrices/` (zero-copy direct read into SABs)
+ *   3. Multi-threaded `SharedMemoryComputePool` build (spawning workers ONLY on cold cache miss).
+ */
+export function prepareSharedCatalogMatrices(
+  bundle: CatalogBundle,
+  rulesVersion: string = RULES_VERSION,
+  options?: BinaryMatrixCacheOptions & { readonly workerCount?: number },
+): {
+  readonly catalog: CatalogIndex;
+  readonly demandTable: StaticCatalogOdDemandTable;
+  readonly sharedMatrices: SharedCatalogMatricesPayload | undefined;
+  readonly perf: PrepareCatalogStaticDemandPerf;
+} {
+  const A = bundle.airports.length;
+  const canShare = typeof SharedArrayBuffer !== 'undefined';
+  const effectiveCacheDir = resolveEffectiveDiskCacheDir(A, options);
+  const catalogSha256 =
+    effectiveCacheDir !== null
+      ? (options?.catalogSha256 ?? computeFallbackCatalogSha256(bundle))
+      : '';
+
+  const tKey = nowMs();
+  const cacheKey = computeCatalogCacheKey(bundle);
+  const memHit = peekStaticCatalogOdDemandTableByKey(cacheKey, rulesVersion);
+  if (memHit) {
+    const catalog = createCatalogIndex(bundle, undefined, { useSharedMemory: canShare });
+    const catalogIndexBuildMs = roundMs(nowMs() - tKey);
+    return {
+      catalog,
+      demandTable: memHit,
+      sharedMatrices: extractSharedCatalogMatricesPayload(catalog, memHit),
+      perf: {
+        catalogIndexBuildMs,
+        odPoolSpawnMs: 0,
+        odMatrixComputeMs: 0,
+        cacheHit: true,
+        diskCacheHit: false,
+      },
+    };
+  }
+
+  if (effectiveCacheDir !== null) {
+    const tDisk = nowMs();
+    const diskLoaded = tryReadCatalogMatrixCache({
+      cacheDir: effectiveCacheDir,
+      catalogId: bundle.catalogId,
+      catalogVersion: bundle.version,
+      catalogCacheKey: cacheKey,
+      catalogSha256,
+      rulesVersion,
+      airportCount: A,
+      useSharedMemory: canShare,
+    });
+    if (diskLoaded) {
+      const tIdx = nowMs();
+      const catalog = createCatalogIndex(bundle, undefined, {
+        prebuiltDistanceMatrix: diskLoaded.distanceMatrix,
+        prebuiltDistanceMatrixAllComputed: true,
+      });
+      const demandTable = registerPrebuiltStaticCatalogOdDemandTable(
+        catalog,
+        {
+          weeklyDemandMatrix: diskLoaded.weeklyDemandMatrix,
+          leisureDemandMatrix: diskLoaded.leisureDemandMatrix,
+          businessDemandMatrix: diskLoaded.businessDemandMatrix,
+          premiumDemandMatrix: diskLoaded.premiumDemandMatrix,
+          totalCatalogWeeklyPotentialDemand: diskLoaded.totalCatalogWeeklyPotentialDemand,
+          epoch0TotalPotentialDemand: diskLoaded.epoch0TotalPotentialDemand,
+          overflowCells: diskLoaded.overflowCells,
+          colonRankByAirportIdx: diskLoaded.colonRankByAirportIdx,
+          colonAirportIdxByRank: diskLoaded.colonAirportIdxByRank,
+        },
+        rulesVersion,
+      );
+      const catalogIndexBuildMs = roundMs(nowMs() - tIdx);
+      const odMatrixComputeMs = roundMs(tIdx - tDisk);
+      return {
+        catalog,
+        demandTable,
+        sharedMatrices: extractSharedCatalogMatricesPayload(catalog, demandTable),
+        perf: {
+          catalogIndexBuildMs,
+          odPoolSpawnMs: 0,
+          odMatrixComputeMs,
+          cacheHit: true,
+          diskCacheHit: true,
+        },
+      };
+    }
+  }
+
+  const requestedWorkers =
+    options?.workerCount ?? Math.min(8, Math.max(1, os.availableParallelism()));
+  const poolWorkerCount = A >= 120 && requestedWorkers > 1 ? requestedWorkers : 1;
+  const tPool = nowMs();
+  const pool = new SharedMemoryComputePool({ workerCount: poolWorkerCount });
+  const poolInitMs = nowMs() - tPool;
+  try {
+    const prepared = pool.prepareCatalogAndStaticDemand(bundle, rulesVersion, {
+      cacheDir: effectiveCacheDir,
+      catalogSha256,
+      ...(options?.logger ? { logger: options.logger } : {}),
+    });
+    return {
+      ...prepared,
+      perf: {
+        ...prepared.perf,
+        odPoolSpawnMs: roundMs(poolInitMs + prepared.perf.odPoolSpawnMs),
+      },
+    };
+  } finally {
+    void pool.close();
   }
 }

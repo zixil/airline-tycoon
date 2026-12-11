@@ -30,7 +30,12 @@ import {
 } from '@airline-tycoon/simulation';
 import { CheckpointCorruptionError, recoverAuthoritativeWorldState } from '../persistence/recovery.js';
 import type { ShadowVault } from '../persistence/shadowVault.js';
-import type { CommittedWorldProjection, PlayerSaveSummary } from './protocol.js';
+import type {
+  CommittedWorldProjection,
+  PlayerSaveSummary,
+  SharedCatalogMatricesPayload,
+} from './protocol.js';
+import { prepareSharedCatalogMatrices } from './computePool.js';
 import { WorldWorkerClient } from './workerClient.js';
 import {
   emitPerfLog,
@@ -110,6 +115,12 @@ export class FencedWorldAdvanceCoordinator {
   private readonly logger: FastifyBaseLogger | undefined;
   private onTurnCommitted: ((ctx: TurnCommittedHookContext) => Promise<void> | void) | undefined;
   private readonly catalogBundles = new Map<string, CatalogBundle>();
+  private readonly sharedCatalogMatricesByKey = new Map<string, SharedCatalogMatricesPayload>();
+  private sharedCatalogMatricesResolver:
+    | ((
+        bundle: CatalogBundle,
+      ) => Promise<SharedCatalogMatricesPayload | undefined> | SharedCatalogMatricesPayload | undefined)
+    | undefined;
   private readonly publishedProjections = new Map<WorldId, CommittedWorldProjection>();
   private readonly activeExecutions = new Set<Promise<AdvanceExecutionResult>>();
   private readonly defaultLeaseDurationMs: number;
@@ -143,6 +154,52 @@ export class FencedWorldAdvanceCoordinator {
     this.onTurnCommitted = hook;
   }
 
+  public registerSharedCatalogMatrices(
+    catalogId: string,
+    catalogVersion: string,
+    payload: SharedCatalogMatricesPayload,
+  ): void {
+    this.sharedCatalogMatricesByKey.set(`${catalogId}@${catalogVersion}`, payload);
+  }
+
+  public setSharedCatalogMatricesResolver(
+    resolver:
+      | ((
+          bundle: CatalogBundle,
+        ) =>
+          | Promise<SharedCatalogMatricesPayload | undefined>
+          | SharedCatalogMatricesPayload
+          | undefined)
+      | undefined,
+  ): void {
+    this.sharedCatalogMatricesResolver = resolver;
+  }
+
+  private async resolveSharedCatalogMatrices(
+    bundle: CatalogBundle,
+  ): Promise<SharedCatalogMatricesPayload | undefined> {
+    const key = `${bundle.catalogId}@${bundle.version}`;
+    const existing = this.sharedCatalogMatricesByKey.get(key);
+    if (existing) {
+      return existing;
+    }
+    if (this.sharedCatalogMatricesResolver) {
+      const resolved = await this.sharedCatalogMatricesResolver(bundle);
+      if (resolved) {
+        this.sharedCatalogMatricesByKey.set(key, resolved);
+        return resolved;
+      }
+    }
+    const prepared = prepareSharedCatalogMatrices(bundle, RULES_VERSION, {
+      ...(this.logger ? { logger: this.logger } : {}),
+    });
+    if (prepared.sharedMatrices) {
+      this.sharedCatalogMatricesByKey.set(key, prepared.sharedMatrices);
+      return prepared.sharedMatrices;
+    }
+    return undefined;
+  }
+
   public async rehydrateWorldAfterRestore(params: {
     readonly worldId: WorldId;
     readonly catalogBundle: CatalogBundle;
@@ -153,11 +210,13 @@ export class FencedWorldAdvanceCoordinator {
     this.catalogBundles.set(params.catalogBundle.catalogId, params.catalogBundle);
     this.publishedProjections.delete(params.worldId);
     await this.safeEvictWorkerWorld(params.worldId);
+    const sharedCatalogMatrices = await this.resolveSharedCatalogMatrices(params.catalogBundle);
 
     const hydrated = await this.workerClient.request({
       kind: 'HydrateWorld',
       worldId: params.worldId,
       catalog: params.catalogBundle,
+      ...(sharedCatalogMatrices ? { sharedCatalogMatrices } : {}),
       stateJson: params.stateJson,
       stateHash: params.stateHash,
       version: params.version,
@@ -334,11 +393,13 @@ export class FencedWorldAdvanceCoordinator {
         );
       }
 
+      const sharedCatalogMatrices = await this.resolveSharedCatalogMatrices(catalogBundle);
       const tHydrate = nowMs();
       const hydrated = await this.workerClient.request({
         kind: 'HydrateWorld',
         worldId,
         catalog: catalogBundle,
+        ...(sharedCatalogMatrices ? { sharedCatalogMatrices } : {}),
         stateJson: stateJsonObj,
         stateHash: checkpoint.stateHash,
         version: worldMeta.currentVersion,
@@ -419,11 +480,13 @@ export class FencedWorldAdvanceCoordinator {
     dbReadAndParseMs += recovered.perf.dbReadAndParseMs;
 
     const stateJson = serializeWorldStateToJson(recovered.state);
+    const sharedCatalogMatrices = await this.resolveSharedCatalogMatrices(catalogBundle);
     const tHydrate = nowMs();
     const hydrated = await this.workerClient.request({
       kind: 'HydrateWorld',
       worldId,
       catalog: catalogBundle,
+      ...(sharedCatalogMatrices ? { sharedCatalogMatrices } : {}),
       stateJson,
       stateHash: recovered.stateHash,
       version: recovered.world.currentVersion,

@@ -90,7 +90,9 @@ interface BuiltTables {
   readonly expNegTable: BigInt64Array;
   readonly expNegTableNum: Float64Array;
   readonly lnTable: BigInt64Array;
+  readonly lnTableNum: Float64Array;
   readonly ln2Weight: bigint;
+  readonly ln2WeightNum: number;
   readonly sigmoidPosTable: BigInt64Array;
   readonly sigmoidPosTableNum: Float64Array;
   readonly hash: string;
@@ -143,11 +145,15 @@ function buildVersionedTables(): BuiltTables {
 
   // Build ln(1 + k/1000) at WEIGHT_SCALE = 10^12
   const lnTable = new BigInt64Array(LN_TABLE_LEN);
+  const lnTableNum = new Float64Array(LN_TABLE_LEN);
   for (let k = 0; k <= LN_MANTISSA_STEPS; k += 1) {
     const hi = computeLnMantissaHi(k);
-    lnTable[k] = divRoundHalfAwayFromZero(hi * WEIGHT_SCALE_BIGINT, BUILD_SCALE);
+    const val = divRoundHalfAwayFromZero(hi * WEIGHT_SCALE_BIGINT, BUILD_SCALE);
+    lnTable[k] = val;
+    lnTableNum[k] = Number(val);
   }
   const ln2Weight = lnTable[LN_MANTISSA_STEPS] ?? 0n;
+  const ln2WeightNum = Number(ln2Weight);
 
   // Hash spec header + all table entries deterministically (big-endian int64).
   const specBytes = encodeUtf8Bytes(canonicalJsonStringify(LUT_SPEC));
@@ -175,7 +181,9 @@ function buildVersionedTables(): BuiltTables {
     expNegTable,
     expNegTableNum,
     lnTable,
+    lnTableNum,
     ln2Weight,
+    ln2WeightNum,
     sigmoidPosTable,
     sigmoidPosTableNum,
     hash,
@@ -500,6 +508,88 @@ export function gravityDistanceDecay(
   const lnU12 = lnScaled12(uCost, COST_SCALE_BIGINT);
   const exponentCost = asCostFixed(mulDivRoundHalfAwayFromZero(alphaCostFixed, lnU12, WEIGHT_SCALE_BIGINT));
   return expNegWeight(exponentCost);
+}
+
+/**
+ * Zero-BigInt safe-integer `gravityDistanceDenominator(distanceMeters, DEFAULT_GRAVITY_ALPHA_COST)`
+ * (`0`-ULP identical to the BigInt reference for all Earth distances `0 <= distanceMeters <= 25_000_000`).
+ */
+export function gravityDistanceDenominatorNum(distanceMeters: number): number {
+  if (distanceMeters < 0) {
+    throw new RangeError(`distanceMeters must be nonnegative, received ${String(distanceMeters)}`);
+  }
+  if (distanceMeters === 0) {
+    return 1_000_000;
+  }
+  if (distanceMeters > 25_000_000) {
+    return Number(
+      gravityDistanceDenominator(distanceMeters as DistanceMeters, DEFAULT_GRAVITY_ALPHA_COST),
+    );
+  }
+
+  // Exact lnScaled12(1_000_000 + distanceMeters, 1_000_000) using pure safe integers.
+  const uCost = 1_000_000 + distanceMeters;
+  const shift = 32 - Math.clz32(uCost) - 20; // bitLength(1_000_000) === 20
+  let num = uCost;
+  let den = 1_000_000 * (1 << shift);
+  let k = shift;
+  if (num >= den * 2) {
+    den *= 2;
+    k += 1;
+  } else if (num < den) {
+    num *= 2;
+    k -= 1;
+  }
+
+  // Two-stage exact half-away-from-zero division: ((num - den) * 10^12) / den
+  const diff = num - den;
+  const stageA = diff * 1_000_000;
+  const q1 = Math.floor(stageA / den);
+  const r1 = stageA - q1 * den;
+  const stageB = r1 * 1_000_000;
+  const q2 = Math.floor(stageB / den);
+  const r2 = stageB - q2 * den;
+  const mWeight = q1 * 1_000_000 + q2 + (r2 * 2 >= den ? 1 : 0);
+
+  const idx = Math.floor(mWeight / 1_000_000_000);
+  const rem = mWeight - idx * 1_000_000_000;
+
+  let mantissaLn: number;
+  if (idx >= LN_MANTISSA_STEPS) {
+    mantissaLn = TABLES.ln2WeightNum;
+  } else if (rem === 0) {
+    mantissaLn = TABLES.lnTableNum[idx] ?? 0;
+  } else {
+    const y0 = TABLES.lnTableNum[idx] ?? 0;
+    const y1 = TABLES.lnTableNum[idx + 1] ?? 0;
+    const delta = y1 - y0; // >= 0 and <= 10^9
+    const remHi = Math.floor(rem / 1_000_000);
+    const remLo = rem - remHi * 1_000_000;
+    const pHi = delta * remHi;
+    const pLo = delta * remLo;
+    const qHi = Math.floor(pHi / 1_000);
+    const rHi = pHi - qHi * 1_000;
+    const combinedLo = rHi * 1_000_000 + pLo;
+    const qLo = Math.floor(combinedLo / 1_000_000_000);
+    const rLo = combinedLo - qLo * 1_000_000_000;
+    mantissaLn = y0 + qHi + qLo + (rLo >= 500_000_000 ? 1 : 0);
+  }
+
+  const lnU12 = k * TABLES.ln2WeightNum + mantissaLn;
+  // mulDivRoundHalfAwayFromZero(1_200_000, lnU12, 10^12) === round_half_away(12 * lnU12 / 10^7)
+  const exponentCost = Math.floor((12 * lnU12 + 5_000_000) / 10_000_000);
+  const decay = expNegWeightNum(exponentCost);
+  if (decay <= 0) {
+    throw new RangeError(`gravityDistanceDenominator overflow for distanceMeters=${String(distanceMeters)}`);
+  }
+
+  // Exact divRoundHalfAwayFromZero(10^18, decay) via 10^18 = 10^15 * 1000
+  const dq1 = Math.floor(1_000_000_000_000_000 / decay);
+  const dr1 = 1_000_000_000_000_000 - dq1 * decay;
+  const db = dr1 * 1_000;
+  const dq2 = Math.floor(db / decay);
+  const dr2 = db - dq2 * decay;
+  return dq1 * 1_000 + dq2 + (dr2 * 2 >= decay ? 1 : 0);
 }
 
 /**

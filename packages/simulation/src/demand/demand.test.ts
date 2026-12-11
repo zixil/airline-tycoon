@@ -9,6 +9,7 @@ import {
   type CatalogBundle,
 } from '@airline-tycoon/shared';
 import {
+  DEFAULT_GRAVITY_ALPHA_COST,
   DEMAND_TABLES_HASH,
   PASSENGER_SEGMENTS,
   RULES_VERSION,
@@ -20,6 +21,8 @@ import {
   createCatalogIndex,
   generateCohortsForBookingEpoch,
   getStaticCatalogOdDemandTable,
+  gravityDistanceDenominator,
+  gravityDistanceDenominatorNum,
   splitDemandBySegment,
   splitSegmentInto84LocalAnchors,
 } from '../index.js';
@@ -371,5 +374,72 @@ describe('M1-C gravity OD demand, 42-window splits, and generalized cost', () =>
           wstInd.segmentTotals.premium,
       ).toBe(wstInd.weeklyPotentialDemand);
     }
+  });
+
+  it('matches BigInt gravityDistanceDenominator to 0 ULP across Earth distances and matches exact epoch0 potential demand', () => {
+    const sampleDistances = [
+      0, 1, 2, 10, 999, 1_000, 1_001, 48_576, 524_288, 1_000_000, 1_048_576, 2_097_151,
+      2_097_152, 4_194_304, 8_388_608, 12_345_678, 16_777_216, 20_015_087,
+    ];
+    for (let d = 1_500; d <= 20_000_000; d += 19_997) {
+      sampleDistances.push(d);
+    }
+    for (const d of sampleDistances) {
+      const fast = gravityDistanceDenominatorNum(d);
+      const exact = Number(
+        gravityDistanceDenominator(asDistanceMeters(d), DEFAULT_GRAVITY_ALPHA_COST),
+      );
+      expect(fast).toBe(exact);
+    }
+
+    // Verify precomputed epoch0TotalPotentialDemand === exhaustive slot-by-slot sum for epoch 0 and shifted week epochs.
+    const staticTable = getStaticCatalogOdDemandTable(catalog, RULES_VERSION);
+    const allPairKeys = new Set<string>();
+    for (const a of catalog.sortedAirports) {
+      for (const b of catalog.sortedAirports) {
+        if (a.id !== b.id) {
+          allPairKeys.add(`${a.id}:${b.id}`);
+        }
+      }
+    }
+
+    const genEpoch0 = generateCohortsForBookingEpoch({
+      catalog,
+      bookingEpochMinute: asSimMinute(0),
+      cohortGenerationWatermarkMinute: asSimMinute(0),
+      reachableOdPairKeys: allPairKeys,
+      initialEpochMinute: asSimMinute(0),
+    });
+    expect(staticTable.epoch0TotalPotentialDemand).toBe(genEpoch0.reachablePotentialDemand);
+    expect(staticTable.computeEpochTotalPotentialDemand(asSimMinute(0), asSimMinute(0))).toBe(
+      genEpoch0.reachablePotentialDemand,
+    );
+    expect(genEpoch0.unreachableDemand).toBe(0n);
+
+    // Shift-invariance check for week-aligned initialEpochMinute = 10080.
+    const genShifted = generateCohortsForBookingEpoch({
+      catalog,
+      bookingEpochMinute: asSimMinute(10_080),
+      cohortGenerationWatermarkMinute: asSimMinute(10_080),
+      reachableOdPairKeys: allPairKeys,
+      initialEpochMinute: asSimMinute(10_080),
+    });
+    expect(
+      staticTable.computeEpochTotalPotentialDemand(asSimMinute(10_080), asSimMinute(10_080)),
+    ).toBe(genShifted.reachablePotentialDemand);
+    expect(genShifted.unreachableDemand).toBe(0n);
+
+    // Non-week-aligned initialEpochMinute fallback path check.
+    const genNonAligned = generateCohortsForBookingEpoch({
+      catalog,
+      bookingEpochMinute: asSimMinute(0),
+      cohortGenerationWatermarkMinute: asSimMinute(0),
+      reachableOdPairKeys: allPairKeys,
+      initialEpochMinute: asSimMinute(123),
+    });
+    expect(staticTable.computeEpochTotalPotentialDemand(asSimMinute(0), asSimMinute(123))).toBe(
+      genNonAligned.reachablePotentialDemand,
+    );
+    expect(genNonAligned.unreachableDemand).toBe(0n);
   });
 });

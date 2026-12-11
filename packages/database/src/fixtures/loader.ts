@@ -30,10 +30,9 @@ export function resolveRealIata5000CatalogFixturePath(): string {
 export const ACTIVE_GAME_CATALOG_FIXTURE_PATH = resolveRealIata5000CatalogFixturePath();
 
 export function loadCatalogFixture(filePath = resolveDefaultCatalogFixturePath()): LoadedCatalogFixture {
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const parsedJson: unknown = JSON.parse(raw);
+  const rawBytes = fs.readFileSync(filePath);
+  const contentHash = createHash('sha256').update(rawBytes).digest('hex');
+  const parsedJson: unknown = JSON.parse(rawBytes.toString('utf8'));
   const bundle = CatalogBundleSchema.parse(parsedJson);
-  const canonical = JSON.stringify(bundle);
-  const contentHash = createHash('sha256').update(canonical, 'utf8').digest('hex');
   return { bundle, contentHash };
 }

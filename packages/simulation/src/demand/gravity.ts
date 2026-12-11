@@ -87,9 +87,9 @@ export type SegmentDemandSplit = Readonly<Record<PassengerSegment, bigint>>;
 // Precompute exact largest-remainder splits for r = 0..99 (total weight = 70 + 25 + 5 = 100).
 // For any D = 100*q + r (0 <= r < 100), D * w_s = 100*(q*w_s) + r*w_s, so both integer quotients
 // and remainders/tie-breakers are 100% algebraically identical to allocateLargestRemainder(D).
-const SEGMENT_REM100_LEISURE = new Uint8Array(100);
-const SEGMENT_REM100_BUSINESS = new Uint8Array(100);
-const SEGMENT_REM100_PREMIUM = new Uint8Array(100);
+export const SEGMENT_REM100_LEISURE = new Uint8Array(100);
+export const SEGMENT_REM100_BUSINESS = new Uint8Array(100);
+export const SEGMENT_REM100_PREMIUM = new Uint8Array(100);
 {
   for (let r = 1; r < 100; r += 1) {
     const split = allocateLargestRemainder(BigInt(r), [

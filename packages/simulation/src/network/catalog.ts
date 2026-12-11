@@ -21,11 +21,13 @@ const TRIG_SCALE = 10n ** 36n;
 const PI_36 = 3_141_592_653_589_793_238_462_643_383_279_502_884n; // pi * 10^36
 const MICRODEG_180 = 180_000_000n;
 
-// Fast 64-bit-word fixed-point scale (10^18) with half-meter tie guard falling back to 10^36 exact path.
+// Fast fixed-point scale (10^18) used to convert exact O(N) BigInt trig into Float64Array
+// with a conservative +-1e-3 m tie-guard falling back to the 10^36 exact BigInt path.
 const FAST_SCALE = 1_000_000_000_000_000_000n; // 10^18
-const HALF_FAST_SCALE = 500_000_000_000_000_000n; // 0.5 * 10^18
-const FAST_TIE_GUARD = 10_000_000_000n; // 10^-8 meter guard around 0.5m rounding boundary
-const PI_HALF_18 = 1_570_796_326_794_896_619n; // (pi / 2) * 10^18
+const INV_FAST_SCALE = 1e-18;
+const PI_HALF_F64 = 1.5707963267948966;
+const EARTH_DIAMETER_METERS_F64 = 12_742_000;
+const HAVERSINE_F64_TIE_GUARD_METERS = 1e-3;
 
 /**
  * Pure BigInt sin(x) for |x| <= pi (x scaled by 10^36), returning value scaled by 10^36.
@@ -122,46 +124,77 @@ function atan2FirstQuadrantHi(yHi: bigint, xHi: bigint): bigint {
   return PI_36 / 2n - atanUnitHi(invRatio);
 }
 
-function atanUnit18(u18: bigint): bigint {
-  if (u18 <= 0n) {
-    return 0n;
-  }
-  let cur = u18;
-  // 2 half-angle reductions bring |cur| <= tan(pi / 16) ~= 0.1989; 7 Taylor terms reach < 10^-18.
-  for (let r = 0; r < 2; r += 1) {
-    const uSq = (cur * cur) / FAST_SCALE;
-    const hyp = isqrtBigInt((FAST_SCALE + uSq) * FAST_SCALE);
-    cur = (cur * FAST_SCALE) / (FAST_SCALE + hyp);
-  }
-  const curSq = (cur * cur) / FAST_SCALE;
-  let power = cur;
-  let sum = cur;
-  for (let k = 1; k <= 7; k += 1) {
-    power = (power * curSq) / FAST_SCALE;
-    if (power === 0n) {
-      break;
+/**
+ * Pure algebraic IEEE-754 sqrt(x) for x in [1e-12, 2] using only +, -, *, / (zero Math.sqrt).
+ * Range-reduces into [0.25, 1] by powers of 4, uses minimax linear seed (|e0| < 0.008),
+ * and converges to full 53-bit precision in 3 Newton-Raphson iterations.
+ */
+function sqrtUnitF64(x: number): number {
+  let v = x;
+  let scale = 1;
+  if (v > 1) {
+    v *= 0.25;
+    scale = 2;
+  } else {
+    if (v < 1 / 65536) {
+      v *= 65536;
+      scale *= 1 / 256;
     }
-    const term = power / BigInt(2 * k + 1);
-    if ((k & 1) === 1) {
-      sum -= term;
-    } else {
-      sum += term;
+    if (v < 1 / 256) {
+      v *= 256;
+      scale *= 1 / 16;
+    }
+    if (v < 1 / 16) {
+      v *= 16;
+      scale *= 0.25;
+    }
+    if (v < 0.25) {
+      v *= 4;
+      scale *= 0.5;
     }
   }
-  return sum * 4n;
+  let y = 0.41731 + 0.59016 * v;
+  y = 0.5 * (y + v / y);
+  y = 0.5 * (y + v / y);
+  y = 0.5 * (y + v / y);
+  return y * scale;
 }
 
-function atan2FirstQuadrant18(y18: bigint, x18: bigint): bigint {
-  if (y18 === 0n) {
-    return 0n;
+/**
+ * Pure algebraic IEEE-754 atan(u) for 0 <= u <= 1 using only +, -, *, /
+ * (zero Math.atan / Math.sqrt / libm transcendental calls). Two half-angle reductions bring
+ * |cur| <= tan(pi / 16) ~= 0.1989; degree-15 Horner polynomial reaches < 7e-14 rad.
+ */
+function atanUnitF64(u: number): number {
+  if (u <= 0) {
+    return 0;
   }
-  if (x18 === 0n) {
-    return PI_HALF_18;
+  let cur = u / (1 + sqrtUnitF64(1 + u * u));
+  cur = cur / (1 + sqrtUnitF64(1 + cur * cur));
+  const c2 = cur * cur;
+  const poly =
+    1 -
+    c2 *
+      (1 / 3 -
+        c2 *
+          (1 / 5 -
+            c2 *
+              (1 / 7 -
+                c2 * (1 / 9 - c2 * (1 / 11 - c2 * (1 / 13 - c2 / 15))))));
+  return 4 * cur * poly;
+}
+
+function atan2FirstQuadrantF64(y: number, x: number): number {
+  if (y <= 0) {
+    return 0;
   }
-  if (y18 <= x18) {
-    return atanUnit18((y18 * FAST_SCALE) / x18);
+  if (x <= 0) {
+    return PI_HALF_F64;
   }
-  return PI_HALF_18 - atanUnit18((x18 * FAST_SCALE) / y18);
+  if (y <= x) {
+    return atanUnitF64(y / x);
+  }
+  return PI_HALF_F64 - atanUnitF64(x / y);
 }
 
 function computeHaversineWithCos(
@@ -334,6 +367,10 @@ export interface CatalogIndex {
   /** Dense integer airport index `0..airportCount-1` aligned to `sortedAirports` (`compareCodepoint(id)`). */
   readonly airportIndexById: ReadonlyMap<AirportId, number>;
   readonly aircraftTypes: ReadonlyMap<AircraftTypeId, AircraftTypeFixture>;
+  /** Direct backing flat row-major `Int32Array(A * A)` distance matrix (may be `SharedArrayBuffer`-backed). */
+  readonly distanceMatrix: Int32Array;
+  /** True iff asymmetric or explicit distance overrides are present for this catalog index. */
+  readonly hasDistanceOverrides: boolean;
   getAirportIndex(airportId: AirportId): number;
   getPairDistanceByIndex(originIndex: number, destinationIndex: number): DistanceMeters;
   getPairDistanceMeters(originId: AirportId, destinationId: AirportId): DistanceMeters;
@@ -354,7 +391,7 @@ interface CachedDistanceMatrix {
 const MAX_CACHED_DISTANCE_TABLES = 16;
 const distanceTableCache = new Map<string, CachedDistanceMatrix>();
 
-function computeCatalogCacheKey(
+export function computeCatalogCacheKey(
   bundle: CatalogBundle,
   distanceOverrides?: Readonly<Record<string, DistanceMeters>>,
 ): string {
@@ -388,6 +425,8 @@ function computeCatalogCacheKey(
 export interface CreateCatalogIndexOptions {
   readonly useSharedMemory?: boolean;
   readonly prebuiltDistanceMatrix?: Int32Array;
+  /** True when `prebuiltDistanceMatrix` already contains all off-diagonal distances (skips eager trig setup). */
+  readonly prebuiltDistanceMatrixAllComputed?: boolean;
 }
 
 /**
@@ -412,12 +451,6 @@ export function createCatalogIndex(
   const airportIndexById = new Map<AirportId, number>();
   const latMicro = new Int32Array(airportCount);
   const lonMicro = new Int32Array(airportCount);
-  const cosLatByIdx: bigint[] = new Array<bigint>(airportCount);
-  const sinLatHalf18: bigint[] = new Array<bigint>(airportCount);
-  const cosLatHalf18: bigint[] = new Array<bigint>(airportCount);
-  const sinLonHalf18: bigint[] = new Array<bigint>(airportCount);
-  const cosLonHalf18: bigint[] = new Array<bigint>(airportCount);
-  const cosLat18: bigint[] = new Array<bigint>(airportCount);
 
   for (let idx = 0; idx < airportCount; idx += 1) {
     const apt = sortedAirports[idx];
@@ -425,17 +458,53 @@ export function createCatalogIndex(
     airportIndexById.set(apt.id, idx);
     latMicro[idx] = apt.latitudeMicrodeg;
     lonMicro[idx] = apt.longitudeMicrodeg;
-    const latRad = (BigInt(apt.latitudeMicrodeg) * PI_36) / MICRODEG_180;
-    const lonRadHalf = (BigInt(apt.longitudeMicrodeg) * PI_36) / (2n * MICRODEG_180);
-    const latRadHalf = latRad / 2n;
-    const cLatHi = cosHi(latRad);
-    cosLatByIdx[idx] = cLatHi;
-    cosLat18[idx] = cLatHi / FAST_SCALE;
-    sinLatHalf18[idx] = sinHi(latRadHalf) / FAST_SCALE;
-    cosLatHalf18[idx] = cosHi(latRadHalf) / FAST_SCALE;
-    sinLonHalf18[idx] = sinHi(lonRadHalf) / FAST_SCALE;
-    cosLonHalf18[idx] = cosHi(lonRadHalf) / FAST_SCALE;
   }
+
+  // Lazily populated O(N) exact BigInt trig + Float64 views so prebuilt SharedArrayBuffer hydration
+  // skips all BigInt trig initialization completely.
+  let trigTables: {
+    readonly cosLatByIdx: readonly bigint[];
+    readonly sinLatHalfF64: Float64Array;
+    readonly cosLatHalfF64: Float64Array;
+    readonly sinLonHalfF64: Float64Array;
+    readonly cosLonHalfF64: Float64Array;
+    readonly cosLatF64: Float64Array;
+  } | null = null;
+
+  const ensureTrigTables = () => {
+    if (trigTables) {
+      return trigTables;
+    }
+    const cosLatByIdx = new Array<bigint>(airportCount);
+    const sinLatHalfF64 = new Float64Array(airportCount);
+    const cosLatHalfF64 = new Float64Array(airportCount);
+    const sinLonHalfF64 = new Float64Array(airportCount);
+    const cosLonHalfF64 = new Float64Array(airportCount);
+    const cosLatF64 = new Float64Array(airportCount);
+    for (let idx = 0; idx < airportCount; idx += 1) {
+      const lat = latMicro[idx] ?? 0;
+      const lon = lonMicro[idx] ?? 0;
+      const latRad = (BigInt(lat) * PI_36) / MICRODEG_180;
+      const lonRadHalf = (BigInt(lon) * PI_36) / (2n * MICRODEG_180);
+      const latRadHalf = latRad / 2n;
+      const cLatHi = cosHi(latRad);
+      cosLatByIdx[idx] = cLatHi;
+      cosLatF64[idx] = Number(cLatHi / FAST_SCALE) * INV_FAST_SCALE;
+      sinLatHalfF64[idx] = Number(sinHi(latRadHalf) / FAST_SCALE) * INV_FAST_SCALE;
+      cosLatHalfF64[idx] = Number(cosHi(latRadHalf) / FAST_SCALE) * INV_FAST_SCALE;
+      sinLonHalfF64[idx] = Number(sinHi(lonRadHalf) / FAST_SCALE) * INV_FAST_SCALE;
+      cosLonHalfF64[idx] = Number(cosHi(lonRadHalf) / FAST_SCALE) * INV_FAST_SCALE;
+    }
+    trigTables = {
+      cosLatByIdx,
+      sinLatHalfF64,
+      cosLatHalfF64,
+      sinLonHalfF64,
+      cosLonHalfF64,
+      cosLatF64,
+    };
+    return trigTables;
+  };
 
   const aircraftTypes = new Map<AircraftTypeId, AircraftTypeFixture>();
   for (const aircraftType of bundle.aircraftTypes) {
@@ -455,11 +524,14 @@ export function createCatalogIndex(
   }
 
   const cacheKey = computeCatalogCacheKey(bundle, distanceOverrides);
+  const wantsShared = Boolean(options?.useSharedMemory) && typeof SharedArrayBuffer !== 'undefined';
   let cachedMatrix = distanceTableCache.get(cacheKey);
   if (
     options?.prebuiltDistanceMatrix &&
     options.prebuiltDistanceMatrix.length === airportCount * airportCount &&
-    (!cachedMatrix || cachedMatrix.matrix !== options.prebuiltDistanceMatrix)
+    (!cachedMatrix ||
+      cachedMatrix.matrix !== options.prebuiltDistanceMatrix ||
+      (options.prebuiltDistanceMatrixAllComputed && !cachedMatrix.allComputed))
   ) {
     const overrideCellSet = new Set<number>();
     if (distanceOverrides) {
@@ -481,7 +553,22 @@ export function createCatalogIndex(
     cachedMatrix = {
       matrix: options.prebuiltDistanceMatrix,
       overrideCellSet,
-      allComputed: false,
+      allComputed: Boolean(options.prebuiltDistanceMatrixAllComputed) || airportCount <= 1,
+    };
+    distanceTableCache.set(cacheKey, cachedMatrix);
+  } else if (
+    cachedMatrix &&
+    wantsShared &&
+    !(cachedMatrix.matrix.buffer instanceof SharedArrayBuffer)
+  ) {
+    const sharedCopy = new Int32Array(
+      new SharedArrayBuffer(cachedMatrix.matrix.length * Int32Array.BYTES_PER_ELEMENT),
+    );
+    sharedCopy.set(cachedMatrix.matrix);
+    cachedMatrix = {
+      matrix: sharedCopy,
+      overrideCellSet: cachedMatrix.overrideCellSet,
+      allComputed: cachedMatrix.allComputed,
     };
     distanceTableCache.set(cacheKey, cachedMatrix);
   }
@@ -490,8 +577,7 @@ export function createCatalogIndex(
     // Flat row-major Int32Array(A * A): 36.00 MB at A = 3,000 (zero heap string keys!).
     // 0 indicates uncomputed off-diagonal cell; positive integer meters >= 1 once computed.
     const totalCells = airportCount * airportCount;
-    const useShared = Boolean(options?.useSharedMemory) && typeof SharedArrayBuffer !== 'undefined';
-    const matrix = useShared
+    const matrix = wantsShared
       ? new Int32Array(new SharedArrayBuffer(totalCells * Int32Array.BYTES_PER_ELEMENT))
       : new Int32Array(totalCells);
     const overrideCellSet = new Set<number>();
@@ -539,52 +625,57 @@ export function createCatalogIndex(
       return asDistanceMeters(1);
     }
 
-    // sin((lat2 - lat1)/2) and sin((lon2 - lon1)/2) via precomputed half-angle vectors.
-    // Note: adding +-2*pi to (lon2 - lon1) shifts (lon2 - lon1)/2 by +-pi, flipping only the sign of sin,
-    // so sin^2(((lon2 - lon1) mod 360)/2) === sin^2((lon2 - lon1)/2) with zero wrap branching.
-    const sLat1 = sinLatHalf18[oIdx] ?? 0n;
-    const cLat1 = cosLatHalf18[oIdx] ?? FAST_SCALE;
-    const sLat2 = sinLatHalf18[dIdx] ?? 0n;
-    const cLat2 = cosLatHalf18[dIdx] ?? FAST_SCALE;
-    const sinDLat = (sLat2 * cLat1 - cLat2 * sLat1) / FAST_SCALE;
+    const trig = ensureTrigTables();
+    // sin((lat2 - lat1)/2) and sin((lon2 - lon1)/2) via exact O(N) BigInt half-angle tables.
+    // Adding +-2*pi to (lon2 - lon1) flips only the sign of sin, so sin^2 is invariant without wrap branching.
+    const sLat1 = trig.sinLatHalfF64[oIdx] ?? 0;
+    const cLat1 = trig.cosLatHalfF64[oIdx] ?? 1;
+    const sLat2 = trig.sinLatHalfF64[dIdx] ?? 0;
+    const cLat2 = trig.cosLatHalfF64[dIdx] ?? 1;
+    const sinDLat = sLat2 * cLat1 - cLat2 * sLat1;
 
-    const sLon1 = sinLonHalf18[oIdx] ?? 0n;
-    const cLon1 = cosLonHalf18[oIdx] ?? FAST_SCALE;
-    const sLon2 = sinLonHalf18[dIdx] ?? 0n;
-    const cLon2 = cosLonHalf18[dIdx] ?? FAST_SCALE;
-    const sinDLon = (sLon2 * cLon1 - cLon2 * sLon1) / FAST_SCALE;
+    const sLon1 = trig.sinLonHalfF64[oIdx] ?? 0;
+    const cLon1 = trig.cosLonHalfF64[oIdx] ?? 1;
+    const sLon2 = trig.sinLonHalfF64[dIdx] ?? 0;
+    const cLon2 = trig.cosLonHalfF64[dIdx] ?? 1;
+    const sinDLon = sLon2 * cLon1 - cLon2 * sLon1;
 
-    const sinDLatSq = (sinDLat * sinDLat) / FAST_SCALE;
-    const sinDLonSq = (sinDLon * sinDLon) / FAST_SCALE;
-    const cosProd = ((cosLat18[oIdx] ?? FAST_SCALE) * (cosLat18[dIdx] ?? FAST_SCALE)) / FAST_SCALE;
+    const a =
+      sinDLat * sinDLat +
+      (trig.cosLatF64[oIdx] ?? 1) * (trig.cosLatF64[dIdx] ?? 1) * (sinDLon * sinDLon);
 
-    let a18 = sinDLatSq + (cosProd * sinDLonSq) / FAST_SCALE;
-    if (a18 < 0n) {
-      a18 = 0n;
-    } else if (a18 > FAST_SCALE) {
-      a18 = FAST_SCALE;
-    }
-
-    const sqrtA = isqrtBigInt(a18 * FAST_SCALE);
-    const sqrtOneMinusA = isqrtBigInt((FAST_SCALE - a18) * FAST_SCALE);
-    const centralAngle18 = 2n * atan2FirstQuadrant18(sqrtA, sqrtOneMinusA);
-    const prod = EARTH_RADIUS_METERS * centralAngle18;
-    const rem = prod % FAST_SCALE;
-
-    // If within 10^-8 meter of a half-meter rounding boundary, fall back to full 10^36 reference path.
-    if (rem >= HALF_FAST_SCALE - FAST_TIE_GUARD && rem <= HALF_FAST_SCALE + FAST_TIE_GUARD) {
+    if (a < 1e-12 || a > 1 - 1e-12) {
       const exactRaw = computeHaversineWithCos(
         lat1,
         lon1,
-        cosLatByIdx[oIdx] ?? TRIG_SCALE,
+        trig.cosLatByIdx[oIdx] ?? TRIG_SCALE,
         lat2,
         lon2,
-        cosLatByIdx[dIdx] ?? TRIG_SCALE,
+        trig.cosLatByIdx[dIdx] ?? TRIG_SCALE,
       );
       return exactRaw > 0 ? exactRaw : asDistanceMeters(1);
     }
 
-    const meters = Number((prod + HALF_FAST_SCALE) / FAST_SCALE);
+    const sqrtA = sqrtUnitF64(a);
+    const sqrtOneMinusA = sqrtUnitF64(1 - a);
+    const distF64 = EARTH_DIAMETER_METERS_F64 * atan2FirstQuadrantF64(sqrtA, sqrtOneMinusA);
+    const floored = Math.floor(distF64);
+    const frac = distF64 - floored;
+
+    // Conservative +-1e-3 m tie-guard around half-meter rounding boundary -> exact 10^36 BigInt fallback.
+    if (Math.abs(frac - 0.5) < HAVERSINE_F64_TIE_GUARD_METERS) {
+      const exactRaw = computeHaversineWithCos(
+        lat1,
+        lon1,
+        trig.cosLatByIdx[oIdx] ?? TRIG_SCALE,
+        lat2,
+        lon2,
+        trig.cosLatByIdx[dIdx] ?? TRIG_SCALE,
+      );
+      return exactRaw > 0 ? exactRaw : asDistanceMeters(1);
+    }
+
+    const meters = frac >= 0.5 ? floored + 1 : floored;
     return meters > 0 ? asDistanceMeters(meters) : asDistanceMeters(1);
   };
 
@@ -612,6 +703,8 @@ export function createCatalogIndex(
     sortedAirports,
     airportIndexById,
     aircraftTypes,
+    distanceMatrix: resolvedMatrix.matrix,
+    hasDistanceOverrides: resolvedMatrix.overrideCellSet.size > 0,
     getAirportIndex(airportId: AirportId): number {
       const idx = airportIndexById.get(airportId);
       if (idx === undefined) {

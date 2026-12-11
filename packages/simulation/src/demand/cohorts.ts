@@ -103,7 +103,7 @@ export function splitSegmentInto84LocalAnchorsReference(
   return anchors;
 }
 
-interface Precomputed42WindowRemainderTable {
+export interface Precomputed42WindowRemainderTable {
   readonly weightSum: bigint;
   readonly weightSumNum: number;
   readonly weights: readonly bigint[];
@@ -145,6 +145,12 @@ const PRECOMPUTED_42_WINDOW_TABLES: Readonly<
   business: build42WindowRemainderTable('business'),
   premium: build42WindowRemainderTable('premium'),
 };
+
+export function get42WindowRemainderTable(
+  segment: PassengerSegment,
+): Precomputed42WindowRemainderTable {
+  return PRECOMPUTED_42_WINDOW_TABLES[segment];
+}
 
 const ZERO_84_ANCHORS: readonly bigint[] = Object.freeze(
   new Array<bigint>(WINDOWS_PER_WEEK * 2).fill(0n),
@@ -402,19 +408,13 @@ export function releaseSharedArenaBuffers(): void {
   arenaBufferSlots.clear();
 }
 
-const colonRankCache = new WeakMap<
-  CatalogIndex,
-  { readonly rankByAirportIdx: Uint16Array; readonly airportIdxByRank: Uint16Array }
->();
-
-function getCatalogColonRanks(catalog: CatalogIndex): {
+export function buildCatalogColonRanks(
+  catalog: CatalogIndex,
+  useSharedMemory = false,
+): {
   readonly rankByAirportIdx: Uint16Array;
   readonly airportIdxByRank: Uint16Array;
 } {
-  const cached = colonRankCache.get(catalog);
-  if (cached) {
-    return cached;
-  }
   const A = catalog.airportCount;
   const order = Array.from({ length: A }, (_, i) => i);
   order.sort((i, j) => {
@@ -422,16 +422,20 @@ function getCatalogColonRanks(catalog: CatalogIndex): {
     const idJ = catalog.sortedAirports[j]?.id ?? '';
     return compareCodepoint(`${idI}:`, `${idJ}:`);
   });
-  const airportIdxByRank = new Uint16Array(A);
-  const rankByAirportIdx = new Uint16Array(A);
+  const canShare = useSharedMemory && typeof SharedArrayBuffer !== 'undefined';
+  const byteLen = Math.max(2, A * Uint16Array.BYTES_PER_ELEMENT);
+  const airportIdxByRank = canShare
+    ? new Uint16Array(new SharedArrayBuffer(byteLen), 0, A)
+    : new Uint16Array(A);
+  const rankByAirportIdx = canShare
+    ? new Uint16Array(new SharedArrayBuffer(byteLen), 0, A)
+    : new Uint16Array(A);
   for (let rank = 0; rank < A; rank += 1) {
     const idx = order[rank] ?? 0;
     airportIdxByRank[rank] = idx;
     rankByAirportIdx[idx] = rank;
   }
-  const built = { rankByAirportIdx, airportIdxByRank };
-  colonRankCache.set(catalog, built);
-  return built;
+  return { rankByAirportIdx, airportIdxByRank };
 }
 
 /**
@@ -480,7 +484,8 @@ export function generatePackedCohortsForBookingEpoch(params: {
   const A = catalog.airportCount;
   const sortedAirports = catalog.sortedAirports;
   const getEpochPlan = createEpochPlanLookup(bookingEpochMinute, initialEpoch);
-  const { rankByAirportIdx, airportIdxByRank } = getCatalogColonRanks(catalog);
+  const rankByAirportIdx = staticDemand.colonRankByAirportIdx;
+  const airportIdxByRank = staticDemand.colonAirportIdxByRank;
 
   let sortedRankedCells: Uint32Array;
   let scopedTotalPotential = 0n;

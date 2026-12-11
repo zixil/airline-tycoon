@@ -212,6 +212,7 @@ function validateBalancedLedgerInputs(entries: readonly LedgerEntryInput[]): voi
 }
 
 const MAX_BULK_INSERT_ROWS = 2_500;
+const CATALOG_UPSERT_BATCH_ROWS = 350;
 
 export class DrizzleWorldRepository implements WorldRepository {
   private readonly db: SharedPgDb;
@@ -231,6 +232,41 @@ export class DrizzleWorldRepository implements WorldRepository {
   public async upsertCatalog(bundle: CatalogBundle, contentHash: string): Promise<void> {
     await this.serialize(async () => {
       await this.db.transaction(async (tx) => {
+        // Fast short-circuit when the exact catalog version + payload hash is already stored
+        // with matching airport and aircraft row counts (~1 ms vs re-upserting 3,436 rows).
+        const [existingCatalog] = await tx
+          .select({
+            version: schema.catalogs.version,
+            contentHash: schema.catalogs.contentHash,
+            provenance: schema.catalogs.provenance,
+            licenseId: schema.catalogs.licenseId,
+          })
+          .from(schema.catalogs)
+          .where(eq(schema.catalogs.id, bundle.catalogId));
+
+        if (
+          existingCatalog &&
+          existingCatalog.version === bundle.version &&
+          existingCatalog.contentHash === contentHash &&
+          existingCatalog.provenance === bundle.provenance &&
+          existingCatalog.licenseId === bundle.licenseId
+        ) {
+          const [airportCountRow] = await tx
+            .select({ count: sql<number>`COUNT(*)::int` })
+            .from(schema.airports)
+            .where(eq(schema.airports.catalogId, bundle.catalogId));
+          const [aircraftCountRow] = await tx
+            .select({ count: sql<number>`COUNT(*)::int` })
+            .from(schema.aircraftTypes)
+            .where(eq(schema.aircraftTypes.catalogId, bundle.catalogId));
+          if (
+            (airportCountRow?.count ?? 0) === bundle.airports.length &&
+            (aircraftCountRow?.count ?? 0) === bundle.aircraftTypes.length
+          ) {
+            return;
+          }
+        }
+
         await tx
           .insert(schema.catalogs)
           .values({
@@ -250,38 +286,15 @@ export class DrizzleWorldRepository implements WorldRepository {
             },
           });
 
-        for (const airport of bundle.airports) {
+        for (let offset = 0; offset < bundle.airports.length; offset += CATALOG_UPSERT_BATCH_ROWS) {
+          const slice = bundle.airports.slice(offset, offset + CATALOG_UPSERT_BATCH_ROWS);
+          if (slice.length === 0) continue;
           await tx
             .insert(schema.airports)
-            .values({
-              catalogId: bundle.catalogId,
-              entityId: airport.id,
-              iataCode: airport.iataCode,
-              icaoCode: airport.icaoCode,
-              name: airport.name,
-              city: airport.city,
-              country: airport.country,
-              region: airport.region,
-              latitudeMicrodeg: airport.latitudeMicrodeg,
-              longitudeMicrodeg: airport.longitudeMicrodeg,
-              elevationMeters: airport.elevationMeters,
-              populationCatchment: BigInt(airport.populationCatchment),
-              incomeIndexBps: airport.incomeIndexBps,
-              tourismIndexBps: airport.tourismIndexBps,
-              runwayCount: airport.runwayCount,
-              longestRunwayMeters: airport.longestRunwayMeters,
-              runwayEfficiencyBps: airport.runwayEfficiencyBps,
-              capacityProvenance: airport.capacityProvenance,
-              capacitySourceVersion: airport.capacitySourceVersion,
-              movementsPerHour: airport.movementsPerHour,
-              movementsPer15Minutes: airport.movementsPer15Minutes,
-              departureFeeCents: BigInt(airport.departureFeeCents),
-              arrivalFeeCents: BigInt(airport.arrivalFeeCents),
-              utcOffsetMinutes: airport.utcOffsetMinutes,
-            })
-            .onConflictDoUpdate({
-              target: [schema.airports.catalogId, schema.airports.entityId],
-              set: {
+            .values(
+              slice.map((airport) => ({
+                catalogId: bundle.catalogId,
+                entityId: airport.id,
                 iataCode: airport.iataCode,
                 icaoCode: airport.icaoCode,
                 name: airport.name,
@@ -304,33 +317,50 @@ export class DrizzleWorldRepository implements WorldRepository {
                 departureFeeCents: BigInt(airport.departureFeeCents),
                 arrivalFeeCents: BigInt(airport.arrivalFeeCents),
                 utcOffsetMinutes: airport.utcOffsetMinutes,
+              })),
+            )
+            .onConflictDoUpdate({
+              target: [schema.airports.catalogId, schema.airports.entityId],
+              set: {
+                iataCode: sql`excluded.iata_code`,
+                icaoCode: sql`excluded.icao_code`,
+                name: sql`excluded.name`,
+                city: sql`excluded.city`,
+                country: sql`excluded.country`,
+                region: sql`excluded.region`,
+                latitudeMicrodeg: sql`excluded.latitude_microdeg`,
+                longitudeMicrodeg: sql`excluded.longitude_microdeg`,
+                elevationMeters: sql`excluded.elevation_meters`,
+                populationCatchment: sql`excluded.population_catchment`,
+                incomeIndexBps: sql`excluded.income_index_bps`,
+                tourismIndexBps: sql`excluded.tourism_index_bps`,
+                runwayCount: sql`excluded.runway_count`,
+                longestRunwayMeters: sql`excluded.longest_runway_meters`,
+                runwayEfficiencyBps: sql`excluded.runway_efficiency_bps`,
+                capacityProvenance: sql`excluded.capacity_provenance`,
+                capacitySourceVersion: sql`excluded.capacity_source_version`,
+                movementsPerHour: sql`excluded.movements_per_hour`,
+                movementsPer15Minutes: sql`excluded.movements_per_15_minutes`,
+                departureFeeCents: sql`excluded.departure_fee_cents`,
+                arrivalFeeCents: sql`excluded.arrival_fee_cents`,
+                utcOffsetMinutes: sql`excluded.utc_offset_minutes`,
               },
             });
         }
 
-        for (const aircraft of bundle.aircraftTypes) {
+        for (
+          let offset = 0;
+          offset < bundle.aircraftTypes.length;
+          offset += CATALOG_UPSERT_BATCH_ROWS
+        ) {
+          const slice = bundle.aircraftTypes.slice(offset, offset + CATALOG_UPSERT_BATCH_ROWS);
+          if (slice.length === 0) continue;
           await tx
             .insert(schema.aircraftTypes)
-            .values({
-              catalogId: bundle.catalogId,
-              entityId: aircraft.id,
-              modelCode: aircraft.modelCode,
-              manufacturer: aircraft.manufacturer,
-              name: aircraft.name,
-              economySeats: aircraft.economySeats,
-              rangeMeters: aircraft.rangeMeters,
-              cruiseKmh: aircraft.cruiseKmh,
-              turnaroundMinutes: aircraft.turnaroundMinutes,
-              fuelBurnKgPerKmMilli: aircraft.fuelBurnKgPerKmMilli,
-              fixedFuelKgMilli: aircraft.fixedFuelKgMilli,
-              maintenanceCentsPerBlockHour: BigInt(aircraft.maintenanceCentsPerBlockHour),
-              crewCentsPerBlockHour: BigInt(aircraft.crewCentsPerBlockHour),
-              purchasePriceCents: BigInt(aircraft.purchasePriceCents),
-              minRunwayLengthMeters: aircraft.minRunwayLengthMeters,
-            })
-            .onConflictDoUpdate({
-              target: [schema.aircraftTypes.catalogId, schema.aircraftTypes.entityId],
-              set: {
+            .values(
+              slice.map((aircraft) => ({
+                catalogId: bundle.catalogId,
+                entityId: aircraft.id,
                 modelCode: aircraft.modelCode,
                 manufacturer: aircraft.manufacturer,
                 name: aircraft.name,
@@ -344,6 +374,24 @@ export class DrizzleWorldRepository implements WorldRepository {
                 crewCentsPerBlockHour: BigInt(aircraft.crewCentsPerBlockHour),
                 purchasePriceCents: BigInt(aircraft.purchasePriceCents),
                 minRunwayLengthMeters: aircraft.minRunwayLengthMeters,
+              })),
+            )
+            .onConflictDoUpdate({
+              target: [schema.aircraftTypes.catalogId, schema.aircraftTypes.entityId],
+              set: {
+                modelCode: sql`excluded.model_code`,
+                manufacturer: sql`excluded.manufacturer`,
+                name: sql`excluded.name`,
+                economySeats: sql`excluded.economy_seats`,
+                rangeMeters: sql`excluded.range_meters`,
+                cruiseKmh: sql`excluded.cruise_kmh`,
+                turnaroundMinutes: sql`excluded.turnaround_minutes`,
+                fuelBurnKgPerKmMilli: sql`excluded.fuel_burn_kg_per_km_milli`,
+                fixedFuelKgMilli: sql`excluded.fixed_fuel_kg_milli`,
+                maintenanceCentsPerBlockHour: sql`excluded.maintenance_cents_per_block_hour`,
+                crewCentsPerBlockHour: sql`excluded.crew_cents_per_block_hour`,
+                purchasePriceCents: sql`excluded.purchase_price_cents`,
+                minRunwayLengthMeters: sql`excluded.min_runway_length_meters`,
               },
             });
         }
