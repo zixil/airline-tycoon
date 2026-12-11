@@ -7,7 +7,7 @@ import {
   type PublicRivalSummary,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -32,12 +32,113 @@ export interface AirportMarketScreenProps {
   readonly locale: SupportedLocale;
 }
 
+type AirportItem = NonNullable<ReturnType<typeof useAirportsQuery>['data']>['airports'][number];
+
+interface AirportRowLabels {
+  readonly yourBase: string;
+  readonly rivalBase: string;
+  readonly rivalBasesCount: (count: number) => string;
+  readonly queuedOpen: string;
+  readonly queuedClose: string;
+}
+
+interface AirportMarketRowProps {
+  readonly airport: AirportItem;
+  readonly locale: SupportedLocale;
+  readonly isSelected: boolean;
+  readonly isOwnBase: boolean;
+  readonly rivalBaseCount: number;
+  readonly pendingBaseKind: PendingBaseChangeView['kind'] | null;
+  readonly labels: AirportRowLabels;
+  readonly onSelect: (airportId: AirportItem['id']) => void;
+}
+
+const ROW_HEIGHT_PX = 48;
+const VIEWPORT_HEIGHT_PX = 540;
+const VISIBLE_ROW_COUNT = Math.ceil(VIEWPORT_HEIGHT_PX / ROW_HEIGHT_PX);
+const OVERSCAN_ROWS = 8;
+const VIRTUALIZE_THRESHOLD = 150;
+
 let baseCmdSeq = 1;
 function createBaseSuffix(version: number): string {
   const n = baseCmdSeq;
   baseCmdSeq += 1;
   return `${String(version)}-${String(n)}`;
 }
+
+const AirportMarketRow = memo(function AirportMarketRow({
+  airport: ap,
+  locale,
+  isSelected,
+  isOwnBase,
+  rivalBaseCount,
+  pendingBaseKind,
+  labels,
+  onSelect,
+}: AirportMarketRowProps) {
+  return (
+    <tr
+      data-testid={`airport-row-${ap.iataCode}`}
+      onClick={() => {
+        onSelect(ap.id);
+      }}
+      className={`h-12 cursor-pointer transition hover:bg-slate-800/70 ${
+        isSelected ? 'bg-sky-950/60' : ''
+      }`}
+    >
+      <td className="truncate whitespace-nowrap py-1 pr-2 font-mono font-semibold text-sky-300">
+        {ap.iataCode}
+      </td>
+      <td className="overflow-hidden py-1 pr-2 text-slate-100">
+        <div className="truncate" title={ap.name}>
+          {ap.name}
+        </div>
+        <div className="truncate text-[11px] text-slate-400" title={ap.city}>
+          {ap.city}
+        </div>
+      </td>
+      <td className="overflow-hidden py-1 pr-2">
+        <div className="flex items-center gap-1 overflow-hidden whitespace-nowrap">
+          {isOwnBase && <StatusBadge tone="success" label={labels.yourBase} />}
+          {rivalBaseCount > 0 && (
+            <StatusBadge
+              tone="warning"
+              label={
+                rivalBaseCount === 1
+                  ? labels.rivalBase
+                  : labels.rivalBasesCount(rivalBaseCount)
+              }
+            />
+          )}
+          {pendingBaseKind && (
+            <StatusBadge
+              tone="info"
+              label={
+                pendingBaseKind === 'EstablishBase' ? labels.queuedOpen : labels.queuedClose
+              }
+            />
+          )}
+          {!isOwnBase && rivalBaseCount === 0 && !pendingBaseKind && (
+            <span className="text-slate-600">—</span>
+          )}
+        </div>
+      </td>
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-300">{ap.region}</td>
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-200">
+        {formatIntegerCount(ap.populationCatchment, locale)}
+      </td>
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-200">
+        {ap.runwayCount} / {formatIntegerCount(ap.longestRunwayMeters, locale)} m
+      </td>
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-200">
+        {ap.movementsPerHour} / {ap.movementsPer15Minutes}
+      </td>
+      <td className="truncate whitespace-nowrap py-1 font-mono text-slate-300">
+        UTC{formatFixedUtcOffset(asUtcOffsetMinutes(ap.utcOffsetMinutes))}
+      </td>
+    </tr>
+  );
+});
 
 export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps) {
   const { t } = useTranslation('common');
@@ -48,6 +149,10 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
   const [search, setSearch] = useState('');
   const [regionFilter, setRegionFilter] = useState('ALL');
   const [notice, setNotice] = useState<string | null>(null);
+  const [scrollRow, setScrollRow] = useState(0);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const didInitialScrollRef = useRef(false);
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'public');
@@ -129,6 +234,56 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
     world.player.homeAirportId,
     world.player.operatingBaseIds,
   ]);
+
+  const rowLabels = useMemo<AirportRowLabels>(
+    () => ({
+      yourBase: t('airports.yourBaseBadge'),
+      rivalBase: t('airports.rivalBaseBadge'),
+      rivalBasesCount: (count: number) => t('airports.rivalBasesCountBadge', { count }),
+      queuedOpen: t('airports.queuedOpenBadge'),
+      queuedClose: t('airports.queuedCloseBadge'),
+    }),
+    [t],
+  );
+
+  const handleSelectAirport = useCallback(
+    (airportId: AirportItem['id']) => {
+      setSelectedAirportId(airportId);
+      setNotice(null);
+    },
+    [setSelectedAirportId],
+  );
+
+  const resetScroll = useCallback(() => {
+    setScrollRow(0);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (didInitialScrollRef.current || filtered.length <= VIRTUALIZE_THRESHOLD) return;
+    if (!selectedAirportId) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const idx = filtered.findIndex((ap) => ap.id === selectedAirportId);
+    didInitialScrollRef.current = true;
+    if (idx <= 0) return;
+    const targetTop = Math.max(0, idx * ROW_HEIGHT_PX - Math.floor(VIEWPORT_HEIGHT_PX / 2));
+    el.scrollTop = targetTop;
+  }, [filtered, selectedAirportId]);
+
+  const isVirtualized = filtered.length > VIRTUALIZE_THRESHOLD;
+  const clampedScrollRow = Math.min(scrollRow, Math.max(0, filtered.length - 1));
+  const startIndex = isVirtualized ? Math.max(0, clampedScrollRow - OVERSCAN_ROWS) : 0;
+  const endIndex = isVirtualized
+    ? Math.min(filtered.length, clampedScrollRow + VISIBLE_ROW_COUNT + OVERSCAN_ROWS)
+    : filtered.length;
+  const visibleAirports = isVirtualized ? filtered.slice(startIndex, endIndex) : filtered;
+  const topSpacerHeight = isVirtualized ? startIndex * ROW_HEIGHT_PX : 0;
+  const bottomSpacerHeight = isVirtualized
+    ? Math.max(0, (filtered.length - endIndex) * ROW_HEIGHT_PX)
+    : 0;
 
   const competingServices = useMemo(() => {
     if (!activeAirport) return [];
@@ -236,6 +391,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                 placeholder={t('airports.searchPlaceholder')}
                 onChange={(e) => {
                   setSearch(e.target.value);
+                  resetScroll();
                 }}
                 className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
               />
@@ -247,6 +403,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                 value={regionFilter}
                 onChange={(e) => {
                   setRegionFilter(e.target.value);
+                  resetScroll();
                 }}
                 className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
               >
@@ -265,9 +422,27 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
           ) : filtered.length === 0 ? (
             <p className="text-sm text-slate-400">{t('states.empty')}</p>
           ) : (
-            <div className="max-h-[540px] overflow-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 bg-slate-900 text-slate-400">
+            <div
+              ref={scrollContainerRef}
+              onScroll={(e) => {
+                if (!isVirtualized) return;
+                const nextRow = Math.floor(e.currentTarget.scrollTop / ROW_HEIGHT_PX);
+                setScrollRow((prev) => (prev === nextRow ? prev : nextRow));
+              }}
+              className="max-h-[540px] overflow-auto"
+            >
+              <table className="w-full min-w-[680px] table-fixed text-left text-xs">
+                <colgroup>
+                  <col className="w-[8%]" />
+                  <col className="w-[28%]" />
+                  <col className="w-[15%]" />
+                  <col className="w-[10%]" />
+                  <col className="w-[10%]" />
+                  <col className="w-[12%]" />
+                  <col className="w-[8%]" />
+                  <col className="w-[9%]" />
+                </colgroup>
+                <thead className="sticky top-0 z-10 bg-slate-900 text-slate-400">
                   <tr className="border-b border-slate-800">
                     <th className="py-2 pr-2">{t('airports.colIata')}</th>
                     <th className="py-2 pr-2">{t('airports.colName')}</th>
@@ -280,78 +455,37 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {filtered.map((ap) => {
-                    const isSelected = activeAirport?.id === ap.id;
-                    const isOwnBase = playerBaseSet.has(ap.id);
-                    const rivalBases = rivalsByBaseAirport.get(ap.id) ?? [];
-                    const pendingChange = pendingBaseByAirport.get(ap.id);
-                    return (
-                      <tr
-                        key={ap.id}
-                        data-testid={`airport-row-${ap.iataCode}`}
-                        onClick={() => {
-                          setSelectedAirportId(ap.id);
-                          setNotice(null);
-                        }}
-                        className={`cursor-pointer transition hover:bg-slate-800/70 ${
-                          isSelected ? 'bg-sky-950/60' : ''
-                        }`}
-                      >
-                        <td className="py-2 pr-2 font-mono font-semibold text-sky-300">
-                          {ap.iataCode}
-                        </td>
-                        <td className="py-2 pr-2 text-slate-100">
-                          {ap.name}
-                          <div className="text-[11px] text-slate-400">{ap.city}</div>
-                        </td>
-                        <td className="py-2 pr-2">
-                          <div className="flex flex-wrap gap-1">
-                            {isOwnBase && (
-                              <StatusBadge tone="success" label={t('airports.yourBaseBadge')} />
-                            )}
-                            {rivalBases.length > 0 && (
-                              <StatusBadge
-                                tone="warning"
-                                label={
-                                  rivalBases.length === 1
-                                    ? t('airports.rivalBaseBadge')
-                                    : t('airports.rivalBasesCountBadge', {
-                                        count: rivalBases.length,
-                                      })
-                                }
-                              />
-                            )}
-                            {pendingChange && (
-                              <StatusBadge
-                                tone="info"
-                                label={
-                                  pendingChange.kind === 'EstablishBase'
-                                    ? t('airports.queuedOpenBadge')
-                                    : t('airports.queuedCloseBadge')
-                                }
-                              />
-                            )}
-                            {!isOwnBase && rivalBases.length === 0 && !pendingChange && (
-                              <span className="text-slate-600">—</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-2 pr-2 text-slate-300">{ap.region}</td>
-                        <td className="py-2 pr-2 text-slate-200">
-                          {formatIntegerCount(ap.populationCatchment, locale)}
-                        </td>
-                        <td className="py-2 pr-2 text-slate-200">
-                          {ap.runwayCount} / {formatIntegerCount(ap.longestRunwayMeters, locale)} m
-                        </td>
-                        <td className="py-2 pr-2 text-slate-200">
-                          {ap.movementsPerHour} / {ap.movementsPer15Minutes}
-                        </td>
-                        <td className="py-2 font-mono text-slate-300">
-                          UTC{formatFixedUtcOffset(asUtcOffsetMinutes(ap.utcOffsetMinutes))}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {topSpacerHeight > 0 && (
+                    <tr aria-hidden="true" className="border-0">
+                      <td
+                        colSpan={8}
+                        className="border-0 p-0"
+                        style={{ height: topSpacerHeight }}
+                      />
+                    </tr>
+                  )}
+                  {visibleAirports.map((ap) => (
+                    <AirportMarketRow
+                      key={ap.id}
+                      airport={ap}
+                      locale={locale}
+                      isSelected={activeAirport?.id === ap.id}
+                      isOwnBase={playerBaseSet.has(ap.id)}
+                      rivalBaseCount={rivalsByBaseAirport.get(ap.id)?.length ?? 0}
+                      pendingBaseKind={pendingBaseByAirport.get(ap.id)?.kind ?? null}
+                      labels={rowLabels}
+                      onSelect={handleSelectAirport}
+                    />
+                  ))}
+                  {bottomSpacerHeight > 0 && (
+                    <tr aria-hidden="true" className="border-0">
+                      <td
+                        colSpan={8}
+                        className="border-0 p-0"
+                        style={{ height: bottomSpacerHeight }}
+                      />
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
