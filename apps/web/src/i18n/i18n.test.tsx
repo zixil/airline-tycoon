@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import { describe, expect, it } from 'vitest';
 import {
+  BaseErrorReasonSchema,
   ErrorCodeSchema,
   asMoneyCents,
   asSimMinute,
@@ -61,10 +62,14 @@ describe('apps/web i18n resource parity and formatting', () => {
     }
   });
 
-  it('covers every shared ErrorCode in both en and zh-CN error resources', () => {
+  it('covers every shared ErrorCode and BaseErrorReason in both en and zh-CN error resources', () => {
     for (const code of ErrorCodeSchema.options) {
       expect(resources.en.errors[code]).toBeTypeOf('string');
       expect(resources['zh-CN'].errors[code]).toBeTypeOf('string');
+    }
+    for (const reason of BaseErrorReasonSchema.options) {
+      expect(resources.en.errors[reason]).toBeTypeOf('string');
+      expect(resources['zh-CN'].errors[reason]).toBeTypeOf('string');
     }
   });
 
@@ -127,6 +132,79 @@ describe('apps/web i18n resource parity and formatting', () => {
     expect(partnerLimitTranslated).toContain('1');
     expect(partnerLimitTranslated).toContain('2');
     expect(partnerLimitTranslated).toContain('无法将合作上限下调至');
+
+    // Translates all BaseErrorReason structured errors in both en and zh-CN regardless of outer error code
+    const i18nEn = await createWebI18n('en');
+    const enAlready = translateApiError(
+      i18nEn.t.bind(i18nEn),
+      {
+        code: 'INVALID_INPUT',
+        message: 'English fallback',
+        details: { reason: 'BASE_ALREADY_EXISTS', airportId: 'APT_PAC', airportCode: 'PAC' },
+      },
+      'en',
+    );
+    expect(enAlready).toContain('PAC');
+    expect(enAlready).toContain('already operates a base');
+
+    const zhNotOwnedFallback = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'INVALID_INPUT',
+        message: 'English fallback',
+        details: { reason: 'BASE_NOT_OWNED', airportId: 'APT_TXH' },
+      },
+      'zh-CN',
+    );
+    expect(zhNotOwnedFallback).toContain('APT_TXH');
+    expect(zhNotOwnedFallback).toContain('未在');
+
+    const zhLastBase = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'INVALID_INPUT',
+        message: 'English fallback',
+        details: { reason: 'CANNOT_CLOSE_LAST_BASE', airportId: 'APT_WST', airportCode: 'WST' },
+      },
+      'zh-CN',
+    );
+    expect(zhLastBase).toContain('WST');
+    expect(zhLastBase).toContain('至少保留一个运营基地');
+
+    const zhBaseBusyAircraftBusy = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'AIRCRAFT_BUSY',
+        message: 'English fallback',
+        details: {
+          reason: 'BASE_HAS_AIRCRAFT',
+          airportId: 'APT_PAC',
+          airportCode: 'PAC',
+          aircraftId: 'AC_0007',
+        },
+      },
+      'zh-CN',
+    );
+    expect(zhBaseBusyAircraftBusy).toContain('PAC');
+    expect(zhBaseBusyAircraftBusy).toContain('AC_0007');
+    expect(zhBaseBusyAircraftBusy).toContain('无法关闭');
+
+    const enBaseBusyInvalidInput = translateApiError(
+      i18nEn.t.bind(i18nEn),
+      {
+        code: 'INVALID_INPUT',
+        message: 'English fallback',
+        details: {
+          reason: 'BASE_HAS_AIRCRAFT',
+          airportId: 'APT_PAC',
+          aircraftId: 'AC_0009',
+        },
+      },
+      'en',
+    );
+    expect(enBaseBusyInvalidInput).toContain('APT_PAC');
+    expect(enBaseBusyInvalidInput).toContain('AC_0009');
+    expect(enBaseBusyInvalidInput).toContain('Cannot close base');
 
     // Missing key falls back to English
     expect(i18n.t('common:nonexistent_fallback_test', { defaultValue: 'fallback' })).toBe('fallback');

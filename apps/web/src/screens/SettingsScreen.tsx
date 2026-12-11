@@ -134,7 +134,10 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
       const parsed: unknown = JSON.parse(await file.text());
       const imported = await importMutation.mutateAsync(parsed);
       setNotice(t('setup.importSuccess', { worldId: imported.worldId }));
-      resetForNewWorld(imported.worldId, imported.player.homeAirportId);
+      resetForNewWorld(
+        imported.worldId,
+        imported.player.operatingBaseIds[0] ?? imported.player.homeAirportId,
+      );
     } catch (err) {
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());

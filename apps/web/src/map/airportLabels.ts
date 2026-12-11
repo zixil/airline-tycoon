@@ -134,16 +134,24 @@ function compareAirportTieBreak(a: MapAirportView, b: MapAirportView): number {
 }
 
 /**
- * Derives the player airline's base airport IDs (primary home airport + any distinct non-sold
- * fleet maintenance bases + optional additional hub/base IDs).
+ * Derives the player airline's base airport IDs (authoritative `operatingBaseIds` when provided,
+ * falling back to primary `homeAirportId` + any distinct non-sold fleet maintenance bases +
+ * optional additional hub/base IDs).
  */
 export function derivePlayerBaseAirportIds(params: {
   readonly homeAirportId: string;
+  readonly operatingBaseIds?: readonly string[];
   readonly fleet?: readonly { readonly maintenanceBaseId: string; readonly lifecycle?: string }[];
   readonly additionalBaseAirportIds?: readonly string[];
 }): ReadonlySet<string> {
   const ids = new Set<string>();
-  if (params.homeAirportId) {
+  if (params.operatingBaseIds && params.operatingBaseIds.length > 0) {
+    for (const baseId of params.operatingBaseIds) {
+      if (baseId) {
+        ids.add(baseId);
+      }
+    }
+  } else if (params.homeAirportId) {
     ids.add(params.homeAirportId);
   }
   if (params.fleet) {

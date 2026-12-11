@@ -934,6 +934,329 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
         await persistence.close();
       }
     }, 120_000);
+
+    it('supports multi-base operatingBaseIds, shared rival-hub establishment, Base #2 fleet/schedule, and 422 close guards', async () => {
+      const persistence = await openPersistence();
+      await persistence.migrate();
+      const mvpCatalog = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      const app = buildServerApp({ persistence, defaultCatalog: mvpCatalog });
+      try {
+        // 1. Create world and verify initial operatingBaseIds + authoritative base cost settings
+        const createRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds',
+          payload: {
+            seed: `multi-base-${suiteLabel}-01`,
+            name: 'Multi-Base Sandbox',
+            airlineName: 'Pacific Multi-Base Air',
+            homeAirportId: 'APT_WST',
+            difficulty: 'normal',
+            startingCashCents: '30000000000',
+          },
+        });
+        expect(createRes.statusCode).toBe(201);
+        const created = WorldSummaryResponseSchema.parse(createRes.json());
+        const worldId = created.worldId;
+        expect(created.player.operatingBaseIds).toEqual(['APT_WST']);
+        expect(created.settings.baseEstablishmentCostCents).toBe('1500000000');
+        expect(created.settings.extraBaseWeeklyOverheadCents).toBe('250000');
+        expect(created.pendingBaseChanges).toEqual([]);
+        expect(created.rivals.length).toBeGreaterThanOrEqual(1);
+        for (const rival of created.rivals) {
+          expect(rival.operatingBaseIds).toContain(rival.homeAirportId);
+        }
+
+        // 2. Closing the last base -> 422 CANNOT_CLOSE_LAST_BASE with airportCode
+        const closeLastRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-close-last',
+            commands: [
+              {
+                id: 'cmd-close-last',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: created.stateVersion,
+                command: {
+                  kind: 'CloseBase',
+                  airportId: 'APT_WST',
+                },
+              },
+            ],
+          },
+        });
+        expect(closeLastRes.statusCode).toBe(422);
+        const closeLastErr = ApiErrorEnvelopeSchema.parse(closeLastRes.json());
+        expect(closeLastErr.error.code).toBe('INVALID_INPUT');
+        expect(
+          (closeLastErr.error.details as Record<string, unknown> | undefined)?.reason,
+        ).toBe('CANNOT_CLOSE_LAST_BASE');
+        expect(
+          (closeLastErr.error.details as Record<string, unknown> | undefined)?.airportCode,
+        ).toBe('WST');
+
+        // 3. Pick a rival's operating base (shared/contested hub!) distinct from APT_WST
+        const sharedRival = created.rivals.find(
+          (r) => r.operatingBaseIds.some((b) => b !== 'APT_WST'),
+        );
+        const sharedHubId = sharedRival?.operatingBaseIds.find((b) => b !== 'APT_WST');
+        if (!sharedRival || !sharedHubId) {
+          throw new Error('Expected at least one rival operating base distinct from APT_WST');
+        }
+
+        // Forecast + submit EstablishBase at the rival's hub
+        const establishBatch = {
+          id: 'batch-establish-shared',
+          commands: [
+            {
+              id: 'cmd-establish-shared',
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: created.stateVersion,
+              command: {
+                kind: 'EstablishBase',
+                airportId: sharedHubId,
+              },
+            },
+          ],
+        };
+        const fcEst = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/forecast`,
+          payload: { batch: establishBatch },
+        });
+        expect(fcEst.statusCode).toBe(200);
+        expect(ForecastResponseSchema.parse(fcEst.json()).valid).toBe(true);
+
+        const subEst = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: establishBatch,
+        });
+        expect(subEst.statusCode).toBe(202);
+
+        // Verify GET /worlds/:id exposes pendingBaseChanges strictly for player before advance
+        const pendingSummary = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        expect(pendingSummary.pendingBaseChanges).toEqual([
+          {
+            kind: 'EstablishBase',
+            airportId: sharedHubId,
+            batchId: 'batch-establish-shared',
+          },
+        ]);
+
+        // Duplicate EstablishBase while queued -> 422 BASE_ALREADY_EXISTS
+        const dupEst = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-establish-dup',
+            commands: [
+              {
+                id: 'cmd-establish-dup',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: created.stateVersion,
+                command: {
+                  kind: 'EstablishBase',
+                  airportId: sharedHubId,
+                },
+              },
+            ],
+          },
+        });
+        expect(dupEst.statusCode).toBe(422);
+        expect(
+          (ApiErrorEnvelopeSchema.parse(dupEst.json()).error.details as Record<string, unknown> | undefined)
+            ?.reason,
+        ).toBe('BASE_ALREADY_EXISTS');
+
+        // 4. Advance Week 1 -> verify player + rival BOTH list sharedHubId in operatingBaseIds
+        const adv1 = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: created.stateVersion, idempotencyKey: 'mb-adv-1' },
+        });
+        expect(adv1.statusCode).toBe(202);
+        const adv1Job = AdvanceWorldResponseSchema.parse(adv1.json());
+        const adv1Done = await pollJobUntilDone(app, worldId, adv1Job.jobId);
+        expect(adv1Done.status).toBe('SUCCEEDED');
+
+        const afterEst = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        expect(afterEst.player.operatingBaseIds).toContain('APT_WST');
+        expect(afterEst.player.operatingBaseIds).toContain(sharedHubId);
+        expect(afterEst.pendingBaseChanges).toEqual([]);
+        const rivalAfterEst = afterEst.rivals.find((r) => r.id === sharedRival.id);
+        expect(rivalAfterEst?.operatingBaseIds).toContain(sharedHubId);
+
+        // 5. Buy & schedule aircraft at Base #2 (sharedHubId -> closest compatible destination -> sharedHubId)
+        const sharedHubApt = mvpCatalog.bundle.airports.find((a) => a.id === sharedHubId);
+        if (!sharedHubApt) {
+          throw new Error(`Expected sharedHubId ${sharedHubId} in catalog`);
+        }
+        const b2DestApt = mvpCatalog.bundle.airports
+          .filter(
+            (a) =>
+              a.id !== sharedHubId &&
+              a.runwayCount > 0 &&
+              a.movementsPerHour >= 20 &&
+              a.movementsPer15Minutes >= 5 &&
+              a.longestRunwayMeters >= 2400,
+          )
+          .sort((a, b) => {
+            const da =
+              Math.abs(a.latitudeMicrodeg - sharedHubApt.latitudeMicrodeg) +
+              Math.abs(a.longitudeMicrodeg - sharedHubApt.longitudeMicrodeg);
+            const db =
+              Math.abs(b.latitudeMicrodeg - sharedHubApt.latitudeMicrodeg) +
+              Math.abs(b.longitudeMicrodeg - sharedHubApt.longitudeMicrodeg);
+            return da - db;
+          })[0];
+        if (!b2DestApt) {
+          throw new Error(`Expected compatible destination airport near ${sharedHubId}`);
+        }
+
+        const buyAtBase2 = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-buy-sched-b2',
+            commands: [
+              {
+                id: 'cmd-buy-b2',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterEst.stateVersion,
+                command: {
+                  kind: 'BuyAircraft',
+                  ref: 'b2-ac-1',
+                  typeId: 'AC_NB_180',
+                  baseId: sharedHubId,
+                },
+              },
+              {
+                id: 'cmd-svc-b2-out',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterEst.stateVersion,
+                command: {
+                  kind: 'UpsertService',
+                  serviceId: 'SVC_B2_OUT',
+                  originId: sharedHubId,
+                  destinationId: b2DestApt.id,
+                  fareCents: 18_500,
+                },
+              },
+              {
+                id: 'cmd-svc-b2-ret',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterEst.stateVersion,
+                command: {
+                  kind: 'UpsertService',
+                  serviceId: 'SVC_B2_RET',
+                  originId: b2DestApt.id,
+                  destinationId: sharedHubId,
+                  fareCents: 18_500,
+                },
+              },
+              {
+                id: 'cmd-sched-b2',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterEst.stateVersion,
+                command: {
+                  kind: 'SetAircraftSchedule',
+                  aircraft: { batchRef: 'b2-ac-1' },
+                  revision: {
+                    revisionId: 'REV_B2_1',
+                    effectiveFromMinute: afterEst.simMinute,
+                    rotations: [
+                      {
+                        rotationId: 'ROT_B2_MON',
+                        aircraft: { batchRef: 'b2-ac-1' },
+                        departureMinuteOfWeek: 480,
+                        legs: [
+                          {
+                            legId: 'L1',
+                            serviceId: 'SVC_B2_OUT',
+                            dwellAfterArrivalMinutes: 45,
+                          },
+                          {
+                            legId: 'L2',
+                            serviceId: 'SVC_B2_RET',
+                            dwellAfterArrivalMinutes: 45,
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        });
+        expect(buyAtBase2.statusCode).toBe(202);
+
+        const adv2 = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: afterEst.stateVersion, idempotencyKey: 'mb-adv-2' },
+        });
+        expect(adv2.statusCode).toBe(202);
+        const adv2Done = await pollJobUntilDone(
+          app,
+          worldId,
+          AdvanceWorldResponseSchema.parse(adv2.json()).jobId,
+        );
+        expect(adv2Done.status).toBe('SUCCEEDED');
+
+        const afterBuy = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        const fleetAfterBuy = GetFleetResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}/fleet` })).json(),
+        );
+        const base2Ac = fleetAfterBuy.fleet.find((ac) => ac.maintenanceBaseId === sharedHubId);
+        expect(base2Ac).toBeDefined();
+
+        // 6. CloseBase on sharedHubId while aircraft is stationed there -> 422 BASE_HAS_AIRCRAFT
+        const closeBusyRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-close-busy',
+            commands: [
+              {
+                id: 'cmd-close-busy',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterBuy.stateVersion,
+                command: {
+                  kind: 'CloseBase',
+                  airportId: sharedHubId,
+                },
+              },
+            ],
+          },
+        });
+        expect(closeBusyRes.statusCode).toBe(422);
+        const closeBusyErr = ApiErrorEnvelopeSchema.parse(closeBusyRes.json());
+        expect(closeBusyErr.error.code).toBe('AIRCRAFT_BUSY');
+        const closeBusyDetails = closeBusyErr.error.details as Record<string, unknown> | undefined;
+        expect(closeBusyDetails?.reason).toBe('BASE_HAS_AIRCRAFT');
+        expect(closeBusyDetails?.aircraftId).toBe(base2Ac?.id);
+        expect(typeof closeBusyDetails?.airportCode).toBe('string');
+      } finally {
+        await app.close();
+        await persistence.close();
+      }
+    }, 120_000);
   });
 }
 

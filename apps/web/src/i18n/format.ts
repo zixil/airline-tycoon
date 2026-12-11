@@ -277,6 +277,22 @@ export function translateApiError(
     merged.limit = limit;
   }
 
+  const reason = typeof details.reason === 'string' ? details.reason : undefined;
+  if (
+    reason === 'BASE_ALREADY_EXISTS' ||
+    reason === 'BASE_NOT_OWNED' ||
+    reason === 'CANNOT_CLOSE_LAST_BASE' ||
+    reason === 'BASE_HAS_AIRCRAFT'
+  ) {
+    if (!merged.airportCode) {
+      merged.airportCode = '—';
+    }
+    if (reason === 'BASE_HAS_AIRCRAFT' && !merged.aircraftId) {
+      merged.aircraftId = '—';
+    }
+    return t(`errors:${reason}`, { ...merged, defaultValue: error.message });
+  }
+
   // Choose richer detail key when structured parameters are present
   if (error.code === 'INSUFFICIENT_CASH' && merged.requiredAmount && merged.availableAmount) {
     return t('errors:INSUFFICIENT_CASH', { ...merged, defaultValue: error.message });
@@ -294,7 +310,6 @@ export function translateApiError(
     merged.worldId = '—';
   }
   if (error.code === 'PARTNER_LIMIT') {
-    const reason = typeof details.reason === 'string' ? details.reason : undefined;
     if (
       reason === 'BELOW_ACTIVE_PARTNER_DEGREE' &&
       merged.activePartnerships !== undefined &&

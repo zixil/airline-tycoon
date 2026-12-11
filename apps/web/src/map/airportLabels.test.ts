@@ -304,6 +304,18 @@ describe('airportLabels: multi-base priority, zoom culling & collision suppressi
     expect(bases.has('APT_MIA')).toBe(false);
   });
 
+  it('prefers authoritative operatingBaseIds when provided so a closed original homeAirportId is excluded', () => {
+    const bases = derivePlayerBaseAirportIds({
+      homeAirportId: 'APT_JFK',
+      operatingBaseIds: ['APT_LAX', 'APT_ORD'],
+      fleet: [{ maintenanceBaseId: 'APT_LAX', lifecycle: 'active' }],
+    });
+
+    expect(bases.has('APT_LAX')).toBe(true);
+    expect(bases.has('APT_ORD')).toBe(true);
+    expect(bases.has('APT_JFK')).toBe(false);
+  });
+
   it('orders priority strictly as selected > hovered > player base(s) > normal hub score', () => {
     const hub = makeAirport({
       id: 'APT_HUB',

@@ -1,10 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
   queryKeys,
   useAdvanceWorldMutation,
+  useAirportsQuery,
   useJobPollingQuery,
   useReportsQuery,
 } from '../api/index.js';
@@ -29,12 +30,27 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
   const activeJobId = useAppStore((s) => s.activeJobId);
   const setActiveJobId = useAppStore((s) => s.setActiveJobId);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
   const setLastError = useAppStore((s) => s.setLastError);
   const [completedVersion, setCompletedVersion] = useState<number | null>(null);
 
   const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
+  const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const advanceMutation = useAdvanceWorldMutation(world.worldId);
   const jobQuery = useJobPollingQuery(world.worldId, activeJobId);
+
+  const airportById = useMemo(() => {
+    const map = new Map<string, { readonly iataCode: string; readonly name: string }>();
+    for (const ap of airportsQuery.data?.airports ?? []) {
+      map.set(ap.id, { iataCode: ap.iataCode, name: ap.name });
+    }
+    return map;
+  }, [airportsQuery.data?.airports]);
+
+  const ownedBaseIds =
+    world.player.operatingBaseIds.length > 0
+      ? world.player.operatingBaseIds
+      : [world.player.homeAirportId];
 
   useEffect(() => {
     const job = jobQuery.data;
@@ -216,6 +232,69 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
           >
             {t('overview.quickReports')}
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveScreen('airports');
+            }}
+            className="rounded-lg border border-sky-700/70 bg-sky-950/60 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
+          >
+            {t('overview.quickAirports')}
+          </button>
+        </div>
+      </PanelCard>
+
+      <PanelCard
+        title={t('overview.operatingBasesTitle', { count: ownedBaseIds.length })}
+        testId="overview-operating-bases"
+      >
+        <p className="mb-2.5 text-xs text-slate-400">
+          {t('overview.operatingBasesHint', {
+            extraOverhead: formatDecimalCentsString(
+              world.settings.extraBaseWeeklyOverheadCents,
+              locale,
+            ),
+          })}
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {ownedBaseIds.map((baseId) => {
+            const ap = airportById.get(baseId);
+            const iata = ap?.iataCode ?? baseId;
+            return (
+              <button
+                key={baseId}
+                type="button"
+                data-testid={`overview-base-badge-${iata}`}
+                onClick={() => {
+                  setSelectedAirportId(baseId);
+                  setActiveScreen('airports');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-700/70 bg-emerald-950/60 px-3 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-900/60"
+              >
+                <span className="font-mono font-semibold">{iata}</span>
+                {ap && <span className="text-emerald-300/80">{ap.name}</span>}
+              </button>
+            );
+          })}
+          {world.pendingBaseChanges.map((change) => {
+            const ap = airportById.get(change.airportId);
+            const iata = ap?.iataCode ?? change.airportId;
+            return (
+              <span
+                key={`${change.batchId}-${change.airportId}-${change.kind}`}
+                data-testid={`overview-pending-base-${iata}`}
+              >
+                <StatusBadge
+                  tone={change.kind === 'EstablishBase' ? 'info' : 'warning'}
+                  label={
+                    change.kind === 'EstablishBase'
+                      ? t('overview.pendingOpenBaseBadge', { iata })
+                      : t('overview.pendingCloseBaseBadge', { iata })
+                  }
+                />
+              </span>
+            );
+          })}
         </div>
       </PanelCard>
 

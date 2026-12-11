@@ -1,17 +1,28 @@
 import {
+  asBatchId,
+  asCommandId,
   asSimMinute,
   asUtcOffsetMinutes,
+  type PendingBaseChangeView,
+  type PublicRivalSummary,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useRoutesQuery } from '../api/index.js';
+import {
+  ApiClientError,
+  useAirportsQuery,
+  useFleetQuery,
+  useRoutesQuery,
+  useSubmitCommandBatchMutation,
+} from '../api/index.js';
 import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatAirportLocalTime,
   formatDecimalCentsString,
   formatFixedUtcOffset,
   formatIntegerCount,
+  parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
@@ -21,18 +32,71 @@ export interface AirportMarketScreenProps {
   readonly locale: SupportedLocale;
 }
 
+let baseCmdSeq = 1;
+function createBaseSuffix(version: number): string {
+  const n = baseCmdSeq;
+  baseCmdSeq += 1;
+  return `${String(version)}-${String(n)}`;
+}
+
 export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps) {
   const { t } = useTranslation('common');
   const selectedAirportId = useAppStore((s) => s.selectedAirportId);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
+  const setLastError = useAppStore((s) => s.setLastError);
 
   const [search, setSearch] = useState('');
   const [regionFilter, setRegionFilter] = useState('ALL');
+  const [notice, setNotice] = useState<string | null>(null);
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'public');
+  const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
+  const submitMutation = useSubmitCommandBatchMutation(world.worldId);
 
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
+
+  const playerBaseSet = useMemo(() => {
+    const bases =
+      world.player.operatingBaseIds.length > 0
+        ? world.player.operatingBaseIds
+        : [world.player.homeAirportId];
+    return new Set<string>(bases);
+  }, [world.player.homeAirportId, world.player.operatingBaseIds]);
+
+  const rivalsByBaseAirport = useMemo(() => {
+    const map = new Map<string, PublicRivalSummary[]>();
+    for (const rival of world.rivals) {
+      const bases =
+        rival.operatingBaseIds.length > 0 ? rival.operatingBaseIds : [rival.homeAirportId];
+      for (const baseId of bases) {
+        const list = map.get(baseId);
+        if (list) {
+          list.push(rival);
+        } else {
+          map.set(baseId, [rival]);
+        }
+      }
+    }
+    return map;
+  }, [world.rivals]);
+
+  const pendingBaseByAirport = useMemo(() => {
+    const map = new Map<string, PendingBaseChangeView>();
+    for (const change of world.pendingBaseChanges) {
+      map.set(change.airportId, change);
+    }
+    return map;
+  }, [world.pendingBaseChanges]);
+
+  const stationedAircraftByBase = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const ac of fleetQuery.data?.fleet ?? []) {
+      if (ac.lifecycle === 'sold') continue;
+      map.set(ac.maintenanceBaseId, (map.get(ac.maintenanceBaseId) ?? 0) + 1);
+    }
+    return map;
+  }, [fleetQuery.data?.fleet]);
 
   const regions = useMemo(() => {
     const set = new Set<string>();
@@ -55,9 +119,16 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
   }, [airports, regionFilter, search]);
 
   const activeAirport = useMemo(() => {
-    const chosen = selectedAirportId ?? world.player.homeAirportId;
+    const fallbackBase = world.player.operatingBaseIds[0] ?? world.player.homeAirportId;
+    const chosen = selectedAirportId ?? fallbackBase;
     return airports.find((a) => a.id === chosen) ?? filtered[0] ?? null;
-  }, [airports, filtered, selectedAirportId, world.player.homeAirportId]);
+  }, [
+    airports,
+    filtered,
+    selectedAirportId,
+    world.player.homeAirportId,
+    world.player.operatingBaseIds,
+  ]);
 
   const competingServices = useMemo(() => {
     if (!activeAirport) return [];
@@ -65,6 +136,87 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
       (s) => s.originId === activeAirport.id || s.destinationId === activeAirport.id,
     );
   }, [activeAirport, routesQuery.data?.services]);
+
+  const activeIsPlayerBase = activeAirport ? playerBaseSet.has(activeAirport.id) : false;
+  const activeRivalBases = activeAirport ? (rivalsByBaseAirport.get(activeAirport.id) ?? []) : [];
+  const activePendingChange = activeAirport
+    ? (pendingBaseByAirport.get(activeAirport.id) ?? null)
+    : null;
+  const activeStationedCount = activeAirport
+    ? (stationedAircraftByBase.get(activeAirport.id) ?? 0)
+    : 0;
+
+  const establishmentCostCents = parseDecimalBigInt(world.settings.baseEstablishmentCostCents);
+  const playerCashCents = parseDecimalBigInt(world.player.cashCents);
+  const activeZeroCapacity = activeAirport
+    ? activeAirport.runwayCount <= 0 ||
+      activeAirport.movementsPerHour <= 0 ||
+      activeAirport.movementsPer15Minutes <= 0
+    : true;
+  const activeInsufficientCash = playerCashCents < establishmentCostCents;
+  const activeIsLastBase = playerBaseSet.size <= 1;
+
+  const establishDisabledReason = !activeAirport
+    ? null
+    : activePendingChange !== null
+      ? t('airports.baseDisabledPending')
+      : activeZeroCapacity
+        ? t('airports.establishDisabledZeroCap')
+        : activeInsufficientCash
+          ? t('airports.establishDisabledCash', {
+              required: formatDecimalCentsString(
+                world.settings.baseEstablishmentCostCents,
+                locale,
+              ),
+            })
+          : null;
+
+  const closeDisabledReason = !activeAirport
+    ? null
+    : activePendingChange !== null
+      ? t('airports.baseDisabledPending')
+      : activeIsLastBase
+        ? t('airports.closeDisabledLastBase')
+        : activeStationedCount > 0
+          ? t('airports.closeDisabledHasAircraft', { count: activeStationedCount })
+          : null;
+
+  const handleSubmitBaseCommand = async (kind: 'EstablishBase' | 'CloseBase') => {
+    if (!activeAirport) return;
+    setLastError(null);
+    setNotice(null);
+    const suffix = createBaseSuffix(world.stateVersion);
+    const prefix = kind === 'EstablishBase' ? 'establish-base' : 'close-base';
+    try {
+      const receipt = await submitMutation.mutateAsync({
+        id: asBatchId(`batch-${prefix}-${suffix}`),
+        commands: [
+          {
+            id: asCommandId(`cmd-${prefix}-${suffix}`),
+            worldId: world.worldId,
+            airlineId: world.playerAirlineId,
+            expectedVersion: world.stateVersion,
+            command: {
+              kind,
+              airportId: activeAirport.id,
+            },
+          },
+        ],
+      });
+      setNotice(
+        t('airports.baseActionQueuedNotice', {
+          batchId: receipt.batchId,
+          status: t(`batchStatus.${receipt.status}`),
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
 
   return (
     <div className="grid gap-4 lg:grid-cols-3" data-testid="airport-market-screen">
@@ -119,6 +271,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                   <tr className="border-b border-slate-800">
                     <th className="py-2 pr-2">{t('airports.colIata')}</th>
                     <th className="py-2 pr-2">{t('airports.colName')}</th>
+                    <th className="py-2 pr-2">{t('airports.colBases')}</th>
                     <th className="py-2 pr-2">{t('airports.colRegion')}</th>
                     <th className="py-2 pr-2">{t('airports.colPop')}</th>
                     <th className="py-2 pr-2">{t('airports.colRunways')}</th>
@@ -129,20 +282,59 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                 <tbody className="divide-y divide-slate-800/60">
                   {filtered.map((ap) => {
                     const isSelected = activeAirport?.id === ap.id;
+                    const isOwnBase = playerBaseSet.has(ap.id);
+                    const rivalBases = rivalsByBaseAirport.get(ap.id) ?? [];
+                    const pendingChange = pendingBaseByAirport.get(ap.id);
                     return (
                       <tr
                         key={ap.id}
+                        data-testid={`airport-row-${ap.iataCode}`}
                         onClick={() => {
                           setSelectedAirportId(ap.id);
+                          setNotice(null);
                         }}
                         className={`cursor-pointer transition hover:bg-slate-800/70 ${
                           isSelected ? 'bg-sky-950/60' : ''
                         }`}
                       >
-                        <td className="py-2 pr-2 font-mono font-semibold text-sky-300">{ap.iataCode}</td>
+                        <td className="py-2 pr-2 font-mono font-semibold text-sky-300">
+                          {ap.iataCode}
+                        </td>
                         <td className="py-2 pr-2 text-slate-100">
                           {ap.name}
                           <div className="text-[11px] text-slate-400">{ap.city}</div>
+                        </td>
+                        <td className="py-2 pr-2">
+                          <div className="flex flex-wrap gap-1">
+                            {isOwnBase && (
+                              <StatusBadge tone="success" label={t('airports.yourBaseBadge')} />
+                            )}
+                            {rivalBases.length > 0 && (
+                              <StatusBadge
+                                tone="warning"
+                                label={
+                                  rivalBases.length === 1
+                                    ? t('airports.rivalBaseBadge')
+                                    : t('airports.rivalBasesCountBadge', {
+                                        count: rivalBases.length,
+                                      })
+                                }
+                              />
+                            )}
+                            {pendingChange && (
+                              <StatusBadge
+                                tone="info"
+                                label={
+                                  pendingChange.kind === 'EstablishBase'
+                                    ? t('airports.queuedOpenBadge')
+                                    : t('airports.queuedCloseBadge')
+                                }
+                              />
+                            )}
+                            {!isOwnBase && rivalBases.length === 0 && !pendingChange && (
+                              <span className="text-slate-600">—</span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-2 pr-2 text-slate-300">{ap.region}</td>
                         <td className="py-2 pr-2 text-slate-200">
@@ -175,20 +367,176 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
             <div className="space-y-3" data-testid="airport-detail-panel">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-lg font-bold text-sky-300">{activeAirport.iataCode}</span>
-                  <span className="text-base font-semibold text-slate-100">{activeAirport.name}</span>
+                  <span className="font-mono text-lg font-bold text-sky-300">
+                    {activeAirport.iataCode}
+                  </span>
+                  <span className="text-base font-semibold text-slate-100">
+                    {activeAirport.name}
+                  </span>
                 </div>
                 <p className="mt-1 text-xs text-slate-400">
                   {activeAirport.city}, {activeAirport.country} ({activeAirport.region})
                 </p>
-                <div className="mt-2">
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   <StatusBadge
                     tone="info"
                     label={`${t('time.utcOffsetLabel', {
-                      offset: formatFixedUtcOffset(asUtcOffsetMinutes(activeAirport.utcOffsetMinutes)),
+                      offset: formatFixedUtcOffset(
+                        asUtcOffsetMinutes(activeAirport.utcOffsetMinutes),
+                      ),
                     })} · ${t('time.fixedStandardTimeBadge')}`}
                   />
+                  {activeIsPlayerBase && (
+                    <span data-testid="airport-your-base-badge">
+                      <StatusBadge tone="success" label={t('airports.yourBaseBadge')} />
+                    </span>
+                  )}
+                  {activeIsPlayerBase && activeRivalBases.length > 0 && (
+                    <span data-testid="airport-shared-hub-badge">
+                      <StatusBadge tone="info" label={t('airports.sharedHubBadge')} />
+                    </span>
+                  )}
                 </div>
+              </div>
+
+              <div
+                className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                data-testid="airport-bases-panel"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-semibold text-slate-200">{t('airports.basesSectionTitle')}</h3>
+                  {activePendingChange && (
+                    <span data-testid="airport-pending-base-badge">
+                      <StatusBadge
+                        tone="info"
+                        label={
+                          activePendingChange.kind === 'EstablishBase'
+                            ? t('airports.queuedOpenBadge')
+                            : t('airports.queuedCloseBadge')
+                        }
+                      />
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-slate-400">{t('airports.basesSharedHint')}</p>
+
+                <div className="text-slate-200">
+                  {activeIsPlayerBase
+                    ? t('airports.yourBaseStatusActive')
+                    : t('airports.yourBaseStatusNone')}
+                </div>
+
+                <div data-testid="airport-rival-bases">
+                  <div className="mb-1 text-[11px] font-medium text-slate-400">
+                    {t('airports.rivalBasesLabel')}
+                  </div>
+                  {activeRivalBases.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">{t('airports.noRivalBases')}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeRivalBases.map((rival) => (
+                        <StatusBadge
+                          key={rival.id}
+                          tone="warning"
+                          label={`${rival.name} · ${t('airports.rivalBaseBadge')}`}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 border-t border-slate-800/80 pt-2">
+                  <div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('airports.establishFeeLabel')}
+                    </div>
+                    <div
+                      className="font-mono font-semibold text-slate-100"
+                      data-testid="airport-establish-fee"
+                    >
+                      {formatDecimalCentsString(
+                        world.settings.baseEstablishmentCostCents,
+                        locale,
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-400">
+                      {t('airports.extraOverheadLabel')}
+                    </div>
+                    <div
+                      className="font-mono font-semibold text-slate-100"
+                      data-testid="airport-extra-overhead"
+                    >
+                      {t('airports.extraOverheadValue', {
+                        amount: formatDecimalCentsString(
+                          world.settings.extraBaseWeeklyOverheadCents,
+                          locale,
+                        ),
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {notice && (
+                  <div
+                    data-testid="airport-base-notice"
+                    className="rounded border border-emerald-700/60 bg-emerald-950/50 px-2.5 py-1.5 text-emerald-200"
+                  >
+                    {notice}
+                  </div>
+                )}
+
+                {!activeIsPlayerBase ? (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      data-testid="airport-establish-base-btn"
+                      disabled={submitMutation.isPending || establishDisabledReason !== null}
+                      onClick={() => {
+                        void handleSubmitBaseCommand('EstablishBase');
+                      }}
+                      className="w-full rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {submitMutation.isPending
+                        ? t('airports.establishingBase')
+                        : t('airports.establishBaseAction')}
+                    </button>
+                    {establishDisabledReason && (
+                      <p
+                        className="text-[11px] text-amber-300"
+                        data-testid="airport-establish-base-reason"
+                      >
+                        {establishDisabledReason}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      data-testid="airport-close-base-btn"
+                      disabled={submitMutation.isPending || closeDisabledReason !== null}
+                      onClick={() => {
+                        void handleSubmitBaseCommand('CloseBase');
+                      }}
+                      className="w-full rounded border border-rose-700/80 bg-rose-950/60 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-900/70 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {submitMutation.isPending
+                        ? t('airports.closingBase')
+                        : t('airports.closeBaseAction')}
+                    </button>
+                    {closeDisabledReason && (
+                      <p
+                        className="text-[11px] text-amber-300"
+                        data-testid="airport-close-base-reason"
+                      >
+                        {closeDisabledReason}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2">

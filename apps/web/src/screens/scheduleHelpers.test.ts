@@ -417,4 +417,79 @@ describe('apps/web/src/screens scheduleHelpers (Gantt, locks, multi-stop chains 
     expect(wstViaEstToPac?.detourValid).toBe(false);
     expect(wstViaEstToPac?.enabled).toBe(false);
   });
+
+  it('prepends EstablishBase before BuyAircraft when bundled and checks 420m maintenance strictly at maintenanceBaseId', () => {
+    const b2Legs = expandStopChainToLegs([STOP_PAC.id, STOP_TXH.id], 'out_and_back', 45);
+    const b2Services = derivePhysicalServicesForLegs({
+      legs: b2Legs,
+      existingOwnServices: [],
+      airportById: AIRPORT_MAP,
+      aircraftType: AC_TYPE,
+      overrides: {},
+    });
+    const serviceIdByPair = new Map(b2Services.map((s) => [s.pairKey, s.serviceId]));
+    const rotations = buildMultiLegRotations({
+      aircraftRef: { batchRef: 'b2-ac' },
+      legs: b2Legs,
+      serviceIdByPair,
+      daysOfWeek: [0, 2, 4],
+      lockedLocalHour: 8,
+      lockedLocalMinute: 0,
+      lockMode: 'departure',
+      firstLegOriginUtcOffsetMinutes: STOP_PAC.utcOffsetMinutes,
+      firstLegDestUtcOffsetMinutes: STOP_TXH.utcOffsetMinutes,
+      firstLegBlockMinutes: b2Services[0]?.blockMinutes ?? 90,
+    });
+
+    const bundled = compileAtomicMultiStopBatch({
+      batchTag: 'bundle-b2',
+      worldId: asWorldId('w-test'),
+      airlineId: asAirlineId('al-1'),
+      expectedVersion: 1,
+      aircraftRef: { batchRef: 'b2-ac' },
+      establishBaseAirportId: STOP_PAC.id,
+      buyAircraft: { ref: 'b2-ac', typeId: AC_TYPE.id, baseId: STOP_PAC.id },
+      resolvedServices: b2Services,
+      throughOffers: [],
+      rotations,
+      effectiveFromMinute: 10080,
+    });
+    expect(bundled.commands.map((c) => c.command.kind)).toEqual([
+      'EstablishBase',
+      'BuyAircraft',
+      'UpsertService',
+      'UpsertService',
+      'SetAircraftSchedule',
+    ]);
+
+    const blockMap = new Map(b2Services.map((s) => [s.serviceId, s.blockMinutes]));
+    const labelMap = new Map(b2Services.map((s) => [s.serviceId, `${s.originIata}→${s.destinationIata}`]));
+    const destMap = new Map(b2Services.map((s) => [s.serviceId, s.destinationId]));
+
+    // Rotations return to STOP_PAC => valid >= 420m base maintenance window at STOP_PAC
+    const atBase2 = computeGanttLayout({
+      rotations,
+      blockMinutesByServiceId: blockMap,
+      labelByServiceId: labelMap,
+      fallbackBlockMinutes: 90,
+      minTurnaroundMinutes: 45,
+      maintenanceBaseId: STOP_PAC.id,
+      destinationByServiceId: destMap,
+    });
+    expect(atBase2.meetsMaintenanceRequirement).toBe(true);
+    expect(atBase2.maxBaseMaintenanceGapMinutes).toBeGreaterThanOrEqual(420);
+
+    // Same rotations checked against ORIGIN_WST (never visited) => 0m maintenance window at base!
+    const wrongBase = computeGanttLayout({
+      rotations,
+      blockMinutesByServiceId: blockMap,
+      labelByServiceId: labelMap,
+      fallbackBlockMinutes: 90,
+      minTurnaroundMinutes: 45,
+      maintenanceBaseId: ORIGIN_WST.id,
+      destinationByServiceId: destMap,
+    });
+    expect(wrongBase.maxBaseMaintenanceGapMinutes).toBe(0);
+    expect(wrongBase.meetsMaintenanceRequirement).toBe(false);
+  });
 });

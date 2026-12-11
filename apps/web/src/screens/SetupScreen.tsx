@@ -118,7 +118,10 @@ export function SetupScreen({
         difficulty: setupDraft.difficulty,
         maxPartnersPerAirline: setupDraft.maxPartnersPerAirline,
       });
-      resetForNewWorld(created.worldId, created.player.homeAirportId);
+      resetForNewWorld(
+        created.worldId,
+        created.player.operatingBaseIds[0] ?? created.player.homeAirportId,
+      );
     } catch (err) {
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
@@ -141,7 +144,10 @@ export function SetupScreen({
     setConfirmDeleteSlot(null);
     try {
       const restored = await loadSaveMutation.mutateAsync(slot.saveId);
-      resetForLoadedWorld(restored.worldId, restored.player.homeAirportId);
+      resetForLoadedWorld(
+        restored.worldId,
+        restored.player.operatingBaseIds[0] ?? restored.player.homeAirportId,
+      );
     } catch (err) {
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
@@ -178,7 +184,10 @@ export function SetupScreen({
       const parsed: unknown = JSON.parse(rawText);
       const imported = await importWorldMutation.mutateAsync(parsed);
       setImportNotice(t('setup.importSuccess', { worldId: imported.worldId }));
-      resetForNewWorld(imported.worldId, imported.player.homeAirportId);
+      resetForNewWorld(
+        imported.worldId,
+        imported.player.operatingBaseIds[0] ?? imported.player.homeAirportId,
+      );
     } catch (err) {
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());

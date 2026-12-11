@@ -88,6 +88,7 @@ export interface RouteEditorDraftState {
   readonly aircraftId: string;
   readonly buyTypeId: string;
   readonly buyBatchRef: string;
+  readonly bundleEstablishBase: boolean;
   readonly structureMode: RouteStructureMode;
   readonly loopPattern: RouteLoopPattern;
   /** Ordered sequence of 2..5 stops starting from the aircraft base (in chain mode). */
@@ -153,6 +154,7 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   aircraftId: '',
   buyTypeId: 'AC_NB_180',
   buyBatchRef: 'new-ac-1',
+  bundleEstablishBase: false,
   structureMode: 'chain',
   loopPattern: 'out_and_back',
   stopAirportIds: ['APT_WST', 'APT_PAC'],
@@ -255,6 +257,7 @@ export const useAppStore = create<AppUiState>((set) => ({
         routeEditorDraft: {
           ...state.routeEditorDraft,
           aircraftId: '',
+          bundleEstablishBase: false,
           stopAirportIds: nextStops,
           customLegs: [],
           serviceOverrides: {},

@@ -892,4 +892,192 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('multi-base flow: establish shared base at rival hub, buy & schedule at Base #2, verify CloseBase guards and live en <-> zh-CN switching offline', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal: string[] = [];
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    await page.route('**/*', async (route) => {
+      const url = route.request().url();
+      if (
+        url.startsWith(harness.baseUrl) ||
+        url.startsWith('data:') ||
+        url.startsWith('blob:') ||
+        url.startsWith('about:')
+      ) {
+        await route.continue();
+        return;
+      }
+      blockedExternal.push(url);
+      await route.abort('blockedbyclient');
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'networkidle' });
+      await page.waitForFunction(() => {
+        const sel = document.querySelector('[data-testid="setup-home-airport"]');
+        return sel !== null && sel.querySelectorAll('option').length >= 10;
+      });
+
+      // 1. Create world at APT_WST
+      await page.getByTestId('setup-world-name').fill('Multi-Base E2E Campaign');
+      await page.getByTestId('setup-airline-name').fill('Skyline Multi-Base');
+      await page.getByTestId('setup-seed').fill('e2e-multibase-01');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await expect(page.getByTestId('overview-operating-bases')).toBeVisible();
+      await expect(page.getByTestId('overview-base-badge-WST')).toBeVisible();
+
+      // 2. Inspect Rivals to pick a rival's operating base IATA distinct from WST
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('rivals-table')).toBeVisible();
+      const rivalBaseBadges = page.locator('[data-testid^="rival-bases-"] span');
+      const badgeCount = await rivalBaseBadges.count();
+      let rivalHubIata = '';
+      for (let i = 0; i < badgeCount; i += 1) {
+        const text = ((await rivalBaseBadges.nth(i).textContent()) ?? '').trim();
+        if (/^[A-Z]{3}$/.test(text) && text !== 'WST') {
+          rivalHubIata = text;
+          break;
+        }
+      }
+      expect(rivalHubIata).toMatch(/^[A-Z]{3}$/);
+
+      // 3. Open Airport Market, locate the rival hub, verify rival base presence & authoritative fees
+      await page.getByTestId('nav-airports').click();
+      await expect(page.getByTestId('airport-market-screen')).toBeVisible();
+      await page.getByTestId('airport-market-search').fill(rivalHubIata);
+      await page.getByTestId(`airport-row-${rivalHubIata}`).click();
+      await expect(page.getByTestId('airport-bases-panel')).toBeVisible();
+      await expect(page.getByTestId('airport-rival-bases')).toContainText('Rival Base');
+      await expect(page.getByTestId('airport-establish-fee')).toContainText('$15,000,000.00');
+      await expect(page.getByTestId('airport-extra-overhead')).toContainText('$2,500.00');
+
+      // Queue EstablishBase at rival hub & verify pending badge + duplicate click disabled
+      await page.getByTestId('airport-establish-base-btn').click();
+      await expect(page.getByTestId('airport-base-notice')).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByTestId('airport-pending-base-badge')).toContainText('Queued: Open Base');
+      await expect(page.getByTestId('airport-establish-base-btn')).toBeDisabled();
+
+      // 4. Advance Week 1 -> Week 2 and verify shared-hub presence on Overview & Airport Market
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId(`overview-pending-base-${rivalHubIata}`)).toBeVisible();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await expect(page.getByTestId('overview-base-badge-WST')).toBeVisible();
+      await expect(page.getByTestId(`overview-base-badge-${rivalHubIata}`)).toBeVisible();
+
+      await page.getByTestId(`overview-base-badge-${rivalHubIata}`).click();
+      await expect(page.getByTestId('airport-market-screen')).toBeVisible();
+      await expect(page.getByTestId('airport-your-base-badge')).toBeVisible();
+      await expect(page.getByTestId('airport-shared-hub-badge')).toBeVisible();
+      await expect(page.getByTestId('airport-rival-bases')).toContainText('Rival Base');
+
+      // 5. Buy an aircraft at Base #2 on Fleet screen, then advance to Week 3
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      const base2OptionValue = await page.evaluate((iata) => {
+        const sel = document.querySelector('[data-testid="fleet-delivery-base"]');
+        if (!(sel instanceof HTMLSelectElement)) return '';
+        const opt = Array.from(sel.options).find((o) => o.textContent.startsWith(`${iata} —`));
+        return opt?.value ?? '';
+      }, rivalHubIata);
+      expect(base2OptionValue.length).toBeGreaterThan(0);
+      await page.getByTestId('fleet-delivery-base').selectOption(base2OptionValue);
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
+
+      // 6. Verify aircraft stationed at Base #2, open Gantt from Base #2, and submit schedule
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('owned-fleet-table')).toBeVisible();
+      await page.getByTestId('fleet-base-filter').selectOption(base2OptionValue);
+      await expect(page.getByTestId('owned-fleet-table')).toContainText(rivalHubIata);
+      await page.locator('[data-testid^="open-gantt-"]').first().click();
+
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('route-stop-0')).toHaveValue(base2OptionValue);
+      await expect(page.getByTestId('route-stop-0')).toBeDisabled();
+      // Select a destination in the same region as Base #2 so AC_NB_180 is guaranteed within range
+      const b2DestValue = await page.evaluate((baseVal) => {
+        const stop0 = document.querySelector('[data-testid="route-stop-0"]');
+        const stop1 = document.querySelector('[data-testid="route-destination"]');
+        if (!(stop0 instanceof HTMLSelectElement) || !(stop1 instanceof HTMLSelectElement)) {
+          return '';
+        }
+        const baseOpt = Array.from(stop0.options).find((o) => o.value === baseVal);
+        const regionMatch = /\(([^)]+)\)\s*$/.exec(baseOpt?.textContent ?? '');
+        const regionCode = regionMatch?.[1] ?? '';
+        const regionTag = regionCode.length > 0 ? `(${regionCode})` : '';
+        const sameRegion = Array.from(stop1.options).find(
+          (o) => o.value !== baseVal && regionTag.length > 0 && o.textContent.includes(regionTag),
+        );
+        return (
+          sameRegion?.value ??
+          Array.from(stop1.options).find((o) => o.value !== baseVal)?.value ??
+          ''
+        );
+      }, base2OptionValue);
+      expect(b2DestValue.length).toBeGreaterThan(0);
+      await page.getByTestId('route-destination').selectOption(b2DestValue);
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 4', { timeout: 30_000 });
+
+      // 7. Verify CloseBase guard on Base #2 (blocked while aircraft is stationed there)
+      await page.getByTestId(`overview-base-badge-${rivalHubIata}`).click();
+      await expect(page.getByTestId('airport-close-base-btn')).toBeDisabled();
+      await expect(page.getByTestId('airport-close-base-reason')).toContainText('aircraft stationed here');
+
+      // 8. Live en -> zh-CN localization check across multi-base screens & World Map
+      await page.locator('#language-select').selectOption('zh-CN');
+      await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+      await expect(page.getByTestId('airport-your-base-badge')).toContainText('我方基地');
+      await expect(page.getByTestId('airport-shared-hub-badge')).toContainText('共享枢纽');
+      await expect(page.getByTestId('airport-close-base-reason')).toContainText('驻场于此');
+
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-operating-bases')).toContainText('运营基地（2 个）');
+
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('rivals-table')).toContainText('运营基地');
+
+      await page.getByTestId('nav-map').click();
+      await expect(page.getByTestId('world-map-screen')).toBeVisible();
+      await expect(page.getByTestId('live-map-player-base-badge')).toContainText('我方基地');
+      await expect(page.getByTestId('live-map-rival-base-badge')).toContainText('对手基地');
+
+      // Switch back to English cleanly
+      await page.locator('#language-select').selectOption('en');
+      await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+      await expect(page.getByTestId('live-map-player-base-badge')).toContainText('Your Base');
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

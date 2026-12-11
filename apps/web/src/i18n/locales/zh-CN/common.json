@@ -194,7 +194,12 @@
     "batchAppliedCol": "生效版本",
     "quickFleet": "前往机队管理",
     "quickRoutes": "打开航线与甘特图编辑器",
-    "quickReports": "查看财务报表"
+    "quickReports": "查看财务报表",
+    "quickAirports": "管理基地与机场市场",
+    "operatingBasesTitle": "运营基地（{{count}} 个）",
+    "operatingBasesHint": "首个基地之后，每新增一个运营基地需支付 {{extraOverhead}}/周固定运营费。多家航司可共享同一枢纽机场。",
+    "pendingOpenBaseBadge": "下周新设基地 {{iata}}",
+    "pendingCloseBaseBadge": "下周关闭基地 {{iata}}"
   },
   "map": {
     "sectionTitle": "全球实时航网地图",
@@ -229,7 +234,9 @@
     "selectedAirport": "已选机场：{{iata}} — {{name}}",
     "noAirportSelected": "点击地图上的任意机场以查看市场详情。",
     "inspectMarketAction": "查看机场市场",
-    "offlineBasemapBadge": "100% 离线矢量底图"
+    "offlineBasemapBadge": "100% 离线矢量底图",
+    "playerBaseBadge": "我方基地",
+    "rivalBaseBadge": "对手基地（{{count}}）"
   },
   "airports": {
     "title": "机场市场目录",
@@ -258,7 +265,33 @@
     "colService": "航线 ID",
     "colRoute": "起降机场",
     "colFare": "公开票价",
-    "colStatus": "状态"
+    "colStatus": "状态",
+    "colBases": "运营基地",
+    "yourBaseBadge": "我方基地",
+    "rivalBaseBadge": "对手基地",
+    "rivalBasesCountBadge": "{{count}} 家对手基地",
+    "sharedHubBadge": "共享枢纽",
+    "queuedOpenBadge": "已排队：开设基地",
+    "queuedCloseBadge": "已排队：关闭基地",
+    "basesSectionTitle": "运营基地与枢纽入驻",
+    "basesSharedHint": "多家航空公司可在同一机场设立并共享运营基地。",
+    "yourBaseStatusActive": "我方航空公司在此设有运营与维修基地。",
+    "yourBaseStatusNone": "我方航空公司尚未在此机场设立运营基地。",
+    "rivalBasesLabel": "竞争对手运营基地",
+    "noRivalBases": "暂无竞争对手在此设立运营基地。",
+    "establishFeeLabel": "开站费用",
+    "extraOverheadLabel": "额外基地周固定运营费",
+    "extraOverheadValue": "+{{amount}} / 周",
+    "establishBaseAction": "设立运营基地",
+    "establishingBase": "提交中…",
+    "closeBaseAction": "关闭运营基地",
+    "closingBase": "提交中…",
+    "baseActionQueuedNotice": "基地变更批次 {{batchId}} 已排队（{{status}}），推进周次后生效。",
+    "establishDisabledZeroCap": "该机场可用跑道或时刻容量为零，无法设站。",
+    "establishDisabledCash": "现金不足（需 {{required}}）。",
+    "baseDisabledPending": "该机场已有待下周执行的基地变更指令。",
+    "closeDisabledLastBase": "无法关闭最后一个剩余运营基地。",
+    "closeDisabledHasAircraft": "关闭前请先出售或清空驻场于此的 {{count}} 架飞机。"
   },
   "fleet": {
     "title": "机队管理与飞机采购",
@@ -286,7 +319,11 @@
     "retireAction": "安排退役",
     "scheduleAction": "打开甘特图",
     "batchQueuedNotice": "指令批次 {{batchId}} 已排队等待下一周边界生效（{{status}}）。",
-    "pendingRevisionsCount": "待生效排班修订：{{count}}"
+    "pendingRevisionsCount": "待生效排班修订：{{count}}",
+    "openNewBaseLink": "前往机场市场开设新基地",
+    "baseFilterLabel": "按运营基地筛选",
+    "baseFilterAll": "全部运营基地（{{count}}）",
+    "noOwnedAircraftInBase": "该运营基地暂无驻场飞机。"
   },
   "routes": {
     "title": "航线与飞机甘特图编辑器",
@@ -403,7 +440,14 @@
     "throughDetourExceeded": "绕航 {{ratio}}x > 2.5x",
     "throughDwellTooLong": "停留 > 180 分",
     "existingThroughTitle": "已开经停联运与生效日停用管理",
-    "noThroughServices": "暂未配置任何经停联运产品。"
+    "noThroughServices": "暂未配置任何经停联运产品。",
+    "buyBaseLabel": "新购飞机所属基地",
+    "buyBaseOwnedGroup": "我方运营基地",
+    "buyBaseQueuedGroup": "已排队开设的基地（下周生效）",
+    "buyBaseOtherGroup": "其他机场（需同步开设基地）",
+    "bundleEstablishBaseLabel": "同步在 {{iata}} 设立运营基地（开站费 {{fee}}，周运营费 +{{overhead}}/周）",
+    "pendingEstablishBaseBadge": "{{iata}} 设站指令已在队列中，本批次将自动复用而不重复提交。",
+    "baseNotOwnedHint": "{{iata}} 尚未成为我方基地。请勾选上方“同步设立运营基地”，或先在机场市场开站。"
   },
   "reports": {
     "title": "财务报表与每周运营指标",
@@ -448,6 +492,7 @@
     "redactionNotice": "仅展示公开市场指标。竞争对手的现金、成本、利润及未生效未来排班均严格保密。",
     "colAirline": "航空公司",
     "colHome": "总部基地",
+    "colBases": "运营基地",
     "colStatus": "状态",
     "colFleet": "公开机队数",
     "colServices": "公开航线数",

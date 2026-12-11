@@ -69,6 +69,7 @@ export const PlayerAirlineSummarySchema = z.object({
   id: AirlineIdSchema,
   name: z.string().min(1),
   homeAirportId: AirportIdSchema,
+  operatingBaseIds: z.array(AirportIdSchema),
   status: AirlineStatusSchema,
   cashCents: DecimalBigIntStringSchema,
   equityCents: DecimalBigIntStringSchema,
@@ -86,12 +87,20 @@ export const PublicRivalSummarySchema = z.object({
   id: AirlineIdSchema,
   name: z.string().min(1),
   homeAirportId: AirportIdSchema,
+  operatingBaseIds: z.array(AirportIdSchema),
   status: AirlineStatusSchema,
   fleetCount: z.number().int().min(0),
   activeServiceCount: z.number().int().min(0),
   activePartnerCount: z.number().int().min(0),
 });
 export type PublicRivalSummary = z.infer<typeof PublicRivalSummarySchema>;
+
+export const PendingBaseChangeViewSchema = z.object({
+  kind: z.enum(['EstablishBase', 'CloseBase']),
+  airportId: AirportIdSchema,
+  batchId: BatchIdSchema,
+});
+export type PendingBaseChangeView = z.infer<typeof PendingBaseChangeViewSchema>;
 
 export const PublicPartnershipViewSchema = z.object({
   id: PartnershipIdSchema,
@@ -154,6 +163,8 @@ export const WorldSummaryResponseSchema = z.object({
   settings: z.object({
     maxPartnersPerAirline: z.number().int().min(0),
     effectivePartnerCap: z.number().int().min(0),
+    baseEstablishmentCostCents: DecimalBigIntStringSchema,
+    extraBaseWeeklyOverheadCents: DecimalBigIntStringSchema,
     pruneCompletedBookings: z.boolean().optional(),
     coalesceEpochManifests: z.boolean().optional(),
   }),
@@ -162,6 +173,7 @@ export const WorldSummaryResponseSchema = z.object({
   rivals: z.array(PublicRivalSummarySchema),
   partnerships: z.array(PublicPartnershipViewSchema),
   ownPartnershipOffers: z.array(OwnPartnershipOfferViewSchema),
+  pendingBaseChanges: z.array(PendingBaseChangeViewSchema),
   recentBatches: z.array(WorldBatchStatusSummarySchema),
 });
 export type WorldSummaryResponse = z.infer<typeof WorldSummaryResponseSchema>;

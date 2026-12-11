@@ -194,7 +194,12 @@
     "batchAppliedCol": "Applied v",
     "quickFleet": "Go to Fleet",
     "quickRoutes": "Open Route & Gantt Editor",
-    "quickReports": "View Financial Statements"
+    "quickReports": "View Financial Statements",
+    "quickAirports": "Manage Bases & Airports",
+    "operatingBasesTitle": "Operating Bases ({{count}})",
+    "operatingBasesHint": "Extra bases after your first incur {{extraOverhead}}/wk fixed overhead. Multiple carriers can share the same hub.",
+    "pendingOpenBaseBadge": "Opening {{iata}} next week",
+    "pendingCloseBaseBadge": "Closing {{iata}} next week"
   },
   "map": {
     "sectionTitle": "Live Global Network Map",
@@ -229,7 +234,9 @@
     "selectedAirport": "Selected airport: {{iata}} — {{name}}",
     "noAirportSelected": "Click any airport on the map to inspect its market details.",
     "inspectMarketAction": "Open Airport Market",
-    "offlineBasemapBadge": "100% Offline Vector Basemap"
+    "offlineBasemapBadge": "100% Offline Vector Basemap",
+    "playerBaseBadge": "Your Base",
+    "rivalBaseBadge": "Rival Base ({{count}})"
   },
   "airports": {
     "title": "Airport Market Directory",
@@ -258,7 +265,33 @@
     "colService": "Service",
     "colRoute": "O-D",
     "colFare": "Public Fare",
-    "colStatus": "Lifecycle"
+    "colStatus": "Lifecycle",
+    "colBases": "Operating Bases",
+    "yourBaseBadge": "Your Base",
+    "rivalBaseBadge": "Rival Base",
+    "rivalBasesCountBadge": "{{count}} Rival Base(s)",
+    "sharedHubBadge": "Shared Hub",
+    "queuedOpenBadge": "Queued: Open Base",
+    "queuedCloseBadge": "Queued: Close Base",
+    "basesSectionTitle": "Operating Bases & Hub Presence",
+    "basesSharedHint": "Multiple airlines can establish and share operating bases at the same airport.",
+    "yourBaseStatusActive": "Your airline operates a maintenance base here.",
+    "yourBaseStatusNone": "Your airline does not operate a base at this airport yet.",
+    "rivalBasesLabel": "Rival Operating Bases",
+    "noRivalBases": "No rival airlines operate a base here.",
+    "establishFeeLabel": "Establishment Fee",
+    "extraOverheadLabel": "Recurring Extra-Base Overhead",
+    "extraOverheadValue": "+{{amount}} / wk",
+    "establishBaseAction": "Establish Operating Base",
+    "establishingBase": "Submitting…",
+    "closeBaseAction": "Close Operating Base",
+    "closingBase": "Submitting…",
+    "baseActionQueuedNotice": "Base change batch {{batchId}} queued ({{status}}). Advance week to execute.",
+    "establishDisabledZeroCap": "Airport has zero operational runway/slot capacity.",
+    "establishDisabledCash": "Insufficient cash (need {{required}}).",
+    "baseDisabledPending": "A base change for this airport is already queued for next week.",
+    "closeDisabledLastBase": "Cannot close your last remaining operating base.",
+    "closeDisabledHasAircraft": "Sell or reassign {{count}} aircraft stationed here before closing."
   },
   "fleet": {
     "title": "Fleet & Aircraft Acquisitions",
@@ -286,7 +319,11 @@
     "retireAction": "Schedule Retirement",
     "scheduleAction": "Open Gantt",
     "batchQueuedNotice": "Command batch {{batchId}} queued for next week boundary ({{status}}).",
-    "pendingRevisionsCount": "Pending revisions: {{count}}"
+    "pendingRevisionsCount": "Pending revisions: {{count}}",
+    "openNewBaseLink": "Open New Base in Airport Market",
+    "baseFilterLabel": "Filter by Operating Base",
+    "baseFilterAll": "All Operating Bases ({{count}})",
+    "noOwnedAircraftInBase": "No owned aircraft stationed at this operating base."
   },
   "routes": {
     "title": "Route & Aircraft Gantt Timeline Editor",
@@ -403,7 +440,14 @@
     "throughDetourExceeded": "Detour {{ratio}}x > 2.5x",
     "throughDwellTooLong": "Dwell > 180m",
     "existingThroughTitle": "Active Through-Services & Effective-Dated Closures",
-    "noThroughServices": "No active through-services configured yet."
+    "noThroughServices": "No active through-services configured yet.",
+    "buyBaseLabel": "New Aircraft Operating Base",
+    "buyBaseOwnedGroup": "Your Operating Bases",
+    "buyBaseQueuedGroup": "Queued Base Opening (Next Week)",
+    "buyBaseOtherGroup": "Other Airports (Requires EstablishBase)",
+    "bundleEstablishBaseLabel": "Bundle EstablishBase at {{iata}} ({{fee}} upfront, +{{overhead}}/wk)",
+    "pendingEstablishBaseBadge": "EstablishBase at {{iata}} is already queued — omitted from this batch to avoid duplicate.",
+    "baseNotOwnedHint": "{{iata}} is not an owned base yet. Enable \"Bundle EstablishBase\" above or open it in Airport Market."
   },
   "reports": {
     "title": "Financial Statements & Weekly KPIs",
@@ -448,6 +492,7 @@
     "redactionNotice": "Only public market metrics are visible. Competitor cash, costs, profit, and unactivated future plans are strictly private.",
     "colAirline": "Carrier",
     "colHome": "Home Base",
+    "colBases": "Operating Bases",
     "colStatus": "Status",
     "colFleet": "Public Fleet",
     "colServices": "Public Services",

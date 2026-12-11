@@ -371,10 +371,12 @@ export function applyCloseBase(params: {
   readonly state: WorldState;
   readonly airlineId: AirlineId;
   readonly airportId: AirportId;
+  readonly catalog?: CatalogIndex;
 }): ValidationResult<{
   readonly state: WorldState;
 }> {
-  const { state, airlineId, airportId } = params;
+  const { state, airlineId, airportId, catalog } = params;
+  const airportCode = catalog?.airports.get(airportId)?.iataCode;
 
   const airline = state.airlines[airlineId];
   if (!airline) {
@@ -395,6 +397,7 @@ export function applyCloseBase(params: {
         code: 'INVALID_INPUT',
         message: `Airline "${airlineId}" does not operate a base at "${airportId}"`,
         details: { reason: 'BASE_NOT_OWNED', airlineId, airportId },
+        ...(airportCode ? { params: { airportCode } } : {}),
       },
     };
   }
@@ -406,6 +409,7 @@ export function applyCloseBase(params: {
         code: 'INVALID_INPUT',
         message: `Airline "${airlineId}" cannot close its last remaining operating base "${airportId}"`,
         details: { reason: 'CANNOT_CLOSE_LAST_BASE', airlineId, airportId },
+        ...(airportCode ? { params: { airportCode } } : {}),
       },
     };
   }
@@ -425,7 +429,10 @@ export function applyCloseBase(params: {
           code: 'AIRCRAFT_BUSY',
           message: `Cannot close operating base "${airportId}" while aircraft "${ac.id}" is assigned to it`,
           details: { reason: 'BASE_HAS_AIRCRAFT', airlineId, airportId, aircraftId: ac.id },
-          params: { aircraftId: ac.id },
+          params: {
+            aircraftId: ac.id,
+            ...(airportCode ? { airportCode } : {}),
+          },
         },
       };
     }
@@ -1844,6 +1851,7 @@ export function applyCommandBatch(params: {
           state: workingState,
           airlineId: envelope.airlineId,
           airportId: cmd.airportId,
+          catalog,
         });
         if (!res.ok) {
           return {

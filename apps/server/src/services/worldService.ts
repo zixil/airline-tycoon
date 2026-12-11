@@ -34,6 +34,7 @@ import {
   type ListSavesResponse,
   type ListWorldsResponse,
   type OwnPartnershipOfferView,
+  type PendingBaseChangeView,
   type PublicPartnershipView,
   type PublicRivalSummary,
   type PublicRivalWeeklySummary,
@@ -59,6 +60,8 @@ import {
   type Persistence,
 } from '@airline-tycoon/database';
 import {
+  DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
+  DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS,
   DEFAULT_STARTING_CASH_CENTS,
   RULES_VERSION,
   applyCommandBatch,
@@ -69,6 +72,7 @@ import {
   createCatalogIndex,
   forecastCommandBatch,
   formatEventCursor,
+  getAirlineOperatingBaseIds,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   normalizeDomainErrorDetails,
@@ -774,6 +778,7 @@ export class WorldService {
         id: r.id,
         name: r.name,
         homeAirportId: r.homeAirportId,
+        operatingBaseIds: [...getAirlineOperatingBaseIds(r)],
         status: r.status,
         fleetCount: fleetCountByAirline.get(r.id) ?? 0,
         activeServiceCount: activeServiceCountByAirline.get(r.id) ?? 0,
@@ -836,8 +841,30 @@ export class WorldService {
     }
 
     const persistedBatches = await this.persistence.worlds.listCommandBatches(worldId, 25);
+    const pendingBatches = await this.persistence.worlds.listPendingCommandBatches(
+      worldId,
+      worldRecord.currentVersion,
+    );
+    const pendingBaseChanges: PendingBaseChangeView[] = [];
+    for (const batch of pendingBatches) {
+      for (const env of batch.commands) {
+        if (env.airlineId !== playerAirline.id) continue;
+        if (env.command.kind === 'EstablishBase' || env.command.kind === 'CloseBase') {
+          pendingBaseChanges.push({
+            kind: env.command.kind,
+            airportId: env.command.airportId,
+            batchId: batch.id,
+          });
+        }
+      }
+    }
     const persistedSaves = await this.persistence.worlds.listWorldSavesByWorld(worldId);
     const latestSaveRecord = persistedSaves[0] ?? null;
+
+    const baseEstablishmentCostCents =
+      state.settings.baseEstablishmentCostCents ?? DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
+    const extraBaseWeeklyOverheadCents =
+      state.settings.extraBaseWeeklyOverheadCents ?? DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS;
 
     return {
       worldId: state.worldId,
@@ -858,6 +885,8 @@ export class WorldService {
       settings: {
         maxPartnersPerAirline: state.settings.maxPartnersPerAirline,
         effectivePartnerCap,
+        baseEstablishmentCostCents: baseEstablishmentCostCents.toString(10),
+        extraBaseWeeklyOverheadCents: extraBaseWeeklyOverheadCents.toString(10),
         ...(state.settings.pruneCompletedBookings !== undefined
           ? { pruneCompletedBookings: state.settings.pruneCompletedBookings }
           : {}),
@@ -870,6 +899,7 @@ export class WorldService {
         id: playerAirline.id,
         name: playerAirline.name,
         homeAirportId: playerAirline.homeAirportId,
+        operatingBaseIds: [...getAirlineOperatingBaseIds(playerAirline)],
         status: playerAirline.status,
         cashCents: playerAirline.ledger.cash.toString(10),
         equityCents: computeTotalEquityCents(playerAirline.ledger).toString(10),
@@ -881,6 +911,7 @@ export class WorldService {
       rivals,
       partnerships,
       ownPartnershipOffers,
+      pendingBaseChanges,
       recentBatches: persistedBatches
         .filter((b) => b.airlineId === playerAirline.id)
         .map((b) => ({

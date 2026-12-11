@@ -7,7 +7,7 @@ import {
   type OwnAircraftView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -44,12 +44,29 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
   const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
   const setLastError = useAppStore((s) => s.setLastError);
 
-  const [baseAirportId, setBaseAirportId] = useState<string>(world.player.homeAirportId);
+  const ownedBaseIds = useMemo(
+    () =>
+      world.player.operatingBaseIds.length > 0
+        ? world.player.operatingBaseIds
+        : [world.player.homeAirportId],
+    [world.player.homeAirportId, world.player.operatingBaseIds],
+  );
+
+  const [baseAirportId, setBaseAirportId] = useState<string>(
+    ownedBaseIds[0] ?? world.player.homeAirportId,
+  );
+  const [baseFilter, setBaseFilter] = useState<string>('ALL');
   const [notice, setNotice] = useState<string | null>(null);
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
+
+  const effectiveDeliveryBaseId = ownedBaseIds.includes(asAirportId(baseAirportId))
+    ? baseAirportId
+    : (ownedBaseIds[0] ?? world.player.homeAirportId);
+  const effectiveBaseFilter =
+    baseFilter === 'ALL' || ownedBaseIds.includes(asAirportId(baseFilter)) ? baseFilter : 'ALL';
 
   const nextIdSuffix = () => createFleetSuffix(world.stateVersion);
 
@@ -70,7 +87,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
               kind: 'BuyAircraft',
               ref: `buy-${suffix}`,
               typeId: acType.id,
-              baseId: asAirportId(baseAirportId || world.player.homeAirportId),
+              baseId: asAirportId(effectiveDeliveryBaseId),
             },
           },
         ],
@@ -167,8 +184,21 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
   };
 
   const aircraftTypes = fleetQuery.data?.aircraftTypes ?? [];
-  const ownedFleet = fleetQuery.data?.fleet ?? [];
-  const airports = airportsQuery.data?.airports ?? [];
+  const ownedFleet = useMemo(() => fleetQuery.data?.fleet ?? [], [fleetQuery.data?.fleet]);
+  const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
+
+  const airportById = useMemo(() => {
+    const map = new Map<string, (typeof airports)[number]>();
+    for (const ap of airports) {
+      map.set(ap.id, ap);
+    }
+    return map;
+  }, [airports]);
+
+  const filteredOwnedFleet = useMemo(() => {
+    if (effectiveBaseFilter === 'ALL') return ownedFleet;
+    return ownedFleet.filter((ac) => ac.maintenanceBaseId === effectiveBaseFilter);
+  }, [effectiveBaseFilter, ownedFleet]);
 
   return (
     <div className="space-y-4" data-testid="fleet-screen">
@@ -184,25 +214,38 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
       <PanelCard
         title={t('fleet.catalogTitle')}
         actions={
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <label htmlFor="fleet-delivery-base" className="text-slate-300">
               {t('fleet.baseSelectLabel')}
             </label>
             <select
               id="fleet-delivery-base"
               data-testid="fleet-delivery-base"
-              value={baseAirportId}
+              value={effectiveDeliveryBaseId}
               onChange={(e) => {
                 setBaseAirportId(e.target.value);
               }}
               className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
             >
-              {airports.map((ap) => (
-                <option key={ap.id} value={ap.id}>
-                  {ap.iataCode} — {ap.name}
-                </option>
-              ))}
+              {ownedBaseIds.map((baseId) => {
+                const ap = airportById.get(baseId);
+                return (
+                  <option key={baseId} value={baseId}>
+                    {ap ? `${ap.iataCode} — ${ap.name}` : baseId}
+                  </option>
+                );
+              })}
             </select>
+            <button
+              type="button"
+              data-testid="fleet-open-base-link"
+              onClick={() => {
+                setActiveScreen('airports');
+              }}
+              className="rounded border border-sky-700/80 bg-sky-950/60 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
+            >
+              {t('fleet.openNewBaseLink')}
+            </button>
           </div>
         }
       >
@@ -269,10 +312,46 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
         )}
       </PanelCard>
 
-      <PanelCard title={t('fleet.ownedTitle')}>
+      <PanelCard
+        title={t('fleet.ownedTitle')}
+        actions={
+          ownedBaseIds.length > 0 ? (
+            <div className="flex items-center gap-2 text-xs">
+              <label htmlFor="fleet-base-filter" className="text-slate-300">
+                {t('fleet.baseFilterLabel')}
+              </label>
+              <select
+                id="fleet-base-filter"
+                data-testid="fleet-base-filter"
+                value={effectiveBaseFilter}
+                onChange={(e) => {
+                  setBaseFilter(e.target.value);
+                }}
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+              >
+                <option value="ALL">
+                  {t('fleet.baseFilterAll', { count: ownedBaseIds.length })}
+                </option>
+                {ownedBaseIds.map((baseId) => {
+                  const ap = airportById.get(baseId);
+                  return (
+                    <option key={baseId} value={baseId}>
+                      {ap ? `${ap.iataCode} — ${ap.name}` : baseId}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          ) : undefined
+        }
+      >
         {ownedFleet.length === 0 ? (
           <p className="text-sm text-slate-400" data-testid="fleet-empty">
             {t('fleet.noOwnedAircraft')}
+          </p>
+        ) : filteredOwnedFleet.length === 0 ? (
+          <p className="text-sm text-slate-400" data-testid="fleet-filter-empty">
+            {t('fleet.noOwnedAircraftInBase')}
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -289,16 +368,26 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {ownedFleet.map((ac) => {
+                {filteredOwnedFleet.map((ac) => {
                   const netBook =
                     parseDecimalBigInt(ac.purchasePriceCents) -
                     parseDecimalBigInt(ac.accumulatedDepreciationCents);
+                  const baseAirport = airportById.get(ac.maintenanceBaseId);
+                  const currentAirport = airportById.get(ac.currentAirportId);
                   return (
-                    <tr key={ac.id}>
+                    <tr key={ac.id} data-testid={`owned-aircraft-row-${ac.id}`}>
                       <td className="py-2 pr-3 font-mono text-sky-300">{ac.id}</td>
                       <td className="py-2 pr-3 text-slate-200">{ac.typeId}</td>
                       <td className="py-2 pr-3 text-slate-300">
-                        {ac.maintenanceBaseId} / {ac.currentAirportId}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <StatusBadge
+                            tone="info"
+                            label={baseAirport ? baseAirport.iataCode : ac.maintenanceBaseId}
+                          />
+                          <span className="font-mono text-[11px] text-slate-400">
+                            / {currentAirport ? currentAirport.iataCode : ac.currentAirportId}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-2 pr-3 text-slate-200">
                         {ac.ageWeeks}w · {formatDecimalCentsString(netBook, locale)}
@@ -329,11 +418,15 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                         <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"
+                            data-testid={`open-gantt-${ac.id}`}
                             onClick={() => {
                               const nextStops = [...routeDraftStops];
                               nextStops[0] = ac.maintenanceBaseId;
                               if (nextStops.length < 2 || nextStops[1] === ac.maintenanceBaseId) {
-                                nextStops[1] = ac.maintenanceBaseId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC';
+                                const fallbackDest =
+                                  airports.find((ap) => ap.id !== ac.maintenanceBaseId)?.id ??
+                                  (ac.maintenanceBaseId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC');
+                                nextStops[1] = fallbackDest;
                               }
                               patchRouteEditorDraft({
                                 assignmentMode: 'existing',

@@ -116,7 +116,10 @@ export function SaveLoadModal({
     setPendingAction(null);
     try {
       const restored = await loadSaveMutation.mutateAsync(slot.saveId);
-      resetForLoadedWorld(restored.worldId, restored.player.homeAirportId);
+      resetForLoadedWorld(
+        restored.worldId,
+        restored.player.operatingBaseIds[0] ?? restored.player.homeAirportId,
+      );
       onClose();
     } catch (err) {
       reportError(err);

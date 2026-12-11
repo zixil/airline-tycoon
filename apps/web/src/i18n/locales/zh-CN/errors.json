@@ -14,5 +14,9 @@
   "PARTNER_LIMIT": "合作伙伴数量已达上限（{{maxPartners}}）。",
   "PARTNER_LIMIT_BELOW_ACTIVE": "无法将合作上限下调至 {{requestedLimit}}：当前已有航空公司拥有 {{activePartnerships}} 个生效中的双边合作关系。",
   "PARTNER_LIMIT_ZERO": "当前世界的双边合作上限为 0，双边合作已禁用。",
+  "BASE_ALREADY_EXISTS": "您的航空公司已在 {{airportCode}} 设有运营基地。",
+  "BASE_NOT_OWNED": "您的航空公司未在 {{airportCode}} 设有运营基地。",
+  "BASE_HAS_AIRCRAFT": "无法关闭 {{airportCode}} 运营基地：飞机 {{aircraftId}} 仍归属该基地。",
+  "CANNOT_CLOSE_LAST_BASE": "无法关闭 {{airportCode}}：航空公司必须至少保留一个运营基地。",
   "INTERNAL_ERROR": "服务器发生未预期的错误。"
 }

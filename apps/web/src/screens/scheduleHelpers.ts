@@ -586,7 +586,7 @@ export function buildRoundTripRotations(params: {
 
 /**
  * Compiles one atomic `CommandBatch` in authoritative order:
- * `[BuyAircraft?] -> UpsertService[] -> enabled UpsertThroughService[] -> SetAircraftSchedule`.
+ * `[EstablishBase?] -> [BuyAircraft?] -> UpsertService[] -> enabled UpsertThroughService[] -> SetAircraftSchedule`.
  */
 export function compileAtomicMultiStopBatch(params: {
   readonly batchTag: string;
@@ -594,6 +594,7 @@ export function compileAtomicMultiStopBatch(params: {
   readonly airlineId: AirlineId;
   readonly expectedVersion: number;
   readonly aircraftRef: AircraftRef;
+  readonly establishBaseAirportId?: string;
   readonly buyAircraft?: {
     readonly ref: string;
     readonly typeId: string;
@@ -605,6 +606,19 @@ export function compileAtomicMultiStopBatch(params: {
   readonly effectiveFromMinute: number;
 }): CommandBatch {
   const commands: CommandEnvelope[] = [];
+
+  if (params.establishBaseAirportId) {
+    commands.push({
+      id: asCommandId(`cmd-${params.batchTag}-base`),
+      worldId: params.worldId,
+      airlineId: params.airlineId,
+      expectedVersion: params.expectedVersion,
+      command: {
+        kind: 'EstablishBase',
+        airportId: params.establishBaseAirportId as PublicAirportView['id'],
+      },
+    });
+  }
 
   if (params.buyAircraft) {
     commands.push({
@@ -759,13 +773,22 @@ export function computeGanttLayout(params: {
   readonly labelByServiceId: ReadonlyMap<string, string>;
   readonly fallbackBlockMinutes: number;
   readonly minTurnaroundMinutes: number;
+  readonly maintenanceBaseId?: string;
+  readonly destinationByServiceId?: ReadonlyMap<string, string>;
 }): GanttLayoutResult {
   const bars: GanttBarSegment[] = [];
   const occupiedIntervals: RingInterval[] = [];
+  const rotationSpans: {
+    readonly start: number;
+    readonly end: number;
+    readonly endAirportId: string | undefined;
+  }[] = [];
+  let maxIntermediateBaseIdle = 0;
   let totalBlockMinutes = 0;
 
   for (const rot of params.rotations) {
     let cursor = rot.departureMinuteOfWeek;
+    let lastDestAirportId: string | undefined;
     for (let i = 0; i < rot.legs.length; i += 1) {
       const leg = rot.legs[i];
       if (!leg) continue;
@@ -776,6 +799,19 @@ export function computeGanttLayout(params: {
       const legEnd = cursor + block;
       const dwellEnd = legEnd + dwell;
       const wraps = dwellEnd > MINUTES_PER_WEEK;
+
+      const destAirportId = params.destinationByServiceId?.get(leg.serviceId);
+      lastDestAirportId = destAirportId;
+      if (
+        i + 1 < rot.legs.length &&
+        params.maintenanceBaseId &&
+        destAirportId === params.maintenanceBaseId
+      ) {
+        const excessBaseIdle = Math.max(0, dwell - params.minTurnaroundMinutes);
+        if (excessBaseIdle > maxIntermediateBaseIdle) {
+          maxIntermediateBaseIdle = excessBaseIdle;
+        }
+      }
 
       bars.push(
         ...splitIntoDaySegments({
@@ -806,8 +842,18 @@ export function computeGanttLayout(params: {
     const totalOccupancy = cursor - rot.departureMinuteOfWeek;
     if (totalOccupancy > 0 && totalOccupancy < MINUTES_PER_WEEK) {
       occupiedIntervals.push(...splitWrappedInterval(rot.departureMinuteOfWeek, cursor));
+      rotationSpans.push({
+        start: rot.departureMinuteOfWeek,
+        end: cursor,
+        endAirportId: lastDestAirportId,
+      });
     } else if (totalOccupancy >= MINUTES_PER_WEEK) {
       occupiedIntervals.push({ start: 0, end: MINUTES_PER_WEEK });
+      rotationSpans.push({
+        start: 0,
+        end: MINUTES_PER_WEEK,
+        endAirportId: lastDestAirportId,
+      });
     }
   }
 
@@ -824,26 +870,44 @@ export function computeGanttLayout(params: {
 
   let maxGap = MINUTES_PER_WEEK;
   if (occupiedIntervals.length > 0) {
-    const merged: { start: number; end: number }[] = [];
-    for (const iv of occupiedIntervals) {
-      const last = merged[merged.length - 1];
-      if (!last || iv.start > last.end) {
-        merged.push({ start: iv.start, end: iv.end });
-      } else if (iv.end > last.end) {
-        last.end = iv.end;
+    if (params.maintenanceBaseId && params.destinationByServiceId) {
+      const sortedSpans = [...rotationSpans].sort((a, b) => a.start - b.start || a.end - b.end);
+      maxGap = maxIntermediateBaseIdle;
+      for (let i = 0; i < sortedSpans.length; i += 1) {
+        const curr = sortedSpans[i];
+        const next = sortedSpans[(i + 1) % sortedSpans.length];
+        if (!curr || !next) continue;
+        if (curr.endAirportId !== params.maintenanceBaseId) continue;
+        const gap =
+          i + 1 < sortedSpans.length
+            ? next.start - curr.end
+            : MINUTES_PER_WEEK - curr.end + next.start;
+        if (gap > maxGap) {
+          maxGap = gap;
+        }
       }
-    }
-    maxGap = 0;
-    for (let i = 0; i < merged.length; i += 1) {
-      const curr = merged[i];
-      const next = merged[(i + 1) % merged.length];
-      if (!curr || !next) continue;
-      const gap =
-        i + 1 < merged.length
-          ? next.start - curr.end
-          : MINUTES_PER_WEEK - curr.end + next.start;
-      if (gap > maxGap) {
-        maxGap = gap;
+    } else {
+      const merged: { start: number; end: number }[] = [];
+      for (const iv of occupiedIntervals) {
+        const last = merged[merged.length - 1];
+        if (!last || iv.start > last.end) {
+          merged.push({ start: iv.start, end: iv.end });
+        } else if (iv.end > last.end) {
+          last.end = iv.end;
+        }
+      }
+      maxGap = 0;
+      for (let i = 0; i < merged.length; i += 1) {
+        const curr = merged[i];
+        const next = merged[(i + 1) % merged.length];
+        if (!curr || !next) continue;
+        const gap =
+          i + 1 < merged.length
+            ? next.start - curr.end
+            : MINUTES_PER_WEEK - curr.end + next.start;
+        if (gap > maxGap) {
+          maxGap = gap;
+        }
       }
     }
   }

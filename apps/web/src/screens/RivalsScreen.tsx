@@ -10,6 +10,7 @@ import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  useAirportsQuery,
   useReportsQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
@@ -31,7 +32,16 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
   const { t } = useTranslation('common');
   const setLastError = useAppStore((s) => s.setLastError);
   const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
+  const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
+
+  const airportCodeById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ap of airportsQuery.data?.airports ?? []) {
+      map.set(ap.id, ap.iataCode);
+    }
+    return map;
+  }, [airportsQuery.data?.airports]);
   const [notice, setNotice] = useState<string | null>(null);
   const batchSeqRef = useRef(0);
 
@@ -365,7 +375,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
               <thead className="border-b border-slate-800 text-slate-400">
                 <tr>
                   <th className="py-2 pr-3">{t('rivals.colAirline')}</th>
-                  <th className="py-2 pr-3">{t('rivals.colHome')}</th>
+                  <th className="py-2 pr-3">{t('rivals.colBases')}</th>
                   <th className="py-2 pr-3">{t('rivals.colStatus')}</th>
                   <th className="py-2 pr-3">{t('rivals.colFleet')}</th>
                   <th className="py-2 pr-3">{t('rivals.colServices')}</th>
@@ -390,7 +400,20 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                         {rival.name}
                         <div className="font-mono text-[11px] text-slate-400">{rival.id}</div>
                       </td>
-                      <td className="py-2 pr-3 font-mono text-slate-300">{rival.homeAirportId}</td>
+                      <td className="py-2 pr-3" data-testid={`rival-bases-${rival.id}`}>
+                        <div className="flex flex-wrap gap-1">
+                          {(rival.operatingBaseIds.length > 0
+                            ? rival.operatingBaseIds
+                            : [rival.homeAirportId]
+                          ).map((baseId) => (
+                            <StatusBadge
+                              key={baseId}
+                              tone="neutral"
+                              label={airportCodeById.get(baseId) ?? baseId}
+                            />
+                          ))}
+                        </div>
+                      </td>
                       <td className="py-2 pr-3">
                         <StatusBadge
                           tone={

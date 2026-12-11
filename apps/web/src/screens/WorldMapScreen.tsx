@@ -2,7 +2,7 @@ import type { WorldSummaryResponse } from '@airline-tycoon/shared';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAirportsQuery, useFleetQuery, useRoutesQuery } from '../api/index.js';
-import { PanelCard } from '../components/UiPrimitives.js';
+import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   WorldMapCanvas,
@@ -42,10 +42,23 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
     () =>
       derivePlayerBaseAirportIds({
         homeAirportId: world.player.homeAirportId,
+        operatingBaseIds: world.player.operatingBaseIds,
         ...(fleet ? { fleet } : {}),
       }),
-    [world.player.homeAirportId, fleet],
+    [world.player.homeAirportId, world.player.operatingBaseIds, fleet],
   );
+
+  const rivalBaseCountByAirportId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rival of world.rivals) {
+      const bases =
+        rival.operatingBaseIds.length > 0 ? rival.operatingBaseIds : [rival.homeAirportId];
+      for (const baseId of bases) {
+        counts.set(baseId, (counts.get(baseId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [world.rivals]);
 
   const mapAirports: readonly MapAirportView[] = useMemo(() => {
     return (airportsQuery.data?.airports ?? []).map((ap) => ({
@@ -228,14 +241,31 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
         )}
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-          <span data-testid="live-map-selected-airport">
-            {selectedAirport
-              ? t('map.selectedAirport', {
-                  iata: selectedAirport.iataCode,
-                  name: resolveLocalizedAirportName(selectedAirport, locale),
-                })
-              : t('map.noAirportSelected')}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span data-testid="live-map-selected-airport">
+              {selectedAirport
+                ? t('map.selectedAirport', {
+                    iata: selectedAirport.iataCode,
+                    name: resolveLocalizedAirportName(selectedAirport, locale),
+                  })
+                : t('map.noAirportSelected')}
+            </span>
+            {selectedAirport && baseAirportIds.has(selectedAirport.id) && (
+              <span data-testid="live-map-player-base-badge">
+                <StatusBadge tone="success" label={t('map.playerBaseBadge')} />
+              </span>
+            )}
+            {selectedAirport && (rivalBaseCountByAirportId.get(selectedAirport.id) ?? 0) > 0 && (
+              <span data-testid="live-map-rival-base-badge">
+                <StatusBadge
+                  tone="warning"
+                  label={t('map.rivalBaseBadge', {
+                    count: rivalBaseCountByAirportId.get(selectedAirport.id) ?? 0,
+                  })}
+                />
+              </span>
+            )}
+          </div>
           {selectedAirport && (
             <button
               type="button"

@@ -14,5 +14,9 @@
   "PARTNER_LIMIT": "Partnership limit ({{maxPartners}}) reached.",
   "PARTNER_LIMIT_BELOW_ACTIVE": "Cannot lower partner limit to {{requestedLimit}}: an airline currently has {{activePartnerships}} active bilateral partnerships.",
   "PARTNER_LIMIT_ZERO": "Bilateral partnerships are disabled while the world partner limit is set to 0.",
+  "BASE_ALREADY_EXISTS": "Your airline already operates a base at {{airportCode}}.",
+  "BASE_NOT_OWNED": "Your airline does not operate a base at {{airportCode}}.",
+  "BASE_HAS_AIRCRAFT": "Cannot close base at {{airportCode}} while aircraft {{aircraftId}} is assigned to it.",
+  "CANNOT_CLOSE_LAST_BASE": "Cannot close {{airportCode}}: your airline must maintain at least one operating base.",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }
