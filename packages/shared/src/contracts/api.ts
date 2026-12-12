@@ -52,6 +52,7 @@ export const CreateWorldRequestSchema = z.object({
   catalogId: CatalogIdSchema.optional(),
   pruneCompletedBookings: z.boolean().optional(),
   coalesceEpochManifests: z.boolean().optional(),
+  allowAiBaseExpansion: z.boolean().optional(),
   autosaveEnabled: z.boolean().optional(),
 });
 export type CreateWorldRequest = z.infer<typeof CreateWorldRequestSchema>;
@@ -168,6 +169,7 @@ export const WorldSummaryResponseSchema = z.object({
     extraBaseWeeklyOverheadCents: DecimalBigIntStringSchema,
     pruneCompletedBookings: z.boolean().optional(),
     coalesceEpochManifests: z.boolean().optional(),
+    allowAiBaseExpansion: z.boolean().optional(),
   }),
   playerAirlineId: AirlineIdSchema,
   player: PlayerAirlineSummarySchema,
@@ -330,6 +332,13 @@ export const OwnAircraftViewSchema = z.object({
   pendingRevisions: z.array(ScheduleRevisionSchema),
   earliestUnfrozenTransitionMinute: z.number().int().min(0).nullable(),
   nextOccurrences: z.array(PublicScheduledLegViewSchema),
+  pendingRebase: z
+    .object({
+      newBaseId: AirportIdSchema,
+      batchId: BatchIdSchema,
+    })
+    .nullable()
+    .optional(),
 });
 export type OwnAircraftView = z.infer<typeof OwnAircraftViewSchema>;
 

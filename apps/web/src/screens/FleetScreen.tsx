@@ -3,11 +3,13 @@ import {
   asAirportId,
   asBatchId,
   asCommandId,
+  asRevisionId,
   computeConfiguredCabinStats,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
   type AircraftCabinConfig,
   type AircraftTypeFixture,
+  type CommandEnvelope,
   type OwnAircraftView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
@@ -29,6 +31,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { checkBaseAirportAircraftCompatibility } from './aircraftPhysicsUi.js';
 
 export interface FleetScreenProps {
   readonly world: WorldSummaryResponse;
@@ -63,6 +66,9 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
   const [baseFilter, setBaseFilter] = useState<string>('ALL');
   const [notice, setNotice] = useState<string | null>(null);
   const [configuringAircraftId, setConfiguringAircraftId] = useState<string | null>(null);
+  const [rebaseTargetByAircraftId, setRebaseTargetByAircraftId] = useState<
+    Record<string, string>
+  >({});
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
@@ -211,6 +217,109 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
         ],
       });
       setConfiguringAircraftId(null);
+      setNotice(
+        t('fleet.batchQueuedNotice', {
+          batchId: receipt.batchId,
+          status: t(`batchStatus.${receipt.status}`),
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const handleUnassignSchedule = async (ac: OwnAircraftView) => {
+    setLastError(null);
+    setNotice(null);
+    const suffix = nextIdSuffix();
+    const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
+    const effectiveMinute = Math.max(
+      nextBoundary,
+      ac.earliestUnfrozenTransitionMinute ?? nextBoundary,
+    );
+    try {
+      const receipt = await submitMutation.mutateAsync({
+        id: asBatchId(`batch-unassign-${suffix}`),
+        commands: [
+          {
+            id: asCommandId(`cmd-unassign-${suffix}`),
+            worldId: world.worldId,
+            airlineId: world.playerAirlineId,
+            expectedVersion: world.stateVersion,
+            command: {
+              kind: 'SetAircraftSchedule',
+              aircraft: { aircraftId: asAircraftId(ac.id) },
+              revision: {
+                revisionId: asRevisionId(`rev-clear-${ac.id}-${suffix}`),
+                effectiveFromMinute: effectiveMinute,
+                rotations: [],
+              },
+            },
+          },
+        ],
+      });
+      setNotice(
+        t('fleet.batchQueuedNotice', {
+          batchId: receipt.batchId,
+          status: t(`batchStatus.${receipt.status}`),
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const handleRebaseAircraft = async (
+    ac: OwnAircraftView,
+    targetBaseId: string,
+    clearScheduleFirst: boolean,
+  ) => {
+    setLastError(null);
+    setNotice(null);
+    const suffix = nextIdSuffix();
+    const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
+    const commands: CommandEnvelope[] = [];
+    if (clearScheduleFirst) {
+      commands.push({
+        id: asCommandId(`cmd-clear-${suffix}`),
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        command: {
+          kind: 'SetAircraftSchedule',
+          aircraft: { aircraftId: asAircraftId(ac.id) },
+          revision: {
+            revisionId: asRevisionId(`rev-rebase-clear-${ac.id}-${suffix}`),
+            effectiveFromMinute: nextBoundary,
+            rotations: [],
+          },
+        },
+      });
+    }
+    commands.push({
+      id: asCommandId(`cmd-rebase-${suffix}`),
+      worldId: world.worldId,
+      airlineId: world.playerAirlineId,
+      expectedVersion: world.stateVersion,
+      command: {
+        kind: 'RebaseAircraft',
+        aircraftId: asAircraftId(ac.id),
+        newBaseId: asAirportId(targetBaseId),
+      },
+    });
+    try {
+      const receipt = await submitMutation.mutateAsync({
+        id: asBatchId(`batch-rebase-${suffix}`),
+        commands,
+      });
       setNotice(
         t('fleet.batchQueuedNotice', {
           batchId: receipt.batchId,
@@ -403,6 +512,83 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                       ? computeConfiguredCabinStats(realType, resolvedCabin.sections)
                       : null;
 
+                  const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
+                  const orderedRevs = [
+                    ...(ac.activeRevision ? [ac.activeRevision] : []),
+                    ...ac.pendingRevisions,
+                  ].sort((a, b) => a.effectiveFromMinute - b.effectiveFromMinute);
+                  let governingAtBoundary: (typeof orderedRevs)[number] | null = null;
+                  let hasFutureRotations = false;
+                  for (const rev of orderedRevs) {
+                    if (rev.effectiveFromMinute <= nextBoundary) {
+                      governingAtBoundary = rev;
+                    } else if (rev.rotations.length > 0) {
+                      hasFutureRotations = true;
+                    }
+                  }
+                  const hasAssignedRotations =
+                    Boolean(governingAtBoundary && governingAtBoundary.rotations.length > 0) ||
+                    hasFutureRotations;
+                  const hasAirborne = ac.inFlightOccurrenceId !== null;
+                  const hasGroundBlock = ac.groundOccupancyUntilMinute > nextBoundary;
+                  const hasFrozenOrBookedOcc = ac.nextOccurrences.some(
+                    (o) =>
+                      (o.departureMinute < nextBoundary && o.arrivalMinute > nextBoundary) ||
+                      ((o.frozen || (o.reservedSeats ?? 0) > 0) &&
+                        (o.departureMinute >= nextBoundary || o.arrivalMinute >= nextBoundary)),
+                  );
+                  const earliestSafe = ac.earliestUnfrozenTransitionMinute ?? nextBoundary;
+                  const canClearAtBoundary =
+                    earliestSafe <= nextBoundary &&
+                    !hasAirborne &&
+                    !hasGroundBlock &&
+                    !hasFrozenOrBookedOcc;
+
+                  const pendingRebaseTargetAirport = ac.pendingRebase
+                    ? airportById.get(ac.pendingRebase.newBaseId)
+                    : undefined;
+                  const rebaseOptions = ownedBaseIds
+                    .filter((bId) => bId !== ac.maintenanceBaseId)
+                    .map((bId) => {
+                      const ap = airportById.get(bId);
+                      const compat =
+                        ap && acType
+                          ? checkBaseAirportAircraftCompatibility(ap, acType, ac.cabinConfig)
+                          : { compatible: true };
+                      return {
+                        baseId: bId,
+                        iata: ap ? ap.iataCode : bId,
+                        compatible: compat.compatible,
+                      };
+                    });
+                  const compatibleRebaseOptions = rebaseOptions.filter((o) => o.compatible);
+                  const storedRebaseTarget = rebaseTargetByAircraftId[ac.id];
+                  const effectiveRebaseTargetId =
+                    storedRebaseTarget &&
+                    compatibleRebaseOptions.some((o) => o.baseId === storedRebaseTarget)
+                      ? storedRebaseTarget
+                      : (compatibleRebaseOptions[0]?.baseId ?? '');
+
+                  let rebaseDisabledReason: string | null = null;
+                  if (ac.pendingRebase) {
+                    rebaseDisabledReason = t('fleet.rebaseDisabledPending');
+                  } else if (ac.lifecycle !== 'active') {
+                    rebaseDisabledReason = t('fleet.rebaseDisabledRetiring');
+                  } else if (hasAirborne) {
+                    rebaseDisabledReason = t('fleet.rebaseDisabledAirborne');
+                  } else if (compatibleRebaseOptions.length === 0) {
+                    rebaseDisabledReason = t('fleet.rebaseDisabledNoCompatibleBase');
+                  } else if (hasAssignedRotations && !canClearAtBoundary) {
+                    rebaseDisabledReason = t('fleet.rebaseDisabledCommitments');
+                  } else if (!hasAssignedRotations && (hasGroundBlock || hasFrozenOrBookedOcc)) {
+                    rebaseDisabledReason = t('fleet.rebaseDisabledCommitments');
+                  }
+                  const canSubmitRebase =
+                    rebaseDisabledReason === null &&
+                    effectiveRebaseTargetId.length > 0 &&
+                    !submitMutation.isPending;
+                  const needsClearBeforeRebase = hasAssignedRotations && canClearAtBoundary;
+
                   return (
                     <tr key={ac.id} data-testid={`owned-aircraft-row-${ac.id}`}>
                       <td className="py-2 pr-3 font-mono text-sky-300">{ac.id}</td>
@@ -466,6 +652,18 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                             / {currentAirport ? currentAirport.iataCode : ac.currentAirportId}
                           </span>
                         </div>
+                        {ac.pendingRebase && (
+                          <div className="mt-1" data-testid={`pending-rebase-badge-${ac.id}`}>
+                            <StatusBadge
+                              tone="warning"
+                              label={t('fleet.rebasePendingBadge', {
+                                iata: pendingRebaseTargetAirport
+                                  ? pendingRebaseTargetAirport.iataCode
+                                  : ac.pendingRebase.newBaseId,
+                              })}
+                            />
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 pr-3 text-slate-200">
                         {ac.ageWeeks}w · {formatDecimalCentsString(netBook, locale)}
@@ -531,6 +729,19 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                           </button>
                           {ac.lifecycle === 'active' && (
                             <>
+                              {hasAssignedRotations && (
+                                <button
+                                  type="button"
+                                  data-testid={`unassign-schedule-${ac.id}`}
+                                  disabled={submitMutation.isPending}
+                                  onClick={() => {
+                                    void handleUnassignSchedule(ac);
+                                  }}
+                                  className="rounded border border-slate-600/80 bg-slate-900/70 px-2 py-1 text-xs text-slate-200 hover:bg-slate-800/80 disabled:opacity-50"
+                                >
+                                  {t('fleet.unassignScheduleAction')}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -552,6 +763,65 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                             </>
                           )}
                         </div>
+                        {ownedBaseIds.length >= 2 && ac.lifecycle !== 'sold' && (
+                          <div
+                            className="mt-1.5 flex flex-wrap items-center gap-1.5"
+                            data-testid={`rebase-controls-${ac.id}`}
+                          >
+                            <select
+                              aria-label={t('fleet.rebaseTargetAria', { aircraftId: ac.id })}
+                              data-testid={`rebase-target-${ac.id}`}
+                              value={effectiveRebaseTargetId}
+                              disabled={compatibleRebaseOptions.length === 0 || Boolean(ac.pendingRebase)}
+                              onChange={(e) => {
+                                setRebaseTargetByAircraftId((prev) => ({
+                                  ...prev,
+                                  [ac.id]: e.target.value,
+                                }));
+                              }}
+                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-100 disabled:opacity-50"
+                            >
+                              {rebaseOptions.map((opt) => (
+                                <option
+                                  key={opt.baseId}
+                                  value={opt.baseId}
+                                  disabled={!opt.compatible}
+                                >
+                                  {opt.compatible
+                                    ? opt.iata
+                                    : t('fleet.rebaseOptionIncompatible', { iata: opt.iata })}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              data-testid={`rebase-btn-${ac.id}`}
+                              disabled={!canSubmitRebase}
+                              onClick={() => {
+                                if (canSubmitRebase) {
+                                  void handleRebaseAircraft(
+                                    ac,
+                                    effectiveRebaseTargetId,
+                                    needsClearBeforeRebase,
+                                  );
+                                }
+                              }}
+                              className="rounded border border-teal-600/70 bg-teal-950/60 px-2 py-1 text-[11px] font-medium text-teal-200 hover:bg-teal-900/70 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              {needsClearBeforeRebase
+                                ? t('fleet.clearAndRebaseAction')
+                                : t('fleet.rebaseAction')}
+                            </button>
+                            {rebaseDisabledReason && (
+                              <span
+                                data-testid={`rebase-disabled-hint-${ac.id}`}
+                                className="text-[11px] text-slate-400"
+                              >
+                                {rebaseDisabledReason}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

@@ -122,6 +122,11 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('CloseBase'),
     airportId: AirportIdSchema,
   }),
+  z.object({
+    kind: z.literal('RebaseAircraft'),
+    aircraftId: AircraftIdSchema,
+    newBaseId: AirportIdSchema,
+  }),
 ]);
 
 export type Command = z.infer<typeof CommandSchema>;

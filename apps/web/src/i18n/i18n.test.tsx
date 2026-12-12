@@ -206,6 +206,40 @@ describe('apps/web i18n resource parity and formatting', () => {
     expect(enBaseBusyInvalidInput).toContain('AC_0009');
     expect(enBaseBusyInvalidInput).toContain('Cannot close base');
 
+    // Translates Increment C RebaseAircraft structured error reasons in both en and zh-CN
+    const zhSameBase = translateApiError(
+      i18n.t.bind(i18n),
+      {
+        code: 'INVALID_INPUT',
+        message: 'English fallback',
+        details: {
+          reason: 'SAME_OPERATING_BASE',
+          aircraftId: 'AC_0003',
+          airportId: 'APT_WST',
+          airportCode: 'WST',
+        },
+      },
+      'zh-CN',
+    );
+    expect(zhSameBase).toContain('AC_0003');
+    expect(zhSameBase).toContain('WST');
+    expect(zhSameBase).toContain('已驻场于');
+
+    const enActiveSched = translateApiError(
+      i18nEn.t.bind(i18nEn),
+      {
+        code: 'AIRCRAFT_BUSY',
+        message: 'English fallback',
+        details: {
+          reason: 'AIRCRAFT_HAS_ACTIVE_SCHEDULE',
+          aircraftId: 'AC_0005',
+        },
+      },
+      'en',
+    );
+    expect(enActiveSched).toContain('AC_0005');
+    expect(enActiveSched).toContain('active scheduled rotations');
+
     // Missing key falls back to English
     expect(i18n.t('common:nonexistent_fallback_test', { defaultValue: 'fallback' })).toBe('fallback');
   });

@@ -1178,9 +1178,9 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
                     effectiveFromMinute: afterEst.simMinute,
                     rotations: [
                       {
-                        rotationId: 'ROT_B2_MON',
+                        rotationId: 'ROT_B2_WED',
                         aircraft: { batchRef: 'b2-ac-1' },
-                        departureMinuteOfWeek: 480,
+                        departureMinuteOfWeek: 2 * 1_440 + 480,
                         legs: [
                           {
                             legId: 'L1',
@@ -1252,6 +1252,181 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
         expect(closeBusyDetails?.reason).toBe('BASE_HAS_AIRCRAFT');
         expect(closeBusyDetails?.aircraftId).toBe(base2Ac?.id);
         expect(typeof closeBusyDetails?.airportCode).toBe('string');
+
+        // 7. Verify Increment C compact playable world defaults on POST /worlds
+        expect(afterBuy.settings.pruneCompletedBookings).toBe(true);
+        expect(afterBuy.settings.coalesceEpochManifests).toBe(true);
+        expect(afterBuy.settings.allowAiBaseExpansion).toBe(true);
+
+        // 8. RebaseAircraft rejected when targeting same base (SAME_OPERATING_BASE) or while scheduled (AIRCRAFT_HAS_ACTIVE_SCHEDULE)
+        if (!base2Ac) throw new Error('Expected base2Ac');
+        const sameBaseRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-rebase-same',
+            commands: [
+              {
+                id: 'cmd-rebase-same',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterBuy.stateVersion,
+                command: {
+                  kind: 'RebaseAircraft',
+                  aircraftId: base2Ac.id,
+                  newBaseId: sharedHubId,
+                },
+              },
+            ],
+          },
+        });
+        expect(sameBaseRes.statusCode).toBe(422);
+        const sameBaseErr = ApiErrorEnvelopeSchema.parse(sameBaseRes.json());
+        expect(sameBaseErr.error.code).toBe('INVALID_INPUT');
+        expect((sameBaseErr.error.details as Record<string, unknown> | undefined)?.reason).toBe(
+          'SAME_OPERATING_BASE',
+        );
+
+        const busyRebaseRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-rebase-busy',
+            commands: [
+              {
+                id: 'cmd-rebase-busy',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterBuy.stateVersion,
+                command: {
+                  kind: 'RebaseAircraft',
+                  aircraftId: base2Ac.id,
+                  newBaseId: 'APT_WST',
+                },
+              },
+            ],
+          },
+        });
+        expect(busyRebaseRes.statusCode).toBe(422);
+        const busyRebaseErr = ApiErrorEnvelopeSchema.parse(busyRebaseRes.json());
+        expect(busyRebaseErr.error.code).toBe('AIRCRAFT_BUSY');
+        expect((busyRebaseErr.error.details as Record<string, unknown> | undefined)?.reason).toBe(
+          'AIRCRAFT_HAS_ACTIVE_SCHEDULE',
+        );
+
+        // 9. Queue atomic Clear Schedule + RebaseAircraft to APT_WST, verify pendingRebase on GET /fleet, then advance and CloseBase(sharedHubId)!
+        const clearRebaseRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-clear-rebase-wst',
+            commands: [
+              {
+                id: 'cmd-clear-sched-b2',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterBuy.stateVersion,
+                command: {
+                  kind: 'SetAircraftSchedule',
+                  aircraft: { aircraftId: base2Ac.id },
+                  revision: {
+                    revisionId: 'REV_B2_CLEAR',
+                    effectiveFromMinute: afterBuy.simMinute,
+                    rotations: [],
+                  },
+                },
+              },
+              {
+                id: 'cmd-rebase-to-wst',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterBuy.stateVersion,
+                command: {
+                  kind: 'RebaseAircraft',
+                  aircraftId: base2Ac.id,
+                  newBaseId: 'APT_WST',
+                },
+              },
+            ],
+          },
+        });
+        expect(clearRebaseRes.statusCode).toBe(202);
+
+        const fleetWithPending = GetFleetResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}/fleet` })).json(),
+        );
+        const acPending = fleetWithPending.fleet.find((ac) => ac.id === base2Ac.id);
+        expect(acPending?.pendingRebase).toEqual({
+          newBaseId: 'APT_WST',
+          batchId: 'batch-clear-rebase-wst',
+        });
+
+        const adv3 = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: afterBuy.stateVersion, idempotencyKey: 'mb-adv-3' },
+        });
+        expect(adv3.statusCode).toBe(202);
+        const adv3Done = await pollJobUntilDone(
+          app,
+          worldId,
+          AdvanceWorldResponseSchema.parse(adv3.json()).jobId,
+        );
+        expect(adv3Done.status).toBe('SUCCEEDED');
+
+        const afterRebaseSummary = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        const fleetAfterRebase = GetFleetResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}/fleet` })).json(),
+        );
+        const acRebased = fleetAfterRebase.fleet.find((ac) => ac.id === base2Ac.id);
+        expect(acRebased?.maintenanceBaseId).toBe('APT_WST');
+        expect(acRebased?.currentAirportId).toBe('APT_WST');
+        expect(acRebased?.pendingRebase).toBeNull();
+
+        // Now CloseBase(sharedHubId) succeeds cleanly!
+        const closeEmptiedRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            id: 'batch-close-emptied',
+            commands: [
+              {
+                id: 'cmd-close-emptied',
+                worldId,
+                airlineId: PLAYER_AIRLINE_ID,
+                expectedVersion: afterRebaseSummary.stateVersion,
+                command: {
+                  kind: 'CloseBase',
+                  airportId: sharedHubId,
+                },
+              },
+            ],
+          },
+        });
+        expect(closeEmptiedRes.statusCode).toBe(202);
+
+        const adv4 = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: {
+            expectedVersion: afterRebaseSummary.stateVersion,
+            idempotencyKey: 'mb-adv-4',
+          },
+        });
+        expect(adv4.statusCode).toBe(202);
+        const adv4Done = await pollJobUntilDone(
+          app,
+          worldId,
+          AdvanceWorldResponseSchema.parse(adv4.json()).jobId,
+        );
+        expect(adv4Done.status).toBe('SUCCEEDED');
+
+        const finalSummary = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        expect(finalSummary.player.operatingBaseIds).toEqual(['APT_WST']);
       } finally {
         await app.close();
         await persistence.close();

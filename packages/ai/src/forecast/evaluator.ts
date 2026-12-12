@@ -44,6 +44,7 @@ import {
   type BilateralPartnershipSynergyReport,
 } from '../candidates/partnerships.js';
 import {
+  BASE_ESTABLISHMENT_AMORTIZATION_WEEKS,
   classifyAircraftCategory,
   type AircraftSizeCategory,
 } from '../policy/personalities.js';
@@ -822,6 +823,8 @@ export interface AiCandidateForecastSuccess {
   readonly activeThroughOdDelta: number;
   readonly purchasedAircraftCategories: readonly AircraftSizeCategory[];
   readonly totalPurchasePriceCents: bigint;
+  /** Weekly amortized upfront base-establishment fee (`0n` when batch has no `EstablishBase`). */
+  readonly amortizedBaseEstablishmentWeeklyCostCents?: bigint;
   readonly horizonWeightedSaleProceedsCents: bigint;
   /** Populated for bilateral partnership diplomacy candidates (`OfferPartnership` / `AcceptPartnership` / `EndPartnership`). */
   readonly partnershipSynergy?: BilateralPartnershipSynergyReport;
@@ -959,6 +962,7 @@ export function evaluateAiCandidateForecast(params: {
       activeThroughOdDelta,
       purchasedAircraftCategories: [],
       totalPurchasePriceCents: 0n,
+      amortizedBaseEstablishmentWeeklyCostCents: 0n,
       horizonWeightedSaleProceedsCents: 0n,
       ...(synergy ? { partnershipSynergy: synergy } : {}),
     };
@@ -969,6 +973,7 @@ export function evaluateAiCandidateForecast(params: {
   let actualEffectiveMinute = nextBoundaryNum;
   const touchedExistingAircraft = new Set<AircraftId>();
   let totalPurchasePriceCents = 0n;
+  let totalBaseEstablishmentCostCents = 0n;
   const purchasedAircraftCategories: AircraftSizeCategory[] = [];
   let immediateSaleProceedsCents = 0n;
   const delayedRetirementProceeds: { readonly simMinute: number; readonly proceedsCents: bigint }[] =
@@ -1043,11 +1048,18 @@ export function evaluateAiCandidateForecast(params: {
         }
         break;
       }
-      case 'EstablishBase':
-        totalPurchasePriceCents +=
+      case 'RebaseAircraft': {
+        touchedExistingAircraft.add(cmd.aircraftId);
+        break;
+      }
+      case 'EstablishBase': {
+        const estCost =
           baselineState.settings.baseEstablishmentCostCents ??
           DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
+        totalPurchasePriceCents += estCost;
+        totalBaseEstablishmentCostCents += estCost;
         break;
+      }
     }
   }
 
@@ -1185,6 +1197,7 @@ export function evaluateAiCandidateForecast(params: {
       case 'SetPartnerLimit':
       case 'EstablishBase':
       case 'CloseBase':
+      case 'RebaseAircraft':
         hasImmediateCommand = true;
         earliestCommandEffectiveMinute = nextBoundaryNum;
         break;
@@ -1489,6 +1502,14 @@ export function evaluateAiCandidateForecast(params: {
     );
   }
 
+  const amortizedBaseEstablishmentWeeklyCostCents =
+    totalBaseEstablishmentCostCents > 0n
+      ? divRoundHalfAwayFromZero(
+          totalBaseEstablishmentCostCents,
+          BASE_ESTABLISHMENT_AMORTIZATION_WEEKS,
+        )
+      : 0n;
+
   return {
     valid: true,
     postBatchState,
@@ -1509,6 +1530,7 @@ export function evaluateAiCandidateForecast(params: {
     activeThroughOdDelta: postNet.activeThroughOdCount - baseline.baselineActiveThroughOdCount,
     purchasedAircraftCategories,
     totalPurchasePriceCents,
+    amortizedBaseEstablishmentWeeklyCostCents,
     horizonWeightedSaleProceedsCents,
   };
 }

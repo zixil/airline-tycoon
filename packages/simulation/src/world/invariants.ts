@@ -265,7 +265,16 @@ export function validateWorldStateInvariants(params: {
         );
         const settledLegs = acOccurrences.filter((o) => settledSet.has(`leg-settle:${o.id}`));
         const lastSettled = settledLegs[settledLegs.length - 1];
-        if (lastSettled && aircraft.currentAirportId !== lastSettled.destinationId) {
+        const rebasedAfterLastSettled =
+          lastSettled !== undefined &&
+          aircraft.rebasedAtMinute !== undefined &&
+          lastSettled.arrivalMinute <= aircraft.rebasedAtMinute &&
+          aircraft.currentAirportId === aircraft.maintenanceBaseId;
+        if (
+          lastSettled &&
+          !rebasedAfterLastSettled &&
+          aircraft.currentAirportId !== lastSettled.destinationId
+        ) {
           return fail(
             'FLEET_AND_LOCATION_CONTINUITY',
             `Aircraft "${aircraft.id}" currentAirportId "${aircraft.currentAirportId}" disagrees with latest settled arrival "${lastSettled.destinationId}"`,

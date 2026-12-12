@@ -1073,6 +1073,81 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.locator('html')).toHaveAttribute('lang', 'en');
       await expect(page.getByTestId('live-map-player-base-badge')).toContainText('Your Base');
 
+      // 9. Increment C: Unassign previously scheduled daily aircraft at Base #2 if Monday commitments exist
+      //    (or Clear & Rebase directly), then Rebase back to WST, verify pending badge + zh-CN copy, and CloseBase(Base #2)!
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('owned-fleet-table')).toBeVisible();
+      await page.getByTestId('fleet-base-filter').selectOption('ALL');
+
+      const rebaseBtn = page.locator('[data-testid^="rebase-btn-"]').first();
+      await expect(rebaseBtn).toBeVisible();
+      let currentWeek = 4;
+      if (await rebaseBtn.isDisabled()) {
+        await expect(
+          page.locator('[data-testid^="rebase-disabled-hint-"]').first(),
+        ).toContainText('unassign schedule first');
+        const unassignBtn = page.locator('[data-testid^="unassign-schedule-"]').first();
+        await expect(unassignBtn).toBeVisible();
+        await unassignBtn.click();
+        await expect(page.getByTestId('fleet-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+        await page.getByTestId('nav-overview').click();
+        await page.getByTestId('advance-week-btn').click();
+        currentWeek += 1;
+        await expect(page.getByTestId('header-week')).toContainText(`Week ${String(currentWeek)}`, {
+          timeout: 30_000,
+        });
+
+        await page.getByTestId('nav-fleet').click();
+        await expect(page.getByTestId('owned-fleet-table')).toBeVisible();
+        await page.getByTestId('fleet-base-filter').selectOption('ALL');
+      }
+
+      await expect(rebaseBtn).toBeEnabled();
+      await rebaseBtn.click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('[data-testid^="pending-rebase-badge-"]').first()).toContainText(
+        'Rebasing to WST next week',
+      );
+      await expect(rebaseBtn).toBeDisabled();
+
+      // Check zh-CN copy on the pending rebase badge before advancing week
+      await page.locator('#language-select').selectOption('zh-CN');
+      await expect(page.locator('[data-testid^="pending-rebase-badge-"]').first()).toContainText(
+        '下周转场至 WST',
+      );
+      await page.locator('#language-select').selectOption('en');
+
+      // Advance week so RebaseAircraft executes
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      currentWeek += 1;
+      await expect(page.getByTestId('header-week')).toContainText(`Week ${String(currentWeek)}`, {
+        timeout: 30_000,
+      });
+
+      // Confirm aircraft is now stationed at WST, and CloseBase on Base #2 is now enabled & succeeds!
+      await page.getByTestId('nav-fleet').click();
+      await page.getByTestId('fleet-base-filter').selectOption('APT_WST');
+      await expect(page.getByTestId('owned-fleet-table')).toContainText('WST');
+
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId(`overview-base-badge-${rivalHubIata}`).click();
+      await expect(page.getByTestId('airport-close-base-btn')).toBeEnabled();
+      await page.getByTestId('airport-close-base-btn').click();
+      await expect(page.getByTestId('airport-base-notice')).toBeVisible({ timeout: 10_000 });
+
+      await page.getByTestId('nav-overview').click();
+      await page.getByTestId('advance-week-btn').click();
+      currentWeek += 1;
+      await expect(page.getByTestId('header-week')).toContainText(`Week ${String(currentWeek)}`, {
+        timeout: 30_000,
+      });
+      await expect(page.getByTestId('overview-operating-bases')).toContainText(
+        'Operating Bases (1)',
+      );
+      await expect(page.getByTestId(`overview-base-badge-${rivalHubIata}`)).toHaveCount(0);
+
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);

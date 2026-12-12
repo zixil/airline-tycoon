@@ -72,6 +72,12 @@ export interface WorldSettings {
    * Omitted on default worlds so canonical replay hashes remain bit-identical.
    */
   readonly extraBaseWeeklyOverheadCents?: bigint;
+  /**
+   * Optional multi-base AI expansion flag: when `true`, cash-rich AI rivals may establish
+   * secondary operating bases within deterministic personality, cap, and cooldown bounds.
+   * Omitted from canonical JSON when `undefined` or `false` so legacy/golden replay hashes stay bit-identical.
+   */
+  readonly allowAiBaseExpansion?: boolean;
 }
 
 export interface SimulationClockCursor {
@@ -120,6 +126,7 @@ export interface AircraftState {
   readonly inFlightOccurrenceId?: OccurrenceId | null;
   readonly ageWeeks?: number;
   readonly cabinConfig?: AircraftCabinConfig;
+  readonly rebasedAtMinute?: SimMinute;
 }
 
 export type ServiceLifecycle = 'active' | 'discontinuing' | 'discontinued';
@@ -369,6 +376,7 @@ export interface CreateInitialWorldStateInput {
   readonly coalesceEpochManifests?: boolean;
   readonly baseEstablishmentCostCents?: bigint;
   readonly extraBaseWeeklyOverheadCents?: bigint;
+  readonly allowAiBaseExpansion?: boolean;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -465,6 +473,7 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       ...(input.extraBaseWeeklyOverheadCents !== undefined
         ? { extraBaseWeeklyOverheadCents: input.extraBaseWeeklyOverheadCents }
         : {}),
+      ...(input.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
     },
     cohortGenerationWatermarkMinute: asSimMinute(0),
     airlines,

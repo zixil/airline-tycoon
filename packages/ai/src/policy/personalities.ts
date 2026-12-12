@@ -55,6 +55,12 @@ export const ROUTE_REVERSAL_COOLDOWN_WEEKS = 4;
 /** Minimum post-purchase cash reserve in weeks of estimated recurring operating costs (GAME_DESIGN.md §8). */
 export const DISCRETIONARY_CASH_RESERVE_WEEKS = 4n;
 
+/** Default maximum operating bases an AI rival may hold simultaneously (ADR 0010 §5). */
+export const DEFAULT_MAX_AI_OPERATING_BASES = 3;
+
+/** Amortization horizon in weeks (3 years) for one-off base establishment fees during AI scoring. */
+export const BASE_ESTABLISHMENT_AMORTIZATION_WEEKS = 156n;
+
 export type AiPersonalityId =
   | 'balanced'
   | 'conservative_yield'
@@ -83,6 +89,10 @@ export interface AiPersonalityProfile {
   readonly prefersTriangles: boolean;
   /** Initial fare positioning relative to reference fare in basis points (10,000 = 1.00x). */
   readonly initialFareMultiplierBps: number;
+  /** Maximum operating bases this AI personality will hold simultaneously when `allowAiBaseExpansion` is enabled. */
+  readonly maxOperatingBases: number;
+  /** Minimum weeks between autonomous secondary-base establishments for this AI personality. */
+  readonly baseExpansionCooldownWeeks: number;
 }
 
 export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityProfile>> = {
@@ -92,6 +102,8 @@ export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityPro
     preferredCategories: ['narrowbody', 'regional', 'widebody'],
     prefersTriangles: true,
     initialFareMultiplierBps: 10_000,
+    maxOperatingBases: DEFAULT_MAX_AI_OPERATING_BASES,
+    baseExpansionCooldownWeeks: 12,
   },
   conservative_yield: {
     id: 'conservative_yield',
@@ -104,6 +116,8 @@ export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityPro
     preferredCategories: ['narrowbody', 'regional', 'widebody'],
     prefersTriangles: false,
     initialFareMultiplierBps: 10_500,
+    maxOperatingBases: 2,
+    baseExpansionCooldownWeeks: 16,
   },
   growth_expander: {
     id: 'growth_expander',
@@ -116,6 +130,8 @@ export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityPro
     preferredCategories: ['narrowbody', 'widebody', 'regional'],
     prefersTriangles: true,
     initialFareMultiplierBps: 9_500,
+    maxOperatingBases: DEFAULT_MAX_AI_OPERATING_BASES,
+    baseExpansionCooldownWeeks: 8,
   },
   hub_connector: {
     id: 'hub_connector',
@@ -128,6 +144,8 @@ export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityPro
     preferredCategories: ['narrowbody', 'regional', 'widebody'],
     prefersTriangles: true,
     initialFareMultiplierBps: 9_800,
+    maxOperatingBases: DEFAULT_MAX_AI_OPERATING_BASES,
+    baseExpansionCooldownWeeks: 8,
   },
   regional_specialist: {
     id: 'regional_specialist',
@@ -140,6 +158,8 @@ export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityPro
     preferredCategories: ['regional', 'narrowbody', 'widebody'],
     prefersTriangles: true,
     initialFareMultiplierBps: 10_000,
+    maxOperatingBases: 2,
+    baseExpansionCooldownWeeks: 16,
   },
   long_haul_flagship: {
     id: 'long_haul_flagship',
@@ -152,6 +172,8 @@ export const AI_PERSONALITIES: Readonly<Record<AiPersonalityId, AiPersonalityPro
     preferredCategories: ['widebody', 'narrowbody', 'regional'],
     prefersTriangles: false,
     initialFareMultiplierBps: 10_200,
+    maxOperatingBases: DEFAULT_MAX_AI_OPERATING_BASES,
+    baseExpansionCooldownWeeks: 12,
   },
 } as const;
 

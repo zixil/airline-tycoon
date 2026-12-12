@@ -99,6 +99,57 @@ export function resolveAirportPlateauCategory(airport: {
   return 'standard';
 }
 
+export interface BaseAirportCompatibilityResult {
+  readonly compatible: boolean;
+  readonly reason?: 'ZERO_AIRPORT_CAPACITY' | 'RUNWAY_TOO_SHORT';
+}
+
+/**
+ * Mirrors authoritative `validateAirportAircraftCompatibility` strictly from `@airline-tycoon/shared`
+ * so FleetScreen can disable/flag incompatible target bases before submitting `RebaseAircraft`.
+ */
+export function checkBaseAirportAircraftCompatibility(
+  airport: {
+    readonly runwayCount: number;
+    readonly movementsPerHour: number;
+    readonly movementsPer15Minutes: number;
+    readonly longestRunwayMeters: number;
+    readonly elevationMeters: number;
+    readonly plateauCategory?: PlateauCategory | undefined;
+  },
+  aircraftType: AircraftTypeFixture,
+  cabinConfig?: AircraftCabinConfig,
+): BaseAirportCompatibilityResult {
+  if (
+    airport.runwayCount <= 0 ||
+    airport.movementsPerHour <= 0 ||
+    airport.movementsPer15Minutes <= 0
+  ) {
+    return { compatible: false, reason: 'ZERO_AIRPORT_CAPACITY' };
+  }
+
+  if (hasRealAircraftPhysics(aircraftType)) {
+    const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+    const emptyStats = computeConfiguredCabinStats(aircraftType, effectiveConfig.sections, 0);
+    const envelope = computeAllowedFlightEnvelope(
+      aircraftType,
+      emptyStats.configuredOewKg,
+      airport,
+      airport,
+    );
+    if (!envelope.allowed) {
+      return { compatible: false, reason: 'RUNWAY_TOO_SHORT' };
+    }
+    return { compatible: true };
+  }
+
+  if (airport.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
+    return { compatible: false, reason: 'RUNWAY_TOO_SHORT' };
+  }
+
+  return { compatible: true };
+}
+
 export type CabinPresetId =
   | 'factory_standard'
   | 'high_density_slimline'

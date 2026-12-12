@@ -367,6 +367,10 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           settingsObj.extraBaseWeeklyOverheadCents,
           'WorldState.settings.extraBaseWeeklyOverheadCents',
         );
+  const allowAiBaseExpansion =
+    settingsObj.allowAiBaseExpansion === undefined
+      ? undefined
+      : asBool(settingsObj.allowAiBaseExpansion, 'WorldState.settings.allowAiBaseExpansion');
   const settings = {
     maxPartnersPerAirline: asSafeInt(
       settingsObj.maxPartnersPerAirline,
@@ -378,6 +382,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     ...(coalesceEpochManifests !== undefined ? { coalesceEpochManifests } : {}),
     ...(baseEstablishmentCostCents !== undefined ? { baseEstablishmentCostCents } : {}),
     ...(extraBaseWeeklyOverheadCents !== undefined ? { extraBaseWeeklyOverheadCents } : {}),
+    ...(allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
   };
 
   const airlinesObj = asObj(root.airlines, 'WorldState.airlines');
@@ -436,6 +441,10 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       obj.cabinConfig === undefined
         ? undefined
         : AircraftCabinConfigSchema.parse(obj.cabinConfig);
+    const rebasedAtMinute =
+      obj.rebasedAtMinute === undefined
+        ? undefined
+        : asSimMin(obj.rebasedAtMinute, `fleet.${key}.rebasedAtMinute`);
 
     fleet[key] = {
       id,
@@ -472,6 +481,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       ...(inFlightOccurrenceId !== undefined ? { inFlightOccurrenceId } : {}),
       ...(ageWeeks !== undefined ? { ageWeeks } : {}),
       ...(cabinConfig !== undefined ? { cabinConfig } : {}),
+      ...(rebasedAtMinute !== undefined ? { rebasedAtMinute } : {}),
     };
   }
 

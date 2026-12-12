@@ -759,3 +759,293 @@ describe('Multi-Base Support Increment A (Operating Bases, Commands, Overhead & 
     expect(fc.airportSlotCurves.some((c) => c.airportId === APT_BASE2)).toBe(true);
   });
 });
+
+describe('Multi-Base Increment C (RebaseAircraft & allowAiBaseExpansion canonicalization)', () => {
+  it('validates RebaseAircraft schema and omits allowAiBaseExpansion when undefined or false', () => {
+    expect(
+      CommandSchema.safeParse({
+        kind: 'RebaseAircraft',
+        aircraftId: 'AC_0001',
+        newBaseId: 'APT_BASE2',
+      }).success,
+    ).toBe(true);
+    expect(CommandSchema.safeParse({ kind: 'RebaseAircraft', aircraftId: 'AC_0001' }).success).toBe(
+      false,
+    );
+
+    const catalog = makeCatalog();
+    const wOmitted = createInitialWorldState({
+      worldId: WORLD_ID,
+      ownerId: 'player-1',
+      name: 'Hash Check',
+      seed: 'hash-seed',
+      catalogId: catalog.catalogId,
+      catalogVersion: catalog.version,
+      airlines: [{ id: AIRLINE_A, name: 'Alpha', isHuman: true, homeAirportId: APT_HOME }],
+    }).state;
+    const wFalse = createInitialWorldState({
+      worldId: WORLD_ID,
+      ownerId: 'player-1',
+      name: 'Hash Check',
+      seed: 'hash-seed',
+      catalogId: catalog.catalogId,
+      catalogVersion: catalog.version,
+      allowAiBaseExpansion: false,
+      airlines: [{ id: AIRLINE_A, name: 'Alpha', isHuman: true, homeAirportId: APT_HOME }],
+    }).state;
+    const wTrue = createInitialWorldState({
+      worldId: WORLD_ID,
+      ownerId: 'player-1',
+      name: 'Hash Check',
+      seed: 'hash-seed',
+      catalogId: catalog.catalogId,
+      catalogVersion: catalog.version,
+      allowAiBaseExpansion: true,
+      airlines: [{ id: AIRLINE_A, name: 'Alpha', isHuman: true, homeAirportId: APT_HOME }],
+    }).state;
+
+    expect(computeWorldStateHash(wFalse)).toBe(computeWorldStateHash(wOmitted));
+    const jsonFalse = serializeWorldStateToJson(wFalse);
+    expect((jsonFalse.settings as Record<string, unknown>).allowAiBaseExpansion).toBeUndefined();
+
+    const jsonTrue = serializeWorldStateToJson(wTrue);
+    expect((jsonTrue.settings as Record<string, unknown>).allowAiBaseExpansion).toBe(true);
+    const restoredTrue = deserializeWorldStateFromJson(jsonTrue);
+    expect(restoredTrue.settings.allowAiBaseExpansion).toBe(true);
+    expect(computeWorldStateHash(restoredTrue)).toBe(computeWorldStateHash(wTrue));
+  });
+
+  it('executes RebaseAircraft cleanly, supports atomic [EstablishBase, RebaseAircraft, CloseBase] and [RebaseAircraft, SetAircraftSchedule], and rejects invalid rebases', () => {
+    const catalog = makeCatalog();
+    const initial = createWorld({ cashA: 10_000_000_000n });
+
+    // Buy one idle aircraft at APT_HOME
+    const bought = applyCommandBatch({
+      state: initial,
+      batch: makeBatch('b-buy-ac1', AIRLINE_A, [
+        { kind: 'BuyAircraft', ref: 'ac1', typeId: AC_NB, baseId: APT_HOME },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(bought.ok).toBe(true);
+    if (!bought.ok) throw new Error(bought.error.message);
+    const ac1 = bought.state.fleet.AC_0001;
+    if (!ac1) throw new Error('Expected AC_0001');
+
+    // 1. Reject rebasing to unowned base -> BASE_NOT_OWNED
+    const unownedRes = applyCommandBatch({
+      state: bought.state,
+      batch: makeBatch('b-reb-unowned', AIRLINE_A, [
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE2 },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(unownedRes.ok).toBe(false);
+    if (!unownedRes.ok) {
+      expect(unownedRes.error.code).toBe('INVALID_INPUT');
+      expect(unownedRes.error.details?.reason).toBe('BASE_NOT_OWNED');
+    }
+
+    // 2. Reject rebasing to same base -> SAME_OPERATING_BASE
+    const sameBaseRes = applyCommandBatch({
+      state: bought.state,
+      batch: makeBatch('b-reb-same', AIRLINE_A, [
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_HOME },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(sameBaseRes.ok).toBe(false);
+    if (!sameBaseRes.ok) {
+      expect(sameBaseRes.error.code).toBe('INVALID_INPUT');
+      expect(sameBaseRes.error.details?.reason).toBe('SAME_OPERATING_BASE');
+    }
+
+    // 3. Reject non-owner rebasing -> FORBIDDEN
+    const forbiddenRes = applyCommandBatch({
+      state: bought.state,
+      batch: makeBatch('b-reb-forbid', AIRLINE_B, [
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE3 },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(forbiddenRes.ok).toBe(false);
+    if (!forbiddenRes.ok) {
+      expect(forbiddenRes.error.code).toBe('FORBIDDEN');
+    }
+
+    // 4. Atomic [EstablishBase(APT_BASE2), RebaseAircraft(AC_0001, APT_BASE2), CloseBase(APT_HOME)]
+    const cashBeforeRelocate = bought.state.airlines[AIRLINE_A]?.ledger.cash ?? 0n;
+    const relocateBatch = makeBatch('b-relocate-hub', AIRLINE_A, [
+      { kind: 'EstablishBase', airportId: APT_BASE2 },
+      { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE2 },
+      { kind: 'CloseBase', airportId: APT_HOME },
+    ]);
+    const fcRelocate = forecastCommandBatch({
+      state: bought.state,
+      catalog,
+      airlineId: AIRLINE_A,
+      batch: relocateBatch,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(fcRelocate.valid).toBe(true);
+
+    const relocateRes = applyCommandBatch({
+      state: bought.state,
+      batch: relocateBatch,
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+      materializeOccurrences: true,
+    });
+    expect(relocateRes.ok).toBe(true);
+    if (!relocateRes.ok) throw new Error(relocateRes.error.message);
+
+    // Zero fee for RebaseAircraft (only EstablishBase fee charged)
+    expect(relocateRes.state.airlines[AIRLINE_A]?.ledger.cash).toBe(
+      cashBeforeRelocate - DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
+    );
+    expect(relocateRes.state.airlines[AIRLINE_A]?.operatingBaseIds).toEqual([APT_BASE2]);
+    expect(relocateRes.state.fleet.AC_0001?.maintenanceBaseId).toBe(APT_BASE2);
+    expect(relocateRes.state.fleet.AC_0001?.currentAirportId).toBe(APT_BASE2);
+    expect(relocateRes.state.fleet.AC_0001?.rebasedAtMinute).toBe(0);
+    expect(validateWorldStateInvariants({ state: relocateRes.state, catalog }).ok).toBe(true);
+
+    // 5. Atomic [EstablishBase(APT_BASE3), RebaseAircraft(AC_0001, APT_BASE3), UpsertService..., SetAircraftSchedule(from APT_BASE3)]
+    const rebaseAndScheduleRes = applyCommandBatch({
+      state: relocateRes.state,
+      batch: makeBatch('b-rebase-sched', AIRLINE_A, [
+        { kind: 'EstablishBase', airportId: APT_BASE3 },
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE3 },
+        {
+          kind: 'UpsertService',
+          serviceId: asServiceId('SVC_B3_SPK'),
+          originId: APT_BASE3,
+          destinationId: APT_SPOKE,
+          fareCents: 19_000,
+        },
+        {
+          kind: 'UpsertService',
+          serviceId: asServiceId('SVC_SPK_B3'),
+          originId: APT_SPOKE,
+          destinationId: APT_BASE3,
+          fareCents: 19_000,
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { aircraftId: ac1.id },
+          revision: {
+            revisionId: asRevisionId('REV_B3_W0'),
+            effectiveFromMinute: 0,
+            rotations: [
+              {
+                rotationId: asRotationId('ROT_B3_WED'),
+                aircraft: { aircraftId: ac1.id },
+                departureMinuteOfWeek: 2 * MINUTES_PER_DAY + 480,
+                legs: [
+                  { legId: 'L1', serviceId: asServiceId('SVC_B3_SPK'), dwellAfterArrivalMinutes: 45 },
+                  { legId: 'L2', serviceId: asServiceId('SVC_SPK_B3'), dwellAfterArrivalMinutes: 45 },
+                ],
+              },
+            ],
+          },
+        },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+      materializeOccurrences: true,
+    });
+    expect(rebaseAndScheduleRes.ok).toBe(true);
+    if (!rebaseAndScheduleRes.ok) throw new Error(rebaseAndScheduleRes.error.message);
+    expect(rebaseAndScheduleRes.state.fleet.AC_0001?.maintenanceBaseId).toBe(APT_BASE3);
+    expect(validateWorldStateInvariants({ state: rebaseAndScheduleRes.state, catalog }).ok).toBe(true);
+
+    // 6. Reject rebasing while aircraft has an active schedule -> AIRCRAFT_HAS_ACTIVE_SCHEDULE
+    const busySchedRes = applyCommandBatch({
+      state: rebaseAndScheduleRes.state,
+      batch: makeBatch('b-reb-busy', AIRLINE_A, [
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE2 },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(busySchedRes.ok).toBe(false);
+    if (!busySchedRes.ok) {
+      expect(busySchedRes.error.code).toBe('AIRCRAFT_BUSY');
+      expect(busySchedRes.error.details?.reason).toBe('AIRCRAFT_HAS_ACTIVE_SCHEDULE');
+    }
+
+    // 7. Advance 1 full week so flights fly & settle at APT_BASE3, then test atomic Clear & Rebase back to APT_BASE2!
+    const w0 = advanceWeek({
+      state: rebaseAndScheduleRes.state,
+      catalog,
+    });
+    expect(validateWorldStateInvariants({ state: w0.state, catalog }).ok).toBe(true);
+
+    const clearAndRebase = applyCommandBatch({
+      state: w0.state,
+      batch: makeBatch('b-clear-rebase', AIRLINE_A, [
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { aircraftId: ac1.id },
+          revision: {
+            revisionId: asRevisionId('REV_CLEAR_W1'),
+            effectiveFromMinute: MINUTES_PER_WEEK,
+            rotations: [],
+          },
+        },
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE2 },
+        { kind: 'CloseBase', airportId: APT_BASE3 },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+      materializeOccurrences: true,
+    });
+    expect(clearAndRebase.ok).toBe(true);
+    if (!clearAndRebase.ok) throw new Error(clearAndRebase.error.message);
+    expect(clearAndRebase.state.fleet.AC_0001?.maintenanceBaseId).toBe(APT_BASE2);
+    expect(clearAndRebase.state.fleet.AC_0001?.currentAirportId).toBe(APT_BASE2);
+    expect(clearAndRebase.state.fleet.AC_0001?.rebasedAtMinute).toBe(MINUTES_PER_WEEK);
+    expect(clearAndRebase.state.airlines[AIRLINE_A]?.operatingBaseIds).toEqual([APT_BASE2]);
+    // Invariants & serde round-trip pass even though Week 0 settled legs ended at APT_BASE3!
+    expect(validateWorldStateInvariants({ state: clearAndRebase.state, catalog }).ok).toBe(true);
+    const roundTripped = deserializeWorldStateFromJson(
+      serializeWorldStateToJson(clearAndRebase.state),
+    );
+    expect(roundTripped.fleet.AC_0001?.rebasedAtMinute).toBe(MINUTES_PER_WEEK);
+    expect(computeWorldStateHash(roundTripped)).toBe(computeWorldStateHash(clearAndRebase.state));
+
+    // 8. Reject rebasing a retiring aircraft -> AIRCRAFT_NOT_ACTIVE
+    const withBase3Again = applyCommandBatch({
+      state: clearAndRebase.state,
+      batch: makeBatch('b-retire-prep', AIRLINE_A, [
+        { kind: 'EstablishBase', airportId: APT_BASE3 },
+        {
+          kind: 'RetireAircraft',
+          aircraftId: ac1.id,
+          effectiveFromMinute: MINUTES_PER_WEEK * 2,
+        },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+    });
+    expect(withBase3Again.ok).toBe(true);
+    if (!withBase3Again.ok) throw new Error(withBase3Again.error.message);
+
+    const retiringRes = applyCommandBatch({
+      state: withBase3Again.state,
+      batch: makeBatch('b-reb-retiring', AIRLINE_A, [
+        { kind: 'RebaseAircraft', aircraftId: ac1.id, newBaseId: APT_BASE3 },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+    });
+    expect(retiringRes.ok).toBe(false);
+    if (!retiringRes.ok) {
+      expect(retiringRes.error.code).toBe('AIRCRAFT_BUSY');
+      expect(retiringRes.error.details?.reason).toBe('AIRCRAFT_NOT_ACTIVE');
+    }
+  });
+});

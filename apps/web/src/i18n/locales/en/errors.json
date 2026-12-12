@@ -18,5 +18,7 @@
   "BASE_NOT_OWNED": "Your airline does not operate a base at {{airportCode}}.",
   "BASE_HAS_AIRCRAFT": "Cannot close base at {{airportCode}} while aircraft {{aircraftId}} is assigned to it.",
   "CANNOT_CLOSE_LAST_BASE": "Cannot close {{airportCode}}: your airline must maintain at least one operating base.",
+  "SAME_OPERATING_BASE": "Aircraft {{aircraftId}} is already stationed at operating base {{airportCode}}.",
+  "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "Aircraft {{aircraftId}} has active scheduled rotations. Unassign its schedule before rebasing.",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }

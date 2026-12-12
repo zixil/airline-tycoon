@@ -17,6 +17,7 @@ import {
   type AircraftRef,
   type AircraftTypeFixture,
   type AirlineId,
+  type AirportFixture,
   type AirportId,
   type Command,
   type CommandBatch,
@@ -27,6 +28,7 @@ import {
   type ThroughServiceId,
 } from '@airline-tycoon/shared';
 import {
+  DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
   MAX_THROUGH_DETOUR_DENOMINATOR,
   MAX_THROUGH_DETOUR_NUMERATOR,
   MAX_THROUGH_DWELL_MINUTES,
@@ -52,10 +54,12 @@ import {
   type WorldState,
 } from '@airline-tycoon/simulation';
 import {
+  DISCRETIONARY_CASH_RESERVE_WEEKS,
   classifyAircraftCategory,
   type AiDifficultyBudget,
   type AiPersonalityProfile,
 } from '../policy/personalities.js';
+import { inferLastBaseEstablishmentWeek } from '../policy/cooldowns.js';
 import type { AiPlanningSnapshot } from '../policy/snapshot.js';
 import {
   evaluateBilateralPartnershipSynergy,
@@ -78,6 +82,7 @@ export type AiCandidateKind =
   | 'route_exit'
   | 'fleet_downsize'
   | 'atomic_investment_plan'
+  | 'base_expansion'
   | 'partnership_offer'
   | 'partnership_accept'
   | 'partnership_end';
@@ -117,6 +122,10 @@ export interface GenerateAiCandidatesParams {
   readonly isDistressed: boolean;
   /** Optional airports to exclude from destination selection (used only during initial world seeding to avoid crowding player's home hub). */
   readonly excludedAirportIds?: ReadonlySet<AirportId>;
+  /** True when the acting airline already accepted an `EstablishBase` batch earlier in this planning week. */
+  readonly baseExpandedThisWeek?: boolean;
+  /** Optional current estimated weekly operating cost override for liquidity pre-checks. */
+  readonly currentWeeklyOperatingCostCents?: bigint;
 }
 
 function sanitizeIdToken(raw: string): string {
@@ -382,6 +391,71 @@ function buildPublicSeatsAndMinFareIndex(
 }
 
 const aiShortlistCache = new WeakMap<CatalogIndex, readonly AircraftTypeFixture[]>();
+
+/** Maximum top-ranked operational hubs pre-indexed per catalog for bounded AI base expansion (ADR 0008 / 0010). */
+export const AI_CANDIDATE_HUB_SHORTLIST_SIZE = 16;
+
+const AI_SECONDARY_HUB_DEST_POOL_SIZE = 64;
+
+const aiHubShortlistCache = new WeakMap<
+  CatalogIndex,
+  {
+    readonly topHubs: readonly AirportFixture[];
+    readonly topDemandAirports: readonly AirportFixture[];
+  }
+>();
+
+function scoreOperationalHubAirport(apt: AirportFixture): bigint {
+  // Deterministic integer hub-attractiveness score combining catchment population, slot throughput, and runway length.
+  return (
+    BigInt(apt.populationCatchment) +
+    BigInt(apt.movementsPerHour) * 120_000n +
+    BigInt(apt.movementsPer15Minutes) * 200_000n +
+    BigInt(apt.longestRunwayMeters) * 500n
+  );
+}
+
+function getOrBuildAiHubShortlistEntry(catalog: CatalogIndex): {
+  readonly topHubs: readonly AirportFixture[];
+  readonly topDemandAirports: readonly AirportFixture[];
+} {
+  const cached = aiHubShortlistCache.get(catalog);
+  if (cached) {
+    return cached;
+  }
+
+  const operational = catalog.sortedAirports.filter(
+    (apt) =>
+      apt.runwayCount > 0 &&
+      apt.movementsPerHour > 0 &&
+      apt.movementsPer15Minutes > 0 &&
+      apt.populationCatchment > 0,
+  );
+  const scored = operational
+    .map((apt) => ({ apt, score: scoreOperationalHubAirport(apt) }))
+    .sort((a, b) => {
+      if (a.score !== b.score) {
+        return a.score > b.score ? -1 : 1;
+      }
+      return compareCodepoint(a.apt.id, b.apt.id);
+    })
+    .map((entry) => entry.apt);
+
+  const built = {
+    topHubs: scored.slice(0, AI_CANDIDATE_HUB_SHORTLIST_SIZE),
+    topDemandAirports: scored.slice(0, AI_SECONDARY_HUB_DEST_POOL_SIZE),
+  };
+  aiHubShortlistCache.set(catalog, built);
+  return built;
+}
+
+/**
+ * Returns the deterministic, WeakMap-cached top-16 operational hub shortlist for bounded AI
+ * secondary-base expansion (guarantees Phase-30 AI never scans all 3,436 airports per candidate).
+ */
+export function getAiCandidateHubShortlist(catalog: CatalogIndex): readonly AirportFixture[] {
+  return getOrBuildAiHubShortlistEntry(catalog).topHubs;
+}
 
 function isDefaultLayoutMzfwValid(acType: AircraftTypeFixture): boolean {
   if (!hasRealAircraftPhysics(acType)) {
@@ -717,6 +791,7 @@ export function generateAiCandidatePlans(
   const downsizeAndExitDrafts: LazyDraftCandidate[] = [];
   const existingScheduleAddDrafts: RawDraftCandidate[] = [];
   const investmentDrafts: RawDraftCandidate[] = [];
+  const baseExpansionDrafts: RawDraftCandidate[] = [];
   const partnershipDrafts: RawDraftCandidate[] = [];
 
   // Gather active own fleet (restricted to pre-existing tails for per-tail schedule/downsize edits).
@@ -1606,6 +1681,8 @@ export function generateAiCandidatePlans(
     readonly tagSlug: string;
     readonly extraTouchedOds?: readonly string[];
     readonly hubWaveTargetLayoverMinutes?: number;
+    /** When set alongside `targetAircraft.mode === 'buy'`, prepends `EstablishBase` atomically before `BuyAircraft`. */
+    readonly establishBaseAirportId?: AirportId;
   }): RawDraftCandidate | null => {
     const aircraftType =
       opts.targetAircraft.mode === 'buy'
@@ -1646,6 +1723,12 @@ export function generateAiCandidatePlans(
         : { aircraftId: opts.targetAircraft.aircraft.id };
 
     if (opts.targetAircraft.mode === 'buy') {
+      if (opts.establishBaseAirportId !== undefined) {
+        commands.push({
+          kind: 'EstablishBase',
+          airportId: opts.establishBaseAirportId,
+        });
+      }
       commands.push({
         kind: 'BuyAircraft',
         ref: batchRef,
@@ -1896,8 +1979,11 @@ export function generateAiCandidatePlans(
       },
     });
 
+    const isBaseExpansion = opts.establishBaseAirportId !== undefined;
     const batch = makeBatchFromCommands({
-      batchIdRaw: `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:${opts.tagSlug}`,
+      batchIdRaw: isBaseExpansion
+        ? `b:w${String(weekIndex)}:r${String(roundIndex)}:bxp:${airlineId}:${opts.tagSlug}`
+        : `b:${airlineId}:w${String(weekIndex)}:r${String(roundIndex)}:${opts.tagSlug}`,
       worldId: workingState.worldId,
       airlineId,
       expectedVersion: workingState.currentVersion,
@@ -1916,10 +2002,18 @@ export function generateAiCandidatePlans(
     }
 
     return {
-      candidateId: `${isBuy ? 'invest' : 'add'}:${opts.topology}:${opts.tagSlug}:r${String(roundIndex)}`,
-      kind: isBuy ? 'atomic_investment_plan' : 'schedule_addition',
+      candidateId: isBaseExpansion
+        ? `expandbase:${baseId}:${opts.tagSlug}:r${String(roundIndex)}`
+        : `${isBuy ? 'invest' : 'add'}:${opts.topology}:${opts.tagSlug}:r${String(roundIndex)}`,
+      kind: isBaseExpansion
+        ? 'base_expansion'
+        : isBuy
+          ? 'atomic_investment_plan'
+          : 'schedule_addition',
       topology: opts.topology,
-      description: `${isBuy ? `Buy ${aircraftType.id} + schedule` : `Add schedule on ${opts.targetAircraft.aircraft.id}`} ${opts.topology} ${routeLabel} (${opts.pattern} @ ${anchorHH}:${anchorMM} local, shift=${String(slotProposal.totalAbsShiftMinutes)}m, eff=${String(effectiveFromMinute)})`,
+      description: isBaseExpansion
+        ? `Establish base ${baseId} + buy ${aircraftType.id} + schedule ${routeLabel} (${opts.pattern} @ ${anchorHH}:${anchorMM} local, shift=${String(slotProposal.totalAbsShiftMinutes)}m, eff=${String(effectiveFromMinute)})`
+        : `${isBuy ? `Buy ${aircraftType.id} + schedule` : `Add schedule on ${opts.targetAircraft.aircraft.id}`} ${opts.topology} ${routeLabel} (${opts.pattern} @ ${anchorHH}:${anchorMM} local, shift=${String(slotProposal.totalAbsShiftMinutes)}m, eff=${String(effectiveFromMinute)})`,
       batch,
       touchedOdMarkets: [...touchedOds].sort(compareCodepoint),
       effectiveFromMinute,
@@ -2212,6 +2306,146 @@ export function generateAiCandidatePlans(
   }
 
   // -------------------------------------------------------------------------
+  // 5a. Bounded Autonomous Secondary-Base Expansion (Opt-in via WorldSettings.allowAiBaseExpansion)
+  // -------------------------------------------------------------------------
+  if (
+    workingState.settings.allowAiBaseExpansion === true &&
+    !isDistressed &&
+    !params.baseExpandedThisWeek &&
+    activeOwnPreExistingFleet.length >= 1 &&
+    orderedOperatingBaseIds.length < personality.maxOperatingBases
+  ) {
+    const baseEstCost =
+      workingState.settings.baseEstablishmentCostCents ?? DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
+    const estWeeklyOpCost =
+      params.currentWeeklyOperatingCostCents ?? snapshot.self.estimatedWeeklyOperatingCostCents;
+    const requiredReserve = DISCRETIONARY_CASH_RESERVE_WEEKS * estWeeklyOpCost;
+    const maxAcSpendAfterBase = availableCashCents - baseEstCost - requiredReserve;
+
+    const shortlistTypes = getAiCandidateAircraftShortlist(catalog);
+    let minShortlistAcPrice: bigint | null = null;
+    for (const acType of shortlistTypes) {
+      const price = BigInt(acType.purchasePriceCents);
+      if (minShortlistAcPrice === null || price < minShortlistAcPrice) {
+        minShortlistAcPrice = price;
+      }
+    }
+
+    const lastBaseWeek = inferLastBaseEstablishmentWeek({ state: workingState, airlineId });
+    const cooldownCleared =
+      lastBaseWeek === null || weekIndex - lastBaseWeek >= personality.baseExpansionCooldownWeeks;
+
+    if (
+      cooldownCleared &&
+      minShortlistAcPrice !== null &&
+      maxAcSpendAfterBase >= minShortlistAcPrice
+    ) {
+      const { topHubs, topDemandAirports } = getOrBuildAiHubShortlistEntry(catalog);
+      const unownedHubs = topHubs.filter(
+        (hub) => !operatingBaseSet.has(hub.id) && !params.excludedAirportIds?.has(hub.id),
+      );
+      const distinctRegionHubs = unownedHubs.filter((hub) =>
+        orderedOperatingBaseIds.every(
+          (ownedId) => catalog.getPairDistanceMeters(ownedId, hub.id) >= 400_000,
+        ),
+      );
+      const candidateHubPool = distinctRegionHubs.length > 0 ? distinctRegionHubs : unownedHubs;
+      const selectedHubs = candidateHubPool.slice(0, 2);
+      const destSearchPool =
+        catalog.sortedAirports.length <= AI_SECONDARY_HUB_DEST_POOL_SIZE
+          ? catalog.sortedAirports
+          : topDemandAirports;
+
+      for (const hub of selectedHubs) {
+        const hubDestinations: RankedDestination[] = [];
+        for (const apt of destSearchPool) {
+          if (
+            apt.id === hub.id ||
+            apt.runwayCount <= 0 ||
+            apt.movementsPerHour <= 0 ||
+            params.excludedAirportIds?.has(apt.id)
+          ) {
+            continue;
+          }
+          const outDemand =
+            staticDemand.getPairBaseDemand(hub.id, apt.id)?.weeklyPotentialDemand ?? 0n;
+          const backDemand =
+            staticDemand.getPairBaseDemand(apt.id, hub.id)?.weeklyPotentialDemand ?? 0n;
+          const biPotential = outDemand + backDemand;
+          if (biPotential <= 0n) continue;
+
+          const distMeters = catalog.getPairDistanceMeters(hub.id, apt.id);
+          const outSeats = publicSeatsByOd.get(`${hub.id}:${apt.id}`) ?? 0n;
+          const backSeats = publicSeatsByOd.get(`${apt.id}:${hub.id}`) ?? 0n;
+          const unservedOut = outDemand > outSeats ? outDemand - outSeats : 0n;
+          const unservedBack = backDemand > backSeats ? backDemand - backSeats : 0n;
+
+          hubDestinations.push({
+            airportId: apt.id,
+            fitsPrimaryEnvelope: fitsPrimaryRangeEnvelope(distMeters),
+            biDirectionalPotential: biPotential,
+            underservedDemand: unservedOut + unservedBack,
+          });
+        }
+
+        hubDestinations.sort((a, b) => {
+          if (a.fitsPrimaryEnvelope !== b.fitsPrimaryEnvelope) {
+            return a.fitsPrimaryEnvelope ? -1 : 1;
+          }
+          if (a.underservedDemand !== b.underservedDemand) {
+            return a.underservedDemand > b.underservedDemand ? -1 : 1;
+          }
+          if (a.biDirectionalPotential !== b.biDirectionalPotential) {
+            return a.biDirectionalPotential > b.biDirectionalPotential ? -1 : 1;
+          }
+          return compareCodepoint(a.airportId, b.airportId);
+        });
+
+        let builtForHub = false;
+        for (const dest of hubDestinations.slice(0, 2)) {
+          if (builtForHub) break;
+          const legPairs: readonly (readonly [AirportId, AirportId])[] = [
+            [hub.id, dest.airportId],
+            [dest.airportId, hub.id],
+          ];
+          const rankedTypes = rankAircraftTypesForRoute({
+            catalog,
+            baseId: hub.id,
+            legPairs,
+            personality,
+            weeklyTargetDemandPerLeg: divRoundHalfAwayFromZero(dest.underservedDemand, 2n),
+            maxPurchasePriceCents: maxAcSpendAfterBase,
+          });
+
+          for (const acType of rankedTypes.slice(0, 1)) {
+            for (const anchor of anchorChoices.slice(0, 2)) {
+              const draft = tryBuildRouteScheduleDraft({
+                topology: 'out_and_back',
+                legPairs,
+                enableThroughBaseToB: false,
+                enableThroughAToBase: false,
+                targetAircraft: { mode: 'buy', aircraftType: acType, baseId: hub.id },
+                establishBaseAirportId: hub.id,
+                pattern: patternChoices[0] ?? 'daily',
+                localAnchorMinute: anchor,
+                tagSlug: sanitizeIdToken(
+                  `${hub.id}_${acType.id}_${dest.airportId}_${String(anchor)}`,
+                ),
+              });
+              if (draft) {
+                baseExpansionDrafts.push(draft);
+                builtForHub = true;
+                break;
+              }
+            }
+            if (builtForHub) break;
+          }
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // 5b. Mutual Bilateral Partnership Diplomacy (Accept / Offer / End)
   // -------------------------------------------------------------------------
   const effectivePartnerCap = computeEffectivePartnerCap(workingState);
@@ -2472,18 +2706,28 @@ export function generateAiCandidatePlans(
     const oabInvest = investmentDrafts.filter(
       (c) => c.topology !== 'triangle' && c.topology !== 'hub_wave',
     );
+    const baseExpQuota = Math.min(2, baseExpansionDrafts.length);
+    const effectiveInvQuota = Math.max(1, invQuota - baseExpQuota);
+    if (baseExpQuota > 0) {
+      takeUpTo(baseExpansionDrafts, baseExpQuota);
+    }
     const waveSubQuota =
       waveInvest.length > 0
         ? personality.id === 'hub_connector'
-          ? Math.max(2, Math.floor(invQuota / 3))
+          ? Math.max(2, Math.floor(effectiveInvQuota / 3))
           : 1
         : 0;
-    const triSubQuota = Math.max(1, Math.floor((invQuota - waveSubQuota) / 3));
+    const triSubQuota = Math.max(1, Math.floor((effectiveInvQuota - waveSubQuota) / 3));
     takeUpTo(waveInvest, waveSubQuota);
     takeUpTo(triInvest, triSubQuota);
     takeUpTo(
       oabInvest,
-      Math.max(1, invQuota - Math.min(waveInvest.length, waveSubQuota) - Math.min(triInvest.length, triSubQuota)),
+      Math.max(
+        1,
+        effectiveInvQuota -
+          Math.min(waveInvest.length, waveSubQuota) -
+          Math.min(triInvest.length, triSubQuota),
+      ),
     );
 
     // Roll over any remaining budget into expansion/schedule plans first, capping extra fare/downsize probes.

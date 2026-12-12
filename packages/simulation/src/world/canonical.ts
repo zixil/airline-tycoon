@@ -8,6 +8,7 @@ import {
   type QueuedSimulationEvent,
   type WeeklyAirlineMetricsBucket,
   type WeeklyMetricsAccumulator,
+  type WorldSettings,
   type WorldState,
 } from './index.js';
 
@@ -123,6 +124,26 @@ function canonicalizeAirline(airline: AirlineState): Record<string, unknown> {
   };
 }
 
+function canonicalizeWorldSettings(settings: WorldSettings): Record<string, unknown> {
+  return {
+    maxPartnersPerAirline: settings.maxPartnersPerAirline,
+    ...(settings.difficulty !== undefined ? { difficulty: settings.difficulty } : {}),
+    ...(settings.pruneCompletedBookings !== undefined
+      ? { pruneCompletedBookings: settings.pruneCompletedBookings }
+      : {}),
+    ...(settings.coalesceEpochManifests !== undefined
+      ? { coalesceEpochManifests: settings.coalesceEpochManifests }
+      : {}),
+    ...(settings.baseEstablishmentCostCents !== undefined
+      ? { baseEstablishmentCostCents: settings.baseEstablishmentCostCents }
+      : {}),
+    ...(settings.extraBaseWeeklyOverheadCents !== undefined
+      ? { extraBaseWeeklyOverheadCents: settings.extraBaseWeeklyOverheadCents }
+      : {}),
+    ...(settings.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+  };
+}
+
 /**
  * Strips non-authoritative operational metadata and normalizes all maps and entity arrays
  * into canonical deterministic ordering for hashing and checkpoint serialization.
@@ -141,7 +162,7 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
     status: state.status,
     clock: state.clock,
     rng: state.rng,
-    settings: state.settings,
+    settings: canonicalizeWorldSettings(state.settings),
     cohortGenerationWatermarkMinute: state.cohortGenerationWatermarkMinute,
     airlines: sortRecordByKey(state.airlines, canonicalizeAirline),
     fleet: sortRecordByKey(state.fleet),

@@ -906,7 +906,8 @@ export function validateAircraftTimelineTransitions(params: {
     maxEffective = aircraft.retirementEffectiveMinute;
   }
 
-  const scanStart = Math.max(0, nextBoundaryMinute - MINUTES_PER_WEEK);
+  const rebaseFloor = aircraft.rebasedAtMinute !== undefined ? Number(aircraft.rebasedAtMinute) : 0;
+  const scanStart = Math.max(0, nextBoundaryMinute - MINUTES_PER_WEEK, rebaseFloor);
   const scanEnd = maxEffective + 2 * MINUTES_PER_WEEK;
 
   const legs = materializeAircraftOccurrences({
@@ -917,13 +918,13 @@ export function validateAircraftTimelineTransitions(params: {
     toMinute: scanEnd,
     includeCarryIn: true,
     committedBeforeMinute: nextBoundaryMinute,
-  });
+  }).filter((occ) => occ.departureMinute >= rebaseFloor);
 
   const firstLeg = legs[0];
   if (firstLeg && firstLeg.departureMinute >= nextBoundaryMinute) {
     let latestPriorOcc: ScheduledLegState | null = null;
     for (const occ of getOccurrencesForAircraft(state.occurrences, aircraftId)) {
-      if (occ.departureMinute < firstLeg.departureMinute) {
+      if (occ.departureMinute >= rebaseFloor && occ.departureMinute < firstLeg.departureMinute) {
         if (!latestPriorOcc || occ.arrivalMinute > latestPriorOcc.arrivalMinute) {
           latestPriorOcc = occ;
         }
@@ -1084,7 +1085,7 @@ export function validateAircraftTimelineTransitions(params: {
     const first = legs[0];
     if (first) {
       const hasEarlierStoredLeg = getOccurrencesForAircraft(state.occurrences, aircraftId).some(
-        (occ) => occ.departureMinute < first.departureMinute,
+        (occ) => occ.departureMinute >= rebaseFloor && occ.departureMinute < first.departureMinute,
       );
       if (!hasEarlierStoredLeg) {
         const preStart = Math.max(scanStart, aircraft.groundOccupancyUntilMinute);
@@ -1235,20 +1236,24 @@ export function computeEarliestUnfrozenTransitionMinute(params: {
     }
   }
 
+  const rebaseFloor = aircraft.rebasedAtMinute !== undefined ? Number(aircraft.rebasedAtMinute) : 0;
+
   // Determine where the aircraft is located at committedEnd under current schedule if no new rotations intervened.
   const priorLegs = materializeAircraftOccurrences({
     state,
     aircraftId,
     catalog,
-    fromMinute: Math.max(0, committedEnd - 2 * MINUTES_PER_WEEK),
+    fromMinute: Math.max(0, committedEnd - 2 * MINUTES_PER_WEEK, rebaseFloor),
     toMinute: committedEnd,
     includeCarryIn: true,
     committedBeforeMinute: nextBoundaryMinute,
-  }).filter((occ) => occ.departureMinute < committedEnd);
+  }).filter((occ) => occ.departureMinute >= rebaseFloor && occ.departureMinute < committedEnd);
 
   let effectiveBase = committedEnd;
   let airportAtBase = aircraft.currentAirportId;
-  const lastPrior = priorLegs[priorLegs.length - 1] ?? latestFrozenLeg;
+  const lastPrior =
+    priorLegs[priorLegs.length - 1] ??
+    (latestFrozenLeg && latestFrozenLeg.departureMinute >= rebaseFloor ? latestFrozenLeg : null);
   if (lastPrior) {
     const endWithGround =
       lastPrior.arrivalMinute +
@@ -1326,11 +1331,11 @@ export function computeEarliestUnfrozenTransitionMinute(params: {
         state: probeState,
         aircraftId,
         catalog,
-        fromMinute: Math.max(0, candidateMinute - 2 * MINUTES_PER_WEEK),
+        fromMinute: Math.max(0, candidateMinute - 2 * MINUTES_PER_WEEK, rebaseFloor),
         toMinute: candidateMinute,
         includeCarryIn: true,
         committedBeforeMinute: nextBoundaryMinute,
-      }).filter((l) => l.departureMinute < candidateMinute);
+      }).filter((l) => l.departureMinute >= rebaseFloor && l.departureMinute < candidateMinute);
       const lastBefore = legsBefore[legsBefore.length - 1];
       return {
         earliestEffectiveMinute: asSimMinute(candidateMinute),

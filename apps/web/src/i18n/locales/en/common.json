@@ -371,7 +371,18 @@
     "configureCabinAction": "Configure Cabin",
     "configuredSeatsSummary": "{{seats}} seats",
     "oewZfwSummary": "OEW {{oew}} kg · ZFW {{zfw}} / {{mzfw}} kg",
-    "mzfwTightBadge": "Full Load > MZFW"
+    "mzfwTightBadge": "Full Load > MZFW",
+    "unassignScheduleAction": "Unassign Schedule",
+    "rebaseTargetAria": "Target operating base for {{aircraftId}}",
+    "rebaseAction": "Rebase",
+    "clearAndRebaseAction": "Clear & Rebase",
+    "rebasePendingBadge": "Rebasing to {{iata}} next week",
+    "rebaseOptionIncompatible": "{{iata}} (Runway incompatible)",
+    "rebaseDisabledRetiring": "Retiring aircraft cannot be rebased.",
+    "rebaseDisabledAirborne": "Airborne aircraft cannot be rebased.",
+    "rebaseDisabledCommitments": "Booked or committed flights remain; unassign schedule first and advance week.",
+    "rebaseDisabledNoCompatibleBase": "No other owned base meets runway requirements for this aircraft.",
+    "rebaseDisabledPending": "Rebase already queued for next week."
   },
   "cabin": {
     "modalTitle": "Configure Cabin — {{aircraftId}} ({{model}})",

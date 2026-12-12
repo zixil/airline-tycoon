@@ -69,15 +69,14 @@ export function scoreAiCandidateForecast(params: {
   const { forecast, availableCashCents, personality } = params;
   const minThreshold = params.minScoreThresholdCost ?? MIN_AI_ACCEPT_SCORE_COST;
 
-  // 1. Normalized expected weekly profit delta: deltaProfit / max(currentWeeklyOperatingCostCents, 1).
+  // 1. Normalized expected weekly profit delta: (deltaProfit - amortizedBaseFee) / max(currentWeeklyOperatingCostCents, 1).
+  const amortizedBaseWeeklyCost = forecast.amortizedBaseEstablishmentWeeklyCostCents ?? 0n;
+  const effectiveWeeklyProfitDeltaCents =
+    forecast.expectedWeeklyProfitDeltaCents - amortizedBaseWeeklyCost;
   const profitDenom =
     params.currentWeeklyOperatingCostCents > 1n ? params.currentWeeklyOperatingCostCents : 1n;
   const normProfitDelta = clampNormalizedCostFeature(
-    mulDivRoundHalfAwayFromZero(
-      forecast.expectedWeeklyProfitDeltaCents,
-      COST_SCALE_BIGINT,
-      profitDenom,
-    ),
+    mulDivRoundHalfAwayFromZero(effectiveWeeklyProfitDeltaCents, COST_SCALE_BIGINT, profitDenom),
   );
 
   // 2. Normalized demand opportunity: passenger growth + underserved OD capture on profitable expansions.
@@ -92,7 +91,7 @@ export function scoreAiCandidateForecast(params: {
   let rawDemandOpportunity = paxRatio;
   if (
     forecast.expectedWeeklyPassengersDelta > 0n &&
-    forecast.expectedWeeklyProfitDeltaCents >= 0n &&
+    effectiveWeeklyProfitDeltaCents >= 0n &&
     forecast.touchedMarketPotentialDemand > 0n
   ) {
     const unservedShare = mulDivRoundHalfAwayFromZero(
@@ -197,6 +196,9 @@ export function scoreAiCandidateForecast(params: {
     weightedProfitTerm + weightedGrowthTerm + weightedConnectivityTerm - weightedRiskPenaltyTerm,
   );
 
+  const baseExpansionProfitable =
+    amortizedBaseWeeklyCost === 0n || effectiveWeeklyProfitDeltaCents > 0n;
+
   return {
     normProfitDelta,
     normDemandOpportunity,
@@ -207,7 +209,7 @@ export function scoreAiCandidateForecast(params: {
     weightedConnectivityTerm,
     weightedRiskPenaltyTerm,
     totalScoreCost,
-    meetsThreshold: totalScoreCost > minThreshold,
+    meetsThreshold: baseExpansionProfitable && totalScoreCost > minThreshold,
   };
 }
 

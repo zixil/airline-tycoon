@@ -27,6 +27,7 @@ import {
   type RankedScoredCandidate,
 } from '../score/scorer.js';
 import {
+  checkBaseExpansionPolicy,
   checkDiscretionaryPurchaseCashReserve,
   checkPartnershipCooldown,
   checkRouteReversalCooldown,
@@ -161,6 +162,7 @@ export function planRivalAirlineWeek(
   }
 
   const maxActions = Math.min(3, Math.max(0, budget.maxAcceptedActionsPerWeek));
+  let baseExpandedThisWeek = false;
 
   for (let roundIndex = 1; roundIndex <= maxActions; roundIndex += 1) {
     const workingAirline = workingState.airlines[airlineId];
@@ -196,6 +198,8 @@ export function planRivalAirlineWeek(
           roundIndex,
           preExistingOwnAircraftIds,
           isDistressed: roundIsDistressed,
+          baseExpandedThisWeek,
+          currentWeeklyOperatingCostCents: baseline.currentWeeklyOperatingCostCents,
           ...(params.excludedAirportIds ? { excludedAirportIds: params.excludedAirportIds } : {}),
         })
       : [];
@@ -363,6 +367,38 @@ export function planRivalAirlineWeek(
         continue;
       }
 
+      // 3d. Enforce autonomous base-expansion cap, multi-week cooldown, and intra-week limit (<= 1/week).
+      const baseExpansionCheck = checkBaseExpansionPolicy({
+        state: workingState,
+        airlineId,
+        batch: candidate.batch,
+        currentWeekIndex: snapshot.weekIndex,
+        maxOperatingBases: personality.maxOperatingBases,
+        cooldownWeeks: personality.baseExpansionCooldownWeeks,
+        baseExpandedThisWeek,
+      });
+
+      if (!baseExpansionCheck.allowed && baseExpansionCheck.rejectionCode) {
+        evaluations.push({
+          roundIndex,
+          candidateId: candidate.candidateId,
+          kind: candidate.kind,
+          batchId: candidate.batch.id,
+          description: candidate.description,
+          effectiveFromMinute: forecast.actualEffectiveMinute,
+          outcome: 'rejected',
+          rejectionSource: 'policy',
+          rejectionCode: baseExpansionCheck.rejectionCode,
+          ...(baseExpansionCheck.reason ? { rejectionMessage: baseExpansionCheck.reason } : {}),
+          horizonWeeks: forecast.horizonWeeks,
+          expectedWeeklyProfitDeltaCents: forecast.expectedWeeklyProfitDeltaCents,
+          expectedWeeklyRevenueDeltaCents: forecast.expectedWeeklyRevenueDeltaCents,
+          expectedWeeklyOperatingCostDeltaCents: forecast.expectedWeeklyOperatingCostDeltaCents,
+          expectedWeeklyDepreciationDeltaCents: forecast.expectedWeeklyDepreciationDeltaCents,
+        });
+        continue;
+      }
+
       // 4. Fixed-point utility scoring & > 0.05 (50,000) threshold filter.
       const score = scoreAiCandidateForecast({
         forecast,
@@ -452,6 +488,10 @@ export function planRivalAirlineWeek(
       currentWeekIndex: snapshot.weekIndex,
       partnershipCooldownMemory: workingPartnershipCooldownMemory,
     });
+    if (winner.candidate.batch.commands.some((env) => env.command.kind === 'EstablishBase')) {
+      baseExpandedThisWeek = true;
+    }
+
     workingState =
       roundIndex < maxActions
         ? refreshMaterializedOccurrences({

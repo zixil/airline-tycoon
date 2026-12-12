@@ -8,6 +8,7 @@ import {
 import {
   DEFAULT_BASE_ESTABLISHMENT_COST_CENTS,
   canonicalizeAirlinePair,
+  getAirlineOperatingBaseIds,
   getOrderedAircraftRevisions,
   type AirlineStatus,
   type CatalogIndex,
@@ -25,6 +26,8 @@ export type AiPolicyRejectionCode =
   | 'INSUFFICIENT_CASH_RESERVE'
   | 'COOLDOWN_ROUTE_REVERSAL'
   | 'COOLDOWN_PARTNERSHIP_REVERSAL'
+  | 'COOLDOWN_BASE_EXPANSION'
+  | 'BASE_LIMIT_REACHED'
   | 'PARTNERSHIP_NO_MUTUAL_SYNERGY'
   | 'SCORE_BELOW_THRESHOLD'
   | 'ACTION_BUDGET_EXHAUSTED'
@@ -624,4 +627,124 @@ export function checkDiscretionaryPurchaseCashReserve(params: {
     postPurchaseCashCents,
     requiredReserveCents,
   };
+}
+
+/**
+ * Deterministically infers the latest week index at which `airlineId` established a secondary
+ * operating base strictly from authoritative `WorldState` (100% checkpoint- and chunk-size-invariant):
+ * 1. Parses `:w<week>` / `_w<week>` from own `base-establish:${airlineId}:` entries in `settledIds`
+ * 2. Falls back to `floorDiv(purchasedAtMinute, 10080)` across active non-sold aircraft stationed
+ *    at non-home operating bases (when bases were established via custom command IDs).
+ */
+export function inferLastBaseEstablishmentWeek(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+}): number | null {
+  const { state, airlineId } = params;
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return null;
+  }
+
+  let latestWeek: number | null = null;
+  const prefix = `base-establish:${airlineId}:`;
+  for (const sid of state.settledIds) {
+    if (!sid.startsWith(prefix)) continue;
+    const match = /(?:^|[:_])w([0-9]+)(?:[:_]|$)/.exec(sid.slice(prefix.length));
+    if (match?.[1] !== undefined) {
+      const wk = Number(match[1]);
+      if (Number.isSafeInteger(wk) && wk >= 0 && (latestWeek === null || wk > latestWeek)) {
+        latestWeek = wk;
+      }
+    }
+  }
+
+  const operatingBases = getAirlineOperatingBaseIds(airline);
+  if (operatingBases.length > 1) {
+    for (const ac of Object.values(state.fleet)) {
+      if (
+        ac.ownerAirlineId === airlineId &&
+        ac.lifecycle !== 'sold' &&
+        ac.maintenanceBaseId !== airline.homeAirportId
+      ) {
+        const wk = floorDiv(Number(ac.purchasedAtMinute), MINUTES_PER_WEEK);
+        if (latestWeek === null || wk > latestWeek) {
+          latestWeek = wk;
+        }
+      }
+    }
+  }
+
+  return latestWeek;
+}
+
+export interface BaseExpansionPolicyCheckResult {
+  readonly allowed: boolean;
+  readonly rejectionCode?: 'COOLDOWN_BASE_EXPANSION' | 'BASE_LIMIT_REACHED';
+  readonly reason?: string;
+}
+
+/**
+ * Enforces autonomous AI secondary-base expansion bounds:
+ * - At most 1 `EstablishBase` accepted per airline per week across rounds 1..3
+ * - Operating base count cannot exceed `maxOperatingBases`
+ * - Multi-week deterministic cooldown since last base establishment.
+ */
+export function checkBaseExpansionPolicy(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly batch: CommandBatch;
+  readonly currentWeekIndex: number;
+  readonly maxOperatingBases: number;
+  readonly cooldownWeeks: number;
+  readonly baseExpandedThisWeek: boolean;
+}): BaseExpansionPolicyCheckResult {
+  const {
+    state,
+    airlineId,
+    batch,
+    currentWeekIndex,
+    maxOperatingBases,
+    cooldownWeeks,
+    baseExpandedThisWeek,
+  } = params;
+
+  let establishCount = 0;
+  for (const env of batch.commands) {
+    if (env.command.kind === 'EstablishBase') {
+      establishCount += 1;
+    }
+  }
+  if (establishCount === 0) {
+    return { allowed: true };
+  }
+
+  if (baseExpandedThisWeek || establishCount > 1) {
+    return {
+      allowed: false,
+      rejectionCode: 'COOLDOWN_BASE_EXPANSION',
+      reason: `Airline "${airlineId}" may establish at most 1 operating base per week`,
+    };
+  }
+
+  const airline = state.airlines[airlineId];
+  const currentBaseCount = airline ? getAirlineOperatingBaseIds(airline).length : 1;
+  if (currentBaseCount + establishCount > maxOperatingBases) {
+    return {
+      allowed: false,
+      rejectionCode: 'BASE_LIMIT_REACHED',
+      reason: `Airline "${airlineId}" operating base count (${String(currentBaseCount)}) would exceed AI cap (${String(maxOperatingBases)})`,
+    };
+  }
+
+  const lastBaseWeek = inferLastBaseEstablishmentWeek({ state, airlineId });
+  if (lastBaseWeek !== null && currentWeekIndex - lastBaseWeek < cooldownWeeks) {
+    return {
+      allowed: false,
+      rejectionCode: 'COOLDOWN_BASE_EXPANSION',
+      reason: `Cannot establish a new operating base within ${String(cooldownWeeks)}-week cooldown after week ${String(lastBaseWeek)} (current week ${String(currentWeekIndex)})`,
+    };
+  }
+
+  return { allowed: true };
 }

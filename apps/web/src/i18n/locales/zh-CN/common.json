@@ -371,7 +371,18 @@
     "configureCabinAction": "配置客舱",
     "configuredSeatsSummary": "{{seats}} 座",
     "oewZfwSummary": "空机 {{oew}} kg · 无油 {{zfw}} / {{mzfw}} kg",
-    "mzfwTightBadge": "满载超 MZFW"
+    "mzfwTightBadge": "满载超 MZFW",
+    "unassignScheduleAction": "清空排班",
+    "rebaseTargetAria": "飞机 {{aircraftId}} 的转场目标基地",
+    "rebaseAction": "转场",
+    "clearAndRebaseAction": "清空排班并转场",
+    "rebasePendingBadge": "下周转场至 {{iata}}",
+    "rebaseOptionIncompatible": "{{iata}}（跑道不兼容）",
+    "rebaseDisabledRetiring": "计划退役的飞机无法转场。",
+    "rebaseDisabledAirborne": "飞行中的飞机无法转场。",
+    "rebaseDisabledCommitments": "仍有已售或锁定的航班承诺，请先清空排班并推进周次。",
+    "rebaseDisabledNoCompatibleBase": "其他已设运营基地均不满足该机型的跑道要求。",
+    "rebaseDisabledPending": "已排队等待下周转场。"
   },
   "cabin": {
     "modalTitle": "客舱座椅配置 — {{aircraftId}}（{{model}}）",

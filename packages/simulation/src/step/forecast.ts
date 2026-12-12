@@ -519,6 +519,12 @@ export function forecastCommandBatch(params: {
           touchedAirportIds.add(cmd.airportId);
         }
         break;
+      case 'RebaseAircraft':
+        referencedAircraftIds.add(cmd.aircraftId);
+        if (catalog.airports.has(cmd.newBaseId)) {
+          touchedAirportIds.add(cmd.newBaseId);
+        }
+        break;
     }
   }
 

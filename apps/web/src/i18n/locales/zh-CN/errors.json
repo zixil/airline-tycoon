@@ -18,5 +18,7 @@
   "BASE_NOT_OWNED": "您的航空公司未在 {{airportCode}} 设有运营基地。",
   "BASE_HAS_AIRCRAFT": "无法关闭 {{airportCode}} 运营基地：飞机 {{aircraftId}} 仍归属该基地。",
   "CANNOT_CLOSE_LAST_BASE": "无法关闭 {{airportCode}}：航空公司必须至少保留一个运营基地。",
+  "SAME_OPERATING_BASE": "飞机 {{aircraftId}} 已驻场于 {{airportCode}} 运营基地。",
+  "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "飞机 {{aircraftId}} 仍有生效或待生效排班，请先清空排班后再执行转场。",
   "INTERNAL_ERROR": "服务器发生未预期的错误。"
 }

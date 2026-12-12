@@ -282,12 +282,19 @@ export function translateApiError(
     reason === 'BASE_ALREADY_EXISTS' ||
     reason === 'BASE_NOT_OWNED' ||
     reason === 'CANNOT_CLOSE_LAST_BASE' ||
-    reason === 'BASE_HAS_AIRCRAFT'
+    reason === 'BASE_HAS_AIRCRAFT' ||
+    reason === 'SAME_OPERATING_BASE' ||
+    reason === 'AIRCRAFT_HAS_ACTIVE_SCHEDULE'
   ) {
     if (!merged.airportCode) {
       merged.airportCode = '—';
     }
-    if (reason === 'BASE_HAS_AIRCRAFT' && !merged.aircraftId) {
+    if (
+      (reason === 'BASE_HAS_AIRCRAFT' ||
+        reason === 'SAME_OPERATING_BASE' ||
+        reason === 'AIRCRAFT_HAS_ACTIVE_SCHEDULE') &&
+      !merged.aircraftId
+    ) {
       merged.aircraftId = '—';
     }
     return t(`errors:${reason}`, { ...merged, defaultValue: error.message });

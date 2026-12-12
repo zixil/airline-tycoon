@@ -464,6 +464,225 @@ export function applyCloseBase(params: {
   };
 }
 
+export function applyRebaseAircraft(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly aircraftId: AircraftId;
+  readonly newBaseId: AirportId;
+  readonly nextBoundaryMinute: SimMinute;
+  readonly catalog: CatalogIndex;
+}): ValidationResult<{
+  readonly state: WorldState;
+}> {
+  const { state, airlineId, aircraftId, newBaseId, nextBoundaryMinute, catalog } = params;
+
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Unknown airline "${airlineId}"`,
+      },
+    };
+  }
+
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft "${aircraftId}"`,
+        details: { reason: 'UNKNOWN_AIRCRAFT', aircraftId },
+      },
+    };
+  }
+
+  if (aircraft.ownerAirlineId !== airlineId) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Aircraft "${aircraftId}" is not owned by airline "${airlineId}"`,
+      },
+    };
+  }
+
+  if (aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" cannot be rebased in lifecycle "${aircraft.lifecycle}"`,
+        details: { reason: 'AIRCRAFT_NOT_ACTIVE', aircraftId, lifecycle: aircraft.lifecycle },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const newBaseAirport = catalog.airports.get(newBaseId);
+  if (!newBaseAirport) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown base airport "${newBaseId}"`,
+        details: { reason: 'UNKNOWN_AIRPORT', airportId: newBaseId },
+      },
+    };
+  }
+
+  const operatingBases = getAirlineOperatingBaseIds(airline);
+  if (!operatingBases.includes(newBaseId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Airport "${newBaseId}" is not an operating base of airline "${airlineId}"`,
+        details: { reason: 'BASE_NOT_OWNED', airlineId, airportId: newBaseId },
+        params: { airportCode: newBaseAirport.iataCode },
+      },
+    };
+  }
+
+  if (aircraft.maintenanceBaseId === newBaseId) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Aircraft "${aircraftId}" is already stationed at operating base "${newBaseId}"`,
+        details: { reason: 'SAME_OPERATING_BASE', aircraftId, airportId: newBaseId },
+        params: { aircraftId, airportCode: newBaseAirport.iataCode },
+      },
+    };
+  }
+
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!aircraftType) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft type "${aircraft.typeId}"`,
+        details: { reason: 'UNKNOWN_AIRCRAFT_TYPE', typeId: aircraft.typeId },
+      },
+    };
+  }
+
+  const baseCompatErr = validateAirportAircraftCompatibility(
+    newBaseAirport,
+    aircraftType,
+    aircraft.cabinConfig,
+  );
+  if (baseCompatErr) {
+    return { ok: false, error: baseCompatErr };
+  }
+
+  if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" is currently airborne and cannot be rebased`,
+        details: { reason: 'AIRCRAFT_AIRBORNE', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const orderedRevs = getOrderedAircraftRevisions(state.schedules[aircraftId]);
+  let governingAtBoundary: ScheduleRevision | null = null;
+  let hasFutureScheduledRotations = false;
+  for (const rev of orderedRevs) {
+    if (rev.effectiveFromMinute <= nextBoundaryMinute) {
+      governingAtBoundary = rev;
+    } else if (rev.rotations.length > 0) {
+      hasFutureScheduledRotations = true;
+    }
+  }
+  const hasActiveScheduledRotations =
+    Boolean(governingAtBoundary && governingAtBoundary.rotations.length > 0) ||
+    hasFutureScheduledRotations;
+
+  if (hasActiveScheduledRotations) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" has active scheduled rotations; unassign its schedule before rebasing`,
+        details: { reason: 'AIRCRAFT_HAS_ACTIVE_SCHEDULE', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  if (aircraft.groundOccupancyUntilMinute > nextBoundaryMinute) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" has outstanding ground occupancy until minute ${String(aircraft.groundOccupancyUntilMinute)}`,
+        details: {
+          reason: 'OUTSTANDING_GROUND_OCCUPANCY',
+          aircraftId,
+          groundOccupancyUntilMinute: aircraft.groundOccupancyUntilMinute,
+        },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  for (const occ of getOccurrencesForAircraft(state.occurrences, aircraftId)) {
+    const isCarryInAirborne =
+      occ.departureMinute < nextBoundaryMinute && occ.arrivalMinute > nextBoundaryMinute;
+    const isCommittedFutureOrFrozen =
+      (occ.frozen || occ.reservedSeats > 0) &&
+      (occ.departureMinute >= nextBoundaryMinute || occ.arrivalMinute >= nextBoundaryMinute);
+    if (isCarryInAirborne || isCommittedFutureOrFrozen) {
+      return {
+        ok: false,
+        error: {
+          code: 'AIRCRAFT_BUSY',
+          message: `Aircraft "${aircraftId}" has outstanding flight commitments ("${occ.id}")`,
+          details: { reason: 'OUTSTANDING_FLIGHT_COMMITMENTS', aircraftId, occurrenceId: occ.id },
+          params: { aircraftId },
+        },
+      };
+    }
+  }
+
+  if (hasUncompletedBookingsForAircraft(state, aircraftId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" has uncompleted passenger bookings`,
+        details: { reason: 'UNCOMPLETED_BOOKINGS', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        fleet: {
+          ...state.fleet,
+          [aircraftId]: {
+            ...aircraft,
+            maintenanceBaseId: newBaseId,
+            currentAirportId: newBaseId,
+            rebasedAtMinute: nextBoundaryMinute,
+          },
+        },
+      },
+    },
+  };
+}
+
 function hasUncompletedBookingsForAircraft(state: WorldState, aircraftId: AircraftId): boolean {
   for (const booking of Object.values(state.bookings)) {
     if (booking.status === 'completed') {
@@ -1416,15 +1635,16 @@ export function applyRetireAircraft(params: {
     }
   }
 
+  const rebaseFloor = aircraft.rebasedAtMinute !== undefined ? Number(aircraft.rebasedAtMinute) : 0;
   const retainedLegs = materializeAircraftOccurrences({
     state: candidateState,
     aircraftId,
     catalog,
-    fromMinute: Math.max(0, Number(nextBoundaryMinute) - MINUTES_PER_WEEK),
+    fromMinute: Math.max(0, Number(nextBoundaryMinute) - MINUTES_PER_WEEK, rebaseFloor),
     toMinute: maxFrozenArrival + 2 * MINUTES_PER_WEEK,
     includeCarryIn: true,
     committedBeforeMinute: nextBoundaryMinute,
-  });
+  }).filter((occ) => occ.departureMinute >= rebaseFloor);
 
   let finalFlightSafeMinute = 0;
   const lastLeg = retainedLegs[retainedLegs.length - 1];
@@ -2240,6 +2460,27 @@ export function applyCommandBatch(params: {
           };
         }
         workingState = res.value.state;
+        break;
+      }
+
+      case 'RebaseAircraft': {
+        const res = applyRebaseAircraft({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          aircraftId: cmd.aircraftId,
+          newBaseId: cmd.newBaseId,
+          nextBoundaryMinute,
+          catalog,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        touchedAircraftIds.add(cmd.aircraftId);
         break;
       }
     }

@@ -25,6 +25,8 @@ export const BaseErrorReasonSchema = z.enum([
   'BASE_NOT_OWNED',
   'BASE_HAS_AIRCRAFT',
   'CANNOT_CLOSE_LAST_BASE',
+  'SAME_OPERATING_BASE',
+  'AIRCRAFT_HAS_ACTIVE_SCHEDULE',
 ]);
 
 export type BaseErrorReason = z.infer<typeof BaseErrorReasonSchema>;

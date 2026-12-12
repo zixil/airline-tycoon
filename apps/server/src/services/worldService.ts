@@ -12,6 +12,8 @@ import {
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
   type AirlineId,
+  type AirportId,
+  type BatchId,
   type CatalogBundle,
   type CatalogId,
   type CommandBatch,
@@ -999,6 +1001,9 @@ export class WorldService {
         ...(state.settings.coalesceEpochManifests !== undefined
           ? { coalesceEpochManifests: state.settings.coalesceEpochManifests }
           : {}),
+        ...(state.settings.allowAiBaseExpansion !== undefined
+          ? { allowAiBaseExpansion: state.settings.allowAiBaseExpansion }
+          : {}),
       },
       playerAirlineId: playerAirline.id,
       player: {
@@ -1130,6 +1135,7 @@ export class WorldService {
         difficulty: request.difficulty,
         pruneCompletedBookings: request.pruneCompletedBookings ?? true,
         coalesceEpochManifests: request.coalesceEpochManifests ?? true,
+        allowAiBaseExpansion: request.allowAiBaseExpansion ?? true,
         airlines,
       },
       transformInitialState: (initial) => {
@@ -1492,6 +1498,26 @@ export class WorldService {
       Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
     );
 
+    const pendingBatches = await this.persistence.worlds.listPendingCommandBatches(
+      worldId,
+      world.currentVersion,
+    );
+    const pendingRebaseByAircraftId = new Map<
+      string,
+      { readonly newBaseId: AirportId; readonly batchId: BatchId }
+    >();
+    for (const batch of pendingBatches) {
+      for (const env of batch.commands) {
+        if (env.airlineId !== playerAirline.id) continue;
+        if (env.command.kind === 'RebaseAircraft') {
+          pendingRebaseByAircraftId.set(env.command.aircraftId, {
+            newBaseId: env.command.newBaseId,
+            batchId: batch.id,
+          });
+        }
+      }
+    }
+
     const ownAircraft = Object.values(state.fleet)
       .filter((ac) => ac.ownerAirlineId === playerAirline.id)
       .sort((a, b) => compareCodepoint(a.id, b.id));
@@ -1563,6 +1589,7 @@ export class WorldService {
         pendingRevisions: sched ? [...sched.pendingRevisions] : [],
         earliestUnfrozenTransitionMinute: earliest,
         nextOccurrences: nextLegs,
+        pendingRebase: pendingRebaseByAircraftId.get(ac.id) ?? null,
       };
     });
 
