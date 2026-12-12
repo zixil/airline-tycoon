@@ -246,6 +246,14 @@ export interface ReclaimExpiredJobInput {
   readonly newLeaseUntil: Date;
 }
 
+export interface RenewAdvanceJobLeaseInput {
+  readonly worldId: WorldId;
+  readonly jobId: JobId;
+  readonly fencingToken: string;
+  readonly newLeaseUntil: Date;
+  readonly now?: Date;
+}
+
 export interface FailAdvanceJobInput {
   readonly worldId: WorldId;
   readonly jobId: JobId;
@@ -357,6 +365,7 @@ export interface WorldRepository {
   getJob(worldId: WorldId, jobId: JobId): Promise<PersistedJobRecord | null>;
   claimWorld(input: ClaimWorldInput): Promise<WorldRecord>;
   reclaimExpiredAdvanceJob(input: ReclaimExpiredJobInput): Promise<{ world: WorldRecord; job: PersistedJobRecord }>;
+  renewAdvanceJobLease(input: RenewAdvanceJobLeaseInput): Promise<boolean>;
   failAdvanceJob(input: FailAdvanceJobInput): Promise<WorldRecord>;
   commitChunk(input: CommitChunkInput): Promise<WorldRecord>;
   recoverInterruptedRunningState(now?: Date): Promise<InterruptedRecoverySweepResult>;

@@ -26,8 +26,17 @@ interface PendingRequest {
   readonly timer: NodeJS.Timeout;
 }
 
+export const DEFAULT_CONTROL_RPC_TIMEOUT_MS = 30_000;
+export const DEFAULT_COMPUTE_RPC_TIMEOUT_MS = 300_000;
+export const DEFAULT_HYDRATE_RPC_TIMEOUT_MS = 300_000;
+
 export interface WorldWorkerClientOptions {
+  /** Timeout for lightweight control RPCs (`InspectSlot`, `CommitAccepted`, `EvictWorld`, etc.). Default `30_000 ms`. */
   readonly defaultTimeoutMs?: number;
+  /** Timeout for `ComputeChunk` RPCs. Default `Math.max(300_000, defaultTimeoutMs)`. */
+  readonly computeTimeoutMs?: number;
+  /** Timeout for `HydrateWorld` RPCs. Default `Math.max(300_000, defaultTimeoutMs)`. */
+  readonly hydrateTimeoutMs?: number;
   readonly computePoolSize?: number;
 }
 
@@ -39,12 +48,31 @@ export class WorldWorkerClient {
   private worker: Worker | null = null;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly defaultTimeoutMs: number;
+  private readonly computeTimeoutMs: number;
+  private readonly hydrateTimeoutMs: number;
   private readonly computePoolSize: number;
   private closed = false;
 
   public constructor(options?: WorldWorkerClientOptions) {
-    this.defaultTimeoutMs = options?.defaultTimeoutMs ?? 30_000;
+    this.defaultTimeoutMs = options?.defaultTimeoutMs ?? DEFAULT_CONTROL_RPC_TIMEOUT_MS;
+    this.computeTimeoutMs =
+      options?.computeTimeoutMs ?? Math.max(DEFAULT_COMPUTE_RPC_TIMEOUT_MS, this.defaultTimeoutMs);
+    this.hydrateTimeoutMs =
+      options?.hydrateTimeoutMs ?? Math.max(DEFAULT_HYDRATE_RPC_TIMEOUT_MS, this.defaultTimeoutMs);
     this.computePoolSize = Math.max(1, Math.trunc(options?.computePoolSize ?? 1));
+  }
+
+  public resolveTimeoutMs(kind: HostToWorkerRequest['kind'], explicitTimeoutMs?: number): number {
+    if (explicitTimeoutMs !== undefined) {
+      return explicitTimeoutMs;
+    }
+    if (kind === 'ComputeChunk') {
+      return this.computeTimeoutMs;
+    }
+    if (kind === 'HydrateWorld') {
+      return this.hydrateTimeoutMs;
+    }
+    return this.defaultTimeoutMs;
   }
 
   private ensureWorker(): Worker {
@@ -127,10 +155,11 @@ export class WorldWorkerClient {
 
   public request(
     payload: HostToWorkerRequest,
-    timeoutMs = this.defaultTimeoutMs,
+    timeoutMs?: number,
   ): Promise<WorkerToHostMessage> {
     const w = this.ensureWorker();
     const requestId = randomUUID();
+    const effectiveTimeoutMs = this.resolveTimeoutMs(payload.kind, timeoutMs);
     const message = {
       ...payload,
       requestId,
@@ -143,10 +172,10 @@ export class WorldWorkerClient {
         reject(
           new WorkerCommunicationError(
             'WORKER_TIMEOUT',
-            `Timed out waiting for worker response to ${payload.kind} (${requestId})`,
+            `Timed out waiting for worker response to ${payload.kind} after ${String(effectiveTimeoutMs)}ms (${requestId})`,
           ),
         );
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
 
       this.pending.set(requestId, { resolve, reject, timer });
       w.postMessage(message);

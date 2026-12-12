@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import os from 'node:os';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   MINUTES_PER_WEEK,
@@ -99,6 +98,7 @@ import {
   FencedWorldAdvanceCoordinator,
   WorldWorkerClient,
   prepareSharedCatalogMatrices,
+  resolveDefaultComputePoolSize,
   type SharedCatalogMatricesPayload,
   type TurnCommittedHookContext,
 } from '../workers/index.js';
@@ -233,14 +233,13 @@ export class WorldService {
     this.shadowVault = options.shadowVault ?? createShadowVaultForPersistence(options.persistence);
     this.recoveryNotice = options.recoveryNotice ?? null;
     this.logger = options.logger;
-    const computePoolSize = Math.min(8, Math.max(1, os.availableParallelism()));
+    const computePoolSize = resolveDefaultComputePoolSize();
     this.coordinator =
       options.coordinator ??
       new FencedWorldAdvanceCoordinator({
         repo: options.persistence.worlds,
         workerClient: new WorldWorkerClient({
           computePoolSize,
-          defaultTimeoutMs: 120_000,
         }),
         shadowVault: this.shadowVault,
         onTurnCommitted: (ctx) => this.handleTurnCommitted(ctx),

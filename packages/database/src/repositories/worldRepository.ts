@@ -50,6 +50,7 @@ import {
   type PersistedWeeklyReportRecord,
   type PersistedWorldSaveRecord,
   type ReclaimExpiredJobInput,
+  type RenewAdvanceJobLeaseInput,
   type ReplayLog,
   type RestoreWorldFromSaveInput,
   type RollbackWorldToSnapshotInput,
@@ -1240,6 +1241,28 @@ export class DrizzleWorldRepository implements WorldRepository {
           job: mapJobRow(updatedJob),
         };
       });
+    });
+  }
+
+  public async renewAdvanceJobLease(input: RenewAdvanceJobLeaseInput): Promise<boolean> {
+    const now = input.now ?? new Date();
+    return this.serialize(async () => {
+      const updated = await this.db
+        .update(schema.jobs)
+        .set({
+          leaseUntil: input.newLeaseUntil,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.jobs.id, input.jobId),
+            eq(schema.jobs.worldId, input.worldId),
+            eq(schema.jobs.fencingToken, input.fencingToken),
+            inArray(schema.jobs.status, ['PENDING', 'RUNNING']),
+          ),
+        )
+        .returning({ id: schema.jobs.id });
+      return updated.length > 0;
     });
   }
 

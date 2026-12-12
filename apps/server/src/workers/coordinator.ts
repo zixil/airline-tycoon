@@ -85,6 +85,8 @@ export interface ExecuteAdvanceJobOptions {
   readonly maxEventsPerChunk?: number;
   readonly checkpointPolicy?: CheckpointPolicy;
   readonly leaseDurationMs?: number;
+  /** Optional heartbeat renewal cadence while awaiting long worker RPCs; defaults to `max(1_000, floor(leaseDurationMs / 3))` when `leaseDurationMs >= 1_000`. */
+  readonly leaseRenewalIntervalMs?: number;
   readonly alreadyReclaimedFencingToken?: string;
   readonly faultHooks?: AdvanceCoordinatorFaultHooks;
   /** Optional `performance.now()` timestamp when the job was submitted, used to compute `queueWaitMs`. */
@@ -332,6 +334,74 @@ export class FencedWorldAdvanceCoordinator {
       await this.workerClient.request({ kind: 'EvictWorld', worldId }, 2_000);
     } catch {
       // If worker crashed or timed out, a fresh cold worker will spawn on next request.
+    }
+  }
+
+  /**
+   * Keeps the durable advance job lease fresh while awaiting long worker RPCs (`HydrateWorld` / `ComputeChunk`),
+   * fenced strictly by `fencingToken`. Always stops and drains any in-flight renewal before returning so
+   * subsequent `commitChunk` / `failAdvanceJob` transactions never race a heartbeat write.
+   */
+  private async runWithActiveLeaseHeartbeat<T>(params: {
+    readonly worldId: WorldId;
+    readonly jobId: JobId;
+    readonly fencingToken: string;
+    readonly leaseMs: number;
+    readonly leaseRenewalIntervalMs?: number;
+    readonly fn: () => Promise<T>;
+  }): Promise<T> {
+    const { worldId, jobId, fencingToken, leaseMs, leaseRenewalIntervalMs, fn } = params;
+    const shouldRenew = leaseRenewalIntervalMs !== undefined || leaseMs >= 1_000;
+    if (!shouldRenew) {
+      return fn();
+    }
+
+    const intervalMs = Math.max(
+      20,
+      Math.trunc(leaseRenewalIntervalMs ?? Math.max(1_000, Math.floor(leaseMs / 3))),
+    );
+    const heartbeatState: { stopped: boolean; inFlight: Promise<void> | null } = {
+      stopped: false,
+      inFlight: null,
+    };
+
+    const timer = setInterval(() => {
+      if (heartbeatState.stopped || heartbeatState.inFlight !== null) {
+        return;
+      }
+      const renewal = this.repo
+        .renewAdvanceJobLease({
+          worldId,
+          jobId,
+          fencingToken,
+          newLeaseUntil: new Date(Date.now() + leaseMs),
+        })
+        .then((renewed) => {
+          if (!renewed) {
+            heartbeatState.stopped = true;
+            clearInterval(timer);
+          }
+        })
+        .catch(() => {
+          // Non-fatal: the authoritative commitChunk fencing check remains the source of truth.
+        })
+        .finally(() => {
+          if (heartbeatState.inFlight === renewal) {
+            heartbeatState.inFlight = null;
+          }
+        });
+      heartbeatState.inFlight = renewal;
+    }, intervalMs);
+    timer.unref();
+
+    try {
+      return await fn();
+    } finally {
+      heartbeatState.stopped = true;
+      clearInterval(timer);
+      if (heartbeatState.inFlight !== null) {
+        await heartbeatState.inFlight;
+      }
     }
   }
 
@@ -628,7 +698,16 @@ export class FencedWorldAdvanceCoordinator {
         inspected.version !== claimedWorld.currentVersion ||
         inspected.fencingToken !== fencingToken
       ) {
-        const reconciled = await this.reconcileAndHydrateWorker(worldId, fencingToken);
+        const reconciled = await this.runWithActiveLeaseHeartbeat({
+          worldId,
+          jobId,
+          fencingToken,
+          leaseMs,
+          ...(options.leaseRenewalIntervalMs !== undefined
+            ? { leaseRenewalIntervalMs: options.leaseRenewalIntervalMs }
+            : {}),
+          fn: () => this.reconcileAndHydrateWorker(worldId, fencingToken),
+        });
         activeWorld = reconciled.world;
         workerHydrateMs += reconciled.workerHydrateMs;
       }
@@ -706,19 +785,29 @@ export class FencedWorldAdvanceCoordinator {
 
         let computed;
         try {
-          computed = await this.workerClient.request({
-            kind: 'ComputeChunk',
+          computed = await this.runWithActiveLeaseHeartbeat({
             worldId,
-            chunkId,
-            inputVersion,
+            jobId,
             fencingToken,
-            targetMinute,
-            targetPhase,
-            ...(options.maxEventsPerChunk !== undefined
-              ? { maxEvents: options.maxEventsPerChunk }
+            leaseMs,
+            ...(options.leaseRenewalIntervalMs !== undefined
+              ? { leaseRenewalIntervalMs: options.leaseRenewalIntervalMs }
               : {}),
-            ...(pendingBatches.length > 0 ? { commandBatches: pendingBatches } : {}),
-            emitSnapshot: checkpointPolicy === 'every_chunk',
+            fn: () =>
+              this.workerClient.request({
+                kind: 'ComputeChunk',
+                worldId,
+                chunkId,
+                inputVersion,
+                fencingToken,
+                targetMinute,
+                targetPhase,
+                ...(options.maxEventsPerChunk !== undefined
+                  ? { maxEvents: options.maxEventsPerChunk }
+                  : {}),
+                ...(pendingBatches.length > 0 ? { commandBatches: pendingBatches } : {}),
+                emitSnapshot: checkpointPolicy === 'every_chunk',
+              }),
           });
         } catch (workerErr) {
           // Worker crashed or timed out during compute (no DB transaction ran yet):

@@ -117,14 +117,37 @@ function resolveEffectiveDiskCacheDir(
 }
 
 export interface SharedMemoryComputePoolOptions {
-  /** Total parallel slices (`1` = inline single-thread, `N >= 2` = coordinator + `N - 1` persistent OS workers). */
-  readonly workerCount: number;
+  /** Total parallel slices (`1` = inline single-thread, `N >= 2` = coordinator + `N - 1` persistent OS workers). Defaults to `resolveDefaultComputePoolSize()`. */
+  readonly workerCount?: number;
   readonly sliceTimeoutMs?: number;
   readonly initialVarSlabInts?: number;
 }
 
-const DEFAULT_SLICE_TIMEOUT_MS = 120_000;
+const DEFAULT_SLICE_TIMEOUT_MS = 300_000;
 const DEFAULT_INITIAL_VAR_SLAB_INTS = 262_144; // 1 MB per worker slice
+
+/**
+ * Hardware-aware default compute pool sizing (`ADR 0007` ceiling = `4` slices):
+ * - `<= 2` logical CPUs -> `1` (inline; avoids worker thread contention on 1-2 vCPU hosts)
+ * - `3..4` logical CPUs -> `2` (leaves room for Fastify + WorldWorker + DB on 2-core/4-thread SMT CI runners)
+ * - `5..7` logical CPUs -> `3`
+ * - `>= 8` logical CPUs -> `4` (ADR `0007` default ceiling satisfying the `<= 2,048 MB` Tier-L RSS budget)
+ */
+export function resolveDefaultComputePoolSize(
+  availableParallelism: number = os.availableParallelism(),
+): number {
+  const threads = Math.max(1, Math.trunc(availableParallelism));
+  if (threads <= 2) {
+    return 1;
+  }
+  if (threads <= 4) {
+    return 2;
+  }
+  if (threads <= 7) {
+    return 3;
+  }
+  return 4;
+}
 
 /**
  * Persistent `SharedArrayBuffer` + `worker_threads` pure-compute pool (`ARCHITECTURE.md` §3 & §7):
@@ -148,12 +171,15 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
   private readonly coordinatorScratch = new RecaptureSliceScratchWorkspace();
   private closed = false;
 
-  public constructor(options: SharedMemoryComputePoolOptions) {
-    const requested = Math.max(1, Math.min(32, Math.trunc(options.workerCount)));
+  public constructor(options?: SharedMemoryComputePoolOptions) {
+    const requested = Math.max(
+      1,
+      Math.min(32, Math.trunc(options?.workerCount ?? resolveDefaultComputePoolSize())),
+    );
     this.workerCount = requested;
     this.bgWorkerCount = requested - 1;
     this.useSharedMemory = requested > 1 && typeof SharedArrayBuffer !== 'undefined';
-    this.sliceTimeoutMs = options.sliceTimeoutMs ?? DEFAULT_SLICE_TIMEOUT_MS;
+    this.sliceTimeoutMs = options?.sliceTimeoutMs ?? DEFAULT_SLICE_TIMEOUT_MS;
 
     const metaInts = 4 + requested * 4;
     this.metaI32 = new Int32Array(
@@ -172,7 +198,7 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
         : new ArrayBuffer(requested * BigInt64Array.BYTES_PER_ELEMENT),
     );
 
-    const varSlabLen = Math.max(16_384, options.initialVarSlabInts ?? DEFAULT_INITIAL_VAR_SLAB_INTS);
+    const varSlabLen = Math.max(16_384, options?.initialVarSlabInts ?? DEFAULT_INITIAL_VAR_SLAB_INTS);
     for (let i = 0; i < this.bgWorkerCount; i += 1) {
       this.bgVarSlabs.push(
         new Int32Array(
@@ -795,8 +821,7 @@ export function prepareSharedCatalogMatrices(
     }
   }
 
-  const requestedWorkers =
-    options?.workerCount ?? Math.min(8, Math.max(1, os.availableParallelism()));
+  const requestedWorkers = options?.workerCount ?? resolveDefaultComputePoolSize();
   const poolWorkerCount = A >= 120 && requestedWorkers > 1 ? requestedWorkers : 1;
   const tPool = nowMs();
   const pool = new SharedMemoryComputePool({ workerCount: poolWorkerCount });

@@ -61,6 +61,7 @@ import {
   WorldWorkerClient,
   buildServerApp,
   createPersistedWorld,
+  resolveDefaultComputePoolSize,
 } from './index.js';
 
 function computePercentile(sortedSamples: readonly number[], p: number): number {
@@ -152,7 +153,7 @@ function buildTierMLoadTestFixture(): {
     aircraftTypes: [acType],
   };
 
-  const pool = new SharedMemoryComputePool({ workerCount: 4 });
+  const pool = new SharedMemoryComputePool({ workerCount: resolveDefaultComputePoolSize() });
   const { catalog } = pool.prepareCatalogAndStaticDemand(bundle);
   void pool.close();
 
@@ -625,8 +626,7 @@ describe('M5-B: Real worker_threads SharedArrayBuffer Invariance & Concurrent Ti
 
       const persistence = await createPersistence({ driver: 'pglite', pgliteDataDir: 'memory://' });
       const workerClient = new WorldWorkerClient({
-        computePoolSize: 4,
-        defaultTimeoutMs: 120_000,
+        computePoolSize: resolveDefaultComputePoolSize(),
       });
       const coordinator = new FencedWorldAdvanceCoordinator({
         repo: persistence.worlds,
@@ -761,6 +761,6 @@ describe('M5-B: Real worker_threads SharedArrayBuffer Invariance & Concurrent Ti
         await persistence.close();
       }
     },
-    180_000,
+    300_000,
   );
 });
