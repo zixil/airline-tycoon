@@ -152,7 +152,7 @@ const DEFAULT_SETUP_DRAFT: SetupDraftState = {
 const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   assignmentMode: 'existing',
   aircraftId: '',
-  buyTypeId: 'AC_NB_180',
+  buyTypeId: '',
   buyBatchRef: 'new-ac-1',
   bundleEstablishBase: false,
   structureMode: 'chain',

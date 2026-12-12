@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { AircraftCabinConfigSchema } from '../contracts/core.js';
 import {
   AircraftIdSchema,
   AircraftTypeIdSchema,
@@ -64,11 +65,17 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     effectiveFromMinute: z.number().int().min(0),
   }),
   z.object({
+    kind: z.literal('ReconfigureAircraftCabin'),
+    aircraft: AircraftRefSchema,
+    cabinConfig: AircraftCabinConfigSchema,
+  }),
+  z.object({
     kind: z.literal('UpsertService'),
     serviceId: ServiceIdSchema,
     originId: AirportIdSchema,
     destinationId: AirportIdSchema,
     fareCents: z.number().int().min(0),
+    maxBoardedPassengers: z.number().int().min(1).nullable().optional(),
   }),
   z.object({
     kind: z.literal('UpsertThroughService'),

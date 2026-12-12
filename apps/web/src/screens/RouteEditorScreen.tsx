@@ -798,7 +798,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 <select
                   id="route-buy-type"
                   data-testid="route-buy-type"
-                  value={draft.buyTypeId}
+                  value={effectiveAircraftType?.id ?? ''}
                   onChange={(e) => {
                     patchDraft({ buyTypeId: e.target.value });
                   }}

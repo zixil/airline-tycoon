@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 /**
- * Standalone Windows/macOS/Linux Real-World IATA Catalog Generator
+ * Standalone Windows/macOS/Linux Real-World IATA & Commercial Aircraft Catalog Generator
  * Zero external dependencies (requires Node.js 20+).
  *
  * Usage (PowerShell / CMD from repo root):
  *   node scripts\generate-real-iata-catalogs.mjs
  *   node scripts\generate-real-iata-catalogs.mjs --tiers=100,300,1000,3000,5000
+ *   node scripts\generate-real-iata-catalogs.mjs --aircraft-set=all
+ *   node scripts\generate-real-iata-catalogs.mjs --aircraft-set=modern
+ *   node scripts\generate-real-iata-catalogs.mjs --force-extended-fields
  *   node scripts\generate-real-iata-catalogs.mjs --refresh --with-zh
  */
 
@@ -20,7 +23,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const CACHE_DIR = path.join(REPO_ROOT, '.cache', 'open-data');
 const OUT_DIR = path.join(REPO_ROOT, 'data', 'fixtures');
 
-const USER_AGENT = 'AirlineTycoonCatalogBuilder/1.0 (offline-fixture-prep)';
+const USER_AGENT = 'AirlineTycoonCatalogBuilder/2.0 (offline-fixture-prep)';
 
 const DATA_URLS = {
   airportsCsv: 'https://davidmegginson.github.io/ourairports-data/airports.csv',
@@ -49,87 +52,656 @@ const GLOBAL_FLAGSHIP_IATA = new Set([
   'SYD', 'MEL', 'BNE', 'PER', 'AKL', 'NAN',
 ]);
 
-const FALLBACK_AIRCRAFT_TYPES = [
-  {
-    id: 'AC_REG_70',
-    modelCode: 'SYN-R70',
-    manufacturer: 'AeroSynth',
-    name: 'Regional Prop 70',
-    economySeats: 72,
-    rangeMeters: 1800000,
-    cruiseKmh: 540,
-    turnaroundMinutes: 25,
-    fuelBurnKgPerKmMilli: 1800,
-    fixedFuelKgMilli: 150000,
-    maintenanceCentsPerBlockHour: 95000,
-    crewCentsPerBlockHour: 70000,
-    purchasePriceCents: '2200000000',
-    minRunwayLengthMeters: 1400,
-  },
-  {
-    id: 'AC_NB_180',
-    modelCode: 'SYN-N180',
-    manufacturer: 'AeroSynth',
-    name: 'Narrowbody 180',
-    economySeats: 180,
-    rangeMeters: 5800000,
-    cruiseKmh: 840,
-    turnaroundMinutes: 40,
-    fuelBurnKgPerKmMilli: 2650,
-    fixedFuelKgMilli: 320000,
-    maintenanceCentsPerBlockHour: 185000,
-    crewCentsPerBlockHour: 135000,
-    purchasePriceCents: '5200000000',
-    minRunwayLengthMeters: 2000,
-  },
-  {
-    id: 'AC_NB_220LR',
-    modelCode: 'SYN-N220LR',
-    manufacturer: 'AeroSynth',
-    name: 'Narrowbody 220 Long Range',
-    economySeats: 216,
-    rangeMeters: 8200000,
-    cruiseKmh: 860,
-    turnaroundMinutes: 45,
-    fuelBurnKgPerKmMilli: 2850,
-    fixedFuelKgMilli: 360000,
-    maintenanceCentsPerBlockHour: 210000,
-    crewCentsPerBlockHour: 150000,
-    purchasePriceCents: '6800000000',
-    minRunwayLengthMeters: 2300,
-  },
-  {
-    id: 'AC_WB_340',
-    modelCode: 'SYN-W340',
-    manufacturer: 'Continental',
-    name: 'Widebody 340',
-    economySeats: 340,
-    rangeMeters: 14200000,
-    cruiseKmh: 905,
-    turnaroundMinutes: 75,
-    fuelBurnKgPerKmMilli: 5600,
-    fixedFuelKgMilli: 750000,
-    maintenanceCentsPerBlockHour: 420000,
-    crewCentsPerBlockHour: 260000,
-    purchasePriceCents: '14500000000',
-    minRunwayLengthMeters: 2800,
-  },
-];
+// ---------------------------------------------------------------------------
+// Seat Classes & Cabin / Payload-Range / Runway-Elevation Physics Reference
+// ---------------------------------------------------------------------------
+
+/**
+ * Seat hardware mass, average passenger + carry-on + checked baggage mass (zero cargo),
+ * row pitch, lateral seat envelope width, and cabin comfort multiplier.
+ */
+export const SEAT_CLASS_SPECS = Object.freeze({
+  slimline_economy: Object.freeze({
+    id: 'slimline_economy',
+    cabinBucket: 'economy',
+    seatMassKg: 11,
+    paxPlusBagMassKg: 94,
+    pitchCm: 72,
+    lateralEnvelopeCm: 47,
+    comfortMultiplierBps: 9300,
+  }),
+  standard_economy: Object.freeze({
+    id: 'standard_economy',
+    cabinBucket: 'economy',
+    seatMassKg: 15,
+    paxPlusBagMassKg: 100,
+    pitchCm: 79,
+    lateralEnvelopeCm: 50,
+    comfortMultiplierBps: 10000,
+  }),
+  premium_economy: Object.freeze({
+    id: 'premium_economy',
+    cabinBucket: 'premium_economy',
+    seatMassKg: 26,
+    paxPlusBagMassKg: 108,
+    pitchCm: 97,
+    lateralEnvelopeCm: 56,
+    comfortMultiplierBps: 11600,
+  }),
+  regional_business: Object.freeze({
+    id: 'regional_business',
+    cabinBucket: 'business',
+    seatMassKg: 46,
+    paxPlusBagMassKg: 115,
+    pitchCm: 114,
+    lateralEnvelopeCm: 63,
+    comfortMultiplierBps: 13500,
+  }),
+  lie_flat_business: Object.freeze({
+    id: 'lie_flat_business',
+    cabinBucket: 'business',
+    seatMassKg: 85,
+    paxPlusBagMassKg: 118,
+    pitchCm: 152,
+    lateralEnvelopeCm: 78,
+    comfortMultiplierBps: 16500,
+  }),
+  first_suite: Object.freeze({
+    id: 'first_suite',
+    cabinBucket: 'first',
+    seatMassKg: 145,
+    paxPlusBagMassKg: 126,
+    pitchCm: 208,
+    lateralEnvelopeCm: 102,
+    comfortMultiplierBps: 20500,
+  }),
+});
+
+/**
+ * 144 multi-decade commercial passenger aircraft specifications (1970s-2020s):
+ * [code, icaoTypeCode, manufacturer, family, name, category, introYear, inProduction,
+ *  engineCount, engType ('TP'|'TF'|'SS'), stdSeats, maxExitSeats, designRangeKm,
+ *  cruiseKmh, turnaroundMinutes, marketPriceMUsd, takeoffRunwayMtowSlMeters,
+ *  landingRunwayMlwSlMeters, operatingEmptyWeightKg, maxZeroFuelWeightKg,
+ *  maxLandingWeightKg, maxTakeoffWeightKg, maxFuelCapacityKg, cabinWidthCm,
+ *  aisleCount, standardEconomyAbreast, maxEconomyAbreast, serviceCeilingMeters,
+ *  highPlateauCertified]
+ */
+const AIRCRAFT_SPECS_CSV_PATH = path.join(__dirname, 'real-aircraft-specs.csv');
+
+function loadRawRealAircraftSpecs(csvPath = AIRCRAFT_SPECS_CSV_PATH) {
+  const rawText = fs
+    .readFileSync(csvPath, 'utf8')
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n');
+
+  const records = parseCsvObjects(rawText);
+  if (records.length === 0) {
+    throw new Error(`No aircraft rows found in ${csvPath}`);
+  }
+
+  return records.map((row, index) => {
+    const rowLabel = row.code?.trim() || `row ${index + 2}`;
+
+    const reqStr = (key) => {
+      const val = (row[key] ?? '').trim();
+      if (!val) throw new Error(`[real-aircraft-specs.csv:rowLabel]Missing"{key}"`);
+      return val;
+    };
+    const reqInt = (key) => {
+      const val = Number.parseInt((row[key] ?? '').trim(), 10);
+      if (!Number.isFinite(val)) {
+        throw new Error(`[real-aircraft-specs.csv:rowLabel]Invalidinteger"{key}": "${row[key]}"`);
+      }
+      return val;
+    };
+    const reqFloat = (key) => {
+      const val = Number.parseFloat((row[key] ?? '').trim());
+      if (!Number.isFinite(val)) {
+        throw new Error(`[real-aircraft-specs.csv:rowLabel]Invalidnumber"{key}": "${row[key]}"`);
+      }
+      return val;
+    };
+    const reqBool = (key) => {
+      const raw = (row[key] ?? '').trim().toLowerCase();
+      if (raw === 'true' || raw === '1') return true;
+      if (raw === 'false' || raw === '0') return false;
+      throw new Error(`[real-aircraft-specs.csv:rowLabel]Invalidboolean"{key}": "${row[key]}"`);
+    };
+
+    return [
+      reqStr('code'),
+      reqStr('icaoTypeCode'),
+      reqStr('manufacturer'),
+      reqStr('family'),
+      reqStr('name'),
+      reqStr('category'),
+      reqInt('introYear'),
+      reqBool('inProduction'),
+      reqInt('engineCount'),
+      reqStr('engType'),
+      reqInt('economySeats'),
+      reqInt('maxExitSeats'),
+      reqInt('designRangeKm'),
+      reqInt('cruiseKmh'),
+      reqInt('turnaroundMinutes'),
+      reqFloat('marketPriceMUsd'),
+      reqInt('takeoffRunwayMtowSlMeters'),
+      reqInt('landingRunwayMlwSlMeters'),
+      reqInt('operatingEmptyWeightKg'),
+      reqInt('maxZeroFuelWeightKg'),
+      reqInt('maxLandingWeightKg'),
+      reqInt('maxTakeoffWeightKg'),
+      reqInt('maxFuelCapacityKg'),
+      reqInt('cabinWidthCm'),
+      reqInt('aisleCount'),
+      reqInt('standardEconomyAbreast'),
+      reqInt('maxEconomyAbreast'),
+      reqInt('serviceCeilingMeters'),
+      reqBool('highPlateauCertified'),
+    ];
+  });
+}
+
+const RAW_REAL_AIRCRAFT_SPECS = loadRawRealAircraftSpecs();
+
+function classifyAirportPlateauCategory(elevationMeters) {
+  if (elevationMeters >= 2438) return 'high_plateau';
+  if (elevationMeters >= 1524) return 'plateau';
+  return 'standard';
+}
+
+/**
+ * Computes maximum allowed seats abreast for a given seat class and fuselage geometry.
+ */
+export function computeMaxSeatsAbreastForClass(aircraft, seatClassId) {
+  const seatSpec = SEAT_CLASS_SPECS[seatClassId];
+  if (!seatSpec) throw new Error(`Unknown seat class: ${seatClassId}`);
+  if (seatClassId === 'slimline_economy') return aircraft.maxEconomyAbreast;
+  if (seatClassId === 'standard_economy') return aircraft.standardEconomyAbreast;
+
+  const minAisleCm = aircraft.cabinWidthCm < 200 ? 34 : aircraft.aisleCount === 2 ? 88 : 46;
+  const usableWidthCm = Math.max(50, aircraft.cabinWidthCm - minAisleCm);
+  const geometricMax = Math.max(1, Math.floor(usableWidthCm / seatSpec.lateralEnvelopeCm));
+  return Math.min(aircraft.maxEconomyAbreast, geometricMax);
+}
+
+/**
+ * Evaluates configured Operating Empty Weight (OEW), floor-length validity,
+ * and Zero-Fuel Weight (ZFW) for any cabin configuration and boarded/capped passenger count.
+ *
+ * layoutSections: Array<{ seatClassId: string, seats: number, abreast?: number, boardedPax?: number }>
+ */
+export function computeConfiguredCabinStats(aircraft, layoutSections) {
+  let seatFixtureMassKg = 0;
+  let boardedPaxMassKg = 0;
+  let floorLengthUsedCm = 0;
+  let totalSeats = 0;
+  let totalBoardedPax = 0;
+
+  for (const sec of layoutSections) {
+    const count = Math.max(0, Math.trunc(sec.seats || 0));
+    if (count === 0) continue;
+    const spec = SEAT_CLASS_SPECS[sec.seatClassId];
+    if (!spec) throw new Error(`Unknown seatClassId: ${sec.seatClassId}`);
+
+    const maxAbreast = computeMaxSeatsAbreastForClass(aircraft, sec.seatClassId);
+    const abreast = sec.abreast
+      ? Math.max(1, Math.min(maxAbreast, Math.trunc(sec.abreast)))
+      : maxAbreast;
+    const rows = Math.ceil(count / abreast);
+    const boarded =
+      sec.boardedPax === undefined
+        ? count
+        : Math.max(0, Math.min(count, Math.trunc(sec.boardedPax)));
+
+    totalSeats += count;
+    totalBoardedPax += boarded;
+    seatFixtureMassKg += count * spec.seatMassKg;
+    boardedPaxMassKg += boarded * spec.paxPlusBagMassKg;
+    floorLengthUsedCm += rows * spec.pitchCm;
+  }
+
+  const configuredOewKg = aircraft.bareEmptyWeightKg + seatFixtureMassKg;
+  const zeroFuelWeightKg = configuredOewKg + boardedPaxMassKg;
+  const validExitLimit = totalSeats <= aircraft.maxExitSeats;
+  const validFloorLength = floorLengthUsedCm <= aircraft.cabinLengthCm;
+  const validMzfw = zeroFuelWeightKg <= aircraft.maxZeroFuelWeightKg;
+
+  return {
+    totalSeats,
+    totalBoardedPax,
+    seatFixtureMassKg,
+    boardedPaxMassKg,
+    configuredOewKg,
+    zeroFuelWeightKg,
+    floorLengthUsedCm,
+    valid: validExitLimit && validFloorLength && validMzfw,
+    validExitLimit,
+    validFloorLength,
+    validMzfw,
+  };
+}
+
+/**
+ * Elevation runway multiplier K_to(h) and K_ldg(h) (altitude in meters).
+ * Models air-density true-airspeed & thrust lapse (~7-8% per 305 m near sea level,
+ * steepening at high-plateau elevations >= 2,438 m).
+ */
+export function computeTakeoffElevationMultiplier(elevationMeters) {
+  const hKm = Math.max(0, elevationMeters) / 1000;
+  return 1 + 0.23 * hKm + 0.025 * hKm * hKm;
+}
+
+export function computeLandingElevationMultiplier(elevationMeters) {
+  const hKm = Math.max(0, elevationMeters) / 1000;
+  return 1 + 0.14 * hKm + 0.012 * hKm * hKm;
+}
+
+/**
+ * Computes required takeoff & landing runway lengths for a specific TOW, LW, and airport elevations.
+ */
+export function computeRequiredRunwayMeters(
+  aircraft,
+  takeoffWeightKg,
+  landingWeightKg,
+  originElevationMeters = 0,
+  destElevationMeters = 0,
+) {
+  const towRatio = Math.min(1.25, Math.max(0.4, takeoffWeightKg / aircraft.maxTakeoffWeightKg));
+  const lwRatio = Math.min(1.25, Math.max(0.4, landingWeightKg / aircraft.maxLandingWeightKg));
+
+  const requiredTakeoffRunwayMeters = Math.ceil(
+    aircraft.takeoffRunwayMtowSlMeters *
+      (0.15 + 0.85 * towRatio * towRatio) *
+      computeTakeoffElevationMultiplier(originElevationMeters),
+  );
+  const requiredLandingRunwayMeters = Math.ceil(
+    aircraft.landingRunwayMlwSlMeters *
+      (0.35 + 0.65 * lwRatio) *
+      computeLandingElevationMultiplier(destElevationMeters),
+  );
+
+  return { requiredTakeoffRunwayMeters, requiredLandingRunwayMeters };
+}
+
+/**
+ * Computes effective MTOW, effective MLW, and maximum allowed route distance (meters)
+ * given Zero-Fuel Weight (from cabin seats + capped/boarded passengers) and origin/dest airports.
+ */
+export function computeAllowedFlightEnvelope(
+  aircraft,
+  zeroFuelWeightKg,
+  originAirport = { elevationMeters: 0, longestRunwayMeters: 99999 },
+  destAirport = { elevationMeters: 0, longestRunwayMeters: 99999 },
+) {
+  if (zeroFuelWeightKg > aircraft.maxZeroFuelWeightKg) {
+    return { allowed: false, reason: 'mzfw_exceeded', maxAllowedDistanceMeters: 0 };
+  }
+
+  const origElev = Math.max(0, originAirport.elevationMeters || 0);
+  const destElev = Math.max(0, destAirport.elevationMeters || 0);
+
+  // Destination runway-limited & structural MLW
+  const kLdg = computeLandingElevationMultiplier(destElev);
+  const ldgRunwayRatio = (destAirport.longestRunwayMeters || 99999) / (aircraft.landingRunwayMlwSlMeters * kLdg);
+  const mlwRunwayKg =
+    ldgRunwayRatio >= 1
+      ? aircraft.maxLandingWeightKg
+      : ldgRunwayRatio <= 0.35
+        ? 0
+        : Math.floor(aircraft.maxLandingWeightKg * ((ldgRunwayRatio - 0.35) / 0.65));
+  const effectiveMlwKg = Math.min(aircraft.maxLandingWeightKg, mlwRunwayKg);
+
+  const reserveFuelKg = Math.ceil((zeroFuelWeightKg * aircraft.reserveFuelFractionPpm) / 1_000_000);
+  const plannedLandingWeightKg = zeroFuelWeightKg + reserveFuelKg;
+  if (plannedLandingWeightKg > effectiveMlwKg) {
+    return {
+      allowed: false,
+      reason: 'mlw_or_dest_runway_exceeded',
+      effectiveMlwKg,
+      plannedLandingWeightKg,
+      maxAllowedDistanceMeters: 0,
+    };
+  }
+
+  // Origin runway-limited, WAT climb-limited, and structural MTOW
+  const kTo = computeTakeoffElevationMultiplier(origElev);
+  const toRunwayRatio = (originAirport.longestRunwayMeters || 99999) / (aircraft.takeoffRunwayMtowSlMeters * kTo);
+  const mtowRunwayKg =
+    toRunwayRatio >= 1
+      ? aircraft.maxTakeoffWeightKg
+      : toRunwayRatio <= 0.15
+        ? 0
+        : Math.floor(aircraft.maxTakeoffWeightKg * Math.sqrt((toRunwayRatio - 0.15) / 0.85));
+
+  const excessWatAlt = Math.max(0, origElev - aircraft.watFlatRatedAltitudeMeters);
+  const watPenaltyFraction = (excessWatAlt * aircraft.watClimbWeightLossPpmPerMeter) / 1_000_000;
+  const mtowWatClimbKg = Math.floor(aircraft.maxTakeoffWeightKg * Math.max(0.45, 1 - watPenaltyFraction));
+
+  const effectiveMtowKg = Math.min(aircraft.maxTakeoffWeightKg, mtowRunwayKg, mtowWatClimbKg);
+  const maxBrakeReleaseTowKg = Math.min(
+    effectiveMtowKg,
+    zeroFuelWeightKg + aircraft.maxFuelCapacityKg - aircraft.taxiFuelKg,
+  );
+
+  const landingFuelKg = Math.ceil((plannedLandingWeightKg * aircraft.landingFuelFractionPpm) / 1_000_000);
+  const weightTodKg = plannedLandingWeightKg + landingFuelKg;
+  const weightTocMaxKg = maxBrakeReleaseTowKg * (1 - aircraft.climbFuelFractionPpm / 1_000_000);
+
+  if (weightTocMaxKg <= weightTodKg) {
+    return {
+      allowed: false,
+      reason: 'mtow_or_origin_runway_exceeded',
+      effectiveMtowKg,
+      effectiveMlwKg,
+      maxAllowedDistanceMeters: 0,
+    };
+  }
+
+  const maxAllowedDistanceMeters = Math.floor(
+    aircraft.breguetRangeKm * 1000 * Math.log(weightTocMaxKg / weightTodKg),
+  );
+
+  return {
+    allowed: true,
+    effectiveMtowKg,
+    effectiveMlwKg,
+    maxBrakeReleaseTowKg,
+    plannedLandingWeightKg,
+    reserveFuelKg,
+    maxAllowedDistanceMeters,
+  };
+}
+
+/**
+ * Computes exact mission takeoff, cruise, landing, and reserve fuel (in kg) for distanceMeters
+ * and actual boarded Zero-Fuel Weight.
+ */
+export function computeBlockFuelBurnKg(aircraft, zeroFuelWeightKg, distanceMeters) {
+  const reserveFuelKg = Math.ceil((zeroFuelWeightKg * aircraft.reserveFuelFractionPpm) / 1_000_000);
+  const landingWeightKg = zeroFuelWeightKg + reserveFuelKg;
+  const landingFuelKg = Math.ceil((landingWeightKg * aircraft.landingFuelFractionPpm) / 1_000_000);
+  const weightTodKg = landingWeightKg + landingFuelKg;
+
+  const distKm = Math.max(0, distanceMeters) / 1000;
+  const weightTocKg = weightTodKg * Math.exp(distKm / aircraft.breguetRangeKm);
+  const cruiseFuelKg = Math.ceil(weightTocKg - weightTodKg);
+
+  const brakeReleaseTowKg = Math.ceil(weightTocKg / (1 - aircraft.climbFuelFractionPpm / 1_000_000));
+  const climbFuelKg = Math.max(0, brakeReleaseTowKg - Math.floor(weightTocKg));
+  const takeoffAndLandingFuelKg = aircraft.taxiFuelKg + climbFuelKg + landingFuelKg;
+  const tripFuelBurnKg = takeoffAndLandingFuelKg + cruiseFuelKg;
+  const upliftFuelKg = tripFuelBurnKg + reserveFuelKg;
+
+  return {
+    brakeReleaseTowKg,
+    landingWeightKg,
+    takeoffAndLandingFuelKg,
+    cruiseFuelKg,
+    tripFuelBurnKg,
+    reserveFuelKg,
+    upliftFuelKg,
+  };
+}
+
+/**
+ * Builds the calibrated real-world aircraft catalog entries.
+ */
+export function buildRealAircraftCatalog(options = {}) {
+  const {
+    idPrefix = 'AC_',
+    onlyInProduction = false,
+    templateSample = null,
+  } = options;
+
+  const propulsionLabelByCode = {
+    TP: 'turboprop',
+    TF: 'turbofan',
+    SS: 'supersonic',
+  };
+
+  const specs = onlyInProduction
+    ? RAW_REAL_AIRCRAFT_SPECS.filter((row) => row[7] === true)
+    : RAW_REAL_AIRCRAFT_SPECS;
+
+  return specs.map((row) => {
+    const [
+      code,
+      icaoTypeCode,
+      manufacturer,
+      family,
+      name,
+      category,
+      introYear,
+      inProduction,
+      engineCount,
+      engType,
+      economySeats,
+      maxExitSeats,
+      designRangeKm,
+      cruiseKmh,
+      turnaroundMinutes,
+      marketPriceMUsd,
+      takeoffRunwayMtowSlMeters,
+      landingRunwayMlwSlMeters,
+      operatingEmptyWeightKg,
+      maxZeroFuelWeightKg,
+      maxLandingWeightKg,
+      maxTakeoffWeightKg,
+      maxFuelCapacityKg,
+      cabinWidthCm,
+      aisleCount,
+      standardEconomyAbreast,
+      maxEconomyAbreast,
+      serviceCeilingMeters,
+      highPlateauCertified,
+    ] = row;
+
+    const defaultSeatFixtureKg = economySeats * SEAT_CLASS_SPECS.standard_economy.seatMassKg;
+    const bareEmptyWeightKg = operatingEmptyWeightKg - defaultSeatFixtureKg;
+
+    const stdRows = Math.ceil(economySeats / standardEconomyAbreast);
+    const maxRows = Math.ceil(maxExitSeats / maxEconomyAbreast);
+    const cabinLengthCm = Math.max(
+      stdRows * SEAT_CLASS_SPECS.standard_economy.pitchCm,
+      maxRows * SEAT_CLASS_SPECS.slimline_economy.pitchCm,
+    );
+
+    let taxiFuelKg;
+    let climbFuelFractionPpm;
+    let landingFuelFractionPpm;
+    let reserveFuelFractionPpm;
+    if (engType === 'TP') {
+      taxiFuelKg = Math.max(12, Math.round(maxTakeoffWeightKg * 0.003));
+      climbFuelFractionPpm = 15000;
+      landingFuelFractionPpm = 4500;
+      reserveFuelFractionPpm = 35000;
+    } else if (engType === 'SS') {
+      taxiFuelKg = 950;
+      climbFuelFractionPpm = 65000;
+      landingFuelFractionPpm = 12000;
+      reserveFuelFractionPpm = 65000;
+    } else {
+      taxiFuelKg = Math.max(55, Math.round(maxTakeoffWeightKg * 0.0024));
+      climbFuelFractionPpm = 22000;
+      landingFuelFractionPpm = 6000;
+      reserveFuelFractionPpm = 42000;
+    }
+
+    const designPaxMassKg = economySeats * SEAT_CLASS_SPECS.standard_economy.paxPlusBagMassKg;
+    const zfwDesignKg = Math.min(maxZeroFuelWeightKg, operatingEmptyWeightKg + designPaxMassKg);
+    const wLandDesignKg = zfwDesignKg * (1 + reserveFuelFractionPpm / 1_000_000);
+    const wTodDesignKg = wLandDesignKg * (1 + landingFuelFractionPpm / 1_000_000);
+    const towDesignKg = Math.min(maxTakeoffWeightKg, zfwDesignKg + maxFuelCapacityKg - taxiFuelKg);
+    const wTocDesignKg = towDesignKg * (1 - climbFuelFractionPpm / 1_000_000);
+
+    const breguetRangeKm = Math.round(designRangeKm / Math.log(wTocDesignKg / wTodDesignKg));
+
+    // Max-fuel ferry / minimum-payload range ceiling (with 0 passengers)
+    const wTodEmptyKg =
+      operatingEmptyWeightKg *
+      (1 + reserveFuelFractionPpm / 1_000_000) *
+      (1 + landingFuelFractionPpm / 1_000_000);
+    const towEmptyMaxFuelKg = Math.min(
+      maxTakeoffWeightKg,
+      operatingEmptyWeightKg + maxFuelCapacityKg - taxiFuelKg,
+    );
+    const wTocEmptyKg = towEmptyMaxFuelKg * (1 - climbFuelFractionPpm / 1_000_000);
+    const maxFuelRangeMeters = Math.floor(
+      breguetRangeKm * 1000 * Math.log(wTocEmptyKg / wTodEmptyKg),
+    );
+
+    // High-altitude WAT (Weight-Altitude-Temperature) climb-limit curve
+    const watFlatRatedAltitudeMeters = highPlateauCertified
+      ? 1850
+      : engType === 'TP'
+        ? 1100
+        : engineCount >= 4
+          ? 1250
+          : 1450;
+    const watClimbWeightLossPpmPerMeter = highPlateauCertified
+      ? 68
+      : engType === 'TP'
+        ? 95
+        : engineCount === 4
+          ? 105
+          : 85;
+
+    // Linear legacy fuel rates calibrated directly to the mid-cruise Breguet curve
+    const midCruiseWeightKg = 0.5 * (wTocDesignKg + wTodDesignKg);
+    const fuelBurnKgPerKmMilli = Math.max(
+      120,
+      Math.round((midCruiseWeightKg / breguetRangeKm) * 1000),
+    );
+    // Excess fixed takeoff + climb + taxi + approach fuel above horizontal cruise burn
+    const fixedFuelKgMilli = Math.max(
+      25000,
+      Math.round((taxiFuelKg + maxTakeoffWeightKg * (engType === 'SS' ? 0.018 : 0.0022)) * 1000),
+    );
+
+    // Calibrated maintenance & crew block-hour costs matching catalog-mvp-100-v1 economics
+    const oewTons = operatingEmptyWeightKg / 1000;
+    const engineFactor = engineCount === 1 ? 0.82 : engineCount === 2 ? 1.0 : engineCount === 3 ? 1.14 : 1.24;
+    const eraMaintFactor = introYear < 1985 ? 1.18 : introYear < 2000 ? 1.09 : introYear < 2014 ? 1.0 : 0.94;
+    const rawMaintCents =
+      (26000 + Math.pow(oewTons, 0.82) * 5300 + economySeats * 220) *
+      engineFactor *
+      eraMaintFactor *
+      (engType === 'SS' ? 2.4 : 1.0);
+    const maintenanceCentsPerBlockHour = Math.round(rawMaintCents / 500) * 500;
+
+    const cabinCrewCount = economySeats <= 19 ? 0 : Math.ceil(economySeats / 50);
+    const flightEngineerFactor = introYear < 1984 && economySeats >= 140 ? 1.15 : 1.0;
+    const pilotBaseCents =
+      category === 'light'
+        ? 34000
+        : category === 'regional'
+          ? 52000
+          : category === 'narrowbody'
+            ? 88000
+            : category === 'widebody'
+              ? 148000
+              : 185000;
+    const rawCrewCents = (pilotBaseCents * flightEngineerFactor) + cabinCrewCount * 12500;
+    const crewCentsPerBlockHour = Math.round(rawCrewCents / 500) * 500;
+
+    const purchasePriceCents = (BigInt(Math.round(marketPriceMUsd * 1000)) * 100000n).toString();
+
+    const entry = {
+      id: `${idPrefix}${code}`,
+      modelCode: code.replace(/_/g, '-'),
+      icaoTypeCode,
+      manufacturer,
+      family,
+      name,
+      category,
+      introYear,
+      inProduction,
+      engineCount,
+      propulsionType: propulsionLabelByCode[engType],
+      economySeats,
+      maxExitSeats,
+      rangeMeters: designRangeKm * 1000,
+      maxFuelRangeMeters,
+      cruiseKmh,
+      turnaroundMinutes,
+      fuelBurnKgPerKmMilli,
+      fixedFuelKgMilli,
+      maintenanceCentsPerBlockHour,
+      crewCentsPerBlockHour,
+      purchasePriceCents,
+      minRunwayLengthMeters: takeoffRunwayMtowSlMeters,
+      takeoffRunwayMtowSlMeters,
+      landingRunwayMlwSlMeters,
+      bareEmptyWeightKg,
+      operatingEmptyWeightKg,
+      maxZeroFuelWeightKg,
+      maxLandingWeightKg,
+      maxTakeoffWeightKg,
+      maxFuelCapacityKg,
+      cabinLengthCm,
+      cabinWidthCm,
+      aisleCount,
+      standardEconomyAbreast,
+      maxEconomyAbreast,
+      defaultCabinLayout: {
+        slimline_economy: 0,
+        standard_economy: economySeats,
+        premium_economy: 0,
+        regional_business: 0,
+        lie_flat_business: 0,
+        first_suite: 0,
+      },
+      breguetRangeKm,
+      taxiFuelKg,
+      climbFuelFractionPpm,
+      landingFuelFractionPpm,
+      reserveFuelFractionPpm,
+      watFlatRatedAltitudeMeters,
+      watClimbWeightLossPpmPerMeter,
+      serviceCeilingMeters,
+      highPlateauCertified,
+    };
+
+    // Backfill any unanticipated required keys if present on the repo's template fixture
+    if (templateSample && typeof templateSample === 'object') {
+      for (const [k, v] of Object.entries(templateSample)) {
+        if (!(k in entry)) {
+          entry[k] = v;
+        }
+      }
+    }
+
+    return entry;
+  });
+}
 
 // ---------------------------------------------------------------------------
 // CLI Arguments
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  let tiers = [100, 300, 1000, 3000, 5000];
+  let tiers = [5000];
   let refresh = false;
   let withZh = false;
   let outDir = OUT_DIR;
+  let aircraftSet = 'all';
+  let forceExtendedFields = false;
 
   for (const arg of argv) {
     if (arg === '--refresh') refresh = true;
     else if (arg === '--with-zh') withZh = true;
-    else if (arg.startsWith('--tiers=')) {
+    else if (arg === '--force-extended-fields') forceExtendedFields = true;
+    else if (arg.startsWith('--aircraft-set=')) {
+      const val = arg.slice('--aircraft-set='.length).trim().toLowerCase();
+      if (['all', 'modern', 'template'].includes(val)) {
+        aircraftSet = val;
+      } else {
+        throw new Error(`Invalid --aircraft-set="${val}". Expected all, modern, or template.`);
+      }
+    } else if (arg.startsWith('--tiers=')) {
       tiers = arg
         .slice('--tiers='.length)
         .split(',')
@@ -141,7 +713,7 @@ function parseArgs(argv) {
   }
   tiers = Array.from(new Set(tiers)).sort((a, b) => a - b);
   if (tiers.length === 0) throw new Error('No valid --tiers specified.');
-  return { tiers, refresh, withZh, outDir };
+  return { tiers, refresh, withZh, outDir, aircraftSet, forceExtendedFields };
 }
 
 // ---------------------------------------------------------------------------
@@ -364,11 +936,12 @@ function allocateMetroCatchment(totalPopulation, members) {
 }
 
 // ---------------------------------------------------------------------------
-// Repo Inspection (Aircraft Types, Allowed Regions & Optional Simulation Helpers)
+// Repo Inspection & Strict-Schema Auto-Adaptation
 // ---------------------------------------------------------------------------
 
-async function loadRepoConventions() {
-  let aircraftTypes = FALLBACK_AIRCRAFT_TYPES;
+async function loadRepoConventions(aircraftSet = 'all') {
+  let templateAircraftTypes = null;
+  let idPrefix = 'AC_';
   let supportsMiddleEastRegion = false;
   let allowNegativeElevation = false;
 
@@ -379,14 +952,33 @@ async function loadRepoConventions() {
   if (templatePath) {
     const parsed = JSON.parse(fs.readFileSync(templatePath, 'utf8'));
     if (Array.isArray(parsed.aircraftTypes) && parsed.aircraftTypes.length > 0) {
-      aircraftTypes = parsed.aircraftTypes;
-      console.log(`  [repo] Loaded ${aircraftTypes.length} aircraftTypes from ${path.basename(templatePath)}`);
+      templateAircraftTypes = parsed.aircraftTypes;
+      const sampleId = String(parsed.aircraftTypes[0]?.id || '');
+      if (sampleId.startsWith('ACT_')) idPrefix = 'ACT_';
+      else if (sampleId.startsWith('AC_')) idPrefix = 'AC_';
     }
     if (Array.isArray(parsed.airports)) {
       const regions = new Set(parsed.airports.map((a) => a.region));
       if (regions.has('ME')) supportsMiddleEastRegion = true;
       if (parsed.airports.some((a) => a.elevationMeters < 0)) allowNegativeElevation = true;
     }
+  }
+
+  const fullRealAircraftTypes = buildRealAircraftCatalog({
+    idPrefix,
+    onlyInProduction: aircraftSet === 'modern',
+    templateSample: templateAircraftTypes?.[0] ?? null,
+  });
+
+  let aircraftTypes;
+  if (aircraftSet === 'template' && templateAircraftTypes) {
+    aircraftTypes = templateAircraftTypes;
+    console.log(`  [aircraft] Using ${aircraftTypes.length} legacy template aircraftTypes`);
+  } else {
+    aircraftTypes = fullRealAircraftTypes;
+    console.log(
+      `  [aircraft] Generated ${aircraftTypes.length} real commercial aircraft (${aircraftSet} set, prefix=${idPrefix})`,
+    );
   }
 
   let CatalogBundleSchema = null;
@@ -403,7 +995,7 @@ async function loadRepoConventions() {
         supportsMiddleEastRegion = sharedMod.RegionSchema.options.includes('ME');
       }
     } catch {
-      // Proceed with fallback conventions if dist is not built yet
+      // Proceed without dist schema if packages/shared is not built yet
     }
   }
 
@@ -415,16 +1007,88 @@ async function loadRepoConventions() {
         estimateCapacityFn = simMod.estimateAirportRunwayCapacity;
       }
     } catch {
-      // Proceed with built-in capacity formula matching catalog-m0-v1.json
+      // Proceed with built-in capacity formula
     }
   }
 
   return {
     aircraftTypes,
+    fullRealAircraftTypes,
     supportsMiddleEastRegion,
     allowNegativeElevation,
     CatalogBundleSchema,
     estimateCapacityFn,
+  };
+}
+
+/**
+ * Validates bundle against CatalogBundleSchema if built. If the repo's Zod schema currently
+ * uses .strict() and rejects newly added extended physics keys before packages/shared is updated,
+ * strips only the unrecognized keys (unless forceExtendedFields is set) and returns the list of
+ * stripped keys so a sidecar physics file can be emitted cleanly.
+ */
+function validateAndAdaptBundle(bundle, CatalogBundleSchema, forceExtendedFields = false) {
+  if (!CatalogBundleSchema || forceExtendedFields) {
+    return { bundle, strippedAircraftKeys: [], strippedAirportKeys: [] };
+  }
+
+  const probe = {
+    ...bundle,
+    airports: bundle.airports.slice(0, 1),
+    aircraftTypes: bundle.aircraftTypes.slice(0, 1),
+  };
+  const check = CatalogBundleSchema.safeParse(probe);
+  if (check.success) {
+    CatalogBundleSchema.parse(bundle);
+    return { bundle, strippedAircraftKeys: [], strippedAirportKeys: [] };
+  }
+
+  const strippedAircraftSet = new Set();
+  const strippedAirportSet = new Set();
+  for (const issue of check.error.issues) {
+    if (issue.code === 'unrecognized_keys' && Array.isArray(issue.keys)) {
+      if (issue.path[0] === 'aircraftTypes') {
+        for (const k of issue.keys) strippedAircraftSet.add(k);
+      } else if (issue.path[0] === 'airports') {
+        for (const k of issue.keys) strippedAirportSet.add(k);
+      }
+    }
+  }
+
+  if (strippedAircraftSet.size === 0 && strippedAirportSet.size === 0) {
+    // Genuine validation failure on a core field — throw full Zod error
+    CatalogBundleSchema.parse(bundle);
+  }
+
+  const adaptedAirports =
+    strippedAirportSet.size > 0
+      ? bundle.airports.map((a) => {
+          const copy = { ...a };
+          for (const k of strippedAirportSet) delete copy[k];
+          return copy;
+        })
+      : bundle.airports;
+
+  const adaptedAircraftTypes =
+    strippedAircraftSet.size > 0
+      ? bundle.aircraftTypes.map((ac) => {
+          const copy = { ...ac };
+          for (const k of strippedAircraftSet) delete copy[k];
+          return copy;
+        })
+      : bundle.aircraftTypes;
+
+  const adaptedBundle = {
+    ...bundle,
+    airports: adaptedAirports,
+    aircraftTypes: adaptedAircraftTypes,
+  };
+  CatalogBundleSchema.parse(adaptedBundle);
+
+  return {
+    bundle: adaptedBundle,
+    strippedAircraftKeys: Array.from(strippedAircraftSet),
+    strippedAirportKeys: Array.from(strippedAirportSet),
   };
 }
 
@@ -504,11 +1168,13 @@ async function buildZhGeographyFile(selectedAirports, refresh) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const { tiers, refresh, withZh, outDir } = parseArgs(process.argv.slice(2));
+  const { tiers, refresh, withZh, outDir, aircraftSet, forceExtendedFields } = parseArgs(
+    process.argv.slice(2),
+  );
   const maxTier = Math.max(...tiers);
 
-  console.log('1. Inspecting repository conventions...');
-  const repo = await loadRepoConventions();
+  console.log('1. Inspecting repository conventions & building real aircraft catalog...');
+  const repo = await loadRepoConventions(aircraftSet);
 
   console.log('2. Fetching / reading cached open datasets...');
   const [
@@ -689,7 +1355,7 @@ async function main() {
 
   const candidates = Array.from(bestByIata.values());
   console.log(`  [airports] Eligible unique commercial IATA candidates: ${candidates.length}`);
-  const effectiveMaxTier = Math.min(candidates.length, maxTier)
+  const effectiveMaxTier = Math.min(candidates.length, maxTier);
 
   // Assign unique 4-letter uppercase ICAO codes
   const usedIcao = new Set();
@@ -916,8 +1582,11 @@ async function main() {
     cursors.set(bestRegion, idx + 1);
   }
 
-  console.log('7. Emitting nested CatalogBundle fixtures with ISO country codes...');
+  console.log('7. Emitting nested CatalogBundle fixtures with ISO country codes & real aircraft...');
   fs.mkdirSync(outDir, { recursive: true });
+
+  let loggedStrictStripNotice = false;
+  let wroteSidecarPhysics = false;
 
   for (const tier of tiers) {
     const slice = ranked.slice(0, tier);
@@ -937,6 +1606,7 @@ async function main() {
 
     const formattedAirports = slice.map((apt) => {
       const rawElevMeters = Math.round(apt.elevationFt * 0.3048);
+      const elevationMeters = repo.allowNegativeElevation ? rawElevMeters : Math.max(0, rawElevMeters);
       return {
         id: `APT_${apt.iataCode}`,
         iataCode: apt.iataCode,
@@ -947,7 +1617,8 @@ async function main() {
         region: apt.region,
         latitudeMicrodeg: clampInt(apt.lat * 1_000_000, -90_000_000, 90_000_000),
         longitudeMicrodeg: clampInt(apt.lon * 1_000_000, -180_000_000, 180_000_000),
-        elevationMeters: repo.allowNegativeElevation ? rawElevMeters : Math.max(0, rawElevMeters),
+        elevationMeters,
+        plateauCategory: classifyAirportPlateauCategory(elevationMeters),
         populationCatchment: tierPopByIata.get(apt.iataCode),
         incomeIndexBps: apt.incomeIndexBps,
         tourismIndexBps: apt.tourismIndexBps,
@@ -964,28 +1635,56 @@ async function main() {
       };
     });
 
-    const bundle = {
+    const rawBundle = {
       catalogId: `cat-real-iata-${tier}-v1`,
-      version: '1.0.0-real-iata',
-      provenance: 'ourairports-public-domain+geonames-cc-by-4.0+worldbank-cc-by-4.0',
+      version: '1.1.0-real-iata-aircraft',
+      provenance: 'ourairports-public-domain+geonames-cc-by-4.0+worldbank-cc-by-4.0+open-aircraft-specs-v1',
       licenseId: 'PUBLIC-DOMAIN-AND-CC-BY-4.0',
       airports: formattedAirports,
       aircraftTypes: repo.aircraftTypes,
     };
 
-    if (repo.CatalogBundleSchema) {
-      repo.CatalogBundleSchema.parse(bundle);
+    const { bundle, strippedAircraftKeys, strippedAirportKeys } = validateAndAdaptBundle(
+      rawBundle,
+      repo.CatalogBundleSchema,
+      forceExtendedFields,
+    );
+
+    if ((strippedAircraftKeys.length > 0 || strippedAirportKeys.length > 0) && !loggedStrictStripNotice) {
+      loggedStrictStripNotice = true;
+      console.log(
+        `  [schema] Current strict CatalogBundleSchema stripped ${strippedAircraftKeys.length} extended aircraft keys and ${strippedAirportKeys.length} extended airport keys (re-run after extending packages/shared or pass --force-extended-fields).`,
+      );
+    }
+
+    if ((strippedAircraftKeys.length > 0 || strippedAirportKeys.length > 0) && !wroteSidecarPhysics) {
+      wroteSidecarPhysics = true;
+      const sidecarPath = path.join(outDir, 'aircraft-physics-v1.json');
+      fs.writeFileSync(
+        sidecarPath,
+        JSON.stringify(
+          {
+            version: '1.0.0',
+            seatClasses: SEAT_CLASS_SPECS,
+            aircraftTypes: repo.fullRealAircraftTypes,
+          },
+          null,
+          2,
+        ) + '\n',
+        'utf8',
+      );
+      console.log(`  [wrote] ${path.relative(REPO_ROOT, sidecarPath)} (full seat + mass/Breguet/plateau physics)`);
     }
 
     const outPath = path.join(outDir, `catalog-real-iata-${tier}-v1.json`);
     fs.writeFileSync(outPath, JSON.stringify(bundle, null, 2) + '\n', 'utf8');
 
     const regionCounts = {};
-    for (const a of formattedAirports) {
+    for (const a of bundle.airports) {
       regionCounts[a.region] = (regionCounts[a.region] || 0) + 1;
     }
     console.log(
-      `  [wrote] ${path.relative(REPO_ROOT, outPath)} (${formattedAirports.length} airports) regions=${JSON.stringify(regionCounts)}`,
+      `  [wrote] ${path.relative(REPO_ROOT, outPath)} (${bundle.airports.length} airports, ${bundle.aircraftTypes.length} aircraft) regions=${JSON.stringify(regionCounts)}`,
     );
   }
 
@@ -997,7 +1696,18 @@ async function main() {
   console.log('Done.');
 }
 
-main().catch((err) => {
-  console.error('\n[ERROR] Failed to build real-IATA catalogs:', err);
-  process.exit(1);
-});
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isExecutedDirectly()) {
+  main().catch((err) => {
+    console.error('\n[ERROR] Failed to build real-IATA catalogs:', err);
+    process.exit(1);
+  });
+}

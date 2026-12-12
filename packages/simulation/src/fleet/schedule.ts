@@ -5,6 +5,7 @@ import {
   compareCodepoint,
   floorDiv,
   floorMod,
+  resolveEffectiveLegSeatCapacity,
   type AircraftId,
   type AircraftTypeFixture,
   type AirportId,
@@ -218,6 +219,8 @@ export function validateCircularScheduleRevision(params: {
         originId: service.originId,
         destinationId: service.destinationId,
         aircraftType,
+        cabinConfig: aircraft.cabinConfig,
+        maxBoardedPassengers: service.maxBoardedPassengers,
       });
       if (!feasibility.ok) {
         return feasibility;
@@ -525,14 +528,25 @@ function materializeSingleRotationInstance(params: {
 
   for (const leg of rotation.legs) {
     const occId = deriveOccurrenceId(revisionId, rotation.rotationId, leg.legId, startWeek);
+    const service = services[leg.serviceId];
+    const effectiveCapacity = resolveEffectiveLegSeatCapacity(
+      aircraftType,
+      aircraft.cabinConfig,
+      service?.maxBoardedPassengers,
+    );
     const existing = existingById[occId];
     if (existing) {
-      result.push(forceFrozen && !existing.frozen ? { ...existing, frozen: true } : existing);
+      if (forceFrozen) {
+        result.push(existing.frozen ? existing : { ...existing, frozen: true });
+      } else if (!existing.frozen && existing.reservedSeats === 0 && existing.capacity !== effectiveCapacity) {
+        result.push({ ...existing, capacity: effectiveCapacity });
+      } else {
+        result.push(existing);
+      }
       cursor = existing.arrivalMinute + existing.reservedDwellAfterArrivalMinutes;
       continue;
     }
 
-    const service = services[leg.serviceId];
     if (!service) {
       continue;
     }
@@ -558,7 +572,7 @@ function materializeSingleRotationInstance(params: {
       departureMinute: asSimMinute(depMinute),
       arrivalMinute: asSimMinute(arrMinute),
       reservedDwellAfterArrivalMinutes: leg.dwellAfterArrivalMinutes,
-      capacity: aircraftType.economySeats,
+      capacity: effectiveCapacity,
       reservedSeats: 0,
       frozen: forceFrozen,
     });

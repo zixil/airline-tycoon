@@ -5,10 +5,14 @@ import {
   asRevisionId,
   asServiceId,
   asThroughServiceId,
+  computeConfiguredCabinStats,
   compareCodepoint,
   divRoundHalfAwayFromZero,
   floorMod,
+  getDefaultAircraftCabinConfig,
+  hasRealAircraftPhysics,
   mulDivRoundHalfAwayFromZero,
+  resolveEffectiveLegSeatCapacity,
   type AircraftId,
   type AircraftRef,
   type AircraftTypeFixture,
@@ -362,7 +366,12 @@ function buildPublicSeatsAndMinFareIndex(
         const svc = state.services[leg.serviceId];
         if (!svc || svc.lifecycle === 'discontinued') continue;
         const odKey = `${svc.originId}:${svc.destinationId}`;
-        seatsByOd.set(odKey, (seatsByOd.get(odKey) ?? 0n) + BigInt(acType.economySeats));
+        const effSeats = resolveEffectiveLegSeatCapacity(
+          acType,
+          ac.cabinConfig,
+          svc.maxBoardedPassengers,
+        );
+        seatsByOd.set(odKey, (seatsByOd.get(odKey) ?? 0n) + BigInt(effSeats));
       }
     }
   }
@@ -370,6 +379,176 @@ function buildPublicSeatsAndMinFareIndex(
   const built = { publicSeatsByOd: seatsByOd, minFareByOd };
   publicMarketIndexCache.set(state, built);
   return built;
+}
+
+const aiShortlistCache = new WeakMap<CatalogIndex, readonly AircraftTypeFixture[]>();
+
+function isDefaultLayoutMzfwValid(acType: AircraftTypeFixture): boolean {
+  if (!hasRealAircraftPhysics(acType)) {
+    return true;
+  }
+  const defConfig = getDefaultAircraftCabinConfig(acType);
+  return computeConfiguredCabinStats(acType, defConfig.sections).validMzfw;
+}
+
+function isParetoDominated(a: AircraftTypeFixture, b: AircraftTypeFixture): boolean {
+  // b strictly dominates a if b has <= fuel/seat, <= price/seat, <= runway, >= range (with at least one strict).
+  const fuelA = BigInt(a.fuelBurnKgPerKmMilli) * BigInt(b.economySeats);
+  const fuelB = BigInt(b.fuelBurnKgPerKmMilli) * BigInt(a.economySeats);
+  const priceA = BigInt(a.purchasePriceCents) * BigInt(b.economySeats);
+  const priceB = BigInt(b.purchasePriceCents) * BigInt(a.economySeats);
+  const rwyA = a.takeoffRunwayMtowSlMeters ?? a.minRunwayLengthMeters;
+  const rwyB = b.takeoffRunwayMtowSlMeters ?? b.minRunwayLengthMeters;
+  const noWorse =
+    fuelB <= fuelA &&
+    priceB <= priceA &&
+    rwyB <= rwyA &&
+    b.rangeMeters >= a.rangeMeters;
+  const strictlyBetter =
+    fuelB < fuelA ||
+    priceB < priceA ||
+    rwyB < rwyA ||
+    b.rangeMeters > a.rangeMeters;
+  return noWorse && strictlyBetter;
+}
+
+function scoreShortlistCandidate(
+  ac: AircraftTypeFixture,
+  mode: 'efficiency' | 'short_runway' | 'long_range',
+): bigint {
+  // Pure integer efficiency metric (lower is better): fuel/seat-km + amortized price/seat + mode term
+  const seats = BigInt(Math.max(1, ac.economySeats));
+  const fuelPerSeat = (BigInt(ac.fuelBurnKgPerKmMilli) * 1_000n) / seats; // micro-kg / seat-km
+  const pricePerSeatM = BigInt(ac.purchasePriceCents) / (seats * 100_000n); // $1k per seat
+  const rwy = BigInt(ac.takeoffRunwayMtowSlMeters ?? ac.minRunwayLengthMeters);
+  if (mode === 'short_runway') {
+    return rwy * 50n + fuelPerSeat + pricePerSeatM * 2n;
+  }
+  if (mode === 'long_range') {
+    const rangeKm = BigInt(Math.floor(ac.rangeMeters / 1_000));
+    return fuelPerSeat + pricePerSeatM * 2n - rangeKm * 4n;
+  }
+  return fuelPerSeat * 2n + pricePerSeatM * 4n + rwy / 4n;
+}
+
+/**
+ * Pre-indexes a deterministic Pareto-efficient shortlist of ~10-12 in-production aircraft across
+ * size, range, and runway tiers when `catalog.aircraftTypes.size > 20` (preventing Phase-30 AI from
+ * scanning all 144 multi-decade models on every candidate route).
+ * For compact catalogs (`<= 20` types, e.g., M0/MVP-100), returns all catalog aircraft unchanged.
+ */
+export function getAiCandidateAircraftShortlist(
+  catalog: CatalogIndex,
+): readonly AircraftTypeFixture[] {
+  const cached = aiShortlistCache.get(catalog);
+  if (cached) {
+    return cached;
+  }
+
+  const allSorted = [...catalog.aircraftTypes.values()].sort((a, b) =>
+    compareCodepoint(a.id, b.id),
+  );
+  if (allSorted.length <= 20) {
+    aiShortlistCache.set(catalog, allSorted);
+    return allSorted;
+  }
+
+  const inProd = allSorted.filter((ac) => ac.inProduction !== false && isDefaultLayoutMzfwValid(ac));
+  const pool = inProd.length > 0 ? inProd : allSorted.filter(isDefaultLayoutMzfwValid);
+  const effectivePool = pool.length > 0 ? pool : allSorted;
+
+  interface ShortlistTier {
+    readonly mode: 'efficiency' | 'short_runway' | 'long_range';
+    readonly match: (ac: AircraftTypeFixture) => boolean;
+  }
+
+  const tiers: readonly ShortlistTier[] = [
+    {
+      mode: 'short_runway',
+      match: (ac) => ac.economySeats <= 50,
+    },
+    {
+      mode: 'short_runway',
+      match: (ac) =>
+        ac.economySeats >= 51 &&
+        ac.economySeats <= 85 &&
+        (ac.propulsionType === 'turboprop' || (ac.takeoffRunwayMtowSlMeters ?? ac.minRunwayLengthMeters) <= 1_500),
+    },
+    {
+      mode: 'short_runway',
+      match: (ac) =>
+        ac.economySeats >= 70 &&
+        ac.economySeats <= 125 &&
+        ac.propulsionType !== 'turboprop' &&
+        (ac.takeoffRunwayMtowSlMeters ?? ac.minRunwayLengthMeters) <= 1_750,
+    },
+    {
+      mode: 'efficiency',
+      match: (ac) => ac.economySeats >= 70 && ac.economySeats <= 120 && ac.propulsionType !== 'turboprop',
+    },
+    {
+      mode: 'efficiency',
+      match: (ac) => ac.economySeats >= 121 && ac.economySeats <= 165,
+    },
+    {
+      mode: 'efficiency',
+      match: (ac) => ac.economySeats >= 166 && ac.economySeats <= 195,
+    },
+    {
+      mode: 'efficiency',
+      match: (ac) => ac.economySeats >= 196 && ac.economySeats <= 240 && ac.rangeMeters < 7_200_000,
+    },
+    {
+      mode: 'long_range',
+      match: (ac) => ac.economySeats >= 160 && ac.economySeats <= 240 && ac.rangeMeters >= 7_200_000,
+    },
+    {
+      mode: 'efficiency',
+      match: (ac) => ac.economySeats >= 241 && ac.economySeats <= 315 && ac.rangeMeters < 14_500_000,
+    },
+    {
+      mode: 'long_range',
+      match: (ac) => ac.economySeats >= 241 && ac.economySeats <= 340 && ac.rangeMeters >= 14_500_000,
+    },
+    {
+      mode: 'long_range',
+      match: (ac) => ac.economySeats >= 241 && ac.rangeMeters >= 16_000_000,
+    },
+    {
+      mode: 'efficiency',
+      match: (ac) => ac.economySeats >= 341,
+    },
+  ];
+
+  const chosenIds = new Set<string>();
+  const shortlist: AircraftTypeFixture[] = [];
+
+  for (const tier of tiers) {
+    const bucket = effectivePool.filter(tier.match);
+    if (bucket.length === 0) continue;
+    const pareto = bucket.filter(
+      (cand) => !bucket.some((other) => other.id !== cand.id && isParetoDominated(cand, other)),
+    );
+    const candidates = pareto.length > 0 ? pareto : bucket;
+    const ranked = [...candidates].sort((a, b) => {
+      const sa = scoreShortlistCandidate(a, tier.mode);
+      const sb = scoreShortlistCandidate(b, tier.mode);
+      if (sa !== sb) return sa < sb ? -1 : 1;
+      return compareCodepoint(a.id, b.id);
+    });
+    for (const pick of ranked) {
+      if (!chosenIds.has(pick.id)) {
+        chosenIds.add(pick.id);
+        shortlist.push(pick);
+        break;
+      }
+    }
+  }
+
+  shortlist.sort((a, b) => compareCodepoint(a.id, b.id));
+  const result = shortlist.length > 0 ? shortlist : effectivePool.slice(0, 12);
+  aiShortlistCache.set(catalog, result);
+  return result;
 }
 
 function rankAircraftTypesForRoute(params: {
@@ -385,10 +564,9 @@ function rankAircraftTypesForRoute(params: {
   const baseAirport = catalog.airports.get(baseId);
   if (!baseAirport) return [];
 
+  const candidateTypes = getAiCandidateAircraftShortlist(catalog);
   const feasible: AircraftTypeFixture[] = [];
-  for (const acType of [...catalog.aircraftTypes.values()].sort((a, b) =>
-    compareCodepoint(a.id, b.id),
-  )) {
+  for (const acType of candidateTypes) {
     if (
       maxPurchasePriceCents !== undefined &&
       BigInt(acType.purchasePriceCents) > maxPurchasePriceCents
@@ -1100,7 +1278,7 @@ export function generateAiCandidatePlans(
   // and long-haul flagship carriers prioritize medium/long-haul trunks before falling back to other markets.
   const primaryCategory = personality.preferredCategories[0];
   let primaryCategoryMaxRangeMeters = 0;
-  for (const acType of catalog.aircraftTypes.values()) {
+  for (const acType of getAiCandidateAircraftShortlist(catalog)) {
     if (
       classifyAircraftCategory(acType) === primaryCategory &&
       acType.rangeMeters > primaryCategoryMaxRangeMeters
@@ -1444,12 +1622,17 @@ export function generateAiCandidatePlans(
 
     // Validate physical feasibility for every leg on this aircraft type.
     const blockMinutesByLeg: number[] = [];
+    const targetCabinConfig =
+      opts.targetAircraft.mode === 'existing' ? opts.targetAircraft.aircraft.cabinConfig : undefined;
     for (const [orig, dest] of opts.legPairs) {
+      const existingSvc = ownActiveServiceByOd.get(`${orig}:${dest}`);
       const feas = validatePhysicalLegFeasibility({
         catalog,
         originId: orig,
         destinationId: dest,
         aircraftType,
+        cabinConfig: targetCabinConfig,
+        maxBoardedPassengers: existingSvc?.maxBoardedPassengers,
       });
       if (!feas.ok) return null;
       blockMinutesByLeg.push(feas.value.blockMinutes);

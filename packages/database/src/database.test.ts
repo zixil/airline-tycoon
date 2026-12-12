@@ -106,7 +106,61 @@ describe('packages/database config and fixtures', () => {
     expect(contentHash).toMatch(/^[a-f0-9]{64}$/);
     expect(bundle.catalogId).toBe('cat-real-iata-5000-v1');
     expect(bundle.airports.length).toBeGreaterThan(3_000);
-    expect(bundle.aircraftTypes).toHaveLength(10);
+    expect(bundle.aircraftTypes).toHaveLength(144);
+
+    const a320neo = bundle.aircraftTypes.find((a) => a.id === 'AC_A320NEO');
+    expect(a320neo?.breguetRangeKm).toBeGreaterThan(10_000);
+    expect(a320neo?.defaultCabinLayout?.standard_economy).toBe(a320neo?.economySeats);
+    expect(a320neo?.highPlateauCertified).toBe(true);
+
+    const lxa = bundle.airports.find((a) => a.iataCode === 'LXA');
+    expect(lxa?.plateauCategory).toBe('high_plateau');
+  });
+
+  it('round-trips extended aircraft physics and airport plateauCategory losslessly and prunes removed entities on catalog upgrade', async () => {
+    const real = loadCatalogFixture(resolveRealIata5000CatalogFixturePath());
+    const legacy = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+    const persistence = await createPersistence({
+      driver: 'pglite',
+      pgliteDataDir: 'memory://',
+    });
+    await persistence.migrate();
+    try {
+      // Seed an older catalog version under the same catalogId with legacy synthetic aircraft.
+      const v1Bundle = {
+        ...real.bundle,
+        version: '1.0.0-legacy-upgrade-test',
+        airports: real.bundle.airports.slice(0, 25),
+        aircraftTypes: legacy.bundle.aircraftTypes,
+      };
+      await persistence.worlds.upsertCatalog(v1Bundle, 'hash-v1-upgrade-test');
+      expect((await persistence.worlds.listAircraftTypes(v1Bundle.catalogId))).toHaveLength(10);
+
+      // Upgrade in-place to the 144 real commercial aircraft + extended physics fields.
+      const v2Bundle = {
+        ...real.bundle,
+        version: '1.1.0-real-iata-aircraft',
+        airports: real.bundle.airports.slice(0, 20),
+        aircraftTypes: real.bundle.aircraftTypes,
+      };
+      await persistence.worlds.upsertCatalog(v2Bundle, 'hash-v2-upgrade-test');
+
+      const reloaded = await persistence.worlds.getCatalogBundle(v2Bundle.catalogId);
+      expect(reloaded).not.toBeNull();
+      expect(reloaded?.bundle.airports).toHaveLength(20);
+      expect(reloaded?.bundle.aircraftTypes).toHaveLength(144);
+      expect(reloaded?.bundle.aircraftTypes.some((a) => a.id === 'AC_NB_180')).toBe(false);
+
+      const expectedA350 = v2Bundle.aircraftTypes.find((a) => a.id === 'AC_A350_900');
+      const actualA350 = reloaded?.bundle.aircraftTypes.find((a) => a.id === 'AC_A350_900');
+      expect(actualA350).toEqual(expectedA350);
+
+      const expectedApt = v2Bundle.airports[0];
+      const actualApt = reloaded?.bundle.airports.find((a) => a.id === expectedApt?.id);
+      expect(actualApt?.plateauCategory).toBe(expectedApt?.plateauCategory);
+    } finally {
+      await persistence.close();
+    }
   });
 
   it('batches multi-row upsertCatalog inserts (>350 airports), short-circuits unchanged catalogs, and updates on hash change', async () => {

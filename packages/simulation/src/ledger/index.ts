@@ -558,6 +558,47 @@ export function postBaseEstablishment(params: {
 }
 
 /**
+ * Voluntary aircraft cabin reconfiguration expense (Debit operating_expenses, Credit cash).
+ * Enforces non-negative cash guard: rejects if cash < refitCostCents.
+ */
+export function postCabinRefitExpense(params: {
+  readonly airlineId: AirlineId;
+  readonly balances: AirlineLedgerBalances;
+  readonly refitCostCents: bigint;
+  readonly settlementId: string;
+  readonly settledIds?: ReadonlySet<string>;
+}): LedgerPostResult {
+  assertNonNegativeBigInt(params.refitCostCents, 'refitCostCents');
+  if (params.settledIds?.has(params.settlementId)) {
+    return { ok: true, balances: params.balances, entries: [], skippedDuplicate: true };
+  }
+  if (params.balances.cash < params.refitCostCents) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_CASH',
+      message: `Insufficient cash for cabin reconfiguration: required ${params.refitCostCents.toString()}, available ${params.balances.cash.toString()}`,
+      params: {
+        requiredAmount: params.refitCostCents.toString(10),
+        availableAmount: params.balances.cash.toString(10),
+      },
+    };
+  }
+  if (params.refitCostCents === 0n) {
+    return { ok: true, balances: params.balances, entries: [], skippedDuplicate: false };
+  }
+  const entries = buildTransactionEntries(params.airlineId, params.settlementId, [
+    { account: 'operating_expenses', side: 'debit', amountCents: params.refitCostCents },
+    { account: 'cash', side: 'credit', amountCents: params.refitCostCents },
+  ]);
+  return {
+    ok: true,
+    balances: applyLedgerEntries(params.balances, entries),
+    entries,
+    skippedDuplicate: false,
+  };
+}
+
+/**
  * Posts mandatory weekly fixed airline overhead (Debit operating_expenses, Credit cash).
  */
 export function postWeeklyOverhead(params: {

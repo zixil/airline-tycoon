@@ -470,6 +470,11 @@ export function forecastCommandBatch(params: {
       case 'RetireAircraft':
         referencedAircraftIds.add(cmd.aircraftId);
         break;
+      case 'ReconfigureAircraftCabin':
+        if ('aircraftId' in cmd.aircraft) {
+          referencedAircraftIds.add(cmd.aircraft.aircraftId);
+        }
+        break;
       case 'UpsertService':
         touchedServiceIds.add(cmd.serviceId);
         if (catalog.airports.has(cmd.originId)) touchedAirportIds.add(cmd.originId);
@@ -752,6 +757,7 @@ export function forecastCommandBatch(params: {
       distanceMeters,
       blockMinutes,
       boardedPassengers: occ.reservedSeats,
+      cabinConfig: aircraft.cabinConfig,
       fuelPriceCentsPerKg: DEFAULT_ECONOMIC_CONFIG.fuelPriceCentsPerKg,
       passengerServiceCents: DEFAULT_ECONOMIC_CONFIG.passengerServiceCents,
     });

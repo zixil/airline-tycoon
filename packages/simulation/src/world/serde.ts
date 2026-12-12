@@ -1,4 +1,5 @@
 import {
+  AircraftCabinConfigSchema,
   RngStateSnapshotSchema,
   ScheduleRevisionSchema,
   WorldStatusSchema,
@@ -431,6 +432,10 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       obj.ageWeeks === undefined
         ? undefined
         : asSafeInt(obj.ageWeeks, `fleet.${key}.ageWeeks`, 0);
+    const cabinConfig =
+      obj.cabinConfig === undefined
+        ? undefined
+        : AircraftCabinConfigSchema.parse(obj.cabinConfig);
 
     fleet[key] = {
       id,
@@ -466,6 +471,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           : asNonEmptyStr(obj.saleSettlementId, `fleet.${key}.saleSettlementId`),
       ...(inFlightOccurrenceId !== undefined ? { inFlightOccurrenceId } : {}),
       ...(ageWeeks !== undefined ? { ageWeeks } : {}),
+      ...(cabinConfig !== undefined ? { cabinConfig } : {}),
     };
   }
 
@@ -477,12 +483,17 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     if (id !== key) {
       throw new RangeError(`Service record key "${key}" does not match id "${id}"`);
     }
+    const maxBoardedPassengers =
+      obj.maxBoardedPassengers === undefined
+        ? undefined
+        : asSafeInt(obj.maxBoardedPassengers, `services.${key}.maxBoardedPassengers`, 1);
     services[key] = {
       id,
       airlineId: asAirlineId(asNonEmptyStr(obj.airlineId, `services.${key}.airlineId`)),
       originId: asAirportId(asNonEmptyStr(obj.originId, `services.${key}.originId`)),
       destinationId: asAirportId(asNonEmptyStr(obj.destinationId, `services.${key}.destinationId`)),
       fareCents: asDecimalBigInt(obj.fareCents, `services.${key}.fareCents`),
+      ...(maxBoardedPassengers !== undefined ? { maxBoardedPassengers } : {}),
       fareHistory: parseFareHistory(obj.fareHistory, `services.${key}.fareHistory`),
       lifecycle: parseServiceLifecycle(obj.lifecycle, `services.${key}.lifecycle`),
       discontinueEffectiveMinute: asOptionalSimMin(

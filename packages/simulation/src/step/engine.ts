@@ -572,6 +572,7 @@ function handleArrivalEvent(params: {
     distanceMeters,
     blockMinutes,
     boardedPassengers: occ.reservedSeats,
+    cabinConfig: aircraft.cabinConfig,
     fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
     passengerServiceCents: economicConfig.passengerServiceCents,
   });

@@ -4,6 +4,7 @@ import {
   divRoundHalfAwayFromZero,
   floorMod,
   mulDivRoundHalfAwayFromZero,
+  resolveEffectiveLegSeatCapacity,
   type AirlineId,
   type AirportId,
   type SimMinute,
@@ -128,7 +129,11 @@ function extractCarrierPublicWeeklyLegs(
             arrModWeek: arrMod,
             blockMinutes: block,
             fareCents: svc.fareCents,
-            capacity: acType.economySeats,
+            capacity: resolveEffectiveLegSeatCapacity(
+              acType,
+              ac.cabinConfig,
+              svc.maxBoardedPassengers,
+            ),
             distanceMeters: Number(dist),
           });
           carrierOds.add(`${svc.originId}:${svc.destinationId}`);

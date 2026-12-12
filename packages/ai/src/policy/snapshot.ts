@@ -4,6 +4,7 @@ import {
   compareCodepoint,
   divRoundHalfAwayFromZero,
   floorDiv,
+  resolveEffectiveLegSeatCapacity,
   type AircraftTypeFixture,
   type AirlineId,
   type AirportFixture,
@@ -249,6 +250,7 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
         distanceMeters,
         blockMinutes,
         boardedPassengers: estimatedPax,
+        cabinConfig: ac.cabinConfig,
         fuelPriceCentsPerKg: fuelPrice,
         passengerServiceCents: paxService,
       });
@@ -342,12 +344,20 @@ function getOrBuildSnapshotWorldIndex(
 
     const publicRev = duePromoted.schedules[acId]?.activeRevision ?? null;
     if (!publicRev) continue;
-    const seatCap = catalog?.aircraftTypes.get(ac.typeId)?.economySeats ?? 0;
+    const acType = catalog?.aircraftTypes.get(ac.typeId);
     for (const rot of publicRev.rotations) {
       for (const leg of rot.legs) {
         freqByService.set(leg.serviceId, (freqByService.get(leg.serviceId) ?? 0) + 1);
-        if (seatCap > 0) {
-          seatsByService.set(leg.serviceId, (seatsByService.get(leg.serviceId) ?? 0) + seatCap);
+        if (acType) {
+          const svc = duePromoted.services[leg.serviceId];
+          const seatCap = resolveEffectiveLegSeatCapacity(
+            acType,
+            ac.cabinConfig,
+            svc?.maxBoardedPassengers,
+          );
+          if (seatCap > 0) {
+            seatsByService.set(leg.serviceId, (seatsByService.get(leg.serviceId) ?? 0) + seatCap);
+          }
         }
       }
     }

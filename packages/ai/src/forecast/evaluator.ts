@@ -3,6 +3,7 @@ import {
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  resolveEffectiveLegSeatCapacity,
   type AircraftId,
   type AirlineId,
   type AirportId,
@@ -395,6 +396,7 @@ function evaluateSingleEpochForAirline(params: {
       distanceMeters,
       blockMinutes,
       boardedPassengers: occ.reservedSeats,
+      cabinConfig: ac.cabinConfig,
       fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
       passengerServiceCents: economicConfig.passengerServiceCents,
     });
@@ -495,7 +497,9 @@ export function createAiRoundBaselineCache(params: {
         const svc = state.services[leg.serviceId];
         if (!svc || svc.lifecycle === 'discontinued') continue;
         const odKey = `${svc.originId}:${svc.destinationId}`;
-        const capBig = BigInt(acType.economySeats);
+        const capBig = BigInt(
+          resolveEffectiveLegSeatCapacity(acType, ac.cabinConfig, svc.maxBoardedPassengers),
+        );
         publicSeatsBefore.set(odKey, (publicSeatsBefore.get(odKey) ?? 0n) + capBig);
         if (ac.ownerAirlineId === airlineId) {
           ownActiveOdKeys.add(odKey);
@@ -1033,6 +1037,12 @@ export function evaluateAiCandidateForecast(params: {
       case 'SetPartnerLimit':
       case 'CloseBase':
         break;
+      case 'ReconfigureAircraftCabin': {
+        if ('aircraftId' in cmd.aircraft) {
+          touchedExistingAircraft.add(cmd.aircraft.aircraftId);
+        }
+        break;
+      }
       case 'EstablishBase':
         totalPurchasePriceCents +=
           baselineState.settings.baseEstablishmentCostCents ??
@@ -1151,6 +1161,7 @@ export function evaluateAiCandidateForecast(params: {
     switch (cmd.kind) {
       case 'BuyAircraft':
       case 'SellAircraft':
+      case 'ReconfigureAircraftCabin':
       case 'UpsertService':
       case 'UpsertThroughService':
         hasImmediateCommand = true;

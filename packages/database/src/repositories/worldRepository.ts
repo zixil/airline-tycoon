@@ -23,6 +23,7 @@ import {
   type CommandStatus,
   type JobId,
   type JobStatus,
+  type PlateauCategory,
   type SaveId,
   type SaveSlotKind,
   type WorldId,
@@ -214,6 +215,56 @@ function validateBalancedLedgerInputs(entries: readonly LedgerEntryInput[]): voi
 const MAX_BULK_INSERT_ROWS = 2_500;
 const CATALOG_UPSERT_BATCH_ROWS = 350;
 
+const AIRCRAFT_EXTENDED_PHYSICS_KEYS = [
+  'icaoTypeCode',
+  'family',
+  'category',
+  'introYear',
+  'inProduction',
+  'engineCount',
+  'propulsionType',
+  'maxExitSeats',
+  'maxFuelRangeMeters',
+  'takeoffRunwayMtowSlMeters',
+  'landingRunwayMlwSlMeters',
+  'bareEmptyWeightKg',
+  'operatingEmptyWeightKg',
+  'maxZeroFuelWeightKg',
+  'maxLandingWeightKg',
+  'maxTakeoffWeightKg',
+  'maxFuelCapacityKg',
+  'cabinLengthCm',
+  'cabinWidthCm',
+  'aisleCount',
+  'standardEconomyAbreast',
+  'maxEconomyAbreast',
+  'defaultCabinLayout',
+  'breguetRangeKm',
+  'taxiFuelKg',
+  'climbFuelFractionPpm',
+  'landingFuelFractionPpm',
+  'reserveFuelFractionPpm',
+  'watFlatRatedAltitudeMeters',
+  'watClimbWeightLossPpmPerMeter',
+  'serviceCeilingMeters',
+  'highPlateauCertified',
+] as const satisfies readonly (keyof AircraftTypeFixture)[];
+
+function extractAircraftExtendedPhysics(
+  aircraft: AircraftTypeFixture,
+): Record<string, unknown> | null {
+  const extras: Record<string, unknown> = {};
+  let count = 0;
+  for (const key of AIRCRAFT_EXTENDED_PHYSICS_KEYS) {
+    const val = aircraft[key];
+    if (val !== undefined) {
+      extras[key] = val;
+      count += 1;
+    }
+  }
+  return count > 0 ? extras : null;
+}
+
 export class DrizzleWorldRepository implements WorldRepository {
   private readonly db: SharedPgDb;
   private readonly serialize: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -304,6 +355,7 @@ export class DrizzleWorldRepository implements WorldRepository {
                 latitudeMicrodeg: airport.latitudeMicrodeg,
                 longitudeMicrodeg: airport.longitudeMicrodeg,
                 elevationMeters: airport.elevationMeters,
+                plateauCategory: airport.plateauCategory ?? null,
                 populationCatchment: BigInt(airport.populationCatchment),
                 incomeIndexBps: airport.incomeIndexBps,
                 tourismIndexBps: airport.tourismIndexBps,
@@ -331,6 +383,7 @@ export class DrizzleWorldRepository implements WorldRepository {
                 latitudeMicrodeg: sql`excluded.latitude_microdeg`,
                 longitudeMicrodeg: sql`excluded.longitude_microdeg`,
                 elevationMeters: sql`excluded.elevation_meters`,
+                plateauCategory: sql`excluded.plateau_category`,
                 populationCatchment: sql`excluded.population_catchment`,
                 incomeIndexBps: sql`excluded.income_index_bps`,
                 tourismIndexBps: sql`excluded.tourism_index_bps`,
@@ -374,6 +427,7 @@ export class DrizzleWorldRepository implements WorldRepository {
                 crewCentsPerBlockHour: BigInt(aircraft.crewCentsPerBlockHour),
                 purchasePriceCents: BigInt(aircraft.purchasePriceCents),
                 minRunwayLengthMeters: aircraft.minRunwayLengthMeters,
+                extendedPhysics: extractAircraftExtendedPhysics(aircraft),
               })),
             )
             .onConflictDoUpdate({
@@ -392,8 +446,52 @@ export class DrizzleWorldRepository implements WorldRepository {
                 crewCentsPerBlockHour: sql`excluded.crew_cents_per_block_hour`,
                 purchasePriceCents: sql`excluded.purchase_price_cents`,
                 minRunwayLengthMeters: sql`excluded.min_runway_length_meters`,
+                extendedPhysics: sql`excluded.extended_physics`,
               },
             });
+        }
+
+        // Prune removed airports / aircraft types cleanly on in-place catalog upgrades without FK breakage.
+        if (existingCatalog) {
+          const nextAirportIds = new Set<string>(bundle.airports.map((a) => a.id));
+          const existingAirportRows = await tx
+            .select({ entityId: schema.airports.entityId })
+            .from(schema.airports)
+            .where(eq(schema.airports.catalogId, bundle.catalogId));
+          const removedAirportIds = existingAirportRows
+            .map((r) => r.entityId)
+            .filter((id) => !nextAirportIds.has(id));
+          for (let i = 0; i < removedAirportIds.length; i += CATALOG_UPSERT_BATCH_ROWS) {
+            const chunk = removedAirportIds.slice(i, i + CATALOG_UPSERT_BATCH_ROWS);
+            await tx
+              .delete(schema.airports)
+              .where(
+                and(
+                  eq(schema.airports.catalogId, bundle.catalogId),
+                  inArray(schema.airports.entityId, chunk),
+                ),
+              );
+          }
+
+          const nextAircraftIds = new Set<string>(bundle.aircraftTypes.map((a) => a.id));
+          const existingAircraftRows = await tx
+            .select({ entityId: schema.aircraftTypes.entityId })
+            .from(schema.aircraftTypes)
+            .where(eq(schema.aircraftTypes.catalogId, bundle.catalogId));
+          const removedAircraftIds = existingAircraftRows
+            .map((r) => r.entityId)
+            .filter((id) => !nextAircraftIds.has(id));
+          for (let i = 0; i < removedAircraftIds.length; i += CATALOG_UPSERT_BATCH_ROWS) {
+            const chunk = removedAircraftIds.slice(i, i + CATALOG_UPSERT_BATCH_ROWS);
+            await tx
+              .delete(schema.aircraftTypes)
+              .where(
+                and(
+                  eq(schema.aircraftTypes.catalogId, bundle.catalogId),
+                  inArray(schema.aircraftTypes.entityId, chunk),
+                ),
+              );
+          }
         }
       });
     });
@@ -442,6 +540,9 @@ export class DrizzleWorldRepository implements WorldRepository {
         latitudeMicrodeg: row.latitudeMicrodeg,
         longitudeMicrodeg: row.longitudeMicrodeg,
         elevationMeters: row.elevationMeters,
+        ...(row.plateauCategory !== null
+          ? { plateauCategory: row.plateauCategory as PlateauCategory }
+          : {}),
         populationCatchment: Number(row.populationCatchment),
         incomeIndexBps: row.incomeIndexBps,
         tourismIndexBps: row.tourismIndexBps,
@@ -467,22 +568,31 @@ export class DrizzleWorldRepository implements WorldRepository {
         .where(eq(schema.aircraftTypes.catalogId, catalogId))
         .orderBy(asc(schema.aircraftTypes.entityId));
 
-      return rows.map((row) => ({
-        id: asAircraftTypeId(row.entityId),
-        modelCode: row.modelCode,
-        manufacturer: row.manufacturer,
-        name: row.name,
-        economySeats: row.economySeats,
-        rangeMeters: row.rangeMeters,
-        cruiseKmh: row.cruiseKmh,
-        turnaroundMinutes: row.turnaroundMinutes,
-        fuelBurnKgPerKmMilli: row.fuelBurnKgPerKmMilli,
-        fixedFuelKgMilli: row.fixedFuelKgMilli,
-        maintenanceCentsPerBlockHour: Number(row.maintenanceCentsPerBlockHour),
-        crewCentsPerBlockHour: Number(row.crewCentsPerBlockHour),
-        purchasePriceCents: row.purchasePriceCents.toString(10),
-        minRunwayLengthMeters: row.minRunwayLengthMeters,
-      }));
+      return rows.map((row) => {
+        const extras =
+          typeof row.extendedPhysics === 'object' &&
+          row.extendedPhysics !== null &&
+          !Array.isArray(row.extendedPhysics)
+            ? (row.extendedPhysics as Partial<AircraftTypeFixture>)
+            : undefined;
+        return {
+          ...(extras ?? {}),
+          id: asAircraftTypeId(row.entityId),
+          modelCode: row.modelCode,
+          manufacturer: row.manufacturer,
+          name: row.name,
+          economySeats: row.economySeats,
+          rangeMeters: row.rangeMeters,
+          cruiseKmh: row.cruiseKmh,
+          turnaroundMinutes: row.turnaroundMinutes,
+          fuelBurnKgPerKmMilli: row.fuelBurnKgPerKmMilli,
+          fixedFuelKgMilli: row.fixedFuelKgMilli,
+          maintenanceCentsPerBlockHour: Number(row.maintenanceCentsPerBlockHour),
+          crewCentsPerBlockHour: Number(row.crewCentsPerBlockHour),
+          purchasePriceCents: row.purchasePriceCents.toString(10),
+          minRunwayLengthMeters: row.minRunwayLengthMeters,
+        };
+      });
     });
   }
 

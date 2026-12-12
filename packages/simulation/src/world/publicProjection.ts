@@ -231,6 +231,7 @@ function getOrBuildPublicProjectionBase(
       ...(ac.inFlightOccurrenceId !== undefined
         ? { inFlightOccurrenceId: ac.inFlightOccurrenceId }
         : {}),
+      ...(ac.cabinConfig !== undefined ? { cabinConfig: ac.cabinConfig } : {}),
     };
     const sched = duePromoted.schedules[acId];
     if (sched) {
@@ -279,6 +280,9 @@ function getOrBuildPublicProjectionBase(
       originId: svc.originId,
       destinationId: svc.destinationId,
       fareCents: svc.fareCents,
+      ...(svc.maxBoardedPassengers !== undefined
+        ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+        : {}),
       fareHistory: [],
       lifecycle: publicDiscontinuing ? svc.lifecycle : 'active',
       discontinueEffectiveMinute: publicDiscontinuing ? svc.discontinueEffectiveMinute : null,
@@ -445,7 +449,13 @@ function getOrBuildPublicProjectionBase(
       const rest = id.slice('base-establish:'.length);
       const sep = rest.indexOf(':');
       if (sep > 0) pushSettled(rest.slice(0, sep), id);
-    } else if (id.startsWith('buy:') || id.startsWith('sell:') || id.startsWith('retire-sale:') || id.startsWith('depr:')) {
+    } else if (
+      id.startsWith('buy:') ||
+      id.startsWith('sell:') ||
+      id.startsWith('retire-sale:') ||
+      id.startsWith('depr:') ||
+      id.startsWith('cabin-refit:')
+    ) {
       const sep1 = id.indexOf(':');
       if (sep1 > 0) {
         const rest = id.slice(sep1 + 1);

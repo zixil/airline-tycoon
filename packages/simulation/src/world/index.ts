@@ -2,6 +2,7 @@ import {
   asSimMinute,
   compareCodepoint,
   createSeededRng,
+  type AircraftCabinConfig,
   type AircraftId,
   type AircraftTypeId,
   type AirlineId,
@@ -118,6 +119,7 @@ export interface AircraftState {
   readonly saleSettlementId: string | null;
   readonly inFlightOccurrenceId?: OccurrenceId | null;
   readonly ageWeeks?: number;
+  readonly cabinConfig?: AircraftCabinConfig;
 }
 
 export type ServiceLifecycle = 'active' | 'discontinuing' | 'discontinued';
@@ -133,6 +135,7 @@ export interface CommercialServiceState {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: bigint;
+  readonly maxBoardedPassengers?: number;
   readonly fareHistory: readonly FareSnapshot[];
   readonly lifecycle: ServiceLifecycle;
   readonly discontinueEffectiveMinute: SimMinute | null;
@@ -143,6 +146,7 @@ export interface ThroughServiceState {
   readonly airlineId: AirlineId;
   readonly legServiceIds: readonly ServiceId[];
   readonly fareCents: bigint;
+  readonly maxBoardedPassengers?: number;
   readonly fareHistory: readonly FareSnapshot[];
   readonly lifecycle: ServiceLifecycle;
   readonly discontinueEffectiveMinute: SimMinute | null;

@@ -1,4 +1,10 @@
-import { MINUTES_PER_WEEK, asSimMinute, compareCodepoint } from '@airline-tycoon/shared';
+import {
+  MINUTES_PER_WEEK,
+  asSimMinute,
+  compareCodepoint,
+  computeConfiguredCabinStats,
+  hasRealAircraftPhysics,
+} from '@airline-tycoon/shared';
 import {
   RULES_VERSION,
   STATE_SCHEMA_VERSION,
@@ -155,7 +161,26 @@ export function validateWorldStateInvariants(params: {
         `Aircraft "${aircraft.id}" references unknown airport`,
       );
     }
-    const baseCompatErr = validateAirportAircraftCompatibility(baseAirport, aircraftType);
+    if (aircraft.cabinConfig !== undefined) {
+      if (!hasRealAircraftPhysics(aircraftType)) {
+        return fail(
+          'FLEET_AND_LOCATION_CONTINUITY',
+          `Aircraft "${aircraft.id}" defines cabinConfig on non-physics aircraftType "${aircraft.typeId}"`,
+        );
+      }
+      const cabinStats = computeConfiguredCabinStats(aircraftType, aircraft.cabinConfig.sections);
+      if (!cabinStats.valid) {
+        return fail(
+          'FLEET_AND_LOCATION_CONTINUITY',
+          `Aircraft "${aircraft.id}" has invalid cabinConfig (totalSeats=${String(cabinStats.totalSeats)}, floorLengthUsedCm=${String(cabinStats.floorLengthUsedCm)}, zfw=${String(cabinStats.zeroFuelWeightKg)})`,
+        );
+      }
+    }
+    const baseCompatErr = validateAirportAircraftCompatibility(
+      baseAirport,
+      aircraftType,
+      aircraft.cabinConfig,
+    );
     if (baseCompatErr !== null) {
       return fail('FLEET_AND_LOCATION_CONTINUITY', baseCompatErr.message);
     }
@@ -489,6 +514,15 @@ export function validateWorldStateInvariants(params: {
     }
     if (svc.fareCents < 0n) {
       return fail('LIFECYCLE_INTEGRITY', `Service "${svc.id}" has negative fareCents`);
+    }
+    if (
+      svc.maxBoardedPassengers !== undefined &&
+      (!Number.isSafeInteger(svc.maxBoardedPassengers) || svc.maxBoardedPassengers < 1)
+    ) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Service "${svc.id}" has invalid maxBoardedPassengers ${String(svc.maxBoardedPassengers)}`,
+      );
     }
     if (svc.lifecycle !== 'active' && svc.discontinueEffectiveMinute === null) {
       return fail(

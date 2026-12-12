@@ -147,11 +147,21 @@ export function applyUpsertService(params: {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: number;
+  readonly maxBoardedPassengers?: number | null | undefined;
   readonly nextBoundaryMinute: SimMinute;
   readonly catalog: CatalogIndex;
 }): ValidationResult<WorldState> {
-  const { state, airlineId, serviceId, originId, destinationId, fareCents, nextBoundaryMinute, catalog } =
-    params;
+  const {
+    state,
+    airlineId,
+    serviceId,
+    originId,
+    destinationId,
+    fareCents,
+    maxBoardedPassengers,
+    nextBoundaryMinute,
+    catalog,
+  } = params;
 
   if (!Number.isSafeInteger(fareCents) || fareCents < 0) {
     return {
@@ -159,6 +169,20 @@ export function applyUpsertService(params: {
       error: {
         code: 'INVALID_INPUT',
         message: `Service fareCents must be a nonnegative safe integer, received ${String(fareCents)}`,
+      },
+    };
+  }
+  if (
+    maxBoardedPassengers !== undefined &&
+    maxBoardedPassengers !== null &&
+    (!Number.isSafeInteger(maxBoardedPassengers) || maxBoardedPassengers < 1)
+  ) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Service maxBoardedPassengers must be a positive integer >= 1, received ${String(maxBoardedPassengers)}`,
+        details: { reason: 'INVALID_BOARDING_CAP', serviceId, maxBoardedPassengers },
       },
     };
   }
@@ -224,12 +248,23 @@ export function applyUpsertService(params: {
         ? existing.fareHistory
         : [...existing.fareHistory, { fareCents: fareBig, effectiveAtMinute: nextBoundaryMinute }];
 
+    const resolvedCap =
+      maxBoardedPassengers === undefined
+        ? existing.maxBoardedPassengers
+        : maxBoardedPassengers === null
+          ? undefined
+          : maxBoardedPassengers;
+
     const updated: CommercialServiceState = {
-      ...existing,
+      id: existing.id,
+      airlineId: existing.airlineId,
       originId,
       destinationId,
       fareCents: fareBig,
+      ...(resolvedCap !== undefined ? { maxBoardedPassengers: resolvedCap } : {}),
       fareHistory: nextHistory,
+      lifecycle: existing.lifecycle,
+      discontinueEffectiveMinute: existing.discontinueEffectiveMinute,
     };
 
     return {
@@ -250,6 +285,7 @@ export function applyUpsertService(params: {
     originId,
     destinationId,
     fareCents: fareBig,
+    ...(typeof maxBoardedPassengers === 'number' ? { maxBoardedPassengers } : {}),
     fareHistory: [{ fareCents: fareBig, effectiveAtMinute: nextBoundaryMinute }],
     lifecycle: 'active',
     discontinueEffectiveMinute: null,

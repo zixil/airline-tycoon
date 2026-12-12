@@ -1,5 +1,11 @@
 import {
   asDurationMinutes,
+  computeAllowedFlightEnvelope,
+  computeConfiguredCabinStats,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  resolveEffectiveLegSeatCapacity,
+  type AircraftCabinConfig,
   type AircraftTypeFixture,
   type AirportFixture,
   type AirportId,
@@ -48,15 +54,7 @@ export interface PhysicalLegSpec {
   readonly blockMinutes: DurationMinutes;
 }
 
-/**
- * Validates airport existence, non-identical endpoints, operational movement capacity (> 0),
- * endpoint runway compatibility (longestRunwayMeters >= minRunwayLengthMeters at both endpoints),
- * and aircraft range (distanceMeters <= rangeMeters).
- */
-export function validateAirportAircraftCompatibility(
-  airport: AirportFixture,
-  aircraftType: AircraftTypeFixture,
-): DomainValidationError | null {
+function validateAirportOperationalCapacity(airport: AirportFixture): DomainValidationError | null {
   if (
     airport.runwayCount <= 0 ||
     airport.movementsPerHour <= 0 ||
@@ -74,6 +72,52 @@ export function validateAirportAircraftCompatibility(
       },
       params: { airportCode: airport.iataCode },
     };
+  }
+  return null;
+}
+
+/**
+ * Validates airport operational movement capacity (> 0) and base/airport runway-elevation compatibility:
+ * - For real-physics aircraft (`breguetRangeKm !== undefined`): verifies empty-aircraft (`configuredOewKg`)
+ *   can safely take off and land at `airport` given its elevation and longest runway (enabling passenger-capped
+ *   operations out of short-runway or high-plateau hubs like `LCY` or `LXA`).
+ * - For legacy synthetic catalogs: preserves exact `longestRunwayMeters >= minRunwayLengthMeters` rule.
+ */
+export function validateAirportAircraftCompatibility(
+  airport: AirportFixture,
+  aircraftType: AircraftTypeFixture,
+  cabinConfig?: AircraftCabinConfig,
+): DomainValidationError | null {
+  const capErr = validateAirportOperationalCapacity(airport);
+  if (capErr) {
+    return capErr;
+  }
+
+  if (hasRealAircraftPhysics(aircraftType)) {
+    const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+    const emptyStats = computeConfiguredCabinStats(aircraftType, effectiveConfig.sections, 0);
+    const envelope = computeAllowedFlightEnvelope(
+      aircraftType,
+      emptyStats.configuredOewKg,
+      airport,
+      airport,
+    );
+    if (!envelope.allowed) {
+      return {
+        code: 'INVALID_INPUT',
+        message: `Airport ${airport.iataCode} runway (${String(airport.longestRunwayMeters)}m, elev ${String(airport.elevationMeters)}m) cannot accommodate ${aircraftType.modelCode} even at empty OEW (${String(emptyStats.configuredOewKg)}kg): ${envelope.reason}`,
+        details: {
+          reason: 'RUNWAY_TOO_SHORT',
+          envelopeReason: envelope.reason,
+          airportId: airport.id,
+          longestRunwayMeters: airport.longestRunwayMeters,
+          elevationMeters: airport.elevationMeters,
+          configuredOewKg: emptyStats.configuredOewKg,
+          aircraftTypeId: aircraftType.id,
+        },
+      };
+    }
+    return null;
   }
 
   if (airport.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
@@ -98,8 +142,10 @@ export function validatePhysicalLegFeasibility(params: {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly aircraftType: AircraftTypeFixture;
+  readonly cabinConfig?: AircraftCabinConfig | undefined;
+  readonly maxBoardedPassengers?: number | null | undefined;
 }): ValidationResult<PhysicalLegSpec> {
-  const { catalog, originId, destinationId, aircraftType } = params;
+  const { catalog, originId, destinationId, aircraftType, cabinConfig, maxBoardedPassengers } = params;
 
   if (originId === destinationId) {
     return {
@@ -136,6 +182,116 @@ export function validatePhysicalLegFeasibility(params: {
     };
   }
 
+  const distanceMeters = catalog.getPairDistanceMeters(originId, destinationId);
+
+  if (hasRealAircraftPhysics(aircraftType)) {
+    const originCapErr = validateAirportOperationalCapacity(origin);
+    if (originCapErr) return { ok: false, error: originCapErr };
+    const destCapErr = validateAirportOperationalCapacity(destination);
+    if (destCapErr) return { ok: false, error: destCapErr };
+
+    const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+    const cappedPax = resolveEffectiveLegSeatCapacity(
+      aircraftType,
+      effectiveConfig,
+      maxBoardedPassengers,
+    );
+    const cabinStats = computeConfiguredCabinStats(
+      aircraftType,
+      effectiveConfig.sections,
+      cappedPax,
+    );
+    const envelope = computeAllowedFlightEnvelope(
+      aircraftType,
+      cabinStats.zeroFuelWeightKg,
+      origin,
+      destination,
+    );
+
+    if (!envelope.allowed) {
+      if (envelope.reason === 'mzfw_exceeded') {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Leg ${origin.iataCode}->${destination.iataCode} dispatch ZFW (${String(cabinStats.zeroFuelWeightKg)}kg for ${String(cappedPax)} pax) exceeds ${aircraftType.modelCode} MZFW (${String(aircraftType.maxZeroFuelWeightKg)}kg)`,
+            details: {
+              reason: 'MZFW_EXCEEDED',
+              originId,
+              destinationId,
+              aircraftTypeId: aircraftType.id,
+              zeroFuelWeightKg: cabinStats.zeroFuelWeightKg,
+              maxZeroFuelWeightKg: aircraftType.maxZeroFuelWeightKg,
+              cappedPassengers: cappedPax,
+            },
+          },
+        };
+      }
+      const constrainedAirport =
+        envelope.reason === 'mlw_or_dest_runway_exceeded' ? destination : origin;
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Leg ${origin.iataCode}->${destination.iataCode} exceeds runway/elevation weight limit at ${constrainedAirport.iataCode} (${String(constrainedAirport.longestRunwayMeters)}m, elev ${String(constrainedAirport.elevationMeters)}m) for ${aircraftType.modelCode} at ${String(cappedPax)} pax (ZFW ${String(cabinStats.zeroFuelWeightKg)}kg): ${envelope.reason}`,
+          details: {
+            reason: 'RUNWAY_TOO_SHORT',
+            envelopeReason: envelope.reason,
+            airportId: constrainedAirport.id,
+            originId,
+            destinationId,
+            longestRunwayMeters: constrainedAirport.longestRunwayMeters,
+            elevationMeters: constrainedAirport.elevationMeters,
+            aircraftTypeId: aircraftType.id,
+            zeroFuelWeightKg: cabinStats.zeroFuelWeightKg,
+            cappedPassengers: cappedPax,
+            ...(envelope.effectiveMtowKg !== undefined
+              ? { effectiveMtowKg: envelope.effectiveMtowKg }
+              : {}),
+            ...(envelope.effectiveMlwKg !== undefined
+              ? { effectiveMlwKg: envelope.effectiveMlwKg }
+              : {}),
+          },
+        },
+      };
+    }
+
+    if (distanceMeters > envelope.maxAllowedDistanceMeters) {
+      return {
+        ok: false,
+        error: {
+          code: 'RANGE_EXCEEDED',
+          message: `Leg ${origin.iataCode}->${destination.iataCode} distance (${String(distanceMeters)}m) exceeds ${aircraftType.modelCode} payload/runway-limited range (${String(envelope.maxAllowedDistanceMeters)}m at ${String(cappedPax)} pax, ZFW ${String(cabinStats.zeroFuelWeightKg)}kg)`,
+          details: {
+            originId,
+            destinationId,
+            distanceMeters,
+            rangeMeters: envelope.maxAllowedDistanceMeters,
+            maxAllowedDistanceMeters: envelope.maxAllowedDistanceMeters,
+            aircraftTypeId: aircraftType.id,
+            zeroFuelWeightKg: cabinStats.zeroFuelWeightKg,
+            cappedPassengers: cappedPax,
+            effectiveMtowKg: envelope.effectiveMtowKg,
+            effectiveMlwKg: envelope.effectiveMlwKg,
+          },
+        },
+      };
+    }
+
+    const blockMinutes = computeLegBlockMinutes(distanceMeters, aircraftType.cruiseKmh);
+    return {
+      ok: true,
+      value: {
+        origin,
+        destination,
+        aircraftType,
+        distanceMeters,
+        blockMinutes,
+      },
+    };
+  }
+
+  // Legacy linear fallback for catalogs without Breguet physics (`catalog-m0-v1`, `catalog-mvp-100-v1`).
   const originCompatErr = validateAirportAircraftCompatibility(origin, aircraftType);
   if (originCompatErr) {
     return { ok: false, error: originCompatErr };
@@ -146,7 +302,6 @@ export function validatePhysicalLegFeasibility(params: {
     return { ok: false, error: destCompatErr };
   }
 
-  const distanceMeters = catalog.getPairDistanceMeters(originId, destinationId);
   if (distanceMeters > aircraftType.rangeMeters) {
     return {
       ok: false,

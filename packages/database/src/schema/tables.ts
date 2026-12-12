@@ -39,6 +39,7 @@ export const airports = pgTable(
     latitudeMicrodeg: integer('latitude_microdeg').notNull(),
     longitudeMicrodeg: integer('longitude_microdeg').notNull(),
     elevationMeters: integer('elevation_meters').notNull(),
+    plateauCategory: text('plateau_category'),
     populationCatchment: bigint('population_catchment', { mode: 'bigint' }).notNull(),
     incomeIndexBps: integer('income_index_bps').notNull(),
     tourismIndexBps: integer('tourism_index_bps').notNull(),
@@ -72,6 +73,10 @@ export const airports = pgTable(
       'airports_zero_runway_capacity_chk',
       sql`${table.runwayCount} > 0 OR (${table.movementsPerHour} = 0 AND ${table.movementsPer15Minutes} = 0)`,
     ),
+    check(
+      'airports_plateau_category_chk',
+      sql`${table.plateauCategory} IS NULL OR ${table.plateauCategory} IN ('standard', 'plateau', 'high_plateau')`,
+    ),
   ],
 );
 
@@ -95,6 +100,7 @@ export const aircraftTypes = pgTable(
     crewCentsPerBlockHour: bigint('crew_cents_per_block_hour', { mode: 'bigint' }).notNull(),
     purchasePriceCents: bigint('purchase_price_cents', { mode: 'bigint' }).notNull(),
     minRunwayLengthMeters: integer('min_runway_length_meters').notNull(),
+    extendedPhysics: jsonb('extended_physics'),
   },
   (table) => [
     primaryKey({ columns: [table.catalogId, table.entityId] }),

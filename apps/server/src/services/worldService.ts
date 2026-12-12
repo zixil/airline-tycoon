@@ -9,6 +9,7 @@ import {
   asWorldId,
   compareCodepoint,
   createSeededRng,
+  getAircraftConfiguredSeats,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
   type AirlineId,
@@ -1290,6 +1291,9 @@ export class WorldService {
         originId: svc.originId,
         destinationId: svc.destinationId,
         fareCents: svc.fareCents.toString(10),
+        ...(svc.maxBoardedPassengers !== undefined
+          ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+          : {}),
         lifecycle:
           !isOwn &&
           svc.lifecycle === 'discontinuing' &&
@@ -1498,6 +1502,7 @@ export class WorldService {
 
     const fleetViews = ownAircraft.map((ac) => {
       const sched = state.schedules[ac.id];
+      const acType = catalog.aircraftTypes.get(ac.typeId);
       const earliest =
         ac.lifecycle === 'sold'
           ? null
@@ -1551,6 +1556,10 @@ export class WorldService {
           ac.retirementEffectiveMinute !== null ? Number(ac.retirementEffectiveMinute) : null,
         ageWeeks: ac.ageWeeks ?? 0,
         inFlightOccurrenceId: ac.inFlightOccurrenceId ?? null,
+        ...(ac.cabinConfig !== undefined ? { cabinConfig: ac.cabinConfig } : {}),
+        ...(acType !== undefined
+          ? { configuredSeats: getAircraftConfiguredSeats(acType, ac.cabinConfig) }
+          : {}),
         activeRevision: sched?.activeRevision ?? null,
         pendingRevisions: sched ? [...sched.pendingRevisions] : [],
         earliestUnfrozenTransitionMinute: earliest,

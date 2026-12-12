@@ -1,10 +1,16 @@
 import {
   MINUTES_PER_WEEK,
+  areCabinConfigsEqual,
   asAircraftId,
   asEventId,
   asRevisionId,
   asSimMinute,
   compareCodepoint,
+  computeCabinRefitCostCents,
+  computeConfiguredCabinStats,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  type AircraftCabinConfig,
   type AircraftId,
   type AircraftRef,
   type AirlineId,
@@ -25,6 +31,7 @@ import {
   postAircraftPurchase,
   postAircraftSale,
   postBaseEstablishment,
+  postCabinRefitExpense,
   type SimulationLedgerEntry,
 } from '../ledger/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
@@ -650,6 +657,336 @@ export function applySellAircraft(params: {
       },
       saleProceedsCents: sale.saleProceedsCents,
       ledgerEntries: sale.entries,
+    },
+  };
+}
+
+export function applyReconfigureAircraftCabin(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly aircraftRef: AircraftRef;
+  readonly cabinConfig: AircraftCabinConfig;
+  readonly commandId: CommandId;
+  readonly nextBoundaryMinute: SimMinute;
+  readonly catalog: CatalogIndex;
+  readonly batchRefs: ReadonlyMap<string, AircraftId>;
+}): ValidationResult<{
+  readonly state: WorldState;
+  readonly resolvedAircraftId: AircraftId;
+  readonly normalizedCabinConfig: AircraftCabinConfig;
+  readonly refitCostCents: bigint;
+  readonly ledgerEntries: readonly SimulationLedgerEntry[];
+}> {
+  const {
+    state,
+    airlineId,
+    aircraftRef,
+    cabinConfig,
+    commandId,
+    nextBoundaryMinute,
+    catalog,
+    batchRefs,
+  } = params;
+
+  const targetAcRes = resolveAircraftRef(aircraftRef, batchRefs);
+  if (!targetAcRes.ok) {
+    return targetAcRes;
+  }
+  const aircraftId = targetAcRes.value;
+
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: { code: 'FORBIDDEN', message: `Unknown airline "${airlineId}"` },
+    };
+  }
+
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft "${aircraftId}"`,
+        details: { reason: 'UNKNOWN_AIRCRAFT', aircraftId },
+      },
+    };
+  }
+  if (aircraft.ownerAirlineId !== airlineId) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Aircraft "${aircraftId}" is not owned by airline "${airlineId}"`,
+      },
+    };
+  }
+  if (aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" cannot be reconfigured in lifecycle "${aircraft.lifecycle}"`,
+        details: { reason: 'AIRCRAFT_NOT_ACTIVE', aircraftId, lifecycle: aircraft.lifecycle },
+        params: { aircraftId },
+      },
+    };
+  }
+  if (aircraft.purchasedAtMinute > nextBoundaryMinute) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" is not yet delivered at minute ${String(nextBoundaryMinute)}`,
+        details: { reason: 'AIRCRAFT_NOT_DELIVERED', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!aircraftType) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft type "${aircraft.typeId}"`,
+        details: { reason: 'UNKNOWN_AIRCRAFT_TYPE', typeId: aircraft.typeId },
+      },
+    };
+  }
+  if (!hasRealAircraftPhysics(aircraftType)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Aircraft type "${aircraftType.modelCode}" does not support cabin reconfiguration`,
+        details: { reason: 'CABIN_RECONFIG_UNSUPPORTED', aircraftTypeId: aircraftType.id },
+      },
+    };
+  }
+
+  if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" is currently airborne and cannot be reconfigured`,
+        details: { reason: 'AIRCRAFT_AIRBORNE', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const schedule = state.schedules[aircraftId];
+  const hasAssignedRotations =
+    Boolean(schedule?.activeRevision && schedule.activeRevision.rotations.length > 0) ||
+    Boolean(schedule?.pendingRevisions.some((r) => r.rotations.length > 0));
+  if (hasAssignedRotations) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" has an assigned schedule; unassign before cabin reconfiguration`,
+        details: { reason: 'AIRCRAFT_HAS_ASSIGNED_SCHEDULE', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  if (aircraft.groundOccupancyUntilMinute > nextBoundaryMinute) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" has outstanding ground occupancy until minute ${String(aircraft.groundOccupancyUntilMinute)}`,
+        details: {
+          reason: 'OUTSTANDING_GROUND_OCCUPANCY',
+          aircraftId,
+          groundOccupancyUntilMinute: aircraft.groundOccupancyUntilMinute,
+        },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  for (const occ of getOccurrencesForAircraft(state.occurrences, aircraftId)) {
+    const hasFutureOrFrozenCommitment =
+      occ.departureMinute >= nextBoundaryMinute ||
+      occ.arrivalMinute > nextBoundaryMinute ||
+      (occ.frozen && occ.reservedSeats > 0 && occ.arrivalMinute >= nextBoundaryMinute);
+    if (hasFutureOrFrozenCommitment) {
+      return {
+        ok: false,
+        error: {
+          code: 'AIRCRAFT_BUSY',
+          message: `Aircraft "${aircraftId}" has outstanding flight commitments ("${occ.id}")`,
+          details: { reason: 'OUTSTANDING_FLIGHT_COMMITMENTS', aircraftId, occurrenceId: occ.id },
+          params: { aircraftId },
+        },
+      };
+    }
+  }
+
+  if (hasUncompletedBookingsForAircraft(state, aircraftId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" has uncompleted passenger bookings`,
+        details: { reason: 'UNCOMPLETED_BOOKINGS', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const stats = computeConfiguredCabinStats(aircraftType, cabinConfig.sections);
+  if (!stats.validMinSeats) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Cabin configuration for "${aircraftId}" must contain at least 1 passenger seat`,
+        details: { reason: 'INVALID_CABIN_SEATS', aircraftId, totalSeats: stats.totalSeats },
+      },
+    };
+  }
+  if (!stats.validAbreast) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Cabin configuration for "${aircraftId}" has invalid or exceeding seats-abreast alignment`,
+        details: { reason: 'INVALID_CABIN_ABREAST', aircraftId, aircraftTypeId: aircraftType.id },
+      },
+    };
+  }
+  if (!stats.validExitLimit) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Cabin configuration (${String(stats.totalSeats)} seats) exceeds ${aircraftType.modelCode} certified exit limit (${String(aircraftType.maxExitSeats)})`,
+        details: {
+          reason: 'CABIN_EXIT_LIMIT_EXCEEDED',
+          aircraftId,
+          totalSeats: stats.totalSeats,
+          maxExitSeats: aircraftType.maxExitSeats,
+        },
+      },
+    };
+  }
+  if (!stats.validFloorLength) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Cabin configuration floor length (${String(stats.floorLengthUsedCm)}cm) exceeds ${aircraftType.modelCode} cabin length (${String(aircraftType.cabinLengthCm)}cm)`,
+        details: {
+          reason: 'CABIN_LENGTH_EXCEEDED',
+          aircraftId,
+          floorLengthUsedCm: stats.floorLengthUsedCm,
+          cabinLengthCm: aircraftType.cabinLengthCm,
+        },
+      },
+    };
+  }
+  if (!stats.validMzfw) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Cabin configuration full-load ZFW (${String(stats.zeroFuelWeightKg)}kg) exceeds ${aircraftType.modelCode} MZFW (${String(aircraftType.maxZeroFuelWeightKg)}kg)`,
+        details: {
+          reason: 'MZFW_EXCEEDED',
+          aircraftId,
+          zeroFuelWeightKg: stats.zeroFuelWeightKg,
+          maxZeroFuelWeightKg: aircraftType.maxZeroFuelWeightKg,
+        },
+      },
+    };
+  }
+
+  const prevConfig = resolveAircraftCabinConfig(aircraftType, aircraft.cabinConfig);
+  const nextConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+
+  if (areCabinConfigsEqual(aircraftType, prevConfig, nextConfig)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Cabin configuration for "${aircraftId}" is identical to its current configuration`,
+        details: { reason: 'CABIN_CONFIG_UNCHANGED', aircraftId },
+      },
+    };
+  }
+
+  const baseAirport = catalog.airports.get(aircraft.maintenanceBaseId);
+  if (baseAirport) {
+    const baseCompatErr = validateAirportAircraftCompatibility(baseAirport, aircraftType, nextConfig);
+    if (baseCompatErr) {
+      return { ok: false, error: baseCompatErr };
+    }
+  }
+  if (aircraft.currentAirportId !== aircraft.maintenanceBaseId) {
+    const curAirport = catalog.airports.get(aircraft.currentAirportId);
+    if (curAirport) {
+      const curCompatErr = validateAirportAircraftCompatibility(curAirport, aircraftType, nextConfig);
+      if (curCompatErr) {
+        return { ok: false, error: curCompatErr };
+      }
+    }
+  }
+
+  const refitCostCents = computeCabinRefitCostCents(prevConfig, nextConfig, aircraftType);
+  const settlementId = `cabin-refit:${aircraftId}:${commandId}`;
+  const posted = postCabinRefitExpense({
+    airlineId,
+    balances: airline.ledger,
+    refitCostCents,
+    settlementId,
+    settledIds: new Set(state.settledIds),
+  });
+  if (!posted.ok) {
+    return {
+      ok: false,
+      error: {
+        code: posted.code,
+        message: posted.message,
+        ...(posted.params ? { params: posted.params } : {}),
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        airlines: {
+          ...state.airlines,
+          [airlineId]: {
+            ...airline,
+            ledger: posted.balances,
+          },
+        },
+        fleet: {
+          ...state.fleet,
+          [aircraftId]: {
+            ...aircraft,
+            cabinConfig: nextConfig,
+          },
+        },
+        settledIds:
+          posted.skippedDuplicate || refitCostCents === 0n
+            ? state.settledIds
+            : [...state.settledIds, settlementId],
+      },
+      resolvedAircraftId: aircraftId,
+      normalizedCabinConfig: nextConfig,
+      refitCostCents,
+      ledgerEntries: posted.entries,
     },
   };
 }
@@ -1650,7 +1987,33 @@ export function applyCommandBatch(params: {
         break;
       }
 
+      case 'ReconfigureAircraftCabin': {
+        const res = applyReconfigureAircraftCabin({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          aircraftRef: cmd.aircraft,
+          cabinConfig: cmd.cabinConfig,
+          commandId: envelope.id,
+          nextBoundaryMinute,
+          catalog,
+          batchRefs,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error, failedCommandId: envelope.id };
+        }
+        workingState = res.value.state;
+        ledgerEntries.push(...res.value.ledgerEntries);
+        touchedAircraftIds.add(res.value.resolvedAircraftId);
+        resolvedCmd = {
+          kind: 'ReconfigureAircraftCabin',
+          aircraft: { aircraftId: res.value.resolvedAircraftId },
+          cabinConfig: res.value.normalizedCabinConfig,
+        };
+        break;
+      }
+
       case 'UpsertService': {
+        const prevCap = workingState.services[cmd.serviceId]?.maxBoardedPassengers;
         const res = applyUpsertService({
           state: workingState,
           airlineId: envelope.airlineId,
@@ -1658,6 +2021,7 @@ export function applyCommandBatch(params: {
           originId: cmd.originId,
           destinationId: cmd.destinationId,
           fareCents: cmd.fareCents,
+          maxBoardedPassengers: cmd.maxBoardedPassengers,
           nextBoundaryMinute,
           catalog,
         });
@@ -1665,6 +2029,21 @@ export function applyCommandBatch(params: {
           return { ok: false, error: res.error, failedCommandId: envelope.id };
         }
         workingState = res.value;
+        const nextCap = workingState.services[cmd.serviceId]?.maxBoardedPassengers;
+        if (prevCap !== nextCap) {
+          for (const sched of Object.values(workingState.schedules)) {
+            const ac = workingState.fleet[sched.aircraftId];
+            if (!ac || ac.lifecycle === 'sold') continue;
+            const revs = getOrderedAircraftRevisions(sched);
+            if (
+              revs.some((rev) =>
+                rev.rotations.some((rot) => rot.legs.some((leg) => leg.serviceId === cmd.serviceId)),
+              )
+            ) {
+              touchedAircraftIds.add(sched.aircraftId);
+            }
+          }
+        }
         break;
       }
 

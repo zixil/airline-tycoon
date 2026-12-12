@@ -3,7 +3,12 @@ import {
   DAYS_PER_WEEK,
   MINUTES_PER_WEEK,
   compareCodepoint,
+  computeBlockFuelBurnKg,
+  computeConfiguredCabinStats,
   divRoundHalfAwayFromZero,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  type AircraftCabinConfig,
   type AircraftTypeFixture,
   type AirlineId,
   type AirportFixture,
@@ -69,6 +74,7 @@ export function computeLegOperatingCost(params: {
   readonly distanceMeters: DistanceMeters;
   readonly blockMinutes: number;
   readonly boardedPassengers: number;
+  readonly cabinConfig?: AircraftCabinConfig | undefined;
   readonly fuelPriceCentsPerKg?: bigint;
   readonly passengerServiceCents?: bigint;
 }): LegOperatingCostBreakdown {
@@ -79,6 +85,7 @@ export function computeLegOperatingCost(params: {
     distanceMeters,
     blockMinutes,
     boardedPassengers,
+    cabinConfig,
   } = params;
 
   if (!Number.isSafeInteger(blockMinutes) || blockMinutes <= 0) {
@@ -93,10 +100,24 @@ export function computeLegOperatingCost(params: {
   const fuelPrice = params.fuelPriceCentsPerKg ?? DEFAULT_FUEL_PRICE_CENTS_PER_KG;
   const paxServiceRate = params.passengerServiceCents ?? DEFAULT_PASSENGER_SERVICE_CENTS;
 
-  // fixedFuelKgMilli [10^-3 kg] * 1000 = [10^-6 kg]; distanceMeters [m] * fuelBurnKgPerKmMilli [10^-3 kg / 10^3 m] = [10^-6 kg].
-  const totalFuelMicroKg =
-    BigInt(aircraftType.fixedFuelKgMilli) * 1_000n +
-    BigInt(distanceMeters) * BigInt(aircraftType.fuelBurnKgPerKmMilli);
+  let totalFuelMicroKg: bigint;
+  if (hasRealAircraftPhysics(aircraftType)) {
+    // Deterministic Breguet mission fuel burn from actual boarded passengers' Zero-Fuel Weight.
+    const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+    const cabinStats = computeConfiguredCabinStats(
+      aircraftType,
+      effectiveConfig.sections,
+      boardedPassengers,
+    );
+    const burn = computeBlockFuelBurnKg(aircraftType, cabinStats.zeroFuelWeightKg, distanceMeters);
+    totalFuelMicroKg = BigInt(burn.tripFuelBurnKg) * 1_000_000n;
+  } else {
+    // Legacy linear fuel fallback for catalogs without Breguet physics:
+    // fixedFuelKgMilli [10^-3 kg] * 1000 = [10^-6 kg]; distanceMeters [m] * fuelBurnKgPerKmMilli [10^-3 kg / 10^3 m] = [10^-6 kg].
+    totalFuelMicroKg =
+      BigInt(aircraftType.fixedFuelKgMilli) * 1_000n +
+      BigInt(distanceMeters) * BigInt(aircraftType.fuelBurnKgPerKmMilli);
+  }
 
   const fuelCostCents = divRoundHalfAwayFromZero(totalFuelMicroKg * fuelPrice, 1_000_000n);
   const crewCostCents = divRoundHalfAwayFromZero(

@@ -56,6 +56,70 @@ export type CommandStatus = z.infer<typeof CommandStatusSchema>;
 export const CapacityProvenanceSchema = z.enum(['published', 'estimated']);
 export type CapacityProvenance = z.infer<typeof CapacityProvenanceSchema>;
 
+export const PlateauCategorySchema = z.enum(['standard', 'plateau', 'high_plateau']);
+export type PlateauCategory = z.infer<typeof PlateauCategorySchema>;
+
+export const AircraftCategorySchema = z.enum([
+  'light',
+  'regional',
+  'narrowbody',
+  'widebody',
+  'jumbo',
+  'supersonic',
+]);
+export type AircraftCategory = z.infer<typeof AircraftCategorySchema>;
+
+export const PropulsionTypeSchema = z.enum(['turboprop', 'turbofan', 'supersonic']);
+export type PropulsionType = z.infer<typeof PropulsionTypeSchema>;
+
+export const SeatClassIdSchema = z.enum([
+  'slimline_economy',
+  'standard_economy',
+  'premium_economy',
+  'regional_business',
+  'lie_flat_business',
+  'first_suite',
+]);
+export type SeatClassId = z.infer<typeof SeatClassIdSchema>;
+
+export const DefaultCabinLayoutSchema = z.object({
+  slimline_economy: z.number().int().min(0),
+  standard_economy: z.number().int().min(0),
+  premium_economy: z.number().int().min(0),
+  regional_business: z.number().int().min(0),
+  lie_flat_business: z.number().int().min(0),
+  first_suite: z.number().int().min(0),
+});
+export type DefaultCabinLayout = z.infer<typeof DefaultCabinLayoutSchema>;
+
+export const CabinLayoutSectionSchema = z.object({
+  seatClassId: SeatClassIdSchema,
+  seats: z.number().int().min(1),
+  abreast: z.number().int().min(1).optional(),
+});
+export type CabinLayoutSection = z.infer<typeof CabinLayoutSectionSchema>;
+
+export const AircraftCabinConfigSchema = z
+  .object({
+    sections: z.array(CabinLayoutSectionSchema).min(1),
+  })
+  .superRefine((config, ctx) => {
+    const seen = new Set<SeatClassId>();
+    for (let i = 0; i < config.sections.length; i += 1) {
+      const sec = config.sections[i];
+      if (!sec) continue;
+      if (seen.has(sec.seatClassId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['sections', i, 'seatClassId'],
+          message: `Duplicate seatClassId "${sec.seatClassId}" in cabinConfig`,
+        });
+      }
+      seen.add(sec.seatClassId);
+    }
+  });
+export type AircraftCabinConfig = z.infer<typeof AircraftCabinConfigSchema>;
+
 export const AirportFixtureObjectSchema = z.object({
   id: AirportIdSchema,
   iataCode: z.string().regex(/^[A-Z0-9]{3}$/),
@@ -67,6 +131,7 @@ export const AirportFixtureObjectSchema = z.object({
   latitudeMicrodeg: z.number().int().min(-90_000_000).max(90_000_000),
   longitudeMicrodeg: z.number().int().min(-180_000_000).max(180_000_000),
   elevationMeters: z.number().int().min(-500).max(6000),
+  plateauCategory: PlateauCategorySchema.optional(),
   populationCatchment: z.number().int().min(0),
   incomeIndexBps: z.number().int().min(0),
   tourismIndexBps: z.number().int().min(0),
@@ -126,10 +191,19 @@ export type AirportFixture = z.infer<typeof AirportFixtureSchema>;
 export const AircraftTypeFixtureSchema = z.object({
   id: AircraftTypeIdSchema,
   modelCode: z.string().min(1),
+  icaoTypeCode: z.string().min(1).optional(),
   manufacturer: z.string().min(1),
+  family: z.string().min(1).optional(),
   name: z.string().min(1),
+  category: AircraftCategorySchema.optional(),
+  introYear: z.number().int().min(1900).max(2100).optional(),
+  inProduction: z.boolean().optional(),
+  engineCount: z.number().int().min(1).max(8).optional(),
+  propulsionType: PropulsionTypeSchema.optional(),
   economySeats: z.number().int().min(1),
+  maxExitSeats: z.number().int().min(1).optional(),
   rangeMeters: z.number().int().min(1),
+  maxFuelRangeMeters: z.number().int().min(1).optional(),
   cruiseKmh: z.number().int().min(1),
   turnaroundMinutes: z.number().int().min(1),
   fuelBurnKgPerKmMilli: z.number().int().min(0),
@@ -138,6 +212,29 @@ export const AircraftTypeFixtureSchema = z.object({
   crewCentsPerBlockHour: z.number().int().min(0),
   purchasePriceCents: z.string().regex(/^[0-9]+$/),
   minRunwayLengthMeters: z.number().int().min(0),
+  takeoffRunwayMtowSlMeters: z.number().int().min(1).optional(),
+  landingRunwayMlwSlMeters: z.number().int().min(1).optional(),
+  bareEmptyWeightKg: z.number().int().min(1).optional(),
+  operatingEmptyWeightKg: z.number().int().min(1).optional(),
+  maxZeroFuelWeightKg: z.number().int().min(1).optional(),
+  maxLandingWeightKg: z.number().int().min(1).optional(),
+  maxTakeoffWeightKg: z.number().int().min(1).optional(),
+  maxFuelCapacityKg: z.number().int().min(1).optional(),
+  cabinLengthCm: z.number().int().min(1).optional(),
+  cabinWidthCm: z.number().int().min(1).optional(),
+  aisleCount: z.number().int().min(1).max(2).optional(),
+  standardEconomyAbreast: z.number().int().min(1).optional(),
+  maxEconomyAbreast: z.number().int().min(1).optional(),
+  defaultCabinLayout: DefaultCabinLayoutSchema.optional(),
+  breguetRangeKm: z.number().int().min(1).optional(),
+  taxiFuelKg: z.number().int().min(0).optional(),
+  climbFuelFractionPpm: z.number().int().min(0).max(999_999).optional(),
+  landingFuelFractionPpm: z.number().int().min(0).max(999_999).optional(),
+  reserveFuelFractionPpm: z.number().int().min(0).max(999_999).optional(),
+  watFlatRatedAltitudeMeters: z.number().int().min(0).optional(),
+  watClimbWeightLossPpmPerMeter: z.number().int().min(0).optional(),
+  serviceCeilingMeters: z.number().int().min(1).optional(),
+  highPlateauCertified: z.boolean().optional(),
 });
 
 export type AircraftTypeFixture = z.infer<typeof AircraftTypeFixtureSchema>;

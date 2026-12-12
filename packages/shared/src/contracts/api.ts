@@ -20,6 +20,7 @@ import {
 } from '../ids/index.js';
 import { CommandBatchSchema, ScheduleRevisionSchema } from '../commands/index.js';
 import {
+  AircraftCabinConfigSchema,
   AircraftTypeFixtureSchema,
   AirportFixtureObjectSchema,
   BatchStatusSchema,
@@ -262,6 +263,7 @@ export const RouteServiceViewSchema = z.object({
   originId: AirportIdSchema,
   destinationId: AirportIdSchema,
   fareCents: DecimalBigIntStringSchema,
+  maxBoardedPassengers: z.number().int().min(1).nullable().optional(),
   lifecycle: ServiceLifecycleSchema,
   discontinueEffectiveMinute: z.number().int().min(0).nullable(),
   /** Only included for player's own airline. */
@@ -281,6 +283,7 @@ export const RouteThroughServiceViewSchema = z.object({
   airlineId: AirlineIdSchema,
   legServiceIds: z.array(ServiceIdSchema).min(2),
   fareCents: DecimalBigIntStringSchema,
+  maxBoardedPassengers: z.number().int().min(1).nullable().optional(),
   lifecycle: ServiceLifecycleSchema,
   discontinueEffectiveMinute: z.number().int().min(0).nullable(),
 });
@@ -321,6 +324,8 @@ export const OwnAircraftViewSchema = z.object({
   retirementEffectiveMinute: z.number().int().min(0).nullable(),
   ageWeeks: z.number().int().min(0),
   inFlightOccurrenceId: OccurrenceIdSchema.nullable(),
+  cabinConfig: AircraftCabinConfigSchema.optional(),
+  configuredSeats: z.number().int().min(1).optional(),
   activeRevision: ScheduleRevisionSchema.nullable(),
   pendingRevisions: z.array(ScheduleRevisionSchema),
   earliestUnfrozenTransitionMinute: z.number().int().min(0).nullable(),
