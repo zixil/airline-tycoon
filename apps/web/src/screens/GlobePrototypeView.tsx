@@ -1,5 +1,5 @@
 import { asMoneyCents, asSimMinute, asUtcOffsetMinutes, type AirportId } from '@airline-tycoon/shared';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatAirportLocalTime, formatUsdCents } from '../i18n/format.js';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../i18n/index.js';
@@ -27,6 +27,8 @@ export function GlobePrototypeView() {
   const [orientationMode, setOrientationMode] =
     useState<MapIconOrientationMode>('billboard-projected');
   const [playing, setPlaying] = useState<boolean>(true);
+  const pausedRef = useRef<boolean>(false);
+  const rafIdRef = useRef<number>(0);
   const [simMinute, setSimMinute] = useState<number>(360);
   const [selectedAirportId, setSelectedAirportId] = useState<AirportId | null>(null);
   const [telemetry, setTelemetry] = useState<MapRuntimeTelemetry | null>(null);
@@ -40,26 +42,39 @@ export function GlobePrototypeView() {
     [activeDataset.airports, selectedAirportId],
   );
 
+  const stopPlaybackLoopImmediately = useCallback(() => {
+    pausedRef.current = true;
+    if (rafIdRef.current !== 0) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = 0;
+    }
+  }, []);
+
   useEffect(() => {
     if (!playing || datasetMode !== 'stress') {
+      stopPlaybackLoopImmediately();
       return;
     }
-    let rafId = 0;
+    pausedRef.current = false;
     let lastTs = performance.now();
     const tick = (now: number) => {
+      if (pausedRef.current) {
+        rafIdRef.current = 0;
+        return;
+      }
       const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
       setSimMinute((prev) => {
         const next = prev + dtSec * 8;
         return next > 460 ? 320 : next;
       });
-      rafId = window.requestAnimationFrame(tick);
+      rafIdRef.current = window.requestAnimationFrame(tick);
     };
-    rafId = window.requestAnimationFrame(tick);
+    rafIdRef.current = window.requestAnimationFrame(tick);
     return () => {
-      window.cancelAnimationFrame(rafId);
+      stopPlaybackLoopImmediately();
     };
-  }, [playing, datasetMode]);
+  }, [playing, datasetMode, stopPlaybackLoopImmediately]);
 
   const handleTelemetry = useCallback((next: MapRuntimeTelemetry) => {
     setTelemetry((prev) => {
@@ -165,7 +180,13 @@ export function GlobePrototypeView() {
             type="button"
             data-testid="playback-toggle"
             onClick={() => {
-              setPlaying((p) => !p);
+              const nextPlaying = !playing;
+              if (!nextPlaying) {
+                stopPlaybackLoopImmediately();
+              } else {
+                pausedRef.current = false;
+              }
+              setPlaying(nextPlaying);
             }}
             className="rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-slate-100"
           >

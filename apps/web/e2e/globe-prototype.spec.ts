@@ -317,19 +317,30 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       // Pause playback briefly and verify simMinute stops advancing and render loop settles idle
       await page.getByTestId('playback-toggle').click();
       const pausedTextA = await page.getByTestId('sim-minute-label').textContent();
-      const settleStepMs = isSoftwareRasterizer ? 1_200 : 250;
+      // Poll until frameCount stays unchanged across two consecutive checks (>= 350 ms each)
+      // within a bounded window so SwiftShader / MapLibre worker fadeDuration repaints settle
+      // while a runaway render loop still fails fast.
+      const settleCheckMs = isSoftwareRasterizer ? 500 : 350;
+      const settleDeadlineMs = Date.now() + (isSoftwareRasterizer ? 12_000 : 4_500);
       let settledPausedFrames = -1;
-      for (let attempt = 0; attempt < 6; attempt += 1) {
-        const before = await page.evaluate(
+      let prevFrames = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      let consecutiveIdleChecks = 0;
+      while (Date.now() < settleDeadlineMs) {
+        await page.waitForTimeout(settleCheckMs);
+        const currentFrames = await page.evaluate(
           () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
         );
-        await page.waitForTimeout(settleStepMs);
-        const after = await page.evaluate(
-          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-        );
-        if (after === before) {
-          settledPausedFrames = after;
-          break;
+        if (currentFrames === prevFrames) {
+          consecutiveIdleChecks += 1;
+          if (consecutiveIdleChecks >= 2) {
+            settledPausedFrames = currentFrames;
+            break;
+          }
+        } else {
+          prevFrames = currentFrames;
+          consecutiveIdleChecks = 0;
         }
       }
       expect(settledPausedFrames).toBeGreaterThan(0);
