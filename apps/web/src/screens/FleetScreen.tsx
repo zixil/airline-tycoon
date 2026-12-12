@@ -3,6 +3,10 @@ import {
   asAirportId,
   asBatchId,
   asCommandId,
+  computeConfiguredCabinStats,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  type AircraftCabinConfig,
   type AircraftTypeFixture,
   type OwnAircraftView,
   type WorldSummaryResponse,
@@ -15,10 +19,11 @@ import {
   useFleetQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
+import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
+import { CabinConfiguratorModal } from '../components/CabinConfiguratorModal.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatDecimalCentsString,
-  formatDistanceKm,
   formatIntegerCount,
   parseDecimalBigInt,
 } from '../i18n/format.js';
@@ -57,6 +62,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
   );
   const [baseFilter, setBaseFilter] = useState<string>('ALL');
   const [notice, setNotice] = useState<string | null>(null);
+  const [configuringAircraftId, setConfiguringAircraftId] = useState<string | null>(null);
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
@@ -183,9 +189,69 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
     }
   };
 
-  const aircraftTypes = fleetQuery.data?.aircraftTypes ?? [];
+  const handleReconfigureCabin = async (ac: OwnAircraftView, cabinConfig: AircraftCabinConfig) => {
+    setLastError(null);
+    setNotice(null);
+    const suffix = nextIdSuffix();
+    try {
+      const receipt = await submitMutation.mutateAsync({
+        id: asBatchId(`batch-cabin-${suffix}`),
+        commands: [
+          {
+            id: asCommandId(`cmd-cabin-${suffix}`),
+            worldId: world.worldId,
+            airlineId: world.playerAirlineId,
+            expectedVersion: world.stateVersion,
+            command: {
+              kind: 'ReconfigureAircraftCabin',
+              aircraft: { aircraftId: asAircraftId(ac.id) },
+              cabinConfig,
+            },
+          },
+        ],
+      });
+      setConfiguringAircraftId(null);
+      setNotice(
+        t('fleet.batchQueuedNotice', {
+          batchId: receipt.batchId,
+          status: t(`batchStatus.${receipt.status}`),
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const aircraftTypes = useMemo(
+    () => fleetQuery.data?.aircraftTypes ?? [],
+    [fleetQuery.data?.aircraftTypes],
+  );
+  const aircraftTypeById = useMemo(() => {
+    const map = new Map<string, AircraftTypeFixture>();
+    for (const acType of aircraftTypes) {
+      map.set(acType.id, acType);
+    }
+    return map;
+  }, [aircraftTypes]);
   const ownedFleet = useMemo(() => fleetQuery.data?.fleet ?? [], [fleetQuery.data?.fleet]);
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
+
+  const configuringAircraft = useMemo(
+    () =>
+      configuringAircraftId
+        ? (ownedFleet.find((ac) => ac.id === configuringAircraftId) ?? null)
+        : null,
+    [configuringAircraftId, ownedFleet],
+  );
+  const configuringAircraftType = useMemo(() => {
+    if (!configuringAircraft) return null;
+    const found = aircraftTypeById.get(configuringAircraft.typeId);
+    return found && hasRealAircraftPhysics(found) ? found : null;
+  }, [aircraftTypeById, configuringAircraft]);
 
   const airportById = useMemo(() => {
     const map = new Map<string, (typeof airports)[number]>();
@@ -252,63 +318,15 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
         {fleetQuery.isLoading ? (
           <p className="text-sm text-slate-400">{t('states.loading')}</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="py-2 pr-3">{t('fleet.colModel')}</th>
-                  <th className="py-2 pr-3">{t('fleet.colSeats')}</th>
-                  <th className="py-2 pr-3">{t('fleet.colRange')}</th>
-                  <th className="py-2 pr-3">{t('fleet.colMinRunway')}</th>
-                  <th className="py-2 pr-3">{t('fleet.colTurnaround')}</th>
-                  <th className="py-2 pr-3">{t('fleet.colHourlyCost')}</th>
-                  <th className="py-2 pr-3">{t('fleet.colPrice')}</th>
-                  <th className="py-2">{t('fleet.colAction')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {aircraftTypes.map((acType) => {
-                  const hourlyTotal =
-                    acType.crewCentsPerBlockHour + acType.maintenanceCentsPerBlockHour;
-                  return (
-                    <tr key={acType.id}>
-                      <td className="py-2 pr-3 font-medium text-slate-100">
-                        {acType.modelCode}
-                        <div className="text-[11px] text-slate-400">{acType.name}</div>
-                      </td>
-                      <td className="py-2 pr-3 text-slate-200">{acType.economySeats}</td>
-                      <td className="py-2 pr-3 text-slate-200">
-                        {formatDistanceKm(acType.rangeMeters, locale)}
-                      </td>
-                      <td className="py-2 pr-3 text-slate-200">
-                        {formatIntegerCount(acType.minRunwayLengthMeters, locale)} m
-                      </td>
-                      <td className="py-2 pr-3 text-slate-200">{acType.turnaroundMinutes}m</td>
-                      <td className="py-2 pr-3 text-slate-200">
-                        {formatDecimalCentsString(hourlyTotal, locale)}
-                      </td>
-                      <td className="py-2 pr-3 font-medium text-slate-100">
-                        {formatDecimalCentsString(acType.purchasePriceCents, locale)}
-                      </td>
-                      <td className="py-2">
-                        <button
-                          type="button"
-                          data-testid={`buy-aircraft-${acType.id}`}
-                          disabled={submitMutation.isPending}
-                          onClick={() => {
-                            void handleBuyAircraft(acType);
-                          }}
-                          className="rounded bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-                        >
-                          {submitMutation.isPending ? t('fleet.buying') : t('fleet.buyAction')}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <AircraftMarketPicker
+            aircraftTypes={aircraftTypes}
+            locale={locale}
+            actionMode="buy"
+            actionPending={submitMutation.isPending}
+            onAction={(acType) => {
+              void handleBuyAircraft(acType);
+            }}
+          />
         )}
       </PanelCard>
 
@@ -360,6 +378,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                 <tr>
                   <th className="py-2 pr-3">{t('fleet.colAircraftId')}</th>
                   <th className="py-2 pr-3">{t('fleet.colModel')}</th>
+                  <th className="py-2 pr-3">{t('fleet.colCabin')}</th>
                   <th className="py-2 pr-3">{t('fleet.colBase')}</th>
                   <th className="py-2 pr-3">{t('fleet.colAge')}</th>
                   <th className="py-2 pr-3">{t('fleet.colLifecycle')}</th>
@@ -374,10 +393,69 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                     parseDecimalBigInt(ac.accumulatedDepreciationCents);
                   const baseAirport = airportById.get(ac.maintenanceBaseId);
                   const currentAirport = airportById.get(ac.currentAirportId);
+                  const acType = aircraftTypeById.get(ac.typeId);
+                  const realType = acType && hasRealAircraftPhysics(acType) ? acType : null;
+                  const resolvedCabin = realType
+                    ? resolveAircraftCabinConfig(realType, ac.cabinConfig)
+                    : null;
+                  const cabinStats =
+                    realType && resolvedCabin
+                      ? computeConfiguredCabinStats(realType, resolvedCabin.sections)
+                      : null;
+
                   return (
                     <tr key={ac.id} data-testid={`owned-aircraft-row-${ac.id}`}>
                       <td className="py-2 pr-3 font-mono text-sky-300">{ac.id}</td>
-                      <td className="py-2 pr-3 text-slate-200">{ac.typeId}</td>
+                      <td className="py-2 pr-3 text-slate-200">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-slate-100">
+                            {acType ? acType.name : ac.typeId}
+                          </span>
+                          {acType?.highPlateauCertified && (
+                            <StatusBadge
+                              tone="info"
+                              label={t('fleet.highPlateauCertifiedShort')}
+                            />
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-400">{ac.typeId}</div>
+                      </td>
+                      <td className="py-2 pr-3 text-slate-200">
+                        {realType && resolvedCabin && cabinStats ? (
+                          <div className="space-y-0.5">
+                            <div className="font-medium">
+                              {t('fleet.configuredSeatsSummary', {
+                                seats: formatIntegerCount(cabinStats.totalSeats, locale),
+                              })}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              {resolvedCabin.sections
+                                .map(
+                                  (sec) =>
+                                    `${String(sec.seats)} ${t(`cabin.seatClassesShort.${sec.seatClassId}`)}`,
+                                )
+                                .join(' · ')}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-400">
+                              {t('fleet.oewZfwSummary', {
+                                oew: formatIntegerCount(cabinStats.configuredOewKg, locale),
+                                zfw: formatIntegerCount(cabinStats.zeroFuelWeightKg, locale),
+                                mzfw: formatIntegerCount(realType.maxZeroFuelWeightKg, locale),
+                              })}
+                            </div>
+                            {!cabinStats.validMzfw && (
+                              <StatusBadge
+                                tone="warning"
+                                label={t('fleet.mzfwTightBadge')}
+                              />
+                            )}
+                          </div>
+                        ) : (
+                          <span>
+                            {ac.configuredSeats ?? acType?.economySeats ?? '—'}
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2 pr-3 text-slate-300">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <StatusBadge
@@ -416,6 +494,18 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                       </td>
                       <td className="py-2">
                         <div className="flex flex-wrap gap-1.5">
+                          {realType && (
+                            <button
+                              type="button"
+                              data-testid={`configure-cabin-${ac.id}`}
+                              onClick={() => {
+                                setConfiguringAircraftId(ac.id);
+                              }}
+                              className="rounded border border-indigo-500/70 bg-indigo-950/60 px-2 py-1 text-xs text-indigo-200 hover:bg-indigo-900/70"
+                            >
+                              {t('fleet.configureCabinAction')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             data-testid={`open-gantt-${ac.id}`}
@@ -425,7 +515,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                               if (nextStops.length < 2 || nextStops[1] === ac.maintenanceBaseId) {
                                 const fallbackDest =
                                   airports.find((ap) => ap.id !== ac.maintenanceBaseId)?.id ??
-                                  (ac.maintenanceBaseId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC');
+                                  ac.maintenanceBaseId;
                                 nextStops[1] = fallbackDest;
                               }
                               patchRouteEditorDraft({
@@ -471,6 +561,21 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
           </div>
         )}
       </PanelCard>
+
+      {configuringAircraft && configuringAircraftType && (
+        <CabinConfiguratorModal
+          aircraft={configuringAircraft}
+          aircraftType={configuringAircraftType}
+          availableCashCents={world.player.cashCents}
+          nextBoundaryMinute={fleetQuery.data?.nextBoundaryMinute ?? world.simMinute}
+          locale={locale}
+          isSubmitting={submitMutation.isPending}
+          onClose={() => {
+            setConfiguringAircraftId(null);
+          }}
+          onSubmit={(nextConfig) => handleReconfigureCabin(configuringAircraft, nextConfig)}
+        />
+      )}
     </div>
   );
 }

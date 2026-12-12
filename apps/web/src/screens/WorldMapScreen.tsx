@@ -15,6 +15,8 @@ import {
   type MapRouteView,
 } from '../map/index.js';
 import { useAppStore, type MapRouteFilter } from '../state/useAppStore.js';
+import { formatIntegerCount } from '../i18n/format.js';
+import { resolveAirportPlateauCategory } from './aircraftPhysicsUi.js';
 
 export interface WorldMapScreenProps {
   readonly world: WorldSummaryResponse;
@@ -135,6 +137,16 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
   }, [routesQuery.data?.occurrences, airportById, mapRouteFilter, world.playerAirlineId]);
 
   const selectedAirport = selectedAirportId ? airportById.get(selectedAirportId) ?? null : null;
+  const selectedRawAirport = useMemo(
+    () =>
+      selectedAirportId
+        ? ((airportsQuery.data?.airports ?? []).find((ap) => ap.id === selectedAirportId) ?? null)
+        : null,
+    [airportsQuery.data?.airports, selectedAirportId],
+  );
+  const selectedPlateau = selectedRawAirport
+    ? resolveAirportPlateauCategory(selectedRawAirport)
+    : null;
 
   return (
     <div className="space-y-4" data-testid="world-map-screen">
@@ -250,6 +262,24 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
                   })
                 : t('map.noAirportSelected')}
             </span>
+            {selectedAirport && selectedRawAirport && selectedPlateau && (
+              <span data-testid="live-map-plateau-badge">
+                <StatusBadge
+                  tone={
+                    selectedPlateau === 'high_plateau'
+                      ? 'danger'
+                      : selectedPlateau === 'plateau'
+                        ? 'warning'
+                        : 'neutral'
+                  }
+                  label={t('airports.airfieldElevationRunwaySummary', {
+                    plateau: t(`airports.plateau.${selectedPlateau}`),
+                    elevation: formatIntegerCount(selectedRawAirport.elevationMeters, locale),
+                    runway: formatIntegerCount(selectedRawAirport.longestRunwayMeters, locale),
+                  })}
+                />
+              </span>
+            )}
             {selectedAirport && baseAirportIds.has(selectedAirport.id) && (
               <span data-testid="live-map-player-base-badge">
                 <StatusBadge tone="success" label={t('map.playerBaseBadge')} />

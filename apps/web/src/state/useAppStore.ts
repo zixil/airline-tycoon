@@ -75,6 +75,8 @@ export interface CustomDraftLeg {
 export interface ServiceDraftOverride {
   readonly serviceId?: string;
   readonly fareDollars?: string;
+  /** `undefined` = inherit existing service cap (or uncapped); `null` = explicitly uncapped; `number` = cap. */
+  readonly maxBoardedPassengers?: number | null;
 }
 
 export interface ThroughDraftOverride {

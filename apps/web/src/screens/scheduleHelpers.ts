@@ -9,6 +9,8 @@ import {
   asServiceId,
   asThroughServiceId,
   floorMod,
+  hasRealAircraftPhysics,
+  type AircraftCabinConfig,
   type AircraftRef,
   type AircraftTypeFixture,
   type AirlineId,
@@ -20,6 +22,10 @@ import {
   type RouteThroughServiceView,
   type WorldId,
 } from '@airline-tycoon/shared';
+import {
+  evaluateLegDispatchTelemetry,
+  type LegDispatchTelemetry,
+} from './aircraftPhysicsUi.js';
 import type {
   CustomDraftLeg,
   DayPatternKind,
@@ -186,7 +192,14 @@ export function expandCustomLegs(
 }
 
 export interface LegCompatibilityIssue {
-  readonly kind: 'RANGE_EXCEEDED' | 'RUNWAY_TOO_SHORT' | 'ZERO_SLOTS' | 'DISCONTINUOUS';
+  readonly kind:
+    | 'RANGE_EXCEEDED'
+    | 'RUNWAY_TOO_SHORT'
+    | 'ZERO_SLOTS'
+    | 'DISCONTINUOUS'
+    | 'MZFW_EXCEEDED'
+    | 'MLW_OR_DEST_RUNWAY'
+    | 'MTOW_OR_ORIGIN_RUNWAY';
   readonly airportCode?: string;
 }
 
@@ -203,6 +216,12 @@ export interface ResolvedDraftService {
   readonly referenceFareCents: number;
   readonly distanceMeters: number;
   readonly blockMinutes: number;
+  /** `null` when uncapped; integer `>= 1` when a passenger boarding cap is active. */
+  readonly maxBoardedPassengers: number | null;
+  /** True when the reused persisted service had a cap that was explicitly cleared to `null`. */
+  readonly clearsExistingCap: boolean;
+  /** Populated when `hasRealAircraftPhysics(aircraftType)` is true; `null` for legacy aircraft. */
+  readonly dispatchTelemetry: LegDispatchTelemetry | null;
   readonly issues: readonly LegCompatibilityIssue[];
 }
 
@@ -211,9 +230,15 @@ export function validateLegPhysicalCompatibility(params: {
   readonly destination: PublicAirportView;
   readonly aircraftType: AircraftTypeFixture | null;
   readonly distanceMeters: number;
-}): readonly LegCompatibilityIssue[] {
+  readonly cabinConfig?: AircraftCabinConfig | undefined;
+  readonly maxBoardedPassengers?: number | null | undefined;
+}): {
+  readonly issues: readonly LegCompatibilityIssue[];
+  readonly dispatchTelemetry: LegDispatchTelemetry | null;
+} {
   const issues: LegCompatibilityIssue[] = [];
-  const { origin, destination, aircraftType, distanceMeters } = params;
+  const { origin, destination, aircraftType, distanceMeters, cabinConfig, maxBoardedPassengers } =
+    params;
 
   if (origin.movementsPerHour <= 0 || origin.runwayCount <= 0) {
     issues.push({ kind: 'ZERO_SLOTS', airportCode: origin.iataCode });
@@ -222,18 +247,41 @@ export function validateLegPhysicalCompatibility(params: {
     issues.push({ kind: 'ZERO_SLOTS', airportCode: destination.iataCode });
   }
 
+  let dispatchTelemetry: LegDispatchTelemetry | null = null;
   if (aircraftType) {
-    if (distanceMeters > aircraftType.rangeMeters) {
-      issues.push({ kind: 'RANGE_EXCEEDED' });
-    }
-    if (origin.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
-      issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: origin.iataCode });
-    }
-    if (destination.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
-      issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: destination.iataCode });
+    if (hasRealAircraftPhysics(aircraftType)) {
+      dispatchTelemetry = evaluateLegDispatchTelemetry({
+        aircraftType,
+        cabinConfig,
+        maxBoardedPassengers,
+        origin,
+        destination,
+        distanceMeters,
+      });
+      if (!dispatchTelemetry.feasible) {
+        if (dispatchTelemetry.bottleneck === 'mzfw_exceeded') {
+          issues.push({ kind: 'MZFW_EXCEEDED' });
+        } else if (dispatchTelemetry.bottleneck === 'mlw_or_dest_runway_exceeded') {
+          issues.push({ kind: 'MLW_OR_DEST_RUNWAY', airportCode: destination.iataCode });
+        } else if (dispatchTelemetry.bottleneck === 'mtow_or_origin_runway_exceeded') {
+          issues.push({ kind: 'MTOW_OR_ORIGIN_RUNWAY', airportCode: origin.iataCode });
+        } else if (dispatchTelemetry.bottleneck === 'range_exceeded') {
+          issues.push({ kind: 'RANGE_EXCEEDED' });
+        }
+      }
+    } else {
+      if (distanceMeters > aircraftType.rangeMeters) {
+        issues.push({ kind: 'RANGE_EXCEEDED' });
+      }
+      if (origin.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
+        issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: origin.iataCode });
+      }
+      if (destination.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
+        issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: destination.iataCode });
+      }
     }
   }
-  return issues;
+  return { issues, dispatchTelemetry };
 }
 
 /**
@@ -245,6 +293,7 @@ export function derivePhysicalServicesForLegs(params: {
   readonly existingOwnServices: readonly RouteServiceView[];
   readonly airportById: ReadonlyMap<string, PublicAirportView>;
   readonly aircraftType: AircraftTypeFixture | null;
+  readonly aircraftCabinConfig?: AircraftCabinConfig | undefined;
   readonly overrides: Readonly<Record<string, ServiceDraftOverride>>;
 }): readonly ResolvedDraftService[] {
   const existingByPair = new Map<string, RouteServiceView>();
@@ -294,11 +343,20 @@ export function derivePhysicalServicesForLegs(params: {
         ? Math.round(parsedFare * 100)
         : refFareCents;
 
-    const issues = validateLegPhysicalCompatibility({
+    const existingCap = existing?.maxBoardedPassengers ?? null;
+    const maxBoardedPassengers =
+      override?.maxBoardedPassengers !== undefined
+        ? override.maxBoardedPassengers
+        : existingCap;
+    const clearsExistingCap = existingCap !== null && maxBoardedPassengers === null;
+
+    const { issues, dispatchTelemetry } = validateLegPhysicalCompatibility({
       origin,
       destination: dest,
       aircraftType: params.aircraftType,
       distanceMeters: dist,
+      cabinConfig: params.aircraftCabinConfig,
+      maxBoardedPassengers,
     });
 
     resolved.push({
@@ -314,6 +372,9 @@ export function derivePhysicalServicesForLegs(params: {
       referenceFareCents: refFareCents,
       distanceMeters: dist,
       blockMinutes: block,
+      maxBoardedPassengers,
+      clearsExistingCap,
+      dispatchTelemetry,
       issues,
     });
   }
@@ -649,6 +710,11 @@ export function compileAtomicMultiStopBatch(params: {
         originId: svc.originId as PublicAirportView['id'],
         destinationId: svc.destinationId as PublicAirportView['id'],
         fareCents: svc.fareCents,
+        ...(svc.maxBoardedPassengers !== null
+          ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+          : svc.clearsExistingCap
+            ? { maxBoardedPassengers: null }
+            : {}),
       },
     });
   }

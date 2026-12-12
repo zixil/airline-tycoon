@@ -27,6 +27,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { resolveAirportPlateauCategory } from './aircraftPhysicsUi.js';
 
 export interface AirportMarketScreenProps {
   readonly world: WorldSummaryResponse;
@@ -259,6 +260,7 @@ const AirportDetailPanel = memo(({
   };
 
   const visibleNotice = notice?.airportId === activeAirport.id ? notice.text : null;
+  const plateauCategory = resolveAirportPlateauCategory(activeAirport);
 
   return (
     <div className="space-y-3" data-testid="airport-detail-panel">
@@ -283,6 +285,18 @@ const AirportDetailPanel = memo(({
               ),
             })} · ${t('time.fixedStandardTimeBadge')}`}
           />
+          <span data-testid="airport-plateau-badge">
+            <StatusBadge
+              tone={
+                plateauCategory === 'high_plateau'
+                  ? 'danger'
+                  : plateauCategory === 'plateau'
+                    ? 'warning'
+                    : 'neutral'
+              }
+              label={`${t(`airports.plateau.${plateauCategory}`)} · ${formatIntegerCount(activeAirport.elevationMeters, locale)} m`}
+            />
+          </span>
           {activeIsPlayerBase && (
             <span data-testid="airport-your-base-badge">
               <StatusBadge tone="success" label={t('airports.yourBaseBadge')} />
@@ -456,6 +470,12 @@ const AirportDetailPanel = memo(({
         <MetricTile
           label={t('airports.runways')}
           value={`${String(activeAirport.runwayCount)} (${formatIntegerCount(activeAirport.longestRunwayMeters, locale)} m)`}
+        />
+        <MetricTile
+          label={t('airports.elevation')}
+          testId="airport-elevation-tile"
+          value={`${formatIntegerCount(activeAirport.elevationMeters, locale)} m`}
+          subtext={t(`airports.plateau.${plateauCategory}`)}
         />
         <MetricTile
           label={t('airports.fees')}

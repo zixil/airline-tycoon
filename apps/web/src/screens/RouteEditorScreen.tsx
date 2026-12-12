@@ -6,6 +6,8 @@ import {
   asSimMinute,
   asThroughServiceId,
   asUtcOffsetMinutes,
+  getAircraftConfiguredSeats,
+  hasRealAircraftPhysics,
   type AircraftRef,
   type CommandBatch,
   type ForecastResponse,
@@ -23,6 +25,7 @@ import {
   useRoutesQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
+import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
 import { EChartPanel } from '../components/EChartPanel.js';
 import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -40,8 +43,15 @@ import {
   type DayPatternKind,
   type RouteLoopPattern,
   type RouteStructureMode,
+  type ServiceDraftOverride,
   type TimeLockMode,
 } from '../state/useAppStore.js';
+import {
+  evaluateLegDispatchTelemetry,
+  findMaxLegalBoardedPassengers,
+  resolveAirportPlateauCategory,
+  type DispatchBottleneckReason,
+} from './aircraftPhysicsUi.js';
 import {
   MAX_THROUGH_DWELL_MINUTES,
   buildMultiLegRotations,
@@ -88,6 +98,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
   const [proposal, setProposal] = useState<AutoSpaceProposal | null>(null);
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
+  const [aircraftPickerOpen, setAircraftPickerOpen] = useState(false);
+  const [autoCapImpossibleByPair, setAutoCapImpossibleByPair] = useState<
+    Readonly<Record<string, DispatchBottleneckReason>>
+  >({});
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
@@ -207,6 +221,9 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       .some((leg) => leg.dwellAfterArrivalMinutes > MAX_THROUGH_DWELL_MINUTES);
   }, [expandedLegs]);
 
+  const activeAircraftCabinConfig =
+    draft.assignmentMode === 'existing' ? selectedAircraft?.cabinConfig : undefined;
+
   const resolvedServices = useMemo(
     () =>
       derivePhysicalServicesForLegs({
@@ -214,9 +231,17 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         existingOwnServices: ownServices,
         airportById,
         aircraftType: effectiveAircraftType,
+        aircraftCabinConfig: activeAircraftCabinConfig,
         overrides: draft.serviceOverrides,
       }),
-    [airportById, draft.serviceOverrides, effectiveAircraftType, expandedLegs, ownServices],
+    [
+      activeAircraftCabinConfig,
+      airportById,
+      draft.serviceOverrides,
+      effectiveAircraftType,
+      expandedLegs,
+      ownServices,
+    ],
   );
 
   const resolvedThroughOffers = useMemo(
@@ -449,7 +474,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     });
   };
 
-  const handleServiceOverride = (pairKey: string, patch: { serviceId?: string; fareDollars?: string }) => {
+  const handleServiceOverride = (pairKey: string, patch: Partial<ServiceDraftOverride>) => {
     const prev = draft.serviceOverrides[pairKey] ?? {};
     patchDraft({
       serviceOverrides: {
@@ -457,6 +482,39 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         [pairKey]: { ...prev, ...patch },
       },
     });
+    if (patch.maxBoardedPassengers !== undefined) {
+      setAutoCapImpossibleByPair((curr) => {
+        if (!(pairKey in curr)) return curr;
+        return Object.fromEntries(
+          Object.entries(curr).filter(([key]) => key !== pairKey),
+        );
+      });
+    }
+  };
+
+  const handleAutoCapLeg = (svc: (typeof resolvedServices)[number]) => {
+    if (!effectiveAircraftType || !hasRealAircraftPhysics(effectiveAircraftType)) return;
+    const origin = airportById.get(svc.originId);
+    const destination = airportById.get(svc.destinationId);
+    if (!origin || !destination) return;
+
+    const result = findMaxLegalBoardedPassengers({
+      aircraftType: effectiveAircraftType,
+      cabinConfig: activeAircraftCabinConfig,
+      origin,
+      destination,
+      distanceMeters: svc.distanceMeters,
+    });
+    if (result.feasible) {
+      handleServiceOverride(svc.pairKey, {
+        maxBoardedPassengers: result.alreadyFeasibleAtFullLoad ? null : result.maxPassengers,
+      });
+    } else {
+      setAutoCapImpossibleByPair((curr) => ({
+        ...curr,
+        [svc.pairKey]: result.reason,
+      }));
+    }
   };
 
   const handleThroughOverride = (
@@ -788,6 +846,28 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               {ownedFleet.length === 0 && (
                 <p className="mt-1 text-[11px] text-amber-300">{t('common:routes.noAircraftHint')}</p>
               )}
+              {effectiveAircraftType && selectedAircraft && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                  <span>
+                    {effectiveAircraftType.name} ·{' '}
+                    {t('common:fleet.configuredSeatsSummary', {
+                      seats: formatIntegerCount(
+                        getAircraftConfiguredSeats(
+                          effectiveAircraftType,
+                          selectedAircraft.cabinConfig,
+                        ),
+                        locale,
+                      ),
+                    })}
+                  </span>
+                  {effectiveAircraftType.highPlateauCertified && (
+                    <StatusBadge
+                      tone="info"
+                      label={t('common:fleet.highPlateauCertifiedShort')}
+                    />
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -795,21 +875,63 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 <label htmlFor="route-buy-type" className="block text-xs text-slate-300">
                   {t('common:routes.buyTypeLabel')}
                 </label>
-                <select
-                  id="route-buy-type"
-                  data-testid="route-buy-type"
-                  value={effectiveAircraftType?.id ?? ''}
-                  onChange={(e) => {
-                    patchDraft({ buyTypeId: e.target.value });
-                  }}
-                  className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
-                >
-                  {aircraftTypes.map((at) => (
-                    <option key={at.id} value={at.id}>
-                      {at.modelCode} ({at.economySeats}s · {formatDecimalCentsString(at.purchasePriceCents, locale)})
-                    </option>
-                  ))}
-                </select>
+                {aircraftTypes.length <= 20 ? (
+                  <select
+                    id="route-buy-type"
+                    data-testid="route-buy-type"
+                    value={effectiveAircraftType?.id ?? ''}
+                    onChange={(e) => {
+                      patchDraft({ buyTypeId: e.target.value });
+                    }}
+                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    {aircraftTypes.map((at) => (
+                      <option key={at.id} value={at.id}>
+                        {at.modelCode} ({at.economySeats}s · {formatDecimalCentsString(at.purchasePriceCents, locale)})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="mt-1 space-y-1.5">
+                    <div
+                      data-testid="route-selected-aircraft-summary"
+                      className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                    >
+                      {effectiveAircraftType ? (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-semibold">{effectiveAircraftType.name}</span>
+                            {effectiveAircraftType.highPlateauCertified && (
+                              <StatusBadge
+                                tone="info"
+                                label={t('common:fleet.highPlateauCertifiedShort')}
+                              />
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-400">
+                            {formatIntegerCount(effectiveAircraftType.economySeats, locale)} ·{' '}
+                            {formatDistanceKm(effectiveAircraftType.rangeMeters, locale)} ·{' '}
+                            {formatDecimalCentsString(effectiveAircraftType.purchasePriceCents, locale)}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-slate-400">{t('common:states.empty')}</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="route-open-aircraft-picker-btn"
+                      onClick={() => {
+                        setAircraftPickerOpen(true);
+                      }}
+                      className="w-full rounded border border-sky-600/80 bg-sky-950/60 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
+                    >
+                      {t('common:routes.browseAircraftMarketAction', {
+                        count: aircraftTypes.length,
+                      })}
+                    </button>
+                  </div>
+                )}
               </div>
               <div>
                 <label htmlFor="route-batch-ref" className="block text-xs text-slate-300">
@@ -944,6 +1066,34 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                       </option>
                     ))}
                   </select>
+                  {(() => {
+                    const stopAp = airportById.get(stopId);
+                    if (!stopAp) return null;
+                    const plateau = resolveAirportPlateauCategory(stopAp);
+                    return (
+                      <div
+                        data-testid={`route-stop-airfield-${String(idx)}`}
+                        className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-slate-400"
+                      >
+                        <StatusBadge
+                          tone={
+                            plateau === 'high_plateau'
+                              ? 'danger'
+                              : plateau === 'plateau'
+                                ? 'warning'
+                                : 'neutral'
+                          }
+                          label={t(`common:airports.plateau.${plateau}`)}
+                        />
+                        <span>
+                          {t('common:routes.airfieldElevRwyBrief', {
+                            elevation: formatIntegerCount(stopAp.elevationMeters, locale),
+                            runway: formatIntegerCount(stopAp.longestRunwayMeters, locale),
+                          })}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
               {effectiveStopIds.length < 5 && (
@@ -1302,7 +1452,13 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                                   ? t('common:routes.issueRangeExceeded')
                                   : iss.kind === 'RUNWAY_TOO_SHORT'
                                     ? t('common:routes.issueRunwayTooShort', { iata: iss.airportCode ?? '' })
-                                    : t('common:routes.issueZeroSlots', { iata: iss.airportCode ?? '' })
+                                    : iss.kind === 'MZFW_EXCEEDED'
+                                      ? t('common:routes.issueMzfwExceeded')
+                                      : iss.kind === 'MLW_OR_DEST_RUNWAY'
+                                        ? t('common:routes.issueMlwOrDestRunway', { iata: iss.airportCode ?? '' })
+                                        : iss.kind === 'MTOW_OR_ORIGIN_RUNWAY'
+                                          ? t('common:routes.issueMtowOrOriginRunway', { iata: iss.airportCode ?? '' })
+                                          : t('common:routes.issueZeroSlots', { iata: iss.airportCode ?? '' })
                               }
                             />
                           ))}
@@ -1315,6 +1471,315 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             </table>
           </div>
         </div>
+
+        {/* Live Payload-Range Envelope, Airfield Constraints & Passenger Boarding Cap */}
+        {effectiveAircraftType &&
+          hasRealAircraftPhysics(effectiveAircraftType) &&
+          resolvedServices.length > 0 && (
+            <div
+              className="mt-4 space-y-3 border-t border-slate-800 pt-3"
+              data-testid="route-physics-panel"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-200">
+                    {t('common:routes.envelopeSectionTitle')}
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    {t('common:routes.envelopeSectionHint')}
+                  </p>
+                </div>
+                {effectiveAircraftType.highPlateauCertified ? (
+                  <StatusBadge
+                    tone="info"
+                    label={t('common:routes.highPlateauCertifiedInfo')}
+                  />
+                ) : (
+                  <StatusBadge
+                    tone="neutral"
+                    label={t('common:routes.highPlateauNotCertifiedInfo')}
+                  />
+                )}
+              </div>
+
+              <div className="grid gap-3 lg:grid-cols-2">
+                {resolvedServices.map((svc) => {
+                  const telemetry = svc.dispatchTelemetry;
+                  const origAp = airportById.get(svc.originId);
+                  const destAp = airportById.get(svc.destinationId);
+                  if (!telemetry || !origAp || !destAp) return null;
+
+                  const origPlateau = resolveAirportPlateauCategory(origAp);
+                  const destPlateau = resolveAirportPlateauCategory(destAp);
+                  const fullLoadTelemetry = evaluateLegDispatchTelemetry({
+                    aircraftType: effectiveAircraftType,
+                    cabinConfig: activeAircraftCabinConfig,
+                    maxBoardedPassengers: null,
+                    origin: origAp,
+                    destination: destAp,
+                    distanceMeters: svc.distanceMeters,
+                  });
+                  const capEnabled = svc.maxBoardedPassengers !== null;
+                  const showAutoCapBtn = !fullLoadTelemetry.feasible || !telemetry.feasible;
+                  const impossibleReason = autoCapImpossibleByPair[svc.pairKey];
+
+                  return (
+                    <div
+                      key={svc.pairKey}
+                      data-testid={`leg-envelope-card-${svc.originIata}-${svc.destinationIata}`}
+                      className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-mono font-semibold text-slate-100">
+                          {svc.originIata} → {svc.destinationIata}
+                        </div>
+                        <StatusBadge
+                          tone={telemetry.feasible ? 'success' : 'danger'}
+                          label={
+                            telemetry.feasible
+                              ? t('common:routes.envelopeFeasibleBadge')
+                              : t(`common:routes.bottlenecks.${telemetry.bottleneck ?? 'range_exceeded'}`)
+                          }
+                        />
+                      </div>
+
+                      {/* Origin & Destination Airfield Badges */}
+                      <div className="flex flex-wrap gap-2 text-[11px] text-slate-300">
+                        <span className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900/70 px-2 py-0.5">
+                          <span className="font-mono font-semibold text-sky-300">{origAp.iataCode}</span>
+                          <span>
+                            {t('common:routes.airfieldElevRwyBrief', {
+                              elevation: formatIntegerCount(origAp.elevationMeters, locale),
+                              runway: formatIntegerCount(origAp.longestRunwayMeters, locale),
+                            })}
+                          </span>
+                          <StatusBadge
+                            tone={
+                              origPlateau === 'high_plateau'
+                                ? 'danger'
+                                : origPlateau === 'plateau'
+                                  ? 'warning'
+                                  : 'neutral'
+                            }
+                            label={t(`common:airports.plateau.${origPlateau}`)}
+                          />
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900/70 px-2 py-0.5">
+                          <span className="font-mono font-semibold text-sky-300">{destAp.iataCode}</span>
+                          <span>
+                            {t('common:routes.airfieldElevRwyBrief', {
+                              elevation: formatIntegerCount(destAp.elevationMeters, locale),
+                              runway: formatIntegerCount(destAp.longestRunwayMeters, locale),
+                            })}
+                          </span>
+                          <StatusBadge
+                            tone={
+                              destPlateau === 'high_plateau'
+                                ? 'danger'
+                                : destPlateau === 'plateau'
+                                  ? 'warning'
+                                  : 'neutral'
+                            }
+                            label={t(`common:airports.plateau.${destPlateau}`)}
+                          />
+                        </span>
+                      </div>
+
+                      {/* Directional Passenger Boarding Cap Control */}
+                      <div className="space-y-2 rounded border border-slate-800/90 bg-slate-900/60 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-1.5 font-medium text-slate-200">
+                            <input
+                              type="checkbox"
+                              data-testid={`leg-cap-toggle-${svc.originIata}-${svc.destinationIata}`}
+                              checked={capEnabled}
+                              onChange={(e) => {
+                                handleServiceOverride(svc.pairKey, {
+                                  maxBoardedPassengers: e.target.checked
+                                    ? telemetry.configuredSeats
+                                    : null,
+                                });
+                              }}
+                            />
+                            <span>
+                              {capEnabled
+                                ? t('common:routes.boardingCapActiveLabel', {
+                                    cap: formatIntegerCount(telemetry.effectivePassengerCap, locale),
+                                    seats: formatIntegerCount(telemetry.configuredSeats, locale),
+                                  })
+                                : t('common:routes.boardingCapUncappedLabel', {
+                                    seats: formatIntegerCount(telemetry.configuredSeats, locale),
+                                  })}
+                            </span>
+                          </label>
+
+                          {showAutoCapBtn && (
+                            <button
+                              type="button"
+                              data-testid={`leg-autocap-btn-${svc.originIata}-${svc.destinationIata}`}
+                              onClick={() => {
+                                handleAutoCapLeg(svc);
+                              }}
+                              className="rounded border border-amber-500/70 bg-amber-950/60 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-900/70"
+                            >
+                              {t('common:routes.autoCapToFitAction')}
+                            </button>
+                          )}
+                        </div>
+
+                        {capEnabled && (
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={1}
+                              max={telemetry.configuredSeats}
+                              aria-label={t('common:routes.boardingCapSliderAria', {
+                                origin: svc.originIata,
+                                dest: svc.destinationIata,
+                              })}
+                              data-testid={`leg-cap-slider-${svc.originIata}-${svc.destinationIata}`}
+                              value={telemetry.effectivePassengerCap}
+                              onChange={(e) => {
+                                handleServiceOverride(svc.pairKey, {
+                                  maxBoardedPassengers: Math.max(
+                                    1,
+                                    Math.min(telemetry.configuredSeats, Number(e.target.value) || 1),
+                                  ),
+                                });
+                              }}
+                              className="flex-1 accent-sky-500"
+                            />
+                            <input
+                              type="number"
+                              min={1}
+                              max={telemetry.configuredSeats}
+                              aria-label={t('common:routes.boardingCapInputAria', {
+                                origin: svc.originIata,
+                                dest: svc.destinationIata,
+                              })}
+                              data-testid={`leg-cap-input-${svc.originIata}-${svc.destinationIata}`}
+                              value={telemetry.effectivePassengerCap}
+                              onChange={(e) => {
+                                const parsed = Math.trunc(Number(e.target.value) || 1);
+                                handleServiceOverride(svc.pairKey, {
+                                  maxBoardedPassengers: Math.max(
+                                    1,
+                                    Math.min(telemetry.configuredSeats, parsed),
+                                  ),
+                                });
+                              }}
+                              className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-slate-100"
+                            />
+                          </div>
+                        )}
+
+                        {impossibleReason && (
+                          <p
+                            data-testid={`leg-autocap-impossible-${svc.originIata}-${svc.destinationIata}`}
+                            className="rounded border border-rose-700/70 bg-rose-950/50 px-2 py-1 text-[11px] text-rose-200"
+                          >
+                            ✕{' '}
+                            {t('common:routes.autoCapImpossible', {
+                              reason: t(`common:routes.bottlenecks.${impossibleReason}`),
+                            })}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Live Dispatch Telemetry Metrics */}
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
+                          <div className="text-slate-400">{t('common:routes.telemetryDistance')}</div>
+                          <div
+                            className={`mt-0.5 font-mono font-semibold ${
+                              telemetry.envelope.allowed &&
+                              telemetry.distanceMeters <= telemetry.maxAllowedDistanceMeters
+                                ? 'text-emerald-300'
+                                : 'text-rose-300'
+                            }`}
+                          >
+                            {formatDistanceKm(telemetry.distanceMeters, locale)} /{' '}
+                            {formatDistanceKm(telemetry.maxAllowedDistanceMeters, locale)}
+                          </div>
+                        </div>
+
+                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
+                          <div className="text-slate-400">{t('common:routes.telemetryTowMtow')}</div>
+                          <div className="mt-0.5 font-mono font-semibold text-slate-100">
+                            {telemetry.plannedTowKg !== null
+                              ? `${formatIntegerCount(telemetry.plannedTowKg, locale)} kg`
+                              : '—'}{' '}
+                            /{' '}
+                            {telemetry.effectiveMtowKg !== null
+                              ? `${formatIntegerCount(telemetry.effectiveMtowKg, locale)} kg`
+                              : '—'}
+                          </div>
+                          {telemetry.mtowGoverningLimit && (
+                            <div className="mt-0.5 text-[10px] text-sky-300">
+                              {t(`common:routes.mtowLimit.${telemetry.mtowGoverningLimit}`)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
+                          <div className="text-slate-400">{t('common:routes.telemetryRunwayTo')}</div>
+                          <div
+                            className={`mt-0.5 font-mono font-semibold ${
+                              telemetry.requiredRunway &&
+                              telemetry.requiredRunway.requiredTakeoffRunwayMeters <=
+                                origAp.longestRunwayMeters
+                                ? 'text-emerald-300'
+                                : 'text-rose-300'
+                            }`}
+                          >
+                            {telemetry.requiredRunway
+                              ? `${formatIntegerCount(telemetry.requiredRunway.requiredTakeoffRunwayMeters, locale)} m`
+                              : '—'}{' '}
+                            / {formatIntegerCount(origAp.longestRunwayMeters, locale)} m
+                          </div>
+                        </div>
+
+                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
+                          <div className="text-slate-400">{t('common:routes.telemetryRunwayLdg')}</div>
+                          <div
+                            className={`mt-0.5 font-mono font-semibold ${
+                              telemetry.requiredRunway &&
+                              telemetry.requiredRunway.requiredLandingRunwayMeters <=
+                                destAp.longestRunwayMeters
+                                ? 'text-emerald-300'
+                                : 'text-rose-300'
+                            }`}
+                          >
+                            {telemetry.requiredRunway
+                              ? `${formatIntegerCount(telemetry.requiredRunway.requiredLandingRunwayMeters, locale)} m`
+                              : '—'}{' '}
+                            / {formatIntegerCount(destAp.longestRunwayMeters, locale)} m
+                          </div>
+                        </div>
+
+                        <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800/80 bg-slate-900/50 px-2.5 py-1.5">
+                          <span className="text-slate-400">
+                            {t('common:routes.telemetryTripFuel')}
+                          </span>
+                          <span
+                            data-testid={`leg-trip-fuel-${svc.originIata}-${svc.destinationIata}`}
+                            className="font-mono font-semibold text-amber-200"
+                          >
+                            {telemetry.fuelBurn
+                              ? t('common:routes.telemetryTripFuelValue', {
+                                  tripKg: formatIntegerCount(telemetry.fuelBurn.tripFuelBurnKg, locale),
+                                  reserveKg: formatIntegerCount(telemetry.fuelBurn.reserveFuelKg, locale),
+                                })
+                              : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
         {/* Auto-Generated Contiguous 2+ Leg Through-Services Table */}
         <div className="mt-4 border-t border-slate-800 pt-3">
@@ -1728,7 +2193,19 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 <tbody className="divide-y divide-slate-800/60">
                   {ownServices.map((svc) => (
                     <tr key={svc.id}>
-                      <td className="py-1.5 pr-2 font-mono text-slate-200">{svc.id}</td>
+                      <td className="py-1.5 pr-2 font-mono text-slate-200">
+                        <div>{svc.id}</div>
+                        {svc.maxBoardedPassengers !== undefined && svc.maxBoardedPassengers !== null && (
+                          <div className="mt-0.5">
+                            <StatusBadge
+                              tone="warning"
+                              label={t('common:routes.serviceCapBadge', {
+                                cap: formatIntegerCount(svc.maxBoardedPassengers, locale),
+                              })}
+                            />
+                          </div>
+                        )}
+                      </td>
                       <td className="py-1.5 pr-2 text-slate-300">
                         {svc.originId} → {svc.destinationId}
                       </td>
@@ -1803,6 +2280,55 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
           )}
         </PanelCard>
       </div>
+
+      {aircraftPickerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="route-aircraft-picker-title"
+          data-testid="route-aircraft-picker-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setAircraftPickerOpen(false);
+            }
+          }}
+        >
+          <div className="flex max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+              <h2
+                id="route-aircraft-picker-title"
+                className="text-base font-semibold text-slate-100"
+              >
+                {t('common:routes.selectAircraftModalTitle')}
+              </h2>
+              <button
+                type="button"
+                data-testid="route-aircraft-picker-close"
+                onClick={() => {
+                  setAircraftPickerOpen(false);
+                }}
+                className="rounded border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                {t('common:saves.closeAction')}
+              </button>
+            </div>
+            <div className="overflow-y-auto p-4">
+              <AircraftMarketPicker
+                aircraftTypes={aircraftTypes}
+                locale={locale}
+                actionMode="select"
+                selectedTypeId={effectiveAircraftType?.id ?? null}
+                onAction={(acType) => {
+                  patchDraft({ buyTypeId: acType.id });
+                  setAircraftPickerOpen(false);
+                }}
+                maxHeightClassName="max-h-[65vh]"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

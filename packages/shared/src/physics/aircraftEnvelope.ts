@@ -571,11 +571,19 @@ export type FlightEnvelopeRejectionReason =
   | 'mlw_or_dest_runway_exceeded'
   | 'mtow_or_origin_runway_exceeded';
 
+export type MtowGoverningLimit = 'structural' | 'origin_runway' | 'wat_climb';
+export type MlwGoverningLimit = 'structural' | 'dest_runway';
+
 export type AllowedFlightEnvelopeResult =
   | {
       readonly allowed: true;
       readonly effectiveMtowKg: number;
       readonly effectiveMlwKg: number;
+      readonly mtowRunwayKg: number;
+      readonly mtowWatClimbKg: number;
+      readonly mtowGoverningLimit: MtowGoverningLimit;
+      readonly mlwRunwayKg: number;
+      readonly mlwGoverningLimit: MlwGoverningLimit;
       readonly maxBrakeReleaseTowKg: number;
       readonly plannedLandingWeightKg: number;
       readonly reserveFuelKg: number;
@@ -586,6 +594,11 @@ export type AllowedFlightEnvelopeResult =
       readonly reason: FlightEnvelopeRejectionReason;
       readonly effectiveMtowKg?: number;
       readonly effectiveMlwKg?: number;
+      readonly mtowRunwayKg?: number;
+      readonly mtowWatClimbKg?: number;
+      readonly mtowGoverningLimit?: MtowGoverningLimit;
+      readonly mlwRunwayKg?: number;
+      readonly mlwGoverningLimit?: MlwGoverningLimit;
       readonly plannedLandingWeightKg?: number;
       readonly reserveFuelKg?: number;
       readonly maxAllowedDistanceMeters: 0;
@@ -629,10 +642,10 @@ export function computeAllowedFlightEnvelope(
       (BigInt(aircraft.maxLandingWeightKg) * (100n * availDestScaled - 35n * baseLdgScaled)) /
       (65n * baseLdgScaled);
   }
-  const effectiveMlwBig =
-    mlwRunwayKg < BigInt(aircraft.maxLandingWeightKg)
-      ? mlwRunwayKg
-      : BigInt(aircraft.maxLandingWeightKg);
+  const mlwBig = BigInt(aircraft.maxLandingWeightKg);
+  const effectiveMlwBig = mlwRunwayKg < mlwBig ? mlwRunwayKg : mlwBig;
+  const mlwGoverningLimit: MlwGoverningLimit =
+    effectiveMlwBig < mlwBig ? 'dest_runway' : 'structural';
 
   const reserveFuelBig = ceilDivBigInt(zfwBig * BigInt(aircraft.reserveFuelFractionPpm), PPM_SCALE);
   const plannedLandingWeightBig = zfwBig + reserveFuelBig;
@@ -641,6 +654,8 @@ export function computeAllowedFlightEnvelope(
       allowed: false,
       reason: 'mlw_or_dest_runway_exceeded',
       effectiveMlwKg: Number(effectiveMlwBig),
+      mlwRunwayKg: Number(mlwRunwayKg),
+      mlwGoverningLimit,
       plannedLandingWeightKg: Number(plannedLandingWeightBig),
       reserveFuelKg: Number(reserveFuelBig),
       maxAllowedDistanceMeters: 0,
@@ -672,6 +687,12 @@ export function computeAllowedFlightEnvelope(
   let effectiveMtowBig = mtowBig;
   if (mtowRunwayKg < effectiveMtowBig) effectiveMtowBig = mtowRunwayKg;
   if (mtowWatClimbKg < effectiveMtowBig) effectiveMtowBig = mtowWatClimbKg;
+  const mtowGoverningLimit: MtowGoverningLimit =
+    effectiveMtowBig >= mtowBig
+      ? 'structural'
+      : mtowRunwayKg <= mtowWatClimbKg
+        ? 'origin_runway'
+        : 'wat_climb';
 
   const tankTowCapBig = zfwBig + BigInt(aircraft.maxFuelCapacityKg) - BigInt(aircraft.taxiFuelKg);
   const maxBrakeReleaseTowBig =
@@ -693,6 +714,11 @@ export function computeAllowedFlightEnvelope(
       reason: 'mtow_or_origin_runway_exceeded',
       effectiveMtowKg: Number(effectiveMtowBig),
       effectiveMlwKg: Number(effectiveMlwBig),
+      mtowRunwayKg: Number(mtowRunwayKg),
+      mtowWatClimbKg: Number(mtowWatClimbKg),
+      mtowGoverningLimit,
+      mlwRunwayKg: Number(mlwRunwayKg),
+      mlwGoverningLimit,
       plannedLandingWeightKg: Number(plannedLandingWeightBig),
       reserveFuelKg: Number(reserveFuelBig),
       maxAllowedDistanceMeters: 0,
@@ -708,6 +734,11 @@ export function computeAllowedFlightEnvelope(
     allowed: true,
     effectiveMtowKg: Number(effectiveMtowBig),
     effectiveMlwKg: Number(effectiveMlwBig),
+    mtowRunwayKg: Number(mtowRunwayKg),
+    mtowWatClimbKg: Number(mtowWatClimbKg),
+    mtowGoverningLimit,
+    mlwRunwayKg: Number(mlwRunwayKg),
+    mlwGoverningLimit,
     maxBrakeReleaseTowKg: Number(maxBrakeReleaseTowBig),
     plannedLandingWeightKg: Number(plannedLandingWeightBig),
     reserveFuelKg: Number(reserveFuelBig),
