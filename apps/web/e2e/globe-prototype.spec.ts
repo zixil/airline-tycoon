@@ -314,42 +314,99 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
       const docLang = await page.evaluate(() => document.documentElement.lang);
       expect(docLang).toBe('zh-CN');
 
-      // Pause playback briefly and verify simMinute stops advancing and render loop settles idle
-      await page.getByTestId('playback-toggle').click();
-      const pausedTextA = await page.getByTestId('sim-minute-label').textContent();
-      // Poll until frameCount stays unchanged across two consecutive checks (>= 350 ms each)
-      // within a bounded window so SwiftShader / MapLibre worker fadeDuration repaints settle
-      // while a runaway render loop still fails fast.
-      const settleCheckMs = isSoftwareRasterizer ? 500 : 350;
-      const settleDeadlineMs = Date.now() + (isSoftwareRasterizer ? 12_000 : 4_500);
-      let settledPausedFrames = -1;
-      let prevFrames = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-      );
-      let consecutiveIdleChecks = 0;
-      while (Date.now() < settleDeadlineMs) {
-        await page.waitForTimeout(settleCheckMs);
-        const currentFrames = await page.evaluate(
-          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      // Pause playback and verify simMinute stops advancing, React stops calling adapter.update(),
+      // and the WebGL render loop settles genuinely idle (synchronized to browser RAF + dynamic p95).
+      const waitForBrowserDoubleRaf = async () => {
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              window.requestAnimationFrame(() => {
+                window.requestAnimationFrame(() => {
+                  resolve();
+                });
+              });
+            }),
         );
-        if (currentFrames === prevFrames) {
-          consecutiveIdleChecks += 1;
-          if (consecutiveIdleChecks >= 2) {
+      };
+
+      await page.getByTestId('playback-toggle').click();
+      // Confirm React has committed the paused state (zh-CN locale is active above -> '播放')
+      await expect(page.getByTestId('playback-toggle')).toHaveText(/^(播放|Play)$/);
+      const pausedTextA = await page.getByTestId('sim-minute-label').textContent();
+
+      // Let any already-queued browser frame paint complete before sampling baseline counts
+      await waitForBrowserDoubleRaf();
+      const baselineTelemetry = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
+      );
+      expect(baselineTelemetry).not.toBeNull();
+
+      let prevFrames = baselineTelemetry?.frameCount ?? 0;
+      let prevUpdates = baselineTelemetry?.updateCount ?? 0;
+      let observedP95FrameMs = Math.max(
+        globeTelemetry?.p95FrameMs ?? 0,
+        mercatorTelemetry?.p95FrameMs ?? 0,
+        baselineTelemetry?.p95FrameMs ?? 0,
+      );
+
+      const settleDeadlineMs = Date.now() + (isSoftwareRasterizer ? 25_000 : 5_000);
+      let settledPausedFrames = -1;
+      let settledUpdateCount = -1;
+      let unchangedStreak = 0;
+
+      while (Date.now() < settleDeadlineMs) {
+        const stepMs = isSoftwareRasterizer
+          ? Math.max(900, Math.ceil((observedP95FrameMs || 1000) * 1.25))
+          : 350;
+        await page.waitForTimeout(stepMs);
+        await waitForBrowserDoubleRaf();
+
+        const current = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
+        );
+        const currentFrames = current?.frameCount ?? 0;
+        const currentUpdates = current?.updateCount ?? 0;
+        observedP95FrameMs = Math.max(observedP95FrameMs, current?.p95FrameMs ?? 0);
+
+        if (currentFrames === prevFrames && currentUpdates === prevUpdates) {
+          unchangedStreak += 1;
+          if ((current?.isMapIdle === true && unchangedStreak >= 1) || unchangedStreak >= 2) {
             settledPausedFrames = currentFrames;
+            settledUpdateCount = currentUpdates;
             break;
           }
         } else {
           prevFrames = currentFrames;
-          consecutiveIdleChecks = 0;
+          prevUpdates = currentUpdates;
+          unchangedStreak = 0;
         }
       }
+
       expect(settledPausedFrames).toBeGreaterThan(0);
-      await page.waitForTimeout(isSoftwareRasterizer ? 1_200 : 400);
-      const pausedTextB = await page.getByTestId('sim-minute-label').textContent();
-      const pausedFramesB = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      expect(settledUpdateCount).toBeGreaterThanOrEqual(0);
+
+      const obsMs = isSoftwareRasterizer
+        ? Math.max(1_500, Math.ceil((observedP95FrameMs || 1000) * 1.4))
+        : 600;
+      await page.waitForTimeout(obsMs);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            window.requestAnimationFrame(() => {
+              resolve();
+            });
+          }),
       );
+
+      const pausedTextB = await page.getByTestId('sim-minute-label').textContent();
+      const postObsTelemetry = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
+      );
+      const pausedFramesB = postObsTelemetry?.frameCount ?? 0;
+      const pausedUpdateCountB = postObsTelemetry?.updateCount ?? -1;
+
       expect(pausedTextB).toBe(pausedTextA);
+      expect(pausedUpdateCountB).toBe(settledUpdateCount);
       expect(pausedFramesB).toBe(settledPausedFrames);
 
       // Report measured metrics cleanly to test log for ADR 0003
@@ -384,6 +441,14 @@ test.describe('M2-C Offline MapLibre v6 + deck.gl v9 Globe Prototype Verificatio
             avgFrameMs: mercatorTelemetry?.avgFrameMs,
             p50FrameMs: mercatorTelemetry?.p50FrameMs,
             p95FrameMs: mercatorTelemetry?.p95FrameMs,
+          },
+          pauseSettle: {
+            observedP95FrameMs,
+            settledUpdateCount,
+            settledPausedFrames,
+            postObsUpdateCount: pausedUpdateCountB,
+            postObsFrames: pausedFramesB,
+            isMapIdle: postObsTelemetry?.isMapIdle ?? false,
           },
           blockedExternalCount: guard.blockedExternal.length,
         }),

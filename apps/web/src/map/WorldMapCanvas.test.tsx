@@ -22,6 +22,8 @@ const EMPTY_FLIGHTS: readonly MapFlightView[] = [];
 function createMockAdapter() {
   let latestProps: MapRendererProps | null = null;
   let frameCount = 0;
+  let updateCount = 0;
+  let isMapIdle = true;
 
   const getTelemetry = (): MapRuntimeTelemetry => ({
     webgl2Supported: true,
@@ -38,6 +40,8 @@ function createMockAdapter() {
     activeFlightCount: latestProps?.flights.length ?? 0,
     domAirportMarkerCount: 0,
     frameCount,
+    updateCount,
+    isMapIdle,
     lastFrameMs: 16,
     avgFrameMs: 16,
     p50FrameMs: 16,
@@ -48,10 +52,13 @@ function createMockAdapter() {
 
   const mount = vi.fn((_container: HTMLElement, initialProps: MapRendererProps) => {
     latestProps = initialProps;
+    isMapIdle = false;
   });
 
   const update = vi.fn((nextProps: MapRendererProps) => {
     latestProps = nextProps;
+    updateCount += 1;
+    isMapIdle = false;
   });
 
   const adapter: MapRendererAdapter = {
@@ -165,6 +172,7 @@ describe('WorldMapCanvas telemetry & update stability', () => {
     expect(getByTestId('telemetry-frames').textContent).toBe('2');
     // Must remain idle: zero extra adapter.update() calls!
     expect(mock.update).toHaveBeenCalledTimes(0);
+    expect(window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.updateCount).toBe(0);
 
     // Emit again with another frame -> still zero adapter.update() calls
     mock.emitRenderFrame();
@@ -173,6 +181,7 @@ describe('WorldMapCanvas telemetry & update stability', () => {
     });
     expect(getByTestId('telemetry-frames').textContent).toBe('3');
     expect(mock.update).toHaveBeenCalledTimes(0);
+    expect(window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.updateCount).toBe(0);
 
     // Explicit simMinute change -> triggers exactly one adapter.update()
     rerender(
@@ -181,6 +190,7 @@ describe('WorldMapCanvas telemetry & update stability', () => {
       </I18nextProvider>,
     );
     expect(mock.update).toHaveBeenCalledTimes(1);
+    expect(window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.updateCount).toBe(1);
 
     // Explicit projection change -> triggers exactly one more adapter.update()
     rerender(
@@ -189,5 +199,6 @@ describe('WorldMapCanvas telemetry & update stability', () => {
       </I18nextProvider>,
     );
     expect(mock.update).toHaveBeenCalledTimes(2);
+    expect(window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.updateCount).toBe(2);
   });
 });

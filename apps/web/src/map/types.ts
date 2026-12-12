@@ -135,6 +135,8 @@ export interface MapRuntimeTelemetry {
   readonly activeFlightCount: number;
   readonly domAirportMarkerCount: number;
   readonly frameCount: number;
+  readonly updateCount: number;
+  readonly isMapIdle: boolean;
   readonly lastFrameMs: number;
   readonly avgFrameMs: number;
   readonly p50FrameMs: number;

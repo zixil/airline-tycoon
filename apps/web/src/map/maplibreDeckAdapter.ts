@@ -253,6 +253,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private readonly frameSamplesMs: number[] = [];
   private lastRenderTimestamp: number | null = null;
   private frameCount = 0;
+  private updateCount = 0;
+  private isMapIdle = false;
+  private pendingRepaint = false;
   private lastFrameMs = 0;
   private styleLoaded = false;
   private workerLoaded = false;
@@ -270,6 +273,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private readonly handleMapLoad = (): void => {
     this.styleLoaded = true;
     this.workerLoaded = true;
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
     if (this.map) {
       const gl = this.map.getCanvas().getContext('webgl2');
       if (gl) {
@@ -303,7 +308,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const now = performance.now();
     if (this.lastRenderTimestamp !== null) {
       const dt = now - this.lastRenderTimestamp;
-      if (dt > 0 && dt < 2000) {
+      if (dt > 0 && dt < 5000) {
         this.lastFrameMs = dt;
         this.frameSamplesMs.push(dt);
         if (this.frameSamplesMs.length > MAX_FRAME_SAMPLES) {
@@ -313,7 +318,28 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
     this.lastRenderTimestamp = now;
     this.frameCount += 1;
+    this.pendingRepaint = false;
     this.scheduleTelemetryEmit(false);
+  };
+
+  private readonly handleMapIdle = (): void => {
+    this.isMapIdle = !this.pendingRepaint && !(this.map?.isMoving() ?? false);
+  };
+
+  private readonly handleMapResize = (): void => {
+    if (!this.map) {
+      return;
+    }
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
+  };
+
+  private readonly handleMapMoveStart = (): void => {
+    if (!this.map) {
+      return;
+    }
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
   };
 
   private readonly handleCameraChange = (): void => {
@@ -413,6 +439,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       zoom: cam.zoom,
       bearing: cam.bearing ?? 0,
       pitch: cam.pitch ?? 0,
+      fadeDuration: 0,
       attributionControl: false,
       maplibreLogo: false,
       canvasContextAttributes: {
@@ -431,6 +458,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     map.on('load', this.handleMapLoad);
     map.on('error', this.handleMapError);
     map.on('render', this.handleMapRender);
+    map.on('idle', this.handleMapIdle);
+    map.on('resize', this.handleMapResize);
+    map.on('movestart', this.handleMapMoveStart);
     map.on('move', this.handleCameraChange);
     map.on('mousemove', this.handleAirportMouseMove);
     map.on('mouseout', this.handleMapMouseOut);
@@ -438,10 +468,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
     this.map = map;
     this.overlay = overlay;
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
     this.scheduleTelemetryEmit(true);
   }
 
   public update(nextProps: MapRendererProps): void {
+    this.updateCount += 1;
     const prevProjection = this.projection;
     const prevAirportCount = this.props?.airports.length ?? 0;
     const prevRouteCount = this.props?.routes.length ?? 0;
@@ -498,6 +531,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.props = { ...this.props, projection: mode };
     }
     if (this.map && this.styleLoaded) {
+      this.isMapIdle = false;
+      this.pendingRepaint = true;
       this.map.setProjection({ type: mode });
       this.syncOverlayLayers();
       this.map.triggerRepaint();
@@ -507,6 +542,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   public setCamera(camera: MapCameraView): void {
     if (!this.map) return;
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
     this.map.jumpTo({
       center: [camera.centerLon, camera.centerLat],
       zoom: camera.zoom,
@@ -586,6 +623,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       activeFlightCount: this.lastInterpolatedFlights.length,
       domAirportMarkerCount: 0,
       frameCount: this.frameCount,
+      updateCount: this.updateCount,
+      isMapIdle: this.isMapIdle && !this.pendingRepaint && !(this.map?.isMoving() ?? false),
       lastFrameMs: Math.round(this.lastFrameMs * 100) / 100,
       avgFrameMs: Math.round(avg * 100) / 100,
       p50FrameMs: Math.round(computeQuantile(sorted, 0.5) * 100) / 100,
@@ -605,6 +644,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.map.off('load', this.handleMapLoad);
       this.map.off('error', this.handleMapError);
       this.map.off('render', this.handleMapRender);
+      this.map.off('idle', this.handleMapIdle);
+      this.map.off('resize', this.handleMapResize);
+      this.map.off('movestart', this.handleMapMoveStart);
       this.map.off('move', this.handleCameraChange);
       this.map.off('mousemove', this.handleAirportMouseMove);
       this.map.off('mouseout', this.handleMapMouseOut);
@@ -964,6 +1006,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       layers.push(this.cachedLabelLayer);
     }
 
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
     this.overlay.setProps({ layers });
   }
 

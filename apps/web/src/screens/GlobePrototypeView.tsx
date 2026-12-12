@@ -103,7 +103,7 @@ export function GlobePrototypeView() {
   );
 
   return (
-    <main className="mx-auto max-w-7xl p-4">
+    <main className="mx-auto max-w-7xl p-4 [scrollbar-gutter:stable]">
       <header className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-100">{t('common:appTitle')}</h1>
@@ -188,12 +188,15 @@ export function GlobePrototypeView() {
               }
               setPlaying(nextPlaying);
             }}
-            className="rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-slate-100"
+            className="min-w-[4.5rem] shrink-0 whitespace-nowrap rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-center text-slate-100"
           >
             {playing ? t('common:map.playbackPause') : t('common:map.playbackPlay')}
           </button>
 
-          <span data-testid="sim-minute-label">
+          <span
+            data-testid="sim-minute-label"
+            className="min-w-[9rem] shrink-0 whitespace-nowrap tabular-nums"
+          >
             {t('common:map.simMinuteLabel', { minute: Math.round(simMinute) })}
           </span>
         </div>
@@ -212,18 +215,18 @@ export function GlobePrototypeView() {
           heightPx={540}
         />
 
-        <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-300">
-          <span data-testid="map-worker-status">
+        <div className="mt-2 flex min-h-[2.25rem] flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 tabular-nums">
+          <span data-testid="map-worker-status" className="whitespace-nowrap">
             {telemetry?.workerLoaded
               ? t('common:map.statusWorkerReady')
               : t('common:map.statusWorkerPending')}
           </span>
-          <span data-testid="map-aa-status">
+          <span data-testid="map-aa-status" className="whitespace-nowrap">
             {telemetry?.webglAntialiasActual
               ? t('common:map.statusAntialiasOn')
               : t('common:map.statusAntialiasOff')}
           </span>
-          <span data-testid="map-telemetry-summary">
+          <span data-testid="map-telemetry-summary" className="whitespace-nowrap">
             {t('common:map.telemetrySummary', {
               airports: telemetry?.airportCount ?? activeDataset.airports.length,
               routes: telemetry?.routeCount ?? activeDataset.routes.length,
