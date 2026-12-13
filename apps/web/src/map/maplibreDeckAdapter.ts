@@ -22,13 +22,18 @@ import {
 } from './geometry.js';
 import {
   AIRPORTS_SOURCE_ID,
+  AIRPORT_HUB_HALO_LAYER_ID,
   AIRPORT_POINT_LAYER_ID,
   COUNTRY_FILL_LAYER_ID,
+  buildAirportHubHaloFillColor,
+  buildAirportHubHaloStrokeColor,
+  buildAirportPointColorExpression,
   buildAirportsGeoJson,
   buildCountryFillColorExpression,
   buildOfflineMapStyle,
   getOfflineCountryLabels,
   normalizeIso2CountryCode,
+  parseMapHexToRgb,
   selectVisibleCountryLabels,
   type VisibleCountryLabelDatum,
 } from './offlineBasemap.js';
@@ -79,6 +84,7 @@ const CARDINAL_LABELS_ZH: Readonly<Record<'N' | 'E' | 'S' | 'W', string>> = {
 };
 
 let workerConfigured = false;
+let nextAdapterInstanceId = 1;
 
 /**
  * Ensures `maplibre-gl@6.21.0` loads its ESM worker via the Vite-bundled `?url` asset path
@@ -233,6 +239,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private airplaneAtlasUrl = '';
 
   private cachedRoutesRef: readonly MapRouteView[] | null = null;
+  private cachedRoutesProjection: MapProjectionMode | null = null;
+  private cachedRoutesAccentHex = '';
+  private cachedAccentHex = '#C9A66B';
   private cachedActiveRouteEndpointIds: ReadonlySet<string> = new Set();
   private cachedRouteSegments: readonly PrecomputedRouteSegment[] = [];
   private cachedRouteLayer: PathLayer<PrecomputedRouteSegment> | null = null;
@@ -250,6 +259,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private cachedLabels: readonly LabelDatum[] = [];
   private cachedLabelLayer: TextLayer<LabelDatum> | null = null;
 
+  private instanceId = 0;
+  private suspended = false;
+  private dirtyWhileSuspended = false;
   private readonly frameSamplesMs: number[] = [];
   private lastRenderTimestamp: number | null = null;
   private frameCount = 0;
@@ -265,7 +277,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private webglRenderer: string | null = null;
   private readonly errors: string[] = [];
   private lastInterpolatedFlights: readonly InterpolatedFlightPosition[] = [];
-  private projection: MapProjectionMode = 'globe';
+  private projection: MapProjectionMode = 'mercator';
   private lastTelemetryEmitMs = -Infinity;
   private telemetryTimerId: ReturnType<typeof setTimeout> | null = null;
   private destroyed = false;
@@ -343,13 +355,16 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleCameraChange = (): void => {
+    if (this.suspended) {
+      return;
+    }
     if (this.props && this.styleLoaded) {
       this.syncOverlayLayers();
     }
   };
 
   private readonly handleAirportMouseMove = (evt: MapMouseEvent): void => {
-    if (!this.map || !this.styleLoaded) {
+    if (this.suspended || !this.map || !this.styleLoaded) {
       return;
     }
     const features = this.map.queryRenderedFeatures(evt.point, {
@@ -366,6 +381,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleMapMouseOut = (): void => {
+    if (this.suspended) {
+      return;
+    }
     if (this.hoveredAirportId !== null) {
       this.hoveredAirportId = null;
       if (this.map) {
@@ -379,7 +397,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleAirportClick = (evt: MapMouseEvent): void => {
-    if (!this.map || !this.props?.onSelectAirport) {
+    if (this.suspended || !this.map || !this.props?.onSelectAirport) {
       return;
     }
     const features = this.map.queryRenderedFeatures(evt.point, {
@@ -395,8 +413,12 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   public mount(container: HTMLElement, initialProps: MapRendererProps): void {
     this.destroyed = false;
+    this.instanceId = nextAdapterInstanceId;
+    nextAdapterInstanceId += 1;
     this.props = initialProps;
     this.projection = initialProps.projection;
+    this.suspended = initialProps.suspended ?? false;
+    this.dirtyWhileSuspended = false;
     this.webgl2Supported = detectWebGL2Support();
     this.workerUrl = ensureMapLibreWorkerConfigured();
 
@@ -406,7 +428,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
 
     this.airplaneAtlasUrl = createOfflineAirplaneAtlasDataUrl();
-    this.precomputeRoutesIfNeeded(initialProps.routes);
+    this.cachedAccentHex = buildAirportHubHaloStrokeColor(initialProps.accentColorHex);
+    this.precomputeRoutesIfNeeded(initialProps.routes, initialProps.projection, this.cachedAccentHex);
     this.cachedAirportsRef = initialProps.airports;
     this.cachedCityIndex = buildMultiAirportCityIndex(initialProps.airports);
     this.ensureDotMinZoomsUpToDate(initialProps);
@@ -423,6 +446,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       selectedAirportId: initialProps.selectedAirportId ?? null,
       hoveredAirportId: this.hoveredAirportId,
       selectedCountryIso2: this.cachedHighlightedCountryIso2,
+      accentColorHex: this.cachedAccentHex,
     });
     const cam = initialProps.initialCamera ?? {
       centerLon: 15,
@@ -432,6 +456,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       pitch: 0,
     };
 
+    const allowWorldCopies = initialProps.singleWorldMercator
+      ? initialProps.projection === 'globe'
+      : true;
+
     const map = new MapLibreMap({
       container,
       style: initialStyle,
@@ -439,6 +467,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       zoom: cam.zoom,
       bearing: cam.bearing ?? 0,
       pitch: cam.pitch ?? 0,
+      renderWorldCopies: allowWorldCopies,
       fadeDuration: 0,
       attributionControl: false,
       maplibreLogo: false,
@@ -475,22 +504,64 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   public update(nextProps: MapRendererProps): void {
     this.updateCount += 1;
+    const prevProps = this.props;
     const prevProjection = this.projection;
-    const prevAirportCount = this.props?.airports.length ?? 0;
-    const prevRouteCount = this.props?.routes.length ?? 0;
+    const prevSuspended = this.suspended;
+    const prevAirportCount = prevProps?.airports.length ?? 0;
+    const prevRouteCount = prevProps?.routes.length ?? 0;
     const prevRouteSegmentCount = this.cachedRouteSegments.length;
     const prevActiveFlightCount = this.lastInterpolatedFlights.length;
-    const prevOrientationMode = this.props?.iconOrientationMode ?? 'billboard-projected';
+    const prevOrientationMode = prevProps?.iconOrientationMode ?? 'billboard-projected';
+
+    const nextSuspended = nextProps.suspended ?? false;
+    const visualPropsChanged =
+      prevProps === null ||
+      prevProps.airports !== nextProps.airports ||
+      prevProps.routes !== nextProps.routes ||
+      prevProps.flights !== nextProps.flights ||
+      prevProps.simMinute !== nextProps.simMinute ||
+      prevProps.projection !== nextProps.projection ||
+      prevProps.locale !== nextProps.locale ||
+      prevProps.labelMode !== nextProps.labelMode ||
+      prevProps.baseAirportIds !== nextProps.baseAirportIds ||
+      prevProps.iconOrientationMode !== nextProps.iconOrientationMode ||
+      prevProps.selectedAirportId !== nextProps.selectedAirportId ||
+      prevProps.accentColorHex !== nextProps.accentColorHex;
 
     this.props = nextProps;
     this.projection = nextProps.projection;
+    this.suspended = nextSuspended;
 
     if (!this.map || !this.webgl2Supported) {
       this.scheduleTelemetryEmit(true);
       return;
     }
 
-    this.precomputeRoutesIfNeeded(nextProps.routes);
+    // Covered by an opaque full-screen workspace: suspend hover picking & defer redraws
+    // so paused-idle `frameCount` remains completely flat while covered.
+    if (nextSuspended) {
+      if (!prevSuspended) {
+        if (this.hoveredAirportId !== null) {
+          this.hoveredAirportId = null;
+          this.map.getCanvas().style.cursor = '';
+          this.dirtyWhileSuspended = true;
+        }
+      }
+      if (visualPropsChanged) {
+        this.dirtyWhileSuspended = true;
+      }
+      return;
+    }
+
+    // Returning from covered workspace with zero changes while covered -> restore instantaneously
+    // with zero redundant GPU uploads or WebGL redraws.
+    if (prevSuspended && !visualPropsChanged && !this.dirtyWhileSuspended) {
+      return;
+    }
+    this.dirtyWhileSuspended = false;
+
+    const nextAccentHex = buildAirportHubHaloStrokeColor(nextProps.accentColorHex);
+    this.precomputeRoutesIfNeeded(nextProps.routes, nextProps.projection, nextAccentHex);
 
     if (this.cachedAirportsRef !== nextProps.airports) {
       this.cachedAirportsRef = nextProps.airports;
@@ -501,10 +572,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     if (this.styleLoaded) {
       this.syncAirportGeoJsonSourceIfNeeded();
       this.syncCountryHighlightIfNeeded();
+      this.syncAccentPaintIfNeeded(nextAccentHex);
     }
 
     if (prevProjection !== nextProps.projection && this.styleLoaded) {
-      this.map.setProjection({ type: nextProps.projection });
+      this.applyProjectionPreservingFocus(nextProps.projection);
     }
 
     if (this.styleLoaded) {
@@ -525,19 +597,75 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
   }
 
+  private applyProjectionPreservingFocus(mode: MapProjectionMode): void {
+    if (!this.map) return;
+    const center = this.map.getCenter();
+    const zoom = this.map.getZoom();
+    const bearing = this.map.getBearing();
+    const pitch = this.map.getPitch();
+    const safeLat =
+      mode === 'mercator' ? Math.max(-84.5, Math.min(84.5, center.lat)) : center.lat;
+    const allowWorldCopies = this.props?.singleWorldMercator ? mode === 'globe' : true;
+    this.map.setRenderWorldCopies(allowWorldCopies);
+    this.map.setProjection({ type: mode });
+    this.map.jumpTo({
+      center: [center.lng, safeLat],
+      zoom,
+      bearing,
+      pitch,
+    });
+  }
+
   public setProjection(mode: MapProjectionMode): void {
     this.projection = mode;
     if (this.props) {
       this.props = { ...this.props, projection: mode };
+      this.precomputeRoutesIfNeeded(this.props.routes, mode, this.cachedAccentHex);
     }
     if (this.map && this.styleLoaded) {
       this.isMapIdle = false;
       this.pendingRepaint = true;
-      this.map.setProjection({ type: mode });
+      this.applyProjectionPreservingFocus(mode);
       this.syncOverlayLayers();
       this.map.triggerRepaint();
     }
     this.scheduleTelemetryEmit(true);
+  }
+
+  public getCamera(): MapCameraView | null {
+    if (!this.map) return null;
+    const center = this.map.getCenter();
+    return {
+      centerLon: center.lng,
+      centerLat: center.lat,
+      zoom: this.map.getZoom(),
+      bearing: this.map.getBearing(),
+      pitch: this.map.getPitch(),
+    };
+  }
+
+  public zoomBy(delta: number): void {
+    if (!this.map || this.suspended) return;
+    const current = this.map.getZoom();
+    const target = Math.max(0.5, Math.min(12, current + delta));
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
+    this.map.easeTo({ zoom: target, duration: 180 });
+  }
+
+  public focusPoint(lon: number, lat: number, zoom?: number): void {
+    if (!this.map || this.suspended) return;
+    const safeLat =
+      this.projection === 'mercator' ? Math.max(-84.5, Math.min(84.5, lat)) : lat;
+    const targetZoom =
+      zoom !== undefined ? Math.max(this.map.getZoom(), zoom) : Math.max(this.map.getZoom(), 5.5);
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
+    this.map.easeTo({
+      center: [lon, safeLat],
+      zoom: Math.min(10, targetZoom),
+      duration: 280,
+    });
   }
 
   public setCamera(camera: MapCameraView): void {
@@ -608,7 +736,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const sorted = [...this.frameSamplesMs].sort((a, b) => a - b);
     const sum = sorted.reduce((acc, v) => acc + v, 0);
     const avg = sorted.length > 0 ? sum / sorted.length : 0;
+    const cam = this.getCamera();
     return {
+      instanceId: this.instanceId,
+      suspended: this.suspended,
       webgl2Supported: this.webgl2Supported,
       workerLoaded: this.workerLoaded,
       workerUrl: this.workerUrl,
@@ -630,6 +761,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       p50FrameMs: Math.round(computeQuantile(sorted, 0.5) * 100) / 100,
       p95FrameMs: Math.round(computeQuantile(sorted, 0.95) * 100) / 100,
       iconOrientationMode: this.props?.iconOrientationMode ?? 'billboard-projected',
+      ...(cam !== null
+        ? {
+            cameraCenterLon: Math.round(cam.centerLon * 10_000) / 10_000,
+            cameraCenterLat: Math.round(cam.centerLat * 10_000) / 10_000,
+            cameraZoom: Math.round(cam.zoom * 1_000) / 1_000,
+          }
+        : {}),
       errors: [...this.errors],
     };
   }
@@ -740,27 +878,65 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
   }
 
-  private precomputeRoutesIfNeeded(routes: readonly MapRouteView[]): void {
-    if (this.cachedRoutesRef === routes) {
+  private syncAccentPaintIfNeeded(nextAccentHex: string): void {
+    if (!this.map || !this.styleLoaded || nextAccentHex === this.cachedAccentHex) {
+      return;
+    }
+    this.cachedAccentHex = nextAccentHex;
+    if (this.map.getLayer(AIRPORT_HUB_HALO_LAYER_ID)) {
+      this.map.setPaintProperty(
+        AIRPORT_HUB_HALO_LAYER_ID,
+        'circle-color',
+        buildAirportHubHaloFillColor(nextAccentHex),
+      );
+      this.map.setPaintProperty(
+        AIRPORT_HUB_HALO_LAYER_ID,
+        'circle-stroke-color',
+        nextAccentHex,
+      );
+    }
+    if (this.map.getLayer(AIRPORT_POINT_LAYER_ID)) {
+      this.map.setPaintProperty(
+        AIRPORT_POINT_LAYER_ID,
+        'circle-color',
+        buildAirportPointColorExpression(nextAccentHex),
+      );
+    }
+  }
+
+  private precomputeRoutesIfNeeded(
+    routes: readonly MapRouteView[],
+    projection: MapProjectionMode,
+    accentColorHex: string,
+  ): void {
+    if (
+      this.cachedRoutesRef === routes &&
+      this.cachedRoutesProjection === projection &&
+      this.cachedRoutesAccentHex === accentColorHex
+    ) {
       return;
     }
     this.cachedRoutesRef = routes;
+    this.cachedRoutesProjection = projection;
+    this.cachedRoutesAccentHex = accentColorHex;
     this.cachedActiveRouteEndpointIds = collectActiveRouteEndpointIds(routes);
     const segments: PrecomputedRouteSegment[] = [];
     const isDense = routes.length > 500;
+    const [accR, accG, accB] = parseMapHexToRgb(accentColorHex);
 
     for (const route of routes) {
       if (route.active === false) continue;
       const parts = buildGreatCircleArcSegments(route.origin, route.destination, {
         steps: isDense ? 8 : 28,
         peakAltitudeMeters: isDense ? 0 : 12_000,
+        projection,
       });
       const rgba: [number, number, number, number] = route.colorRgba
         ? [route.colorRgba[0], route.colorRgba[1], route.colorRgba[2], route.colorRgba[3]]
         : route.isPlayerOwned
-          ? [56, 189, 248, isDense ? 120 : 210]
-          : [148, 163, 184, isDense ? 46 : 110];
-      const width = route.isPlayerOwned ? (isDense ? 1.4 : 2.5) : 1;
+          ? [accR, accG, accB, isDense ? 155 : 235]
+          : [161, 161, 161, isDense ? 40 : 78];
+      const width = route.isPlayerOwned ? (isDense ? 1.4 : 2.2) : 0.8;
 
       for (let i = 0; i < parts.length; i += 1) {
         const part = parts[i];
@@ -829,10 +1005,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const hasProbes = positionedFlights.some((f) => f.staticProbe !== undefined);
     const zoom = mapRef.getZoom();
     const highlightedCountryIso2 = this.resolveSelectedCountryIso2(this.props);
+    const activeLabelMode = this.props.labelMode ?? 'city';
 
-    if (hasProbes) {
-      if (this.cachedCountryLabelKey !== 'probes') {
-        this.cachedCountryLabelKey = 'probes';
+    // Suppress basemap country polygon labels whenever airport labels are active so
+    // country names never collide with hub city/IATA labels (UI_DESIGN_v0.2.2 P0-2.1).
+    if (hasProbes || activeLabelMode !== 'none') {
+      if (this.cachedCountryLabelKey !== 'suppressed') {
+        this.cachedCountryLabelKey = 'suppressed';
         this.cachedCountryLabelLayer = null;
       }
     } else {
@@ -865,11 +1044,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
                 },
                 getPosition: (d) => [d.lon, d.lat, 0],
                 getText: (d) => d.text,
-                getColor: (d) => (d.highlighted ? [186, 230, 253, 215] : [148, 179, 209, 145]),
+                getColor: (d) => (d.highlighted ? [216, 216, 216, 170] : [145, 145, 145, 110]),
                 getSize: (d) => d.size,
                 sizeUnits: 'pixels',
                 outlineWidth: 2,
-                outlineColor: [11, 24, 41, 205],
+                outlineColor: [13, 14, 16, 210],
                 billboard: true,
                 pickable: false,
                 parameters: {
@@ -907,6 +1086,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       const canvas = mapRef.getCanvas();
       const viewportWidth = canvas.clientWidth || canvas.width || 960;
       const viewportHeight = canvas.clientHeight || canvas.height || 520;
+      const [accR, accG, accB] = parseMapHexToRgb(this.cachedAccentHex);
       const visibleLabels = selectVisibleAirportLabels({
         airports,
         cityIndex: this.cachedCityIndex,
@@ -917,6 +1097,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         ...(this.props.baseAirportIds !== undefined
           ? { baseAirportIds: this.props.baseAirportIds }
           : {}),
+        accentColorRgba: [accR, accG, accB, 255],
         project: (lon, lat) =>
           computeHemisphereVisibility(mapRef, this.projection, lon, lat)
             ? projectToScreen(mapRef, lon, lat)
@@ -924,7 +1105,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         viewport: { width: viewportWidth, height: viewportHeight },
       });
 
-      const parts: string[] = [labelMode];
+      const parts: string[] = [labelMode, this.cachedAccentHex];
       for (const lbl of visibleLabels) {
         parts.push(`${lbl.id}:${lbl.text}:${lbl.tier}`);
         nextLabels.push({
@@ -961,7 +1142,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         sizeUnits: 'pixels',
         getPixelOffset: [0, 12],
         outlineWidth: 3,
-        outlineColor: [8, 17, 31, 245],
+        outlineColor: [13, 14, 16, 245],
         billboard: true,
         pickable: false,
         parameters: {

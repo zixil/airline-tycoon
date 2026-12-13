@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MapLibreDeckAdapter, detectWebGL2Support } from './maplibreDeckAdapter.js';
 import type {
+  MapCameraController,
   MapDebugBridge,
   MapRendererAdapter,
   MapRendererProps,
@@ -18,7 +19,9 @@ declare global {
 
 export interface WorldMapCanvasProps extends MapRendererProps {
   readonly heightPx?: number;
+  readonly fullViewport?: boolean;
   readonly adapterFactory?: () => MapRendererAdapter;
+  readonly onControllerReady?: (controller: MapCameraController | null) => void;
 }
 
 export function WorldMapCanvas({
@@ -33,16 +36,22 @@ export function WorldMapCanvas({
   iconOrientationMode,
   selectedAirportId,
   initialCamera,
+  accentColorHex,
+  singleWorldMercator,
+  suspended = false,
   onSelectAirport,
   onTelemetry,
   heightPx = 520,
+  fullViewport = false,
   adapterFactory,
+  onControllerReady,
 }: WorldMapCanvasProps) {
   const { t } = useTranslation('common');
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<MapRendererAdapter | null>(null);
   const onSelectAirportRef = useRef<MapRendererProps['onSelectAirport']>(onSelectAirport);
   const onTelemetryRef = useRef<MapRendererProps['onTelemetry']>(onTelemetry);
+  const onControllerReadyRef = useRef<WorldMapCanvasProps['onControllerReady']>(onControllerReady);
   const adapterFactoryRef = useRef<WorldMapCanvasProps['adapterFactory']>(adapterFactory);
   const initialCameraRef = useRef<MapRendererProps['initialCamera']>(initialCamera);
   const skipFirstUpdateRef = useRef<boolean>(false);
@@ -67,10 +76,13 @@ export function WorldMapCanvas({
       simMinute,
       projection,
       locale,
+      suspended,
       ...(labelMode !== undefined ? { labelMode } : {}),
       ...(baseAirportIds !== undefined ? { baseAirportIds } : {}),
       ...(iconOrientationMode !== undefined ? { iconOrientationMode } : {}),
       ...(selectedAirportId !== undefined ? { selectedAirportId } : {}),
+      ...(accentColorHex !== undefined ? { accentColorHex } : {}),
+      ...(singleWorldMercator !== undefined ? { singleWorldMercator } : {}),
       ...(hasSelectAirportListener ? { onSelectAirport: stableOnSelectAirport } : {}),
       ...(hasTelemetryListener ? { onTelemetry: stableOnTelemetry } : {}),
     }),
@@ -81,10 +93,13 @@ export function WorldMapCanvas({
       simMinute,
       projection,
       locale,
+      suspended,
       labelMode,
       baseAirportIds,
       iconOrientationMode,
       selectedAirportId,
+      accentColorHex,
+      singleWorldMercator,
       hasSelectAirportListener,
       hasTelemetryListener,
       stableOnSelectAirport,
@@ -101,6 +116,10 @@ export function WorldMapCanvas({
   useEffect(() => {
     onTelemetryRef.current = onTelemetry;
   }, [onTelemetry]);
+
+  useEffect(() => {
+    onControllerReadyRef.current = onControllerReady;
+  }, [onControllerReady]);
 
   useEffect(() => {
     adapterFactoryRef.current = adapterFactory;
@@ -131,6 +150,20 @@ export function WorldMapCanvas({
       skipFirstUpdateRef.current = true;
     }
 
+    const controller: MapCameraController = {
+      getCamera: () => adapterRef.current?.getCamera?.() ?? null,
+      setCamera: (camera) => {
+        adapterRef.current?.setCamera(camera);
+      },
+      zoomBy: (delta) => {
+        adapterRef.current?.zoomBy?.(delta);
+      },
+      focusPoint: (lon, lat, zoom) => {
+        adapterRef.current?.focusPoint?.(lon, lat, zoom);
+      },
+    };
+    onControllerReadyRef.current?.(controller);
+
     window.__AIRLINE_TYCOON_MAP_DEBUG__ = {
       getTelemetry: () => adapterRef.current?.getTelemetry() ?? null,
       measureCardinalProbes: () => adapterRef.current?.measureCardinalProbes() ?? [],
@@ -140,12 +173,20 @@ export function WorldMapCanvas({
       setCamera: (camera) => {
         adapterRef.current?.setCamera(camera);
       },
+      getCamera: () => adapterRef.current?.getCamera?.() ?? null,
+      zoomBy: (delta) => {
+        adapterRef.current?.zoomBy?.(delta);
+      },
+      focusPoint: (lon, lat, zoom) => {
+        adapterRef.current?.focusPoint?.(lon, lat, zoom);
+      },
       resetFrameStats: () => {
         adapterRef.current?.resetFrameStats();
       },
     };
 
     return () => {
+      onControllerReadyRef.current?.(null);
       delete window.__AIRLINE_TYCOON_MAP_DEBUG__;
       skipFirstUpdateRef.current = false;
       adapter.destroy();
@@ -171,14 +212,15 @@ export function WorldMapCanvas({
         aria-label={t('map.webglUnavailableTitle')}
         data-testid="map-webgl-fallback"
         style={{
-          minHeight: `${String(heightPx)}px`,
+          minHeight: fullViewport ? '100%' : `${String(heightPx)}px`,
+          height: fullViewport ? '100%' : undefined,
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'center',
           alignItems: 'center',
-          background: '#0b1829',
-          color: '#e2e8f0',
-          borderRadius: '8px',
+          background: '#0D0E10',
+          color: '#E8E8E8',
+          borderRadius: fullViewport ? '0px' : '8px',
           padding: '24px',
           textAlign: 'center',
         }}
@@ -195,10 +237,10 @@ export function WorldMapCanvas({
       style={{
         position: 'relative',
         width: '100%',
-        height: `${String(heightPx)}px`,
-        borderRadius: '8px',
+        height: fullViewport ? '100%' : `${String(heightPx)}px`,
+        borderRadius: fullViewport ? '0px' : '8px',
         overflow: 'hidden',
-        background: '#0b1829',
+        background: '#0D0E10',
       }}
     >
       <div

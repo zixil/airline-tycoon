@@ -201,4 +201,68 @@ describe('WorldMapCanvas telemetry & update stability', () => {
     expect(mock.update).toHaveBeenCalledTimes(2);
     expect(window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.updateCount).toBe(2);
   });
+
+  it('toggles suspended state without unmounting or remounting the WebGL adapter', async () => {
+    const i18n = await createWebI18n('en');
+    const mock = createMockAdapter();
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <WorldMapCanvas
+          airports={EMPTY_AIRPORTS}
+          routes={EMPTY_ROUTES}
+          flights={EMPTY_FLIGHTS}
+          simMinute={0}
+          projection="mercator"
+          locale="en"
+          suspended={false}
+          fullViewport
+          adapterFactory={() => mock.adapter}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(mock.mount).toHaveBeenCalledTimes(1);
+    expect(mock.update).toHaveBeenCalledTimes(0);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <WorldMapCanvas
+          airports={EMPTY_AIRPORTS}
+          routes={EMPTY_ROUTES}
+          flights={EMPTY_FLIGHTS}
+          simMinute={0}
+          projection="mercator"
+          locale="en"
+          suspended
+          fullViewport
+          adapterFactory={() => mock.adapter}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(mock.mount).toHaveBeenCalledTimes(1);
+    expect(mock.update).toHaveBeenCalledTimes(1);
+    expect(mock.update.mock.calls[0]?.[0].suspended).toBe(true);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <WorldMapCanvas
+          airports={EMPTY_AIRPORTS}
+          routes={EMPTY_ROUTES}
+          flights={EMPTY_FLIGHTS}
+          simMinute={0}
+          projection="mercator"
+          locale="en"
+          suspended={false}
+          fullViewport
+          adapterFactory={() => mock.adapter}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(mock.mount).toHaveBeenCalledTimes(1);
+    expect(mock.update).toHaveBeenCalledTimes(2);
+    expect(mock.update.mock.calls[1]?.[0].suspended).toBe(false);
+  });
 });

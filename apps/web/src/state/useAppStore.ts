@@ -20,11 +20,16 @@ import {
   type UiThemeId,
 } from '../theme/tokens.js';
 
+const MAP_PROJECTION_STORAGE_KEY = 'airline-tycoon.mapProjection';
 const MAP_LABEL_MODE_STORAGE_KEY = 'airline-tycoon.mapLabelMode';
 const THEME_STORAGE_KEY = 'airline-tycoon.theme';
 const ACCENT_PRESET_STORAGE_KEY = 'airline-tycoon.accentPreset';
 const CUSTOM_ACCENT_STORAGE_KEY = 'airline-tycoon.customAccentHex';
 const DENSITY_STORAGE_KEY = 'airline-tycoon.density';
+
+function isValidMapProjection(value: unknown): value is MapProjectionMode {
+  return value === 'mercator' || value === 'globe';
+}
 
 function isValidMapLabelMode(value: unknown): value is MapLabelMode {
   return value === 'city' || value === 'iata' || value === 'icao' || value === 'none';
@@ -63,6 +68,11 @@ function safeWriteStorage(key: string, value: string): void {
   }
 }
 
+function readPersistedMapProjection(): MapProjectionMode {
+  const raw = safeReadStorage(MAP_PROJECTION_STORAGE_KEY);
+  return isValidMapProjection(raw) ? raw : 'mercator';
+}
+
 function readPersistedMapLabelMode(): MapLabelMode {
   const raw = safeReadStorage(MAP_LABEL_MODE_STORAGE_KEY);
   return isValidMapLabelMode(raw) ? raw : 'city';
@@ -89,11 +99,13 @@ function readPersistedDensity(): UiDensityMode {
 }
 
 export type AppScreenId =
-  | 'overview'
   | 'map'
+  | 'overview'
   | 'airports'
   | 'fleet'
+  | 'aircraft'
   | 'routes'
+  | 'schedule'
   | 'reports'
   | 'rivals'
   | 'settings';
@@ -175,6 +187,7 @@ export interface AppUiState {
   readonly customAccentHex: string;
   readonly density: UiDensityMode;
   readonly activeJobId: JobId | null;
+  readonly suspendedForMapPick: boolean;
   readonly lastError: ApiErrorEnvelope['error'] | null;
   readonly staleNoticeVersion: number | null;
   readonly setupDraft: SetupDraftState;
@@ -196,6 +209,7 @@ export interface AppUiState {
   setDensity: (density: UiDensityMode) => void;
   resetAppearancePreferences: () => void;
   setActiveJobId: (jobId: JobId | null) => void;
+  setSuspendedForMapPick: (suspended: boolean) => void;
   setLastError: (error: ApiErrorEnvelope['error'] | null) => void;
   setStaleNoticeVersion: (version: number | null) => void;
   patchSetupDraft: (patch: Partial<SetupDraftState>) => void;
@@ -237,11 +251,11 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
 
 export const useAppStore = create<AppUiState>((set) => ({
   mainMenuView: 'home',
-  activeScreen: 'overview',
+  activeScreen: 'map',
   activeWorldId: null,
   selectedAirportId: null,
   selectedAircraftId: null,
-  mapProjection: 'globe',
+  mapProjection: readPersistedMapProjection(),
   mapLabelMode: readPersistedMapLabelMode(),
   mapRouteFilter: 'all',
   theme: readPersistedTheme(),
@@ -249,6 +263,7 @@ export const useAppStore = create<AppUiState>((set) => ({
   customAccentHex: readPersistedCustomAccentHex(),
   density: readPersistedDensity(),
   activeJobId: null,
+  suspendedForMapPick: false,
   lastError: null,
   staleNoticeVersion: null,
   setupDraft: DEFAULT_SETUP_DRAFT,
@@ -266,6 +281,7 @@ export const useAppStore = create<AppUiState>((set) => ({
       activeWorldId,
       ...(activeWorldId === null ? { mainMenuView: 'home' as const } : {}),
       activeJobId: null,
+      suspendedForMapPick: false,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -275,8 +291,9 @@ export const useAppStore = create<AppUiState>((set) => ({
     set({
       activeWorldId: null,
       mainMenuView: 'home',
-      activeScreen: 'overview',
+      activeScreen: 'map',
       activeJobId: null,
+      suspendedForMapPick: false,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -289,6 +306,7 @@ export const useAppStore = create<AppUiState>((set) => ({
     set({ selectedAircraftId });
   },
   setMapProjection: (mapProjection) => {
+    safeWriteStorage(MAP_PROJECTION_STORAGE_KEY, mapProjection);
     set({ mapProjection });
   },
   setMapLabelMode: (mapLabelMode) => {
@@ -331,6 +349,9 @@ export const useAppStore = create<AppUiState>((set) => ({
   setActiveJobId: (activeJobId) => {
     set({ activeJobId });
   },
+  setSuspendedForMapPick: (suspendedForMapPick) => {
+    set({ suspendedForMapPick });
+  },
   setLastError: (lastError) => {
     set({ lastError });
   },
@@ -353,10 +374,11 @@ export const useAppStore = create<AppUiState>((set) => ({
     set((state) => ({
       activeWorldId: worldId,
       mainMenuView: 'home',
-      activeScreen: 'overview',
+      activeScreen: 'map',
       selectedAirportId: homeAirportId,
       selectedAircraftId: null,
       activeJobId: null,
+      suspendedForMapPick: false,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -376,10 +398,11 @@ export const useAppStore = create<AppUiState>((set) => ({
     set({
       activeWorldId: worldId,
       mainMenuView: 'home',
-      activeScreen: 'overview',
+      activeScreen: 'map',
       selectedAirportId: homeAirportId,
       selectedAircraftId: null,
       activeJobId: null,
+      suspendedForMapPick: false,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,

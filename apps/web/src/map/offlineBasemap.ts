@@ -328,22 +328,23 @@ export function selectVisibleCountryLabels(
 export function buildCountryFillColorExpression(
   highlightedCountryIso2: string | null,
 ): ExpressionSpecification {
+  // Neutral Graphite Dark landmasses (UI_DESIGN_v0.2.2 §2.1 & §4.3 — zero navy/blue tint)
   const baseColorExpr: ExpressionSpecification = [
     'match',
     ['get', 'colorGroup'],
     0,
-    '#16273b',
+    '#1D1E21',
     1,
-    '#182b40',
+    '#1F2023',
     2,
-    '#1b2f45',
+    '#212225',
     3,
-    '#172a3e',
+    '#1E1F22',
     4,
-    '#1a2d42',
+    '#202124',
     5,
-    '#152638',
-    '#182b40',
+    '#1C1D20',
+    '#1F2023',
   ];
 
   const normalizedIso2 = normalizeIso2CountryCode(highlightedCountryIso2);
@@ -358,8 +359,46 @@ export function buildCountryFillColorExpression(
       ['==', ['get', 'country'], normalizedIso2],
       ['==', ['get', 'countryCode'], normalizedIso2],
     ],
-    '#274c73',
+    '#2A2C30',
     baseColorExpr,
+  ];
+}
+
+const DEFAULT_MAP_ACCENT_HEX = '#C9A66B';
+
+export function parseMapHexToRgb(hex: string | undefined): readonly [number, number, number] {
+  const clean = (hex ?? DEFAULT_MAP_ACCENT_HEX).trim();
+  if (/^#[0-9A-Fa-f]{6}$/.test(clean)) {
+    return [
+      Number.parseInt(clean.slice(1, 3), 16),
+      Number.parseInt(clean.slice(3, 5), 16),
+      Number.parseInt(clean.slice(5, 7), 16),
+    ];
+  }
+  return [201, 166, 107];
+}
+
+export function buildAirportHubHaloFillColor(accentColorHex?: string): string {
+  const [r, g, b] = parseMapHexToRgb(accentColorHex);
+  return `rgba(${String(r)}, ${String(g)}, ${String(b)}, 0.22)`;
+}
+
+export function buildAirportHubHaloStrokeColor(accentColorHex?: string): string {
+  const clean = (accentColorHex ?? DEFAULT_MAP_ACCENT_HEX).trim();
+  return /^#[0-9A-Fa-f]{6}$/.test(clean) ? clean : DEFAULT_MAP_ACCENT_HEX;
+}
+
+export function buildAirportPointColorExpression(accentColorHex?: string): ExpressionSpecification {
+  const accent = buildAirportHubHaloStrokeColor(accentColorHex);
+  return [
+    'case',
+    ['==', ['get', 'isSelected'], 1],
+    '#F5F5F5',
+    ['==', ['get', 'isHovered'], 1],
+    '#E8E8E8',
+    ['==', ['get', 'isBase'], 1],
+    accent,
+    ['match', ['get', 'dotTier'], 1, '#D8D8D8', 2, '#9A9A9A', '#737373'],
   ];
 }
 
@@ -409,6 +448,7 @@ export interface BuildAirportsGeoJsonOptions {
   readonly selectedAirportId?: string | null;
   readonly hoveredAirportId?: string | null;
   readonly selectedCountryIso2?: string | null;
+  readonly accentColorHex?: string;
 }
 
 export function buildAirportsGeoJson(
@@ -592,7 +632,7 @@ export function buildOfflineMapStyle(
         id: 'ocean-background',
         type: 'background',
         paint: {
-          'background-color': '#0b1829',
+          'background-color': '#0D0E10',
         },
       },
       {
@@ -604,19 +644,19 @@ export function buildOfflineMapStyle(
             'match',
             ['get', 'kind'],
             'equator',
-            'rgba(100, 160, 220, 0.35)',
+            'rgba(255, 255, 255, 0.10)',
             'antimeridian',
-            'rgba(245, 158, 11, 0.35)',
-            'rgba(100, 140, 185, 0.16)',
+            'rgba(255, 255, 255, 0.12)',
+            'rgba(255, 255, 255, 0.045)',
           ],
           'line-width': [
             'match',
             ['get', 'kind'],
             'equator',
-            1.2,
+            1.0,
             'antimeridian',
-            1.2,
-            0.7,
+            1.0,
+            0.65,
           ],
         },
       },
@@ -634,7 +674,7 @@ export function buildOfflineMapStyle(
         type: 'line',
         source: BASEMAP_LAND_SOURCE_ID,
         paint: {
-          'line-color': '#35567a',
+          'line-color': '#303236',
           'line-width': 0.9,
         },
       },
@@ -643,9 +683,9 @@ export function buildOfflineMapStyle(
         type: 'line',
         source: BASEMAP_BORDERS_SOURCE_ID,
         paint: {
-          'line-color': '#4c7194',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.55, 5, 1.05],
-          'line-opacity': 0.65,
+          'line-color': '#2B2D31',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.55, 5, 1.0],
+          'line-opacity': 0.6,
         },
       },
       {
@@ -655,9 +695,9 @@ export function buildOfflineMapStyle(
         filter: ['==', ['get', 'isBase'], 1],
         paint: {
           'circle-radius': ['interpolate', ['linear'], ['zoom'], 1, 8.2, 7, 11.8],
-          'circle-color': 'rgba(56, 189, 248, 0.22)',
+          'circle-color': buildAirportHubHaloFillColor(airportOptions?.accentColorHex),
           'circle-stroke-width': 1.5,
-          'circle-stroke-color': '#38bdf8',
+          'circle-stroke-color': buildAirportHubHaloStrokeColor(airportOptions?.accentColorHex),
           'circle-stroke-opacity': 0.92,
         },
       },
@@ -707,16 +747,7 @@ export function buildOfflineMapStyle(
               ['match', ['get', 'dotTier'], 1, 6.4, 2, 4.2, 3, 3.0, 2.4],
             ],
           ],
-          'circle-color': [
-            'case',
-            ['==', ['get', 'isSelected'], 1],
-            '#fde047',
-            ['==', ['get', 'isHovered'], 1],
-            '#7dd3fc',
-            ['==', ['get', 'isBase'], 1],
-            '#38bdf8',
-            ['match', ['get', 'dotTier'], 1, '#f8fafc', 2, '#cbd5e1', '#93c5fd'],
-          ],
+          'circle-color': buildAirportPointColorExpression(airportOptions?.accentColorHex),
           'circle-opacity': buildAirportFadeOpacityExpression(dotTargetFillOpacity),
           'circle-stroke-width': [
             'case',
@@ -726,7 +757,7 @@ export function buildOfflineMapStyle(
             1.35,
             1.0,
           ],
-          'circle-stroke-color': '#08111f',
+          'circle-stroke-color': '#0D0E10',
           'circle-stroke-opacity': buildAirportFadeOpacityExpression(dotTargetStrokeOpacity),
         },
       },

@@ -1,29 +1,39 @@
 import type { WorldSummaryResponse } from '@airline-tycoon/shared';
-import { useMemo } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAirportsQuery, useFleetQuery, useRoutesQuery } from '../api/index.js';
-import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
+import { MapControls } from '../components/MapControls.js';
+import { StatusBadge } from '../components/UiPrimitives.js';
+import { formatIntegerCount } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   WorldMapCanvas,
   derivePlayerBaseAirportIds,
   resolveLocalizedAirportName,
   type MapAirportView,
+  type MapCameraController,
   type MapFlightView,
-  type MapLabelMode,
-  type MapProjectionMode,
   type MapRouteView,
 } from '../map/index.js';
-import { useAppStore, type MapRouteFilter } from '../state/useAppStore.js';
-import { formatIntegerCount } from '../i18n/format.js';
+import { useAppStore } from '../state/useAppStore.js';
+import { resolveAccentTokens } from '../theme/tokens.js';
 import { resolveAirportPlateauCategory } from './aircraftPhysicsUi.js';
 
 export interface WorldMapScreenProps {
   readonly world: WorldSummaryResponse;
   readonly locale: SupportedLocale;
+  /** True when covered by an opaque full-screen workspace overlay (pauses idle rendering & hover picking). */
+  readonly suspended?: boolean;
+  /** True when an accessible modal is open over the map (dims & desaturates the canvas). */
+  readonly dimmed?: boolean;
 }
 
-export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
+export function WorldMapScreen({
+  world,
+  locale,
+  suspended = false,
+  dimmed = false,
+}: WorldMapScreenProps) {
   const { t } = useTranslation('common');
   const mapProjection = useAppStore((s) => s.mapProjection);
   const setMapProjection = useAppStore((s) => s.setMapProjection);
@@ -34,6 +44,14 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
   const selectedAirportId = useAppStore((s) => s.selectedAirportId);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const accentPreset = useAppStore((s) => s.accentPreset);
+  const customAccentHex = useAppStore((s) => s.customAccentHex);
+  const activeAccentHex = useMemo(
+    () => resolveAccentTokens(accentPreset, customAccentHex).hex,
+    [accentPreset, customAccentHex],
+  );
+
+  const cameraControllerRef = useRef<MapCameraController | null>(null);
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'public');
@@ -136,7 +154,7 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
     return results;
   }, [routesQuery.data?.occurrences, airportById, mapRouteFilter, world.playerAirlineId]);
 
-  const selectedAirport = selectedAirportId ? airportById.get(selectedAirportId) ?? null : null;
+  const selectedAirport = selectedAirportId ? (airportById.get(selectedAirportId) ?? null) : null;
   const selectedRawAirport = useMemo(
     () =>
       selectedAirportId
@@ -148,167 +166,141 @@ export function WorldMapScreen({ world, locale }: WorldMapScreenProps) {
     ? resolveAirportPlateauCategory(selectedRawAirport)
     : null;
 
+  const handleControllerReady = useCallback((controller: MapCameraController | null) => {
+    cameraControllerRef.current = controller;
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    cameraControllerRef.current?.zoomBy(1);
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    cameraControllerRef.current?.zoomBy(-1);
+  }, []);
+
+  const handleFocusAirport = useCallback(
+    (airport: MapAirportView) => {
+      setSelectedAirportId(airport.id);
+      cameraControllerRef.current?.focusPoint(airport.lon, airport.lat, 5.8);
+    },
+    [setSelectedAirportId],
+  );
+
   return (
-    <div className="space-y-4" data-testid="world-map-screen">
-      <PanelCard
-        title={t('map.sectionTitle')}
-        actions={
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <span className="text-slate-400">{t('map.offlineBasemapBadge')}</span>
-            <label htmlFor="live-map-projection" className="text-slate-300">
-              {t('map.projectionLabel')}
-            </label>
-            <select
-              id="live-map-projection"
-              data-testid="live-map-projection"
-              value={mapProjection}
-              onChange={(e) => {
-                setMapProjection(e.target.value as MapProjectionMode);
-              }}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-            >
-              <option value="globe">{t('map.projectionGlobe')}</option>
-              <option value="mercator">{t('map.projectionMercator')}</option>
-            </select>
-
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-300">{t('map.labelsLabel')}</span>
-              <div
-                role="group"
-                aria-label={t('map.labelsLabel')}
-                data-testid="live-map-label-mode"
-                className="inline-flex overflow-hidden rounded border border-slate-700 bg-slate-950"
-              >
-                {(
-                  [
-                    { value: 'city', labelKey: 'map.labelModeCity' },
-                    { value: 'iata', labelKey: 'map.labelModeIata' },
-                    { value: 'icao', labelKey: 'map.labelModeIcao' },
-                    { value: 'none', labelKey: 'map.labelModeOff' },
-                  ] as const satisfies readonly {
-                    readonly value: MapLabelMode;
-                    readonly labelKey: string;
-                  }[]
-                ).map((opt, idx) => {
-                  const active = mapLabelMode === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      data-testid={`map-label-mode-${opt.value}`}
-                      aria-pressed={active}
-                      onClick={() => {
-                        setMapLabelMode(opt.value);
-                      }}
-                      className={`px-2 py-1 text-xs font-medium transition ${
-                        idx > 0 ? 'border-l border-slate-700' : ''
-                      } ${
-                        active
-                          ? 'bg-sky-600 text-white'
-                          : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
-                      }`}
-                    >
-                      {t(opt.labelKey)}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <label htmlFor="live-map-filter" className="text-slate-300">
-              {t('map.filterLabel')}
-            </label>
-            <select
-              id="live-map-filter"
-              data-testid="live-map-filter"
-              value={mapRouteFilter}
-              onChange={(e) => {
-                setMapRouteFilter(e.target.value as MapRouteFilter);
-              }}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-            >
-              <option value="all">{t('map.filterAll')}</option>
-              <option value="own">{t('map.filterOwn')}</option>
-              <option value="rivals">{t('map.filterRivals')}</option>
-            </select>
-          </div>
-        }
+    <div
+      className="relative h-full w-full overflow-hidden"
+      data-testid="world-map-screen"
+    >
+      {/* Persistent WebGL MapLibre + deck.gl canvas: always mounted, never display:none */}
+      <div
+        className={`h-full w-full transition-[filter] duration-150 ${
+          dimmed ? 'brightness-75 saturate-[0.4]' : ''
+        }`}
       >
-        {airportsQuery.isLoading ? (
-          <p className="text-sm text-slate-400">{t('states.loading')}</p>
-        ) : (
-          <WorldMapCanvas
-            airports={mapAirports}
-            routes={mapRoutes}
-            flights={mapFlights}
-            simMinute={world.simMinute}
-            projection={mapProjection}
-            locale={locale}
-            labelMode={mapLabelMode}
-            baseAirportIds={baseAirportIds}
-            selectedAirportId={selectedAirportId}
-            onSelectAirport={setSelectedAirportId}
-            heightPx={480}
-          />
-        )}
+        <WorldMapCanvas
+          airports={mapAirports}
+          routes={mapRoutes}
+          flights={mapFlights}
+          simMinute={world.simMinute}
+          projection={mapProjection}
+          locale={locale}
+          labelMode={mapLabelMode}
+          baseAirportIds={baseAirportIds}
+          selectedAirportId={selectedAirportId}
+          accentColorHex={activeAccentHex}
+          singleWorldMercator
+          initialCamera={{ centerLon: 12, centerLat: 22, zoom: 1.75, bearing: 0, pitch: 0 }}
+          suspended={suspended}
+          fullViewport
+          onSelectAirport={setSelectedAirportId}
+          onControllerReady={handleControllerReady}
+        />
+      </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-          <div className="flex flex-wrap items-center gap-2">
-            <span data-testid="live-map-selected-airport">
-              {selectedAirport
-                ? t('map.selectedAirport', {
-                    iata: selectedAirport.iataCode,
-                    name: resolveLocalizedAirportName(selectedAirport, locale),
-                  })
-                : t('map.noAirportSelected')}
-            </span>
-            {selectedAirport && selectedRawAirport && selectedPlateau && (
-              <span data-testid="live-map-plateau-badge">
-                <StatusBadge
-                  tone={
-                    selectedPlateau === 'high_plateau'
-                      ? 'danger'
-                      : selectedPlateau === 'plateau'
-                        ? 'warning'
-                        : 'neutral'
-                  }
-                  label={t('airports.airfieldElevationRunwaySummary', {
-                    plateau: t(`airports.plateau.${selectedPlateau}`),
-                    elevation: formatIntegerCount(selectedRawAirport.elevationMeters, locale),
-                    runway: formatIntegerCount(selectedRawAirport.longestRunwayMeters, locale),
-                  })}
-                />
-              </span>
-            )}
-            {selectedAirport && baseAirportIds.has(selectedAirport.id) && (
-              <span data-testid="live-map-player-base-badge">
-                <StatusBadge tone="success" label={t('map.playerBaseBadge')} />
-              </span>
-            )}
-            {selectedAirport && (rivalBaseCountByAirportId.get(selectedAirport.id) ?? 0) > 0 && (
-              <span data-testid="live-map-rival-base-badge">
-                <StatusBadge
-                  tone="warning"
-                  label={t('map.rivalBaseBadge', {
-                    count: rivalBaseCountByAirportId.get(selectedAirport.id) ?? 0,
-                  })}
-                />
-              </span>
-            )}
-          </div>
-          {selectedAirport && (
-            <button
-              type="button"
-              onClick={() => {
-                setActiveScreen('airports');
-              }}
-              className="rounded border border-sky-600/70 bg-sky-950/60 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
+      {/* Floating Map Controls & Selected Airport Quick Bar (rendered inside safe insets when uncovered) */}
+      {!suspended && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-16 top-16 z-20">
+          <MapControls
+            airports={mapAirports}
+            baseAirportIds={baseAirportIds}
+            locale={locale}
+            projection={mapProjection}
+            labelMode={mapLabelMode}
+            routeFilter={mapRouteFilter}
+            onSetProjection={setMapProjection}
+            onSetLabelMode={setMapLabelMode}
+            onSetRouteFilter={setMapRouteFilter}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onFocusAirport={handleFocusAirport}
+          />
+
+          <div className="pointer-events-none absolute bottom-3 left-3 z-20 max-w-[min(34rem,calc(100vw-1.5rem))]">
+            <div
+              data-testid="live-map-selection-bar"
+              className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-2 text-xs text-[var(--text-primary)] shadow-xl"
             >
-              {t('map.inspectMarketAction')}
-            </button>
-          )}
+              <span data-testid="live-map-selected-airport" className="font-medium">
+                {selectedAirport
+                  ? t('map.selectedAirport', {
+                      iata: selectedAirport.iataCode,
+                      name: resolveLocalizedAirportName(selectedAirport, locale),
+                    })
+                  : t('map.noAirportSelected')}
+              </span>
+
+              {selectedAirport && selectedRawAirport && selectedPlateau && (
+                <span data-testid="live-map-plateau-badge">
+                  <StatusBadge
+                    tone={
+                      selectedPlateau === 'high_plateau'
+                        ? 'danger'
+                        : selectedPlateau === 'plateau'
+                          ? 'warning'
+                          : 'neutral'
+                    }
+                    label={t('airports.airfieldElevationRunwaySummary', {
+                      plateau: t(`airports.plateau.${selectedPlateau}`),
+                      elevation: formatIntegerCount(selectedRawAirport.elevationMeters, locale),
+                      runway: formatIntegerCount(selectedRawAirport.longestRunwayMeters, locale),
+                    })}
+                  />
+                </span>
+              )}
+
+              {selectedAirport && baseAirportIds.has(selectedAirport.id) && (
+                <span data-testid="live-map-player-base-badge">
+                  <StatusBadge tone="success" label={t('map.playerBaseBadge')} />
+                </span>
+              )}
+
+              {selectedAirport && (rivalBaseCountByAirportId.get(selectedAirport.id) ?? 0) > 0 && (
+                <span data-testid="live-map-rival-base-badge">
+                  <StatusBadge
+                    tone="warning"
+                    label={t('map.rivalBaseBadge', {
+                      count: rivalBaseCountByAirportId.get(selectedAirport.id) ?? 0,
+                    })}
+                  />
+                </span>
+              )}
+
+              {selectedAirport && (
+                <button
+                  type="button"
+                  data-testid="live-map-inspect-market-btn"
+                  onClick={() => {
+                    setActiveScreen('airports');
+                  }}
+                  className="at-accent-outline rounded border px-2.5 py-0.5 text-xs font-medium"
+                >
+                  {t('map.inspectMarketAction')}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
-      </PanelCard>
+      )}
     </div>
   );
 }

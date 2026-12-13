@@ -185,26 +185,26 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
           </span>
         }
       >
-        <p className="mb-3 rounded border border-slate-700/80 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+        <p className="mb-3 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2 text-xs text-[var(--text-secondary)]">
           ◆ {t('rivals.partnershipsRuleHint')}
         </p>
 
         {notice && (
           <p
             data-testid="partnerships-notice"
-            className="mb-3 rounded border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200"
+            className="mb-3 rounded-[4px] border border-[var(--status-positive)]/50 bg-[var(--status-positive)]/12 px-3 py-2 text-xs text-[#A7DFBF]"
           >
             {notice}
           </p>
         )}
 
         <div className="grid gap-4 lg:grid-cols-2">
-          <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/40 p-3">
-            <h3 className="text-xs font-semibold text-slate-200">
+          <div className="space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3">
+            <h3 className="text-xs font-semibold text-[var(--text-primary)]">
               {t('rivals.activePartnershipsTitle')}
             </h3>
             {ownPartnerships.length === 0 ? (
-              <p className="text-xs text-slate-400" data-testid="no-active-partnerships">
+              <p className="text-xs text-[var(--text-secondary)]" data-testid="no-active-partnerships">
                 {t('rivals.noActivePartnerships')}
               </p>
             ) : (
@@ -218,19 +218,18 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                     <li
                       key={p.id}
                       data-testid={`own-partnership-${partnerId}`}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs"
                     >
                       <div>
-                        <div className="font-medium text-slate-100">{partnerName}</div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                          <span className="font-mono">{partnerId}</span>
+                        <div className="font-medium text-[var(--text-primary)]">{partnerName}</div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
                           <span>
                             {t('rivals.effectiveFromLabel', {
                               week: formatWeekNumber(p.effectiveFromMinute),
                             })}
                           </span>
                           {p.effectiveUntilMinute !== null && (
-                            <span className="text-amber-300">
+                            <span className="text-[#EDD49F]">
                               {t('rivals.endingAtLabel', {
                                 week: formatWeekNumber(p.effectiveUntilMinute),
                               })}
@@ -256,7 +255,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                           onClick={() => {
                             void handleEndPartnership(partnerId);
                           }}
-                          className="rounded border border-rose-700/70 bg-rose-950/60 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-900/60 disabled:opacity-50"
+                          className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-2.5 py-1 text-[11px] font-medium text-[#F4B6B6] hover:bg-[var(--status-negative)]/22 disabled:opacity-50"
                         >
                           {t('rivals.endPartnershipAction')}
                         </button>
@@ -266,16 +265,16 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                 })}
               </ul>
             )}
-            <p className="text-[11px] text-slate-400">{t('rivals.endPartnershipHint')}</p>
+            <p className="text-[11px] text-[var(--text-secondary)]">{t('rivals.endPartnershipHint')}</p>
           </div>
 
-          <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/40 p-3">
+          <div className="space-y-3 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3">
             <div>
-              <h3 className="mb-1.5 text-xs font-semibold text-slate-200">
+              <h3 className="mb-1.5 text-xs font-semibold text-[var(--text-primary)]">
                 {t('rivals.incomingOffersTitle')} ({incomingOffers.length})
               </h3>
               {incomingOffers.length === 0 ? (
-                <p className="text-xs text-slate-400">{t('rivals.noPendingOffers')}</p>
+                <p className="text-xs text-[var(--text-secondary)]">{t('rivals.noPendingOffers')}</p>
               ) : (
                 <ul className="space-y-2" data-testid="incoming-offers-list">
                   {incomingOffers.map((offer) => {
@@ -284,14 +283,9 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                       <li
                         key={offer.id}
                         data-testid={`incoming-offer-${offer.id}`}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-800/60 bg-sky-950/30 px-3 py-2 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs"
                       >
-                        <div>
-                          <div className="font-medium text-slate-100">{fromName}</div>
-                          <div className="font-mono text-[11px] text-slate-400">
-                            {offer.fromAirlineId} · {offer.id}
-                          </div>
-                        </div>
+                        <div className="font-medium text-[var(--text-primary)]">{fromName}</div>
                         <button
                           type="button"
                           data-testid={`accept-offer-btn-${offer.id}`}
@@ -299,7 +293,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                           onClick={() => {
                             void handleAcceptOffer(offer.id);
                           }}
-                          className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                          className="at-accent-btn rounded-[4px] px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50"
                         >
                           {t('rivals.acceptOfferAction')}
                         </button>
@@ -312,7 +306,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
 
             {outgoingOffers.length > 0 && (
               <div>
-                <h3 className="mb-1.5 text-xs font-semibold text-slate-200">
+                <h3 className="mb-1.5 text-xs font-semibold text-[var(--text-primary)]">
                   {t('rivals.outgoingOffersTitle')} ({outgoingOffers.length})
                 </h3>
                 <ul className="space-y-1.5" data-testid="outgoing-offers-list">
@@ -322,14 +316,9 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                       <li
                         key={offer.id}
                         data-testid={`outgoing-offer-${offer.toAirlineId}`}
-                        className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/50 px-3 py-1.5 text-xs"
+                        className="flex items-center justify-between gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs"
                       >
-                        <span className="text-slate-200">
-                          {toName}{' '}
-                          <span className="font-mono text-[11px] text-slate-400">
-                            ({offer.toAirlineId})
-                          </span>
-                        </span>
+                        <span className="font-medium text-[var(--text-primary)]">{toName}</span>
                         <StatusBadge tone="info" label={t('rivals.statusOfferOutgoing')} />
                       </li>
                     );
@@ -338,18 +327,20 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
               </div>
             )}
 
-            <div className="border-t border-slate-800 pt-2">
-              <h3 className="mb-1 text-xs font-semibold text-slate-300">
+            <div className="border-t border-[var(--border-subtle)] pt-2">
+              <h3 className="mb-1 text-xs font-semibold text-[var(--text-secondary)]">
                 {t('rivals.publicNetworkPartnershipsTitle')} ({publicNetworkPartnerships.length})
               </h3>
               {publicNetworkPartnerships.length === 0 ? (
-                <p className="text-[11px] text-slate-400">{t('rivals.noPublicPartnerships')}</p>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  {t('rivals.noPublicPartnerships')}
+                </p>
               ) : (
                 <div className="flex flex-wrap gap-1.5" data-testid="public-partnerships-list">
                   {publicNetworkPartnerships.map((p) => (
                     <span
                       key={p.id}
-                      className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200"
+                      className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
                     >
                       {airlineNameById.get(p.airlineAId) ?? p.airlineAId} ↔{' '}
                       {airlineNameById.get(p.airlineBId) ?? p.airlineBId}
@@ -363,16 +354,16 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
       </PanelCard>
 
       <PanelCard title={t('rivals.title')}>
-        <p className="mb-3 rounded border border-sky-800/60 bg-sky-950/40 px-3 py-2 text-xs text-sky-200">
+        <p className="mb-3 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2 text-xs text-[var(--text-secondary)]">
           ◆ {t('rivals.redactionNotice')}
         </p>
 
         {world.rivals.length === 0 ? (
-          <p className="text-sm text-slate-400">{t('rivals.noRivals')}</p>
+          <p className="text-sm text-[var(--text-secondary)]">{t('rivals.noRivals')}</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs" data-testid="rivals-table">
-              <thead className="border-b border-slate-800 text-slate-400">
+              <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
                 <tr>
                   <th className="py-2 pr-3">{t('rivals.colAirline')}</th>
                   <th className="py-2 pr-3">{t('rivals.colBases')}</th>
@@ -386,7 +377,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                   <th className="py-2">{t('rivals.colPartnershipAction')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-[var(--border-subtle)]/70">
                 {world.rivals.map((rival) => {
                   const pub = latestByRival.get(rival.id);
                   const existingPartner = ownPartnershipByRival.get(rival.id);
@@ -396,9 +387,8 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
 
                   return (
                     <tr key={rival.id} data-testid={`rival-row-${rival.id}`}>
-                      <td className="py-2 pr-3 font-medium text-slate-100">
+                      <td className="py-2 pr-3 font-medium text-[var(--text-primary)]">
                         {rival.name}
-                        <div className="font-mono text-[11px] text-slate-400">{rival.id}</div>
                       </td>
                       <td className="py-2 pr-3" data-testid={`rival-bases-${rival.id}`}>
                         <div className="flex flex-wrap gap-1">
@@ -426,18 +416,24 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                           label={t(`airlineStatus.${rival.status}`)}
                         />
                       </td>
-                      <td className="py-2 pr-3 text-slate-200">{rival.fleetCount}</td>
-                      <td className="py-2 pr-3 text-slate-200">{rival.activeServiceCount}</td>
-                      <td className="py-2 pr-3 font-mono text-slate-200">
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
+                        {rival.fleetCount}
+                      </td>
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
+                        {rival.activeServiceCount}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[var(--text-primary)] tabular-nums">
                         {rival.activePartnerCount} / {effectiveCap}
                       </td>
-                      <td className="py-2 pr-3 text-slate-200">
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {pub ? formatIntegerCount(pub.completedOdTrips, locale) : '0'}
                       </td>
-                      <td className="py-2 pr-3 text-slate-200">
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {pub ? formatBpsPercent(pub.marketShareBps, locale) : '—'}
                       </td>
-                      <td className="py-2 pr-3 text-slate-200">{pub?.flightsCompleted ?? 0}</td>
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
+                        {pub?.flightsCompleted ?? 0}
+                      </td>
                       <td className="py-2">
                         {existingPartner ? (
                           <StatusBadge
@@ -458,7 +454,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                             onClick={() => {
                               void handleAcceptOffer(incoming.id);
                             }}
-                            className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                            className="at-accent-btn rounded-[4px] px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50"
                           >
                             {t('rivals.acceptOfferAction')}
                           </button>
@@ -476,7 +472,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                             onClick={() => {
                               void handleOfferPartnership(rival.id);
                             }}
-                            className="rounded border border-sky-700/80 bg-sky-950/60 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+                            className="at-accent-outline rounded-[4px] border px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
                           >
                             {t('rivals.offerPartnershipAction')}
                           </button>

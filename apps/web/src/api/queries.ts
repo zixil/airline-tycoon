@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   AdvanceWorldRequest,
   AmendCommandBatchRequest,
@@ -110,7 +110,8 @@ export function useWorldSummaryQuery(worldId: WorldId | null) {
       return getWorldSummary(worldId);
     },
     enabled: worldId !== null,
-    staleTime: 30_000,
+    staleTime: 5 * 60_000,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -149,6 +150,7 @@ export function useAirportsQuery(worldId: WorldId | null, version: number | unde
     },
     enabled: worldId !== null && version !== undefined,
     staleTime: 60_000,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -167,6 +169,7 @@ export function useRoutesQuery(
       return listRoutes(worldId, { scope, page: 1, pageSize: 200 });
     },
     enabled: worldId !== null && version !== undefined,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -179,6 +182,7 @@ export function useFleetQuery(worldId: WorldId | null, version: number | undefin
       return getFleet(worldId);
     },
     enabled: worldId !== null && version !== undefined,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -197,6 +201,7 @@ export function usePlanProjectionQuery(
       return getPlanProjection(worldId);
     },
     enabled: worldId !== null && version !== undefined,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -306,11 +311,27 @@ export function useCancelCommandBatchMutation(worldId: WorldId | null) {
   });
 }
 
+export type ForecastMutationInput =
+  | CommandBatch
+  | {
+      readonly batch: CommandBatch;
+      readonly replaceBatchId?: BatchId;
+      readonly expectedQueueRevision?: number;
+    };
+
 export function useForecastBatchMutation(worldId: WorldId | null) {
   return useMutation({
-    mutationFn: (batch: CommandBatch) => {
+    mutationFn: (input: ForecastMutationInput) => {
       if (!worldId) throw new Error('No world selected');
-      return forecastBatch(worldId, batch);
+      if ('batch' in input) {
+        return forecastBatch(worldId, input.batch, {
+          ...(input.replaceBatchId !== undefined ? { replaceBatchId: input.replaceBatchId } : {}),
+          ...(input.expectedQueueRevision !== undefined
+            ? { expectedQueueRevision: input.expectedQueueRevision }
+            : {}),
+        });
+      }
+      return forecastBatch(worldId, input);
     },
   });
 }

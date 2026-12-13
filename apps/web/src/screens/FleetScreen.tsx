@@ -19,6 +19,7 @@ import {
   ApiClientError,
   useAirportsQuery,
   useFleetQuery,
+  usePlanProjectionQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
 import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
@@ -27,6 +28,7 @@ import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatDecimalCentsString,
   formatIntegerCount,
+  formatWeekNumber,
   parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
@@ -36,6 +38,8 @@ import { checkBaseAirportAircraftCompatibility } from './aircraftPhysicsUi.js';
 export interface FleetScreenProps {
   readonly world: WorldSummaryResponse;
   readonly locale: SupportedLocale;
+  readonly mode: 'fleet' | 'aircraft';
+  readonly onOpenQueuedPlans?: () => void;
 }
 
 let fleetCmdSeq = 1;
@@ -45,7 +49,7 @@ function createFleetSuffix(version: number): string {
   return `${String(version)}-${String(n)}`;
 }
 
-export function FleetScreen({ world, locale }: FleetScreenProps) {
+export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScreenProps) {
   const { t } = useTranslation('common');
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const routeDraftStops = useAppStore((s) => s.routeEditorDraft.stopAirportIds);
@@ -72,6 +76,11 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
+  const planProjectionQuery = usePlanProjectionQuery(
+    world.worldId,
+    world.stateVersion,
+    world.planQueueRevision ?? 0,
+  );
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
 
   const effectiveDeliveryBaseId = ownedBaseIds.includes(asAirportId(baseAirportId))
@@ -375,90 +384,44 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
     return ownedFleet.filter((ac) => ac.maintenanceBaseId === effectiveBaseFilter);
   }, [effectiveBaseFilter, ownedFleet]);
 
-  return (
-    <div className="space-y-4" data-testid="fleet-screen">
-      {notice && (
-        <div
-          data-testid="fleet-batch-notice"
-          className="rounded-lg border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200"
-        >
-          {notice}
-        </div>
-      )}
+  const plannedFleet = useMemo(
+    () => planProjectionQuery.data?.plannedFleet ?? [],
+    [planProjectionQuery.data?.plannedFleet],
+  );
 
-      <PanelCard
-        title={t('fleet.catalogTitle')}
-        actions={
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label htmlFor="fleet-delivery-base" className="text-slate-300">
-              {t('fleet.baseSelectLabel')}
-            </label>
-            <select
-              id="fleet-delivery-base"
-              data-testid="fleet-delivery-base"
-              value={effectiveDeliveryBaseId}
-              onChange={(e) => {
-                setBaseAirportId(e.target.value);
-              }}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-            >
-              {ownedBaseIds.map((baseId) => {
-                const ap = airportById.get(baseId);
-                return (
-                  <option key={baseId} value={baseId}>
-                    {ap ? `${ap.iataCode} — ${ap.name}` : baseId}
-                  </option>
-                );
-              })}
-            </select>
-            <button
-              type="button"
-              data-testid="fleet-open-base-link"
-              onClick={() => {
-                setActiveScreen('airports');
-              }}
-              className="rounded border border-sky-700/80 bg-sky-950/60 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
-            >
-              {t('fleet.openNewBaseLink')}
-            </button>
+  const filteredPlannedFleet = useMemo(() => {
+    if (effectiveBaseFilter === 'ALL') return plannedFleet;
+    return plannedFleet.filter((ac) => ac.plannedBaseId === effectiveBaseFilter);
+  }, [effectiveBaseFilter, plannedFleet]);
+
+  if (mode === 'aircraft') {
+    return (
+      <div className="space-y-4" data-testid="aircraft-market-screen">
+        {notice && (
+          <div
+            data-testid="fleet-batch-notice"
+            className="rounded-[5px] border border-[var(--status-positive)]/55 bg-[var(--status-positive)]/14 px-3 py-2 text-xs text-[#A7DFBF]"
+          >
+            {notice}
           </div>
-        }
-      >
-        {fleetQuery.isLoading ? (
-          <p className="text-sm text-slate-400">{t('states.loading')}</p>
-        ) : (
-          <AircraftMarketPicker
-            aircraftTypes={aircraftTypes}
-            locale={locale}
-            actionMode="buy"
-            actionPending={submitMutation.isPending}
-            onAction={(acType) => {
-              void handleBuyAircraft(acType);
-            }}
-          />
         )}
-      </PanelCard>
 
-      <PanelCard
-        title={t('fleet.ownedTitle')}
-        actions={
-          ownedBaseIds.length > 0 ? (
-            <div className="flex items-center gap-2 text-xs">
-              <label htmlFor="fleet-base-filter" className="text-slate-300">
-                {t('fleet.baseFilterLabel')}
+        <PanelCard
+          title={t('fleet.catalogTitle')}
+          actions={
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <label htmlFor="fleet-delivery-base" className="text-[var(--text-secondary)]">
+                {t('fleet.baseSelectLabel')}
               </label>
               <select
-                id="fleet-base-filter"
-                data-testid="fleet-base-filter"
-                value={effectiveBaseFilter}
+                id="fleet-delivery-base"
+                data-testid="fleet-delivery-base"
+                value={effectiveDeliveryBaseId}
                 onChange={(e) => {
-                  setBaseFilter(e.target.value);
+                  setBaseAirportId(e.target.value);
                 }}
-                className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-[var(--text-primary)]"
               >
-                <option value="ALL">
-                  {t('fleet.baseFilterAll', { count: ownedBaseIds.length })}
-                </option>
                 {ownedBaseIds.map((baseId) => {
                   const ap = airportById.get(baseId);
                   return (
@@ -468,22 +431,243 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                   );
                 })}
               </select>
+              <button
+                type="button"
+                data-testid="fleet-open-base-link"
+                onClick={() => {
+                  setActiveScreen('airports');
+                }}
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+              >
+                {t('fleet.openNewBaseLink')}
+              </button>
+              <button
+                type="button"
+                data-testid="aircraft-view-fleet-btn"
+                onClick={() => {
+                  setActiveScreen('fleet');
+                }}
+                className="at-accent-outline rounded-[4px] border px-2.5 py-1 text-xs font-semibold"
+              >
+                {t('fleet.viewFleetAction')}
+              </button>
             </div>
-          ) : undefined
+          }
+        >
+          {fleetQuery.isLoading ? (
+            <p className="text-sm text-[var(--text-secondary)]">{t('states.loading')}</p>
+          ) : (
+            <AircraftMarketPicker
+              aircraftTypes={aircraftTypes}
+              locale={locale}
+              actionMode="buy"
+              actionPending={submitMutation.isPending}
+              onAction={(acType) => {
+                void handleBuyAircraft(acType);
+              }}
+            />
+          )}
+        </PanelCard>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4" data-testid="fleet-screen">
+      {notice && (
+        <div
+          data-testid="fleet-batch-notice"
+          className="rounded-[5px] border border-[var(--status-positive)]/55 bg-[var(--status-positive)]/14 px-3 py-2 text-xs text-[#A7DFBF]"
+        >
+          {notice}
+        </div>
+      )}
+
+      {/* Planned Purchases (Accepted Queued Plans) */}
+      {plannedFleet.length > 0 && (
+        <PanelCard
+          title={t('fleet.plannedTitle', { count: filteredPlannedFleet.length })}
+          testId="planned-fleet-panel"
+          actions={
+            onOpenQueuedPlans ? (
+              <button
+                type="button"
+                data-testid="planned-fleet-open-queue-btn"
+                onClick={onOpenQueuedPlans}
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+              >
+                {t('fleet.manageQueuedPlansAction')}
+              </button>
+            ) : undefined
+          }
+        >
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs" data-testid="planned-fleet-table">
+              <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                <tr>
+                  <th className="py-2 pr-3">{t('fleet.colPlannedRef')}</th>
+                  <th className="py-2 pr-3">{t('fleet.colModel')}</th>
+                  <th className="py-2 pr-3">{t('fleet.colCabin')}</th>
+                  <th className="py-2 pr-3">{t('fleet.colPlannedBase')}</th>
+                  <th className="py-2 pr-3">{t('fleet.colEffectiveWeek')}</th>
+                  <th className="py-2 pr-3">{t('fleet.colPrice')}</th>
+                  <th className="py-2">{t('fleet.colOwnedActions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]/70">
+                {filteredPlannedFleet.map((pf) => {
+                  const acType = aircraftTypeById.get(pf.typeId);
+                  const baseAirport = airportById.get(pf.plannedBaseId);
+                  const totalCost =
+                    parseDecimalBigInt(pf.purchasePriceCents) +
+                    parseDecimalBigInt(pf.cabinRefitCostCents);
+                  return (
+                    <tr key={pf.planningKey} data-testid={`planned-aircraft-row-${pf.batchRef}`}>
+                      <td className="py-2 pr-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-semibold text-[var(--accent)]">
+                            {pf.batchRef}
+                          </span>
+                          <StatusBadge tone="warning" label={t('fleet.statusPlannedDelivery')} />
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--text-secondary)]">
+                          {pf.planId}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3 text-[var(--text-primary)]">
+                        <div className="font-medium">{acType ? acType.name : pf.typeId}</div>
+                        <div className="font-mono text-[11px] text-[var(--text-secondary)]">
+                          {acType?.modelCode ?? pf.typeId}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
+                        {t('fleet.configuredSeatsSummary', {
+                          seats: formatIntegerCount(pf.configuredSeats, locale),
+                        })}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <StatusBadge
+                          tone="info"
+                          label={baseAirport ? baseAirport.iataCode : pf.plannedBaseId}
+                        />
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[var(--text-primary)] tabular-nums">
+                        {t('header.weekBadge', { week: formatWeekNumber(pf.effectiveFromMinute) })}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[var(--text-primary)] tabular-nums">
+                        {formatDecimalCentsString(totalCost, locale)}
+                      </td>
+                      <td className="py-2">
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`planned-schedule-${pf.batchRef}`}
+                            onClick={() => {
+                              const nextStops = [...routeDraftStops];
+                              nextStops[0] = pf.plannedBaseId;
+                              if (nextStops.length < 2 || nextStops[1] === pf.plannedBaseId) {
+                                const fallbackDest =
+                                  airports.find((ap) => ap.id !== pf.plannedBaseId)?.id ??
+                                  pf.plannedBaseId;
+                                nextStops[1] = fallbackDest;
+                              }
+                              patchRouteEditorDraft({
+                                assignmentMode: 'existing',
+                                aircraftId: `planned:${pf.planningKey}`,
+                                stopAirportIds: nextStops,
+                              });
+                              setActiveScreen('schedule');
+                            }}
+                            className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-medium"
+                          >
+                            {t('fleet.scheduleAction')}
+                          </button>
+                          {onOpenQueuedPlans && (
+                            <button
+                              type="button"
+                              onClick={onOpenQueuedPlans}
+                              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                            >
+                              {t('hud.queuedPlansButton')}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </PanelCard>
+      )}
+
+      <PanelCard
+        title={t('fleet.ownedTitle')}
+        actions={
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {ownedBaseIds.length > 0 && (
+              <>
+                <label htmlFor="fleet-base-filter" className="text-[var(--text-secondary)]">
+                  {t('fleet.baseFilterLabel')}
+                </label>
+                <select
+                  id="fleet-base-filter"
+                  data-testid="fleet-base-filter"
+                  value={effectiveBaseFilter}
+                  onChange={(e) => {
+                    setBaseFilter(e.target.value);
+                  }}
+                  className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-[var(--text-primary)]"
+                >
+                  <option value="ALL">
+                    {t('fleet.baseFilterAll', { count: ownedBaseIds.length })}
+                  </option>
+                  {ownedBaseIds.map((baseId) => {
+                    const ap = airportById.get(baseId);
+                    return (
+                      <option key={baseId} value={baseId}>
+                        {ap ? `${ap.iataCode} — ${ap.name}` : baseId}
+                      </option>
+                    );
+                  })}
+                </select>
+              </>
+            )}
+            <button
+              type="button"
+              data-testid="fleet-browse-market-btn"
+              onClick={() => {
+                setActiveScreen('aircraft');
+              }}
+              className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition"
+            >
+              {t('fleet.browseAircraftMarketAction')}
+            </button>
+          </div>
         }
       >
         {ownedFleet.length === 0 ? (
-          <p className="text-sm text-slate-400" data-testid="fleet-empty">
-            {t('fleet.noOwnedAircraft')}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-3 py-2" data-testid="fleet-empty">
+            <p className="text-sm text-[var(--text-secondary)]">{t('fleet.noOwnedAircraft')}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScreen('aircraft');
+              }}
+              className="at-accent-outline rounded-[4px] border px-3 py-1.5 text-xs font-semibold"
+            >
+              {t('fleet.browseAircraftMarketAction')}
+            </button>
+          </div>
         ) : filteredOwnedFleet.length === 0 ? (
-          <p className="text-sm text-slate-400" data-testid="fleet-filter-empty">
+          <p className="text-sm text-[var(--text-secondary)]" data-testid="fleet-filter-empty">
             {t('fleet.noOwnedAircraftInBase')}
           </p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs" data-testid="owned-fleet-table">
-              <thead className="border-b border-slate-800 text-slate-400">
+              <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
                 <tr>
                   <th className="py-2 pr-3">{t('fleet.colAircraftId')}</th>
                   <th className="py-2 pr-3">{t('fleet.colModel')}</th>
@@ -495,7 +679,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                   <th className="py-2">{t('fleet.colOwnedActions')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-[var(--border-subtle)]/70">
                 {filteredOwnedFleet.map((ac) => {
                   const netBook =
                     parseDecimalBigInt(ac.purchasePriceCents) -
@@ -591,10 +775,10 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
 
                   return (
                     <tr key={ac.id} data-testid={`owned-aircraft-row-${ac.id}`}>
-                      <td className="py-2 pr-3 font-mono text-sky-300">{ac.id}</td>
-                      <td className="py-2 pr-3 text-slate-200">
+                      <td className="py-2 pr-3 font-mono font-semibold text-[var(--accent)]">{ac.id}</td>
+                      <td className="py-2 pr-3 text-[var(--text-primary)]">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-medium text-slate-100">
+                          <span className="font-medium">
                             {acType ? acType.name : ac.typeId}
                           </span>
                           {acType?.highPlateauCertified && (
@@ -604,9 +788,11 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                             />
                           )}
                         </div>
-                        <div className="font-mono text-[11px] text-slate-400">{ac.typeId}</div>
+                        <div className="font-mono text-[11px] text-[var(--text-secondary)]">
+                          {acType?.modelCode ?? ac.typeId}
+                        </div>
                       </td>
-                      <td className="py-2 pr-3 text-slate-200">
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {realType && resolvedCabin && cabinStats ? (
                           <div className="space-y-0.5">
                             <div className="font-medium">
@@ -614,7 +800,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                 seats: formatIntegerCount(cabinStats.totalSeats, locale),
                               })}
                             </div>
-                            <div className="text-[11px] text-slate-400">
+                            <div className="text-[11px] text-[var(--text-secondary)]">
                               {resolvedCabin.sections
                                 .map(
                                   (sec) =>
@@ -622,7 +808,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                 )
                                 .join(' · ')}
                             </div>
-                            <div className="font-mono text-[11px] text-slate-400">
+                            <div className="font-mono text-[11px] text-[var(--text-secondary)]">
                               {t('fleet.oewZfwSummary', {
                                 oew: formatIntegerCount(cabinStats.configuredOewKg, locale),
                                 zfw: formatIntegerCount(cabinStats.zeroFuelWeightKg, locale),
@@ -642,13 +828,13 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                           </span>
                         )}
                       </td>
-                      <td className="py-2 pr-3 text-slate-300">
+                      <td className="py-2 pr-3 text-[var(--text-primary)]">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <StatusBadge
                             tone="info"
                             label={baseAirport ? baseAirport.iataCode : ac.maintenanceBaseId}
                           />
-                          <span className="font-mono text-[11px] text-slate-400">
+                          <span className="font-mono text-[11px] text-[var(--text-secondary)]">
                             / {currentAirport ? currentAirport.iataCode : ac.currentAirportId}
                           </span>
                         </div>
@@ -665,7 +851,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                           </div>
                         )}
                       </td>
-                      <td className="py-2 pr-3 text-slate-200">
+                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {ac.ageWeeks}w · {formatDecimalCentsString(netBook, locale)}
                       </td>
                       <td className="py-2 pr-3">
@@ -680,12 +866,12 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                           label={t(`lifecycle.${ac.lifecycle}`)}
                         />
                         {ac.pendingRevisions.length > 0 && (
-                          <div className="mt-1 text-[11px] text-sky-300">
+                          <div className="mt-1 text-[11px] text-[var(--accent)]">
                             {t('fleet.pendingRevisionsCount', { count: ac.pendingRevisions.length })}
                           </div>
                         )}
                       </td>
-                      <td className="py-2 pr-3 font-mono text-slate-300">
+                      <td className="py-2 pr-3 font-mono text-[var(--text-secondary)] tabular-nums">
                         {ac.earliestUnfrozenTransitionMinute !== null
                           ? String(ac.earliestUnfrozenTransitionMinute)
                           : '—'}
@@ -699,7 +885,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                               onClick={() => {
                                 setConfiguringAircraftId(ac.id);
                               }}
-                              className="rounded border border-indigo-500/70 bg-indigo-950/60 px-2 py-1 text-xs text-indigo-200 hover:bg-indigo-900/70"
+                              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
                             >
                               {t('fleet.configureCabinAction')}
                             </button>
@@ -721,9 +907,9 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                 aircraftId: ac.id,
                                 stopAirportIds: nextStops,
                               });
-                              setActiveScreen('routes');
+                              setActiveScreen('schedule');
                             }}
-                            className="rounded border border-sky-600/70 bg-sky-950/60 px-2 py-1 text-xs text-sky-200 hover:bg-sky-900/70"
+                            className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-medium"
                           >
                             {t('fleet.scheduleAction')}
                           </button>
@@ -737,7 +923,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                   onClick={() => {
                                     void handleUnassignSchedule(ac);
                                   }}
-                                  className="rounded border border-slate-600/80 bg-slate-900/70 px-2 py-1 text-xs text-slate-200 hover:bg-slate-800/80 disabled:opacity-50"
+                                  className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
                                 >
                                   {t('fleet.unassignScheduleAction')}
                                 </button>
@@ -747,7 +933,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                 onClick={() => {
                                   void handleSellAircraft(ac);
                                 }}
-                                className="rounded border border-amber-600/70 bg-amber-950/50 px-2 py-1 text-xs text-amber-200 hover:bg-amber-900/60"
+                                className="rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/12 px-2 py-1 text-xs text-[#EDD49F] hover:bg-[var(--status-warning)]/20"
                               >
                                 {t('fleet.sellAction')}
                               </button>
@@ -756,7 +942,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                 onClick={() => {
                                   void handleRetireAircraft(ac);
                                 }}
-                                className="rounded border border-rose-600/70 bg-rose-950/50 px-2 py-1 text-xs text-rose-200 hover:bg-rose-900/60"
+                                className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-2 py-1 text-xs text-[#F4B6B6] hover:bg-[var(--status-negative)]/22"
                               >
                                 {t('fleet.retireAction')}
                               </button>
@@ -779,7 +965,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                   [ac.id]: e.target.value,
                                 }));
                               }}
-                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-100 disabled:opacity-50"
+                              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-1.5 py-1 text-[11px] text-[var(--text-primary)] disabled:opacity-50"
                             >
                               {rebaseOptions.map((opt) => (
                                 <option
@@ -806,7 +992,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                                   );
                                 }
                               }}
-                              className="rounded border border-teal-600/70 bg-teal-950/60 px-2 py-1 text-[11px] font-medium text-teal-200 hover:bg-teal-900/70 disabled:cursor-not-allowed disabled:opacity-45"
+                              className="rounded-[4px] border border-[var(--status-positive)]/55 bg-[var(--status-positive)]/12 px-2 py-1 text-[11px] font-medium text-[#A7DFBF] hover:bg-[var(--status-positive)]/22 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {needsClearBeforeRebase
                                 ? t('fleet.clearAndRebaseAction')
@@ -815,7 +1001,7 @@ export function FleetScreen({ world, locale }: FleetScreenProps) {
                             {rebaseDisabledReason && (
                               <span
                                 data-testid={`rebase-disabled-hint-${ac.id}`}
-                                className="text-[11px] text-slate-400"
+                                className="text-[11px] text-[var(--text-secondary)]"
                               >
                                 {rebaseDisabledReason}
                               </span>

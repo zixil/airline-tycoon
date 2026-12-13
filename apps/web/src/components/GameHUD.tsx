@@ -1,0 +1,333 @@
+import {
+  asSimMinute,
+  asUtcOffsetMinutes,
+  simMinuteToLocalParts,
+  type PlanProjectionResponse,
+  type WorldSummaryResponse,
+} from '@airline-tycoon/shared';
+import { useMemo } from 'react';
+import { useTranslation } from 'react-i18next';
+import { useAirportsQuery, useReportsQuery } from '../api/index.js';
+import type { AdvanceWeekController } from '../hooks/useAdvanceWeekController.js';
+import {
+  formatDecimalCentsString,
+  formatWeekNumber,
+  parseDecimalBigInt,
+} from '../i18n/format.js';
+import type { SupportedLocale } from '../i18n/index.js';
+import type { AppScreenId } from '../state/useAppStore.js';
+
+export interface HudSaveStatusBadge {
+  readonly tone: 'success' | 'info' | 'warning';
+  readonly label: string;
+}
+
+export interface GameHUDProps {
+  readonly world: WorldSummaryResponse;
+  readonly planProjection: PlanProjectionResponse | null;
+  readonly locale: SupportedLocale;
+  readonly activeScreen: AppScreenId;
+  readonly advanceController: AdvanceWeekController;
+  readonly saveStatusBadge: HudSaveStatusBadge | null;
+  readonly isUpdatingData?: boolean;
+  readonly isExiting: boolean;
+  readonly onOpenQueuedPlans: () => void;
+  readonly onOpenSaveLoad: () => void;
+  readonly onOpenScreen: (screen: AppScreenId) => void;
+}
+
+const UTC_DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+
+export function GameHUD({
+  world,
+  planProjection,
+  locale,
+  activeScreen,
+  advanceController,
+  saveStatusBadge,
+  isUpdatingData = false,
+  isExiting,
+  onOpenQueuedPlans,
+  onOpenSaveLoad,
+  onOpenScreen,
+}: GameHUDProps) {
+  const { t } = useTranslation('common');
+  const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
+  const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
+
+  const iataByAirportId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ap of airportsQuery.data?.airports ?? []) {
+      map.set(ap.id, ap.iataCode);
+    }
+    return map;
+  }, [airportsQuery.data?.airports]);
+
+  const ownedBaseIds = useMemo(
+    () =>
+      world.player.operatingBaseIds.length > 0
+        ? world.player.operatingBaseIds
+        : [world.player.homeAirportId],
+    [world.player.homeAirportId, world.player.operatingBaseIds],
+  );
+
+  const baseIataList = useMemo(
+    () => ownedBaseIds.map((id) => iataByAirportId.get(id) ?? id),
+    [iataByAirportId, ownedBaseIds],
+  );
+
+  const baseSummaryText =
+    baseIataList.length <= 3
+      ? baseIataList.join(', ')
+      : `${baseIataList.slice(0, 2).join(', ')} +${String(baseIataList.length - 2)}`;
+
+  const pendingPlanCount =
+    planProjection?.pendingPlans.length ??
+    world.recentBatches.filter(
+      (b) => b.airlineId === world.playerAirlineId && b.status === 'PENDING',
+    ).length;
+
+  const plannedFleetCount = planProjection?.plannedFleet.length ?? 0;
+
+  const hasQueuedCashDelta =
+    planProjection !== null &&
+    planProjection.pendingPlans.length > 0 &&
+    planProjection.projectedRemainingCashCents !== world.player.cashCents;
+
+  const weeklyReports = reportsQuery.data?.weeklyReports ?? [];
+  const latestReport = weeklyReports.length > 0 ? weeklyReports[weeklyReports.length - 1] : null;
+  const latestNetProfitRaw = latestReport?.metrics.netProfitCents;
+  const hasCompletedProfit = typeof latestNetProfitRaw === 'string';
+  const latestProfitBigInt = hasCompletedProfit ? parseDecimalBigInt(latestNetProfitRaw) : null;
+  const latestProfitDisplay = hasCompletedProfit
+    ? formatDecimalCentsString(latestNetProfitRaw, locale)
+    : '—';
+
+  const utcParts = simMinuteToLocalParts(asSimMinute(world.simMinute), asUtcOffsetMinutes(0));
+  const utcDayKey = UTC_DAY_KEYS[utcParts.localDayOfWeek] ?? 'mon';
+  const utcClock = `${t(`time.daysShort.${utcDayKey}`)} ${String(utcParts.localHour).padStart(2, '0')}:${String(utcParts.localMinuteOfHour).padStart(2, '0')} UTC`;
+  const weekNumber = formatWeekNumber(world.simMinute);
+
+  const isFloatingOnMap = activeScreen === 'map';
+
+  const saveToneClasses =
+    saveStatusBadge?.tone === 'success'
+      ? 'border-[var(--status-positive)]/45 bg-[var(--status-positive)]/12 text-[#A7DFBF]'
+      : saveStatusBadge?.tone === 'info'
+        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+        : 'border-[var(--status-warning)]/45 bg-[var(--status-warning)]/12 text-[#EDD49F]';
+
+  return (
+    <header
+      data-testid="game-hud"
+      data-world-version={world.stateVersion}
+      className={
+        isFloatingOnMap
+          ? 'pointer-events-none shrink-0 px-3 pt-2.5'
+          : 'pointer-events-auto shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2'
+      }
+    >
+      <div
+        className={
+          isFloatingOnMap
+            ? 'pointer-events-auto flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-1.5 shadow-xl'
+            : 'flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5'
+        }
+      >
+        {/* Left: Airline identity mark + operating bases */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            data-testid="hud-airline-btn"
+            onClick={() => {
+              onOpenScreen('overview');
+            }}
+            className="flex min-w-0 items-center gap-2 rounded-[4px] px-1.5 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+            title={t('hud.openOverviewHint')}
+          >
+            <span
+              aria-hidden="true"
+              className="h-4 w-1.5 shrink-0 rounded-[2px]"
+              style={{ backgroundColor: 'var(--accent)' }}
+            />
+            <span
+              className="max-w-[12rem] truncate text-[13px] font-semibold text-[var(--text-primary)]"
+              data-testid="header-airline-name"
+            >
+              {world.player.name}
+            </span>
+          </button>
+
+          <span aria-hidden="true" className="hidden h-4 w-px bg-[var(--border-subtle)] sm:inline-block" />
+
+          <button
+            type="button"
+            data-testid="hud-operating-bases"
+            onClick={() => {
+              onOpenScreen('airports');
+            }}
+            className="flex items-center gap-1.5 rounded-[4px] px-1.5 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+            title={baseIataList.join(', ')}
+          >
+            <span className="text-[11px] text-[var(--text-secondary)]">
+              {t('hud.basesCount', { count: ownedBaseIds.length })}
+            </span>
+            <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+              {baseSummaryText}
+            </span>
+            {world.pendingBaseChanges.length > 0 && (
+              <span
+                data-testid="hud-pending-bases-badge"
+                className="rounded-[4px] border border-[var(--status-warning)]/50 bg-[var(--status-warning)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#EDD49F] tabular-nums"
+              >
+                {t('hud.pendingBaseChangesCue', { count: world.pendingBaseChanges.length })}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Center: Cash, Last Weekly Profit, Fleet Count */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[11px] text-[var(--text-secondary)]">{t('header.cashLabel')}</span>
+            <span
+              className="font-mono font-semibold text-[#A7DFBF] tabular-nums"
+              data-testid="header-cash"
+            >
+              {formatDecimalCentsString(world.player.cashCents, locale)}
+            </span>
+            {hasQueuedCashDelta && (
+              <span
+                data-testid="hud-projected-cash"
+                className="font-mono text-[11px] text-[#EDD49F] tabular-nums"
+                title={t('queuedPlans.projectedCashLabel')}
+              >
+                → {formatDecimalCentsString(planProjection.projectedRemainingCashCents, locale)}
+              </span>
+            )}
+          </div>
+
+          <span aria-hidden="true" className="hidden h-4 w-px bg-[var(--border-subtle)] md:inline-block" />
+
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[11px] text-[var(--text-secondary)]">{t('hud.profitLabel')}</span>
+            <span
+              data-testid="hud-weekly-profit"
+              className={`font-mono font-semibold tabular-nums ${
+                latestProfitBigInt === null
+                  ? 'text-[var(--text-secondary)]'
+                  : latestProfitBigInt > 0n
+                    ? 'text-[var(--status-positive)]'
+                    : latestProfitBigInt < 0n
+                      ? 'text-[var(--status-negative)]'
+                      : 'text-[var(--text-primary)]'
+              }`}
+            >
+              {latestProfitDisplay}
+            </span>
+          </div>
+
+          <span aria-hidden="true" className="hidden h-4 w-px bg-[var(--border-subtle)] md:inline-block" />
+
+          <button
+            type="button"
+            data-testid="hud-fleet-count"
+            onClick={() => {
+              onOpenScreen('fleet');
+            }}
+            className="flex items-baseline gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+          >
+            <span className="text-[11px] text-[var(--text-secondary)]">{t('hud.fleetLabel')}</span>
+            <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+              {world.player.fleetCount}
+            </span>
+            {plannedFleetCount > 0 && (
+              <span
+                data-testid="hud-planned-fleet-cue"
+                className="font-mono text-[11px] font-medium text-[#EDD49F] tabular-nums"
+              >
+                {t('hud.plannedFleetSuffix', { count: plannedFleetCount })}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Right: Updating cue (in-flight only), Week / UTC, Save badge (when applicable), Queued Plans, Advance Week */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {isUpdatingData && (
+            <span
+              role="status"
+              data-testid="hud-updating-indicator"
+              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+            >
+              {t('states.updating')}
+            </span>
+          )}
+
+          <div className="flex items-center gap-1.5 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 tabular-nums">
+            <span className="font-mono font-semibold text-[var(--text-primary)]" data-testid="header-week">
+              {t('header.weekBadge', { week: weekNumber })}
+            </span>
+            <span aria-hidden="true" className="text-[var(--border-subtle)]">·</span>
+            <span
+              className="font-mono text-[11px] text-[var(--text-secondary)]"
+              data-testid="hud-utc-clock"
+            >
+              {utcClock}
+            </span>
+          </div>
+
+          {saveStatusBadge && (
+            <button
+              type="button"
+              data-testid="header-save-load-btn"
+              disabled={isExiting}
+              onClick={onOpenSaveLoad}
+              className={`hidden rounded-[4px] border px-2 py-1 text-[11px] font-medium transition hover:brightness-110 disabled:opacity-50 xl:inline-flex ${saveToneClasses}`}
+              title={t('header.saveLoadAction')}
+            >
+              <span data-testid="header-save-status">{saveStatusBadge.label}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="header-queued-plans"
+            onClick={onOpenQueuedPlans}
+            className={`inline-flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 text-xs font-semibold tabular-nums transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] ${
+              pendingPlanCount > 0
+                ? 'border-[var(--status-warning)]/60 bg-[var(--status-warning)]/18 text-[#F3DFB3] hover:bg-[var(--status-warning)]/28'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
+            }`}
+          >
+            <span>{t('hud.queuedPlansButton')}</span>
+            <span
+              data-testid="hud-queued-plans-count"
+              className={`rounded-[3px] px-1.5 py-0.5 font-mono text-[11px] leading-none ${
+                pendingPlanCount > 0
+                  ? 'bg-[var(--status-warning)]/30 text-[#FFF2D4]'
+                  : 'bg-[var(--bg-workspace)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {pendingPlanCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="advance-week-btn"
+            disabled={advanceController.isAdvancing || world.pausedForBankruptcy || isExiting}
+            onClick={() => {
+              void advanceController.handleAdvanceWeek();
+            }}
+            className="at-accent-btn rounded-[5px] px-3 py-1 text-xs font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {advanceController.isAdvancing
+              ? t('overview.advancingJob', { stage: advanceController.jobStage ?? 'RUNNING' })
+              : t('overview.advanceWeekAction')}
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}

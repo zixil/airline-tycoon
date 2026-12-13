@@ -1,6 +1,7 @@
 import type { DeploymentMode, WorldSummaryResponse } from '@airline-tycoon/shared';
 import { useTranslation } from 'react-i18next';
 import { formatWeekNumber } from '../i18n/format.js';
+import { GameDialog } from './GameDialog.js';
 
 export interface InGameMenuModalProps {
   readonly world: WorldSummaryResponse;
@@ -29,14 +30,14 @@ export function InGameMenuModal({
   const week = formatWeekNumber(world.simMinute);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="ingame-menu-title"
-      data-testid="ingame-menu-dialog"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    <GameDialog
+      open
+      titleId="ingame-menu-title"
+      testId="ingame-menu-dialog"
+      maxWidthClass="max-w-sm"
+      onClose={onResume}
     >
-      <div className="w-full max-w-sm rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-5 shadow-2xl">
+      <div className="p-5">
         <div className="border-b border-[var(--border-subtle)] pb-3">
           <h2 id="ingame-menu-title" className="text-base font-bold text-[var(--text-primary)]">
             {t('inGameMenu.title')}
@@ -49,6 +50,7 @@ export function InGameMenuModal({
         <div className="mt-4 flex flex-col gap-2">
           <button
             type="button"
+            data-autofocus="true"
             data-testid="ingame-menu-resume-btn"
             onClick={onResume}
             className="at-accent-btn w-full rounded-lg px-4 py-2.5 text-left text-sm font-semibold transition"
@@ -121,6 +123,6 @@ export function InGameMenuModal({
           )}
         </div>
       </div>
-    </div>
+    </GameDialog>
   );
 }

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MERCATOR_MAX_LAT_DEG,
   buildGreatCircleArcSegments,
+  clipPolylineToMercatorLatitude,
   computeClampedFlightProgress,
   greatCircleBearingAtProgressDeg,
+  greatCircleCentralAngleRad,
   initialGreatCircleBearingDeg,
   interpolateFlightAtTime,
   normalizeBearingDegrees,
@@ -12,6 +15,11 @@ import {
   stepGeoPointAlongBearing,
 } from './geometry.js';
 import type { MapFlightView } from './types.js';
+
+function webMercatorY(latDeg: number): number {
+  const rad = (latDeg * Math.PI) / 180;
+  return Math.log(Math.tan(Math.PI / 4 + rad / 2));
+}
 
 function angularDiffDeg(a: number, b: number): number {
   const diff = Math.abs(normalizeBearingDegrees(a) - normalizeBearingDegrees(b));
@@ -181,5 +189,127 @@ describe('apps/web/src/map great-circle interpolation & antimeridian geometry', 
     const antiMid = slerpGreatCircle(antipodeA, antipodeB, 0.5);
     expect(Number.isFinite(antiMid.lon)).toBe(true);
     expect(Number.isFinite(antiMid.lat)).toBe(true);
+  });
+
+  it('clips north and south trans-polar great circles cleanly at ±85.05112878° in Mercator with zero artificial join lines while retaining full Globe geometry', () => {
+    // North trans-polar arc: passes directly over the North Pole (+90°)
+    const northA = { lon: -90, lat: 75 };
+    const northB = { lon: 90, lat: 75 };
+    const centralAngleBefore = greatCircleCentralAngleRad(northA, northB);
+
+    const globeNorth = buildGreatCircleArcSegments(northA, northB, {
+      steps: 24,
+      projection: 'globe',
+    });
+    const globeNorthMaxLat = Math.max(...globeNorth.flat().map((p) => p[1]));
+    expect(globeNorthMaxLat).toBeGreaterThan(89.5);
+
+    const mercNorth = buildGreatCircleArcSegments(northA, northB, {
+      steps: 24,
+      projection: 'mercator',
+    });
+    // Must split into 2 disconnected segments (ascending to +85.05112878 at -90°, descending from +85.05112878 at +90°)
+    expect(mercNorth).toHaveLength(2);
+    const northSeg0 = mercNorth[0] ?? [];
+    const northSeg1 = mercNorth[1] ?? [];
+    expect(northSeg0[northSeg0.length - 1]?.[1]).toBeCloseTo(MERCATOR_MAX_LAT_DEG, 6);
+    expect(northSeg1[0]?.[1]).toBeCloseTo(MERCATOR_MAX_LAT_DEG, 6);
+    // Zero artificial horizontal join line: no segment connects -90° to +90° along the polar boundary
+    for (const seg of mercNorth) {
+      for (let i = 1; i < seg.length; i += 1) {
+        const prev = seg[i - 1];
+        const curr = seg[i];
+        if (!prev || !curr) continue;
+        expect(Math.abs(curr[0] - prev[0])).toBeLessThan(20);
+        expect(Math.abs(curr[1])).toBeLessThanOrEqual(MERCATOR_MAX_LAT_DEG + 1e-9);
+        expect(Number.isFinite(webMercatorY(curr[1]))).toBe(true);
+      }
+    }
+
+    // South trans-polar arc: passes directly over the South Pole (-90°)
+    const southA = { lon: -60, lat: -74 };
+    const southB = { lon: 120, lat: -74 };
+
+    const globeSouth = buildGreatCircleArcSegments(southA, southB, {
+      steps: 24,
+      projection: 'globe',
+    });
+    const globeSouthMinLat = Math.min(...globeSouth.flat().map((p) => p[1]));
+    expect(globeSouthMinLat).toBeLessThan(-89.5);
+
+    const mercSouth = buildGreatCircleArcSegments(southA, southB, {
+      steps: 24,
+      projection: 'mercator',
+    });
+    expect(mercSouth).toHaveLength(2);
+    const southSeg0 = mercSouth[0] ?? [];
+    const southSeg1 = mercSouth[1] ?? [];
+    expect(southSeg0[southSeg0.length - 1]?.[1]).toBeCloseTo(-MERCATOR_MAX_LAT_DEG, 6);
+    expect(southSeg1[0]?.[1]).toBeCloseTo(-MERCATOR_MAX_LAT_DEG, 6);
+    for (const seg of mercSouth) {
+      for (const pt of seg) {
+        expect(Math.abs(pt[1])).toBeLessThanOrEqual(MERCATOR_MAX_LAT_DEG + 1e-9);
+        expect(Number.isFinite(pt[0])).toBe(true);
+        expect(Number.isFinite(webMercatorY(pt[1]))).toBe(true);
+      }
+    }
+
+    // Domain great-circle distance angle is completely unaffected by projection clipping
+    expect(greatCircleCentralAngleRad(northA, northB)).toBe(centralAngleBefore);
+  });
+
+  it('handles combined polar clipping and ±180° antimeridian crossings cleanly with finite coordinates and zero false joins', () => {
+    // High-latitude trans-Pacific arc crossing ±180° ABOVE +85.05112878°
+    const fromA = { lon: 120, lat: 82 };
+    const toA = { lon: -100, lat: 82 };
+    const midA = slerpGreatCircle(fromA, toA, 0.5);
+    expect(midA.lat).toBeGreaterThan(MERCATOR_MAX_LAT_DEG);
+
+    const mercCombined = buildGreatCircleArcSegments(fromA, toA, {
+      steps: 24,
+      projection: 'mercator',
+    });
+    expect(mercCombined.length).toBeGreaterThanOrEqual(2);
+    for (const seg of mercCombined) {
+      expect(seg.length).toBeGreaterThanOrEqual(2);
+      for (let i = 0; i < seg.length; i += 1) {
+        const pt = seg[i];
+        if (!pt) continue;
+        expect(Number.isFinite(pt[0])).toBe(true);
+        expect(Number.isFinite(pt[1])).toBe(true);
+        expect(Math.abs(pt[1])).toBeLessThanOrEqual(MERCATOR_MAX_LAT_DEG + 1e-9);
+        expect(Number.isFinite(webMercatorY(pt[1]))).toBe(true);
+        if (i > 0) {
+          const prev = seg[i - 1];
+          if (prev) {
+            expect(Math.abs(pt[0] - prev[0])).toBeLessThanOrEqual(180);
+            // Never emit a flat boundary-crawling join line across a clipped polar gap
+            const bothAtCap =
+              Math.abs(Math.abs(prev[1]) - MERCATOR_MAX_LAT_DEG) < 1e-6 &&
+              Math.abs(Math.abs(pt[1]) - MERCATOR_MAX_LAT_DEG) < 1e-6;
+            if (bothAtCap) {
+              expect(Math.abs(pt[0] - prev[0])).toBeLessThan(1e-3);
+            }
+          }
+        }
+      }
+    }
+
+    // Direct polyline test crossing ±180° while exiting/re-entering polar cap
+    const manualClip = clipPolylineToMercatorLatitude([
+      [170, 82, 0],
+      [-170, 88, 1000],
+      [-150, 82, 0],
+    ]);
+    expect(manualClip.length).toBeGreaterThanOrEqual(2);
+    for (const seg of manualClip) {
+      for (let i = 1; i < seg.length; i += 1) {
+        const prev = seg[i - 1];
+        const curr = seg[i];
+        if (!prev || !curr) continue;
+        expect(Math.abs(curr[0] - prev[0])).toBeLessThanOrEqual(180);
+        expect(Math.abs(curr[1])).toBeLessThanOrEqual(MERCATOR_MAX_LAT_DEG + 1e-9);
+      }
+    }
   });
 });

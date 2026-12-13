@@ -28,7 +28,7 @@ const TONE_ICONS: Readonly<Record<StatusBadgeProps['tone'], string>> = {
 export function StatusBadge({ tone, label, prefix }: StatusBadgeProps) {
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${TONE_CLASSES[tone]}`}
+      className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${TONE_CLASSES[tone]}`}
     >
       <span aria-hidden="true">{prefix ?? TONE_ICONS[tone]}</span>
       <span>{label}</span>
@@ -51,7 +51,7 @@ export function PanelCard({
     <section
       data-testid={testId}
       style={{ padding: 'var(--card-pad)' }}
-      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-sm"
+      className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
     >
       {(title !== undefined || actions !== undefined) && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
@@ -80,7 +80,7 @@ export function MetricTile({
   return (
     <div
       data-testid={testId}
-      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
+      className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
     >
       <div className="text-xs font-medium text-[var(--text-secondary)]">{label}</div>
       <div className="mt-1 text-lg font-semibold text-[var(--text-primary)] tabular-nums break-words">

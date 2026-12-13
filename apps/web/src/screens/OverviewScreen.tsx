@@ -1,43 +1,75 @@
-import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import type { PlanProjectionResponse, WorldSummaryResponse } from '@airline-tycoon/shared';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  ApiClientError,
-  queryKeys,
-  useAdvanceWorldMutation,
-  useAirportsQuery,
-  useJobPollingQuery,
-  useReportsQuery,
-} from '../api/index.js';
+import { useAirportsQuery, useReportsQuery } from '../api/index.js';
 import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
   formatDecimalCentsString,
   formatUnitRateFixed,
+  formatWeekNumber,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
-import type { WorldSummaryResponse } from '@airline-tycoon/shared';
 
 export interface OverviewScreenProps {
   readonly world: WorldSummaryResponse;
+  readonly planProjection?: PlanProjectionResponse | null;
   readonly locale: SupportedLocale;
+  readonly onOpenQueuedPlans?: () => void;
 }
 
-export function OverviewScreen({ world, locale }: OverviewScreenProps) {
+function summarizeBatchOutcome(outcome: unknown): {
+  readonly resolvedAircraft: readonly string[];
+  readonly errorText: string | null;
+} {
+  if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) {
+    return { resolvedAircraft: [], errorText: null };
+  }
+  const rec = outcome as Record<string, unknown>;
+  const resolvedAircraft: string[] = [];
+  if (rec.resolvedAircraftRefs && typeof rec.resolvedAircraftRefs === 'object') {
+    for (const [ref, id] of Object.entries(rec.resolvedAircraftRefs as Record<string, unknown>)) {
+      if (typeof id === 'string') {
+        resolvedAircraft.push(`${ref} → ${id}`);
+      }
+    }
+  }
+  let errorText: string | null = null;
+  if (rec.ok === false) {
+    if (typeof rec.message === 'string' && rec.message.length > 0) {
+      errorText = rec.message;
+    } else if (typeof rec.code === 'string') {
+      errorText = rec.code;
+    }
+  }
+  return { resolvedAircraft, errorText };
+}
+
+function humanizeBatchFallback(batchId: string, t: (key: string) => string): string {
+  if (batchId.includes('buy')) return t('overview.summaryAircraftOrder');
+  if (batchId.includes('sell') || batchId.includes('retire')) return t('overview.summaryFleetChange');
+  if (batchId.includes('rebase')) return t('overview.summaryRebase');
+  if (batchId.includes('cabin')) return t('overview.summaryCabinRefit');
+  if (batchId.includes('base')) return t('overview.summaryBaseChange');
+  if (batchId.includes('partner')) return t('overview.summaryPartnership');
+  if (batchId.includes('cancel')) return t('overview.summaryDiscontinue');
+  if (batchId.includes('rt-') || batchId.includes('sched')) return t('overview.summaryScheduleUpdate');
+  return t('overview.summaryGeneralPlan');
+}
+
+export function OverviewScreen({
+  world,
+  planProjection = null,
+  locale,
+  onOpenQueuedPlans,
+}: OverviewScreenProps) {
   const { t } = useTranslation('common');
-  const qc = useQueryClient();
-  const activeJobId = useAppStore((s) => s.activeJobId);
-  const setActiveJobId = useAppStore((s) => s.setActiveJobId);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
-  const setLastError = useAppStore((s) => s.setLastError);
-  const [completedVersion, setCompletedVersion] = useState<number | null>(null);
 
   const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
-  const advanceMutation = useAdvanceWorldMutation(world.worldId);
-  const jobQuery = useJobPollingQuery(world.worldId, activeJobId);
 
   const airportById = useMemo(() => {
     const map = new Map<string, { readonly iataCode: string; readonly name: string }>();
@@ -51,62 +83,6 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
     world.player.operatingBaseIds.length > 0
       ? world.player.operatingBaseIds
       : [world.player.homeAirportId];
-
-  useEffect(() => {
-    const job = jobQuery.data;
-    if (!job || !activeJobId) return;
-    if (job.status === 'SUCCEEDED') {
-      const nextVer = job.committedVersion ?? world.stateVersion + 1;
-      setActiveJobId(null);
-      void qc.invalidateQueries({ queryKey: ['world', world.worldId] }).then(() => {
-        setCompletedVersion(nextVer);
-      });
-      void qc.invalidateQueries({ queryKey: queryKeys.worlds });
-      void qc.invalidateQueries({ queryKey: queryKeys.allSaves });
-      void qc.invalidateQueries({ queryKey: queryKeys.worldSaves(world.worldId) });
-    } else if (job.status === 'FAILED') {
-      setActiveJobId(null);
-      const rawMsg =
-        typeof job.error === 'object' && job.error !== null && 'message' in job.error
-          ? (job.error as { message?: unknown }).message
-          : undefined;
-      setLastError({
-        code: 'INTERNAL_ERROR',
-        message: typeof rawMsg === 'string' && rawMsg.length > 0 ? rawMsg : 'Advance job failed',
-      });
-      void qc.invalidateQueries({ queryKey: ['world', world.worldId] });
-    }
-  }, [jobQuery.data, activeJobId, qc, setActiveJobId, setLastError, world.stateVersion, world.worldId]);
-
-  const advanceNotice =
-    completedVersion !== null ? t('overview.advanceSucceeded', { version: completedVersion }) : null;
-
-  const isAdvancing =
-    world.status === 'RUNNING' ||
-    advanceMutation.isPending ||
-    activeJobId !== null ||
-    jobQuery.data?.status === 'PENDING' ||
-    jobQuery.data?.status === 'RUNNING';
-
-  const handleAdvanceWeek = async () => {
-    if (isAdvancing || world.pausedForBankruptcy) return;
-    setLastError(null);
-    setCompletedVersion(null);
-    const idempotencyKey = `adv-${world.worldId}-v${String(world.stateVersion)}`;
-    try {
-      const res = await advanceMutation.mutateAsync({
-        expectedVersion: world.stateVersion,
-        idempotencyKey,
-      });
-      setActiveJobId(res.jobId);
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
 
   const latestReport = reportsQuery.data?.weeklyReports[reportsQuery.data.weeklyReports.length - 1];
   const latestMetrics = latestReport?.metrics ?? null;
@@ -132,6 +108,12 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
   if (world.player.activeServiceCount === 0) alerts.push(t('overview.alertNoRoutes'));
   if (world.player.status === 'distressed') alerts.push(t('overview.alertDistressed'));
 
+  const playerRecentBatches = useMemo(
+    () => world.recentBatches.filter((b) => b.airlineId === world.playerAirlineId),
+    [world.playerAirlineId, world.recentBatches],
+  );
+  const pendingPlanCount = planProjection?.pendingPlans.length ?? 0;
+
   return (
     <div className="space-y-4" data-testid="overview-screen">
       <PanelCard
@@ -148,33 +130,33 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
               }
               label={t(`airlineStatus.${world.player.status}`)}
             />
-            <button
-              type="button"
-              data-testid="advance-week-btn"
-              disabled={isAdvancing || world.pausedForBankruptcy}
-              onClick={() => {
-                void handleAdvanceWeek();
-              }}
-              className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isAdvancing
-                ? t('overview.advancingJob', { stage: jobQuery.data?.stage ?? 'RUNNING' })
-                : t('overview.advanceWeekAction')}
-            </button>
+            {pendingPlanCount > 0 && onOpenQueuedPlans && (
+              <button
+                type="button"
+                data-testid="overview-open-queued-plans-btn"
+                onClick={onOpenQueuedPlans}
+                className="at-accent-outline rounded-[4px] border px-2.5 py-1 text-xs font-medium"
+              >
+                {t('hud.queuedPlansButton')} ({pendingPlanCount})
+              </button>
+            )}
           </div>
         }
       >
-        {advanceNotice && (
-          <p className="mb-3 rounded-lg border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200" data-testid="advance-success-notice">
-            {advanceNotice}
-          </p>
-        )}
-
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <MetricTile
             label={t('overview.kpiCash')}
             value={formatDecimalCentsString(world.player.cashCents, locale)}
-            subtext={t('finance.currencyNotice')}
+            subtext={
+              pendingPlanCount > 0 && planProjection
+                ? t('hud.projectedCashCue', {
+                    amount: formatDecimalCentsString(
+                      planProjection.projectedRemainingCashCents,
+                      locale,
+                    ),
+                  })
+                : t('finance.currencyNotice')
+            }
             testId="overview-kpi-cash"
           />
           <MetricTile
@@ -203,52 +185,13 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
             testId="overview-kpi-fleet-routes"
           />
         </div>
-
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScreen('fleet');
-            }}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
-          >
-            {t('overview.quickFleet')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScreen('routes');
-            }}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
-          >
-            {t('overview.quickRoutes')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScreen('reports');
-            }}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
-          >
-            {t('overview.quickReports')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScreen('airports');
-            }}
-            className="rounded-lg border border-sky-700/70 bg-sky-950/60 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
-          >
-            {t('overview.quickAirports')}
-          </button>
-        </div>
       </PanelCard>
 
       <PanelCard
         title={t('overview.operatingBasesTitle', { count: ownedBaseIds.length })}
         testId="overview-operating-bases"
       >
-        <p className="mb-2.5 text-xs text-slate-400">
+        <p className="mb-2.5 text-xs text-[var(--text-secondary)]">
           {t('overview.operatingBasesHint', {
             extraOverhead: formatDecimalCentsString(
               world.settings.extraBaseWeeklyOverheadCents,
@@ -269,10 +212,10 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
                   setSelectedAirportId(baseId);
                   setActiveScreen('airports');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-700/70 bg-emerald-950/60 px-3 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-900/60"
+                className="at-accent-outline inline-flex items-center gap-1.5 rounded-[4px] border px-2.5 py-1 text-xs font-medium transition hover:bg-[var(--bg-surface-hover)]"
               >
-                <span className="font-mono font-semibold">{iata}</span>
-                {ap && <span className="text-emerald-300/80">{ap.name}</span>}
+                <span className="font-mono font-semibold text-[var(--accent)]">{iata}</span>
+                {ap && <span className="text-[var(--text-primary)]">{ap.name}</span>}
               </button>
             );
           })}
@@ -301,13 +244,13 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
       <div className="grid gap-4 lg:grid-cols-2">
         <PanelCard title={t('overview.alertsTitle')}>
           {alerts.length === 0 ? (
-            <p className="text-sm text-slate-400">{t('overview.noAlerts')}</p>
+            <p className="text-sm text-[var(--text-secondary)]">{t('overview.noAlerts')}</p>
           ) : (
-            <ul className="space-y-2 text-sm text-amber-200">
+            <ul className="space-y-2 text-xs text-[#EDD49F]">
               {alerts.map((msg) => (
                 <li
                   key={msg}
-                  className="rounded-lg border border-amber-700/60 bg-amber-950/40 px-3 py-2"
+                  className="rounded-[4px] border border-[var(--status-warning)]/50 bg-[var(--status-warning)]/10 px-3 py-2"
                 >
                   ▲ {msg}
                 </li>
@@ -316,26 +259,35 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
           )}
         </PanelCard>
 
-        <PanelCard title={t('overview.recentBatchesTitle')}>
-          {world.recentBatches.length === 0 ? (
-            <p className="text-sm text-slate-400">{t('overview.noBatches')}</p>
+        <PanelCard
+          title={t('overview.recentActivityTitle')}
+          actions={
+            onOpenQueuedPlans ? (
+              <button
+                type="button"
+                onClick={onOpenQueuedPlans}
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+              >
+                {t('hud.queuedPlansButton')}
+              </button>
+            ) : undefined
+          }
+        >
+          {playerRecentBatches.length === 0 ? (
+            <p className="text-sm text-[var(--text-secondary)]">{t('overview.noBatches')}</p>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-2 pr-3">{t('overview.batchIdCol')}</th>
-                    <th className="py-2 pr-3">{t('overview.batchExpectedCol')}</th>
-                    <th className="py-2 pr-3">{t('overview.batchStatusCol')}</th>
-                    <th className="py-2">{t('overview.batchAppliedCol')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {world.recentBatches.map((b) => (
-                    <tr key={b.batchId}>
-                      <td className="py-2 pr-3 font-mono text-slate-200">{b.batchId}</td>
-                      <td className="py-2 pr-3 text-slate-300">v{b.expectedVersion}</td>
-                      <td className="py-2 pr-3">
+            <ul className="space-y-2 text-xs" data-testid="overview-recent-activity-list">
+              {playerRecentBatches.slice(0, 8).map((b) => {
+                const outcome = summarizeBatchOutcome(b.outcome);
+                const headline = b.label ?? humanizeBatchFallback(b.batchId, t);
+                return (
+                  <li
+                    key={b.batchId}
+                    className="flex flex-wrap items-start justify-between gap-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--text-primary)]">{headline}</span>
                         <StatusBadge
                           tone={
                             b.status === 'APPLIED'
@@ -346,15 +298,28 @@ export function OverviewScreen({ world, locale }: OverviewScreenProps) {
                           }
                           label={t(`batchStatus.${b.status}`)}
                         />
-                      </td>
-                      <td className="py-2 text-slate-300">
-                        {b.appliedVersion !== null ? `v${String(b.appliedVersion)}` : '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      </div>
+                      {outcome.resolvedAircraft.length > 0 && (
+                        <div className="font-mono text-[11px] text-[#A7DFBF]">
+                          {outcome.resolvedAircraft.join(' · ')}
+                        </div>
+                      )}
+                      {outcome.errorText && (
+                        <div className="text-[11px] text-[#F4B6B6]">{outcome.errorText}</div>
+                      )}
+                      <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {b.batchId}
+                      </div>
+                    </div>
+                    <span className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                      {b.status === 'PENDING'
+                        ? t('header.weekBadge', { week: formatWeekNumber(world.simMinute) + 1 })
+                        : t('overview.turnCompletedLabel')}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </PanelCard>
       </div>

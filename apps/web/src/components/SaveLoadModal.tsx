@@ -16,6 +16,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { GameDialog } from './GameDialog.js';
 import { StatusBadge } from './UiPrimitives.js';
 
 export interface SaveLoadModalProps {
@@ -152,15 +153,14 @@ export function SaveLoadModal({
   const saves = savesQuery.data?.saves ?? [];
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="save-load-modal-title"
-      data-testid="save-load-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    <GameDialog
+      open
+      titleId="save-load-modal-title"
+      testId="save-load-modal"
+      maxWidthClass="max-w-2xl"
+      onClose={onClose}
     >
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <h2 id="save-load-modal-title" className="text-base font-bold text-[var(--text-primary)]">
             {t('saves.modalTitle')}
           </h2>
@@ -381,8 +381,7 @@ export function SaveLoadModal({
               })}
             </ul>
           )}
-        </div>
       </div>
-    </div>
+    </GameDialog>
   );
 }

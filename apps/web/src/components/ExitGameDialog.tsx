@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { ApiClientError, createWorldSave } from '../api/index.js';
 import { formatWeekNumber } from '../i18n/format.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { GameDialog } from './GameDialog.js';
 
 export type SessionLeaveDialogMode = 'exit_to_desktop' | 'leave_to_menu';
 
@@ -61,14 +62,15 @@ export function ExitGameDialog({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="exit-game-dialog-title"
-      data-testid="exit-game-dialog"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+    <GameDialog
+      open
+      titleId="exit-game-dialog-title"
+      testId="exit-game-dialog"
+      maxWidthClass="max-w-md"
+      dismissible={!isExiting && !savingBeforeExit}
+      onClose={onCancel}
     >
-      <div className="w-full max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-5 shadow-2xl">
+      <div className="overflow-y-auto p-5">
         <h2 id="exit-game-dialog-title" className="text-base font-bold text-[var(--text-primary)]">
           {isLeaveToMenu ? t('exitGame.leaveToMenuTitle') : t('exitGame.dialogTitle')}
         </h2>
@@ -189,7 +191,7 @@ export function ExitGameDialog({
           )}
         </div>
       </div>
-    </div>
+    </GameDialog>
   );
 }
 

@@ -81,6 +81,8 @@ export interface SelectVisibleAirportLabelsParams {
   readonly project: (lon: number, lat: number) => { readonly x: number; readonly y: number } | null;
   readonly viewport?: { readonly width: number; readonly height: number };
   readonly maxVisibleLabels?: number;
+  /** Optional semantic accent RGBA for player base labels (defaults to Champagne #C9A66B). */
+  readonly accentColorRgba?: readonly [number, number, number, number];
 }
 
 /**
@@ -407,19 +409,22 @@ function boxesOverlap(a: ScreenBox2D, b: ScreenBox2D): boolean {
   return a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY;
 }
 
-function getTierVisuals(tier: AirportLabelTier): {
+function getTierVisuals(
+  tier: AirportLabelTier,
+  accentColorRgba: readonly [number, number, number, number] = [201, 166, 107, 255],
+): {
   readonly size: number;
   readonly color: readonly [number, number, number, number];
 } {
   switch (tier) {
     case 'selected':
-      return { size: 12, color: [253, 224, 71, 255] };
+      return { size: 12, color: [245, 245, 245, 255] };
     case 'hovered':
-      return { size: 12, color: [125, 211, 252, 255] };
+      return { size: 12, color: [232, 232, 232, 255] };
     case 'base':
-      return { size: 11.5, color: [56, 189, 248, 255] };
+      return { size: 11.5, color: accentColorRgba };
     case 'normal':
-      return { size: 10.5, color: [226, 232, 240, 235] };
+      return { size: 10.5, color: [214, 214, 214, 235] };
   }
 }
 
@@ -441,6 +446,7 @@ export function selectVisibleAirportLabels(
     project,
     viewport,
     maxVisibleLabels = 140,
+    accentColorRgba,
   } = params;
 
   interface Candidate {
@@ -505,7 +511,7 @@ export function selectVisibleAirportLabels(
       isHovered,
       isPlayerBase,
     });
-    const visuals = getTierVisuals(tier);
+    const visuals = getTierVisuals(tier, accentColorRgba);
     const box = computeLabelScreenBox(projected.x, projected.y, text, visuals.size);
 
     candidates.push({

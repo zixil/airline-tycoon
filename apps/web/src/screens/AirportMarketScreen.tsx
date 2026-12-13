@@ -102,18 +102,18 @@ const AirportMarketRow = memo(function AirportMarketRow({
       onClick={() => {
         onSelect(ap.id);
       }}
-      className={`h-12 cursor-pointer transition hover:bg-slate-800/70 ${
-        isSelected ? 'bg-sky-950/60' : ''
+      className={`h-12 cursor-pointer transition hover:bg-[var(--bg-surface-hover)] ${
+        isSelected ? 'bg-[var(--accent-soft)]' : ''
       }`}
     >
-      <td className="truncate whitespace-nowrap py-1 pr-2 font-mono font-semibold text-sky-300">
+      <td className="truncate whitespace-nowrap py-1 pr-2 font-mono font-semibold text-[var(--accent)]">
         {ap.iataCode}
       </td>
-      <td className="overflow-hidden py-1 pr-2 text-slate-100">
+      <td className="overflow-hidden py-1 pr-2 text-[var(--text-primary)]">
         <div className="truncate" title={ap.name}>
           {ap.name}
         </div>
-        <div className="truncate text-[11px] text-slate-400" title={ap.city}>
+        <div className="truncate text-[11px] text-[var(--text-secondary)]" title={ap.city}>
           {ap.city}
         </div>
       </td>
@@ -139,21 +139,21 @@ const AirportMarketRow = memo(function AirportMarketRow({
             />
           )}
           {!isOwnBase && rivalBaseCount === 0 && !pendingBaseKind && (
-            <span className="text-slate-600">—</span>
+            <span className="text-[var(--text-muted)]">—</span>
           )}
         </div>
       </td>
-      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-300">{ap.region}</td>
-      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-200">
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-[var(--text-secondary)]">{ap.region}</td>
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
         {formatIntegerCount(ap.populationCatchment, locale)}
       </td>
-      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-200">
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
         {ap.runwayCount} / {formatIntegerCount(ap.longestRunwayMeters, locale)} m
       </td>
-      <td className="truncate whitespace-nowrap py-1 pr-2 text-slate-200">
+      <td className="truncate whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
         {ap.movementsPerHour} / {ap.movementsPer15Minutes}
       </td>
-      <td className="truncate whitespace-nowrap py-1 font-mono text-slate-300">
+      <td className="truncate whitespace-nowrap py-1 font-mono text-[var(--text-secondary)] tabular-nums">
         UTC{formatFixedUtcOffset(asUtcOffsetMinutes(ap.utcOffsetMinutes))}
       </td>
     </tr>
@@ -266,14 +266,14 @@ const AirportDetailPanel = memo(({
     <div className="space-y-3" data-testid="airport-detail-panel">
       <div>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-lg font-bold text-sky-300">
+          <span className="font-mono text-lg font-bold text-[var(--accent)]">
             {activeAirport.iataCode}
           </span>
-          <span className="text-base font-semibold text-slate-100">
+          <span className="text-base font-semibold text-[var(--text-primary)]">
             {activeAirport.name}
           </span>
         </div>
-        <p className="mt-1 text-xs text-slate-400">
+        <p className="mt-1 text-xs text-[var(--text-secondary)]">
           {activeAirport.city}, {activeAirport.country} ({activeAirport.region})
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -311,11 +311,11 @@ const AirportDetailPanel = memo(({
       </div>
 
       <div
-        className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
+        className="space-y-2.5 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3 text-xs"
         data-testid="airport-bases-panel"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-semibold text-slate-200">{t('airports.basesSectionTitle')}</h3>
+          <h3 className="font-semibold text-[var(--text-primary)]">{t('airports.basesSectionTitle')}</h3>
           {activePendingChange && (
             <span data-testid="airport-pending-base-badge">
               <StatusBadge
@@ -330,20 +330,20 @@ const AirportDetailPanel = memo(({
           )}
         </div>
 
-        <p className="text-[11px] text-slate-400">{t('airports.basesSharedHint')}</p>
+        <p className="text-[11px] text-[var(--text-secondary)]">{t('airports.basesSharedHint')}</p>
 
-        <div className="text-slate-200">
+        <div className="text-[var(--text-primary)]">
           {activeIsPlayerBase
             ? t('airports.yourBaseStatusActive')
             : t('airports.yourBaseStatusNone')}
         </div>
 
         <div data-testid="airport-rival-bases">
-          <div className="mb-1 text-[11px] font-medium text-slate-400">
+          <div className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">
             {t('airports.rivalBasesLabel')}
           </div>
           {activeRivalBases.length === 0 ? (
-            <p className="text-[11px] text-slate-500">{t('airports.noRivalBases')}</p>
+            <p className="text-[11px] text-[var(--text-muted)]">{t('airports.noRivalBases')}</p>
           ) : (
             <div className="flex flex-wrap gap-1.5">
               {activeRivalBases.map((rival) => (
@@ -357,13 +357,13 @@ const AirportDetailPanel = memo(({
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-2 border-t border-slate-800/80 pt-2">
+        <div className="grid grid-cols-2 gap-2 border-t border-[var(--border-subtle)] pt-2">
           <div>
-            <div className="text-[11px] text-slate-400">
+            <div className="text-[11px] text-[var(--text-secondary)]">
               {t('airports.establishFeeLabel')}
             </div>
             <div
-              className="font-mono font-semibold text-slate-100"
+              className="font-mono font-semibold text-[var(--text-primary)] tabular-nums"
               data-testid="airport-establish-fee"
             >
               {formatDecimalCentsString(
@@ -373,11 +373,11 @@ const AirportDetailPanel = memo(({
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-400">
+            <div className="text-[11px] text-[var(--text-secondary)]">
               {t('airports.extraOverheadLabel')}
             </div>
             <div
-              className="font-mono font-semibold text-slate-100"
+              className="font-mono font-semibold text-[var(--text-primary)] tabular-nums"
               data-testid="airport-extra-overhead"
             >
               {t('airports.extraOverheadValue', {
@@ -393,7 +393,7 @@ const AirportDetailPanel = memo(({
         {visibleNotice && (
           <div
             data-testid="airport-base-notice"
-            className="rounded border border-emerald-700/60 bg-emerald-950/50 px-2.5 py-1.5 text-emerald-200"
+            className="rounded-[4px] border border-[var(--status-positive)]/50 bg-[var(--status-positive)]/12 px-2.5 py-1.5 text-[#A7DFBF]"
           >
             {visibleNotice}
           </div>
@@ -408,7 +408,7 @@ const AirportDetailPanel = memo(({
               onClick={() => {
                 void handleSubmitBaseCommand('EstablishBase');
               }}
-              className="w-full rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+              className="at-accent-btn w-full rounded-[4px] px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitMutation.isPending
                 ? t('airports.establishingBase')
@@ -416,7 +416,7 @@ const AirportDetailPanel = memo(({
             </button>
             {establishDisabledReason && (
               <p
-                className="text-[11px] text-amber-300"
+                className="text-[11px] text-[#EDD49F]"
                 data-testid="airport-establish-base-reason"
               >
                 {establishDisabledReason}
@@ -432,7 +432,7 @@ const AirportDetailPanel = memo(({
               onClick={() => {
                 void handleSubmitBaseCommand('CloseBase');
               }}
-              className="w-full rounded border border-rose-700/80 bg-rose-950/60 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-900/70 disabled:cursor-not-allowed disabled:opacity-50"
+              className="w-full rounded-[4px] border border-[var(--status-negative)]/60 bg-[var(--status-negative)]/14 px-3 py-1.5 text-xs font-semibold text-[#F4B6B6] hover:bg-[var(--status-negative)]/22 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitMutation.isPending
                 ? t('airports.closingBase')
@@ -440,7 +440,7 @@ const AirportDetailPanel = memo(({
             </button>
             {closeDisabledReason && (
               <p
-                className="text-[11px] text-amber-300"
+                className="text-[11px] text-[#EDD49F]"
                 data-testid="airport-close-base-reason"
               >
                 {closeDisabledReason}
@@ -483,9 +483,9 @@ const AirportDetailPanel = memo(({
         />
       </div>
 
-      <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs text-slate-200">
-        <div className="text-slate-400">{t('airports.localClock')}</div>
-        <div className="mt-0.5 font-mono">
+      <div className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-xs text-[var(--text-primary)]">
+        <div className="text-[var(--text-secondary)]">{t('airports.localClock')}</div>
+        <div className="mt-0.5 font-mono tabular-nums">
           {
             formatAirportLocalTime(
               asSimMinute(world.simMinute),
@@ -497,15 +497,15 @@ const AirportDetailPanel = memo(({
       </div>
 
       <div>
-        <h3 className="mb-2 text-xs font-semibold text-slate-300">
+        <h3 className="mb-2 text-xs font-semibold text-[var(--text-secondary)]">
           {t('airports.competingServicesTitle')}
         </h3>
         {competingServices.length === 0 ? (
-          <p className="text-xs text-slate-400">{t('airports.noCompetingServices')}</p>
+          <p className="text-xs text-[var(--text-secondary)]">{t('airports.noCompetingServices')}</p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400">
+              <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
                 <tr>
                   <th className="py-1.5 pr-2">{t('airports.colService')}</th>
                   <th className="py-1.5 pr-2">{t('airports.colRoute')}</th>
@@ -513,14 +513,14 @@ const AirportDetailPanel = memo(({
                   <th className="py-1.5">{t('airports.colStatus')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className="divide-y divide-[var(--border-subtle)]/60">
                 {competingServices.map((svc) => (
                   <tr key={svc.id}>
-                    <td className="py-1.5 pr-2 font-mono text-slate-200">{svc.id}</td>
-                    <td className="py-1.5 pr-2 text-slate-300">
+                    <td className="py-1.5 pr-2 font-mono text-[var(--text-primary)]">{svc.id}</td>
+                    <td className="py-1.5 pr-2 text-[var(--text-secondary)]">
                       {svc.originId} → {svc.destinationId}
                     </td>
-                    <td className="py-1.5 pr-2 text-slate-200">
+                    <td className="py-1.5 pr-2 text-[var(--text-primary)] tabular-nums">
                       {formatDecimalCentsString(svc.fareCents, locale)}
                     </td>
                     <td className="py-1.5">
@@ -703,7 +703,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                   setSearch(e.target.value);
                   resetScroll();
                 }}
-                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-[var(--text-primary)]"
               />
               <label htmlFor="airport-market-region" className="sr-only">
                 {t('airports.regionLabel')}
@@ -715,7 +715,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                   setRegionFilter(e.target.value);
                   resetScroll();
                 }}
-                className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-[var(--text-primary)]"
               >
                 <option value="ALL">{t('airports.regionAll')}</option>
                 {regions.map((r) => (
@@ -728,9 +728,9 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
           }
         >
           {airportsQuery.isLoading ? (
-            <p className="text-sm text-slate-400">{t('states.loading')}</p>
+            <p className="text-sm text-[var(--text-secondary)]">{t('states.loading')}</p>
           ) : filtered.length === 0 ? (
-            <p className="text-sm text-slate-400">{t('states.empty')}</p>
+            <p className="text-sm text-[var(--text-secondary)]">{t('states.empty')}</p>
           ) : (
             <div
               ref={scrollContainerRef}
@@ -752,8 +752,8 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                   <col className="w-[8%]" />
                   <col className="w-[9%]" />
                 </colgroup>
-                <thead className="sticky top-0 z-10 bg-slate-900 text-slate-400">
-                  <tr className="border-b border-slate-800">
+                <thead className="sticky top-0 z-10 bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+                  <tr className="border-b border-[var(--border-subtle)]">
                     <th className="py-2 pr-2">{t('airports.colIata')}</th>
                     <th className="py-2 pr-2">{t('airports.colName')}</th>
                     <th className="py-2 pr-2">{t('airports.colBases')}</th>
@@ -764,7 +764,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                     <th className="py-2">{t('airports.colOffset')}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60">
+                <tbody className="divide-y divide-[var(--border-subtle)]/60">
                   {topSpacerHeight > 0 && (
                     <tr aria-hidden="true" className="border-0">
                       <td
@@ -806,7 +806,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
       <div className="space-y-4">
         <PanelCard title={t('airports.detailTitle')}>
           {!activeAirport ? (
-            <p className="text-sm text-slate-400">{t('states.empty')}</p>
+            <p className="text-sm text-[var(--text-secondary)]">{t('states.empty')}</p>
           ) : (
             <AirportDetailPanel
               world={world}

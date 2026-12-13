@@ -62,7 +62,7 @@ describe('apps/web/src/map offline basemap and zero-network style', () => {
     expect(pointLayer?.type).toBe('circle');
     if (pointLayer?.type === 'circle') {
       expect(pointLayer.layout?.['circle-sort-key']).toEqual(['get', 'sortKey']);
-      expect(pointLayer.paint?.['circle-stroke-color']).toBe('#08111f');
+      expect(pointLayer.paint?.['circle-stroke-color']).toBe('#0D0E10');
     }
 
     const baseHaloLayer = style.layers.find((l) => l.id === AIRPORT_HUB_HALO_LAYER_ID);

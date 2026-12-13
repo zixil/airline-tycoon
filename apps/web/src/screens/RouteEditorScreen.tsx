@@ -1,16 +1,12 @@
 import {
-  MINUTES_PER_WEEK,
-  asBatchId,
-  asCommandId,
-  asServiceId,
   asSimMinute,
-  asThroughServiceId,
   asUtcOffsetMinutes,
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
   type AircraftRef,
   type CommandBatch,
   type ForecastResponse,
+  type PlannedAircraftView,
   type PublicAirportView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
@@ -20,8 +16,10 @@ import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
   useAirportsQuery,
+  useAmendCommandBatchMutation,
   useFleetQuery,
   useForecastBatchMutation,
+  usePlanProjectionQuery,
   useRoutesQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
@@ -73,6 +71,7 @@ export interface RouteEditorScreenProps {
 }
 
 const DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+const PLANNED_AIRCRAFT_PREFIX = 'planned:';
 
 let routeCmdSeq = 1;
 function createRouteSuffix(version: number): string {
@@ -93,6 +92,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const draft = useAppStore((s) => s.routeEditorDraft);
   const patchDraft = useAppStore((s) => s.patchRouteEditorDraft);
   const markRouteEditorSubmitted = useAppStore((s) => s.markRouteEditorSubmitted);
+  const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const setLastError = useAppStore((s) => s.setLastError);
 
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
@@ -106,9 +106,15 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
+  const planProjectionQuery = usePlanProjectionQuery(
+    world.worldId,
+    world.stateVersion,
+    world.planQueueRevision ?? 0,
+  );
 
   const forecastMutation = useForecastBatchMutation(world.worldId);
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
+  const amendMutation = useAmendCommandBatchMutation(world.worldId);
 
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
   const airportById = useMemo(() => {
@@ -122,46 +128,77 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     () => (fleetQuery.data?.fleet ?? []).filter((ac) => ac.lifecycle !== 'sold'),
     [fleetQuery.data?.fleet],
   );
+  const plannedFleet = useMemo(
+    () => planProjectionQuery.data?.plannedFleet ?? [],
+    [planProjectionQuery.data?.plannedFleet],
+  );
+  const pendingPlans = useMemo(
+    () => planProjectionQuery.data?.pendingPlans ?? [],
+    [planProjectionQuery.data?.pendingPlans],
+  );
   const ownServices = useMemo(() => routesQuery.data?.services ?? [], [routesQuery.data?.services]);
   const ownThrough = useMemo(
     () => routesQuery.data?.throughServices ?? [],
     [routesQuery.data?.throughServices],
   );
 
-  const selectedAircraft = useMemo(() => {
+  const selectedPlannedAircraft: PlannedAircraftView | null = useMemo(() => {
     if (draft.assignmentMode !== 'existing') return null;
+    if (draft.aircraftId.startsWith(PLANNED_AIRCRAFT_PREFIX)) {
+      const key = draft.aircraftId.slice(PLANNED_AIRCRAFT_PREFIX.length);
+      const matched = plannedFleet.find((pf) => pf.planningKey === key);
+      if (matched) return matched;
+    }
+    if (ownedFleet.length === 0 && plannedFleet.length > 0) {
+      return plannedFleet[0] ?? null;
+    }
+    return null;
+  }, [draft.aircraftId, draft.assignmentMode, ownedFleet.length, plannedFleet]);
+
+  const selectedAircraft = useMemo(() => {
+    if (draft.assignmentMode !== 'existing' || selectedPlannedAircraft !== null) return null;
     return ownedFleet.find((a) => a.id === draft.aircraftId) ?? ownedFleet[0] ?? null;
-  }, [draft.aircraftId, draft.assignmentMode, ownedFleet]);
+  }, [draft.aircraftId, draft.assignmentMode, ownedFleet, selectedPlannedAircraft]);
+
+  const selectedAircraftSelectValue = selectedPlannedAircraft
+    ? `${PLANNED_AIRCRAFT_PREFIX}${selectedPlannedAircraft.planningKey}`
+    : (selectedAircraft?.id ?? '');
 
   const effectiveAircraftType = useMemo(() => {
     const typeId =
       draft.assignmentMode === 'existing'
-        ? (selectedAircraft?.typeId ?? draft.buyTypeId)
+        ? (selectedPlannedAircraft?.typeId ?? selectedAircraft?.typeId ?? draft.buyTypeId)
         : draft.buyTypeId;
     return aircraftTypes.find((at) => at.id === typeId) ?? aircraftTypes[0] ?? null;
-  }, [aircraftTypes, draft.assignmentMode, draft.buyTypeId, selectedAircraft]);
+  }, [aircraftTypes, draft.assignmentMode, draft.buyTypeId, selectedAircraft, selectedPlannedAircraft]);
 
   const minTurnaround = effectiveAircraftType?.turnaroundMinutes ?? 45;
   const effectiveDwell = Math.max(minTurnaround, draft.dwellMinutes);
 
-  const ownedBaseIds = useMemo(
-    () =>
+  const ownedBaseIds = useMemo(() => {
+    const baseSet = new Set<string>(
       world.player.operatingBaseIds.length > 0
         ? world.player.operatingBaseIds
         : [world.player.homeAirportId],
-    [world.player.homeAirportId, world.player.operatingBaseIds],
-  );
+    );
+    for (const plannedBaseId of planProjectionQuery.data?.plannedOperatingBaseIds ?? []) {
+      baseSet.add(plannedBaseId);
+    }
+    return Array.from(baseSet);
+  }, [planProjectionQuery.data?.plannedOperatingBaseIds, world.player.homeAirportId, world.player.operatingBaseIds]);
+
   const ownedBaseSet = useMemo(() => new Set<string>(ownedBaseIds), [ownedBaseIds]);
   const ownedBaseAirports = useMemo(
     () => airports.filter((ap) => ownedBaseSet.has(ap.id)),
-    [airports, ownedBaseSet]
-  )
+    [airports, ownedBaseSet],
+  );
 
   // Effective Stop 1 (Base): locked to aircraft maintenance base in existing-aircraft mode,
   // and restricted to owned operating bases otherwise.
   const effectiveBaseAirportId = useMemo(() => {
-    if (draft.assignmentMode === 'existing' && selectedAircraft) {
-      return selectedAircraft.maintenanceBaseId;
+    if (draft.assignmentMode === 'existing') {
+      if (selectedPlannedAircraft) return selectedPlannedAircraft.plannedBaseId;
+      if (selectedAircraft) return selectedAircraft.maintenanceBaseId;
     }
     const candidate = draft.stopAirportIds[0];
     if (candidate && ownedBaseSet.has(candidate)) {
@@ -174,6 +211,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     ownedBaseIds,
     ownedBaseSet,
     selectedAircraft,
+    selectedPlannedAircraft,
     world.player.homeAirportId,
   ]);
 
@@ -183,7 +221,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         ? [...draft.stopAirportIds]
         : [effectiveBaseAirportId, airports.find((a) => a.id !== effectiveBaseAirportId)?.id ?? ''];
     raw[0] = effectiveBaseAirportId;
-    // Ensure Stop 2 is distinct from Base and present in the loaded catalog
     if (!raw[1] || raw[1] === raw[0] || (airportById.size > 0 && !airportById.has(raw[1]))) {
       const alt = airports.find((a) => a.id !== raw[0])?.id ?? raw[1] ?? '';
       raw[1] = alt;
@@ -222,7 +259,9 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   }, [expandedLegs]);
 
   const activeAircraftCabinConfig =
-    draft.assignmentMode === 'existing' ? selectedAircraft?.cabinConfig : undefined;
+    draft.assignmentMode === 'existing'
+      ? (selectedPlannedAircraft?.cabinConfig ?? selectedAircraft?.cabinConfig)
+      : undefined;
 
   const resolvedServices = useMemo(
     () =>
@@ -263,7 +302,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   }, [resolvedServices]);
 
   const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
-  const earliestUnfrozen = selectedAircraft?.earliestUnfrozenTransitionMinute ?? nextBoundary;
+  const earliestUnfrozen =
+    selectedPlannedAircraft?.effectiveFromMinute ??
+    selectedAircraft?.earliestUnfrozenTransitionMinute ??
+    nextBoundary;
   const defaultSafeEffective = Math.max(nextBoundary, earliestUnfrozen);
   const resolvedEffectiveMinute =
     draft.effectiveFromMinute.trim().length > 0 && Number.isFinite(Number(draft.effectiveFromMinute))
@@ -276,11 +318,16 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   );
 
   const aircraftRef: AircraftRef = useMemo(() => {
-    if (draft.assignmentMode === 'existing' && selectedAircraft) {
-      return { aircraftId: selectedAircraft.id };
+    if (draft.assignmentMode === 'existing') {
+      if (selectedPlannedAircraft) {
+        return { batchRef: selectedPlannedAircraft.batchRef };
+      }
+      if (selectedAircraft) {
+        return { aircraftId: selectedAircraft.id };
+      }
     }
     return { batchRef: draft.buyBatchRef.trim() || 'new-ac-1' };
-  }, [draft.assignmentMode, draft.buyBatchRef, selectedAircraft]);
+  }, [draft.assignmentMode, draft.buyBatchRef, selectedAircraft, selectedPlannedAircraft]);
 
   const firstLeg = expandedLegs[0] ?? null;
   const firstLegOrigin = firstLeg ? airportById.get(firstLeg.originId) ?? null : null;
@@ -343,7 +390,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     resolvedServices,
   ]);
 
-  // Derived local times for the first active day (first leg + final return arrival)
   const derivedSampleTimes = useMemo(() => {
     if (!firstLegOrigin || !firstLegDest || expandedLegs.length === 0) return null;
     const firstDay = activeDays[0] ?? 0;
@@ -419,7 +465,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const handleAddStop = () => {
     if (effectiveStopIds.length >= 5) return;
     const used = new Set(effectiveStopIds);
-    const candidate = airports.find((a) => !used.has(a.id))?.id ?? airports[0]?.id ?? 'APT_TXH';
+    const candidate = airports.find((a) => !used.has(a.id))?.id ?? airports[0]?.id ?? '';
+    if (!candidate) return;
     patchDraft({ stopAirportIds: [...effectiveStopIds, candidate] });
   };
 
@@ -448,7 +495,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     const nextDest =
       nextOrigin !== effectiveBaseAirportId
         ? effectiveBaseAirportId
-        : (airports.find((a) => a.id !== nextOrigin)?.id ?? 'APT_PAC');
+        : (airports.find((a) => a.id !== nextOrigin)?.id ?? nextOrigin);
     patchDraft({
       customLegs: [
         ...draft.customLegs,
@@ -530,42 +577,123 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     });
   };
 
-  const buildAtomicRouteBatch = (tag: string): CommandBatch | null => {
+  const buildSubmissionPlan = (
+    tag: string,
+  ):
+    | {
+        readonly mode: 'submit';
+        readonly batch: CommandBatch;
+      }
+    | {
+        readonly mode: 'amend';
+        readonly batch: CommandBatch;
+        readonly targetPlanId: PlannedAircraftView['planId'];
+        readonly expectedPlanRevision: number;
+        readonly expectedQueueRevision: number;
+        readonly label: string | null;
+      }
+    | null => {
     if (expandedLegs.length === 0 || resolvedServices.length === 0) {
       setLastError({ code: 'INVALID_INPUT', message: t('common:routes.ganttEmpty') });
       return null;
     }
+
+    if (draft.assignmentMode === 'existing' && selectedPlannedAircraft) {
+      const parentPlan = pendingPlans.find((p) => p.batchId === selectedPlannedAircraft.planId);
+      if (!parentPlan) {
+        setLastError({ code: 'INVALID_INPUT', message: t('common:routes.noAircraftHint') });
+        return null;
+      }
+      const routeDelta = compileAtomicMultiStopBatch({
+        batchTag: tag,
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        aircraftRef: { batchRef: selectedPlannedAircraft.batchRef },
+        resolvedServices,
+        throughOffers: resolvedThroughOffers,
+        rotations: draftRotations,
+        effectiveFromMinute: resolvedEffectiveMinute,
+      });
+
+      const newServiceIds = new Set<string>();
+      const newThroughIds = new Set<string>();
+      for (const env of routeDelta.commands) {
+        if (env.command.kind === 'UpsertService') newServiceIds.add(env.command.serviceId);
+        if (env.command.kind === 'UpsertThroughService') {
+          newThroughIds.add(env.command.throughServiceId);
+        }
+      }
+
+      const retained = parentPlan.batch.commands.filter((env) => {
+        const cmd = env.command;
+        if (
+          cmd.kind === 'SetAircraftSchedule' &&
+          'batchRef' in cmd.aircraft &&
+          cmd.aircraft.batchRef === selectedPlannedAircraft.batchRef
+        ) {
+          return false;
+        }
+        if (cmd.kind === 'UpsertService' && newServiceIds.has(cmd.serviceId)) {
+          return false;
+        }
+        if (cmd.kind === 'UpsertThroughService' && newThroughIds.has(cmd.throughServiceId)) {
+          return false;
+        }
+        return true;
+      });
+
+      return {
+        mode: 'amend',
+        targetPlanId: parentPlan.batchId,
+        expectedPlanRevision: parentPlan.planRevision,
+        expectedQueueRevision:
+          planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+        label: parentPlan.label,
+        batch: {
+          id: parentPlan.batch.id,
+          commands: [...retained, ...routeDelta.commands],
+        },
+      };
+    }
+
     if (draft.assignmentMode === 'existing' && !selectedAircraft) {
       setLastError({ code: 'INVALID_INPUT', message: t('common:routes.noAircraftHint') });
       return null;
     }
 
-    return compileAtomicMultiStopBatch({
-      batchTag: tag,
-      worldId: world.worldId,
-      airlineId: world.playerAirlineId,
-      expectedVersion: world.stateVersion,
-      aircraftRef,
-      ...(draft.assignmentMode === 'buy_and_schedule'
-        ? {
-            buyAircraft: {
-              ref: draft.buyBatchRef.trim() || 'new-ac-1',
-              typeId: effectiveAircraftType?.id ?? draft.buyTypeId,
-              baseId: effectiveBaseAirportId,
-            },
-          }
-        : {}),
-      resolvedServices,
-      throughOffers: resolvedThroughOffers,
-      rotations: draftRotations,
-      effectiveFromMinute: resolvedEffectiveMinute,
-    });
+    return {
+      mode: 'submit',
+      batch: compileAtomicMultiStopBatch({
+        batchTag: tag,
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        aircraftRef,
+        ...(draft.assignmentMode === 'buy_and_schedule'
+          ? {
+              buyAircraft: {
+                ref: draft.buyBatchRef.trim() || 'new-ac-1',
+                typeId: effectiveAircraftType?.id ?? draft.buyTypeId,
+                baseId: effectiveBaseAirportId,
+              },
+            }
+          : {}),
+        resolvedServices,
+        throughOffers: resolvedThroughOffers,
+        rotations: draftRotations,
+        effectiveFromMinute: resolvedEffectiveMinute,
+      }),
+    };
   };
 
   const handleProposeAutoSpace = () => {
     if (!firstLegOrigin || !firstLegDest || expandedLegs.length === 0) return;
     const prop = proposeAutoSpacedMultiLegSchedule({
-      existingRotations: selectedAircraft?.activeRevision?.rotations ?? [],
+      existingRotations:
+        selectedPlannedAircraft?.plannedScheduleRevision?.rotations ??
+        selectedAircraft?.activeRevision?.rotations ??
+        [],
       aircraftRef,
       minTurnaroundMinutes: minTurnaround,
       legs: expandedLegs,
@@ -591,10 +719,17 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const handlePreviewForecast = async () => {
     setLastError(null);
     setSubmitNotice(null);
-    const batch = buildAtomicRouteBatch(`fc-${createRouteSuffix(world.stateVersion)}`);
-    if (!batch) return;
+    const plan = buildSubmissionPlan(`fc-${createRouteSuffix(world.stateVersion)}`);
+    if (!plan) return;
     try {
-      const res = await forecastMutation.mutateAsync(batch);
+      const res =
+        plan.mode === 'amend'
+          ? await forecastMutation.mutateAsync({
+              batch: plan.batch,
+              replaceBatchId: plan.targetPlanId,
+              expectedQueueRevision: plan.expectedQueueRevision,
+            })
+          : await forecastMutation.mutateAsync(plan.batch);
       setForecast(res);
       const firstTransition = res.earliestSafeTransitions[0];
       if (firstTransition && draft.effectiveFromMinute.trim().length === 0) {
@@ -613,89 +748,37 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const handleSubmitBatch = async () => {
     setLastError(null);
     setSubmitNotice(null);
-    const batch = buildAtomicRouteBatch(`rt-${createRouteSuffix(world.stateVersion)}`);
-    if (!batch) return;
+    const plan = buildSubmissionPlan(`rt-${createRouteSuffix(world.stateVersion)}`);
+    if (!plan) return;
     try {
-      const receipt = await submitMutation.mutateAsync(batch);
-      markRouteEditorSubmitted();
-      setSubmitNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
-
-  const handleCancelService = async (serviceId: string) => {
-    setLastError(null);
-    setSubmitNotice(null);
-    const suffix = createRouteSuffix(world.stateVersion);
-    try {
-      const receipt = await submitMutation.mutateAsync({
-        id: asBatchId(`batch-cancel-svc-${suffix}`),
-        commands: [
-          {
-            id: asCommandId(`cmd-cancel-svc-${suffix}`),
-            worldId: world.worldId,
-            airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
-            command: {
-              kind: 'CancelService',
-              serviceId: asServiceId(serviceId),
-              effectiveFromMinute: defaultSafeEffective + MINUTES_PER_WEEK,
-            },
+      if (plan.mode === 'amend') {
+        const receipt = await amendMutation.mutateAsync({
+          batchId: plan.targetPlanId,
+          payload: {
+            expectedWorldVersion: world.stateVersion,
+            expectedQueueRevision: plan.expectedQueueRevision,
+            expectedPlanRevision: plan.expectedPlanRevision,
+            ...(plan.label ? { label: plan.label } : {}),
+            batch: plan.batch,
           },
-        ],
-      });
-      setSubmitNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
+        });
+        markRouteEditorSubmitted();
+        setSubmitNotice(
+          t('common:fleet.batchQueuedNotice', {
+            batchId: receipt.batchId,
+            status: t(`common:batchStatus.${receipt.status}`),
+          }),
+        );
       } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+        const receipt = await submitMutation.mutateAsync(plan.batch);
+        markRouteEditorSubmitted();
+        setSubmitNotice(
+          t('common:fleet.batchQueuedNotice', {
+            batchId: receipt.batchId,
+            status: t(`common:batchStatus.${receipt.status}`),
+          }),
+        );
       }
-    }
-  };
-
-  const handleCancelThroughService = async (throughServiceId: string) => {
-    setLastError(null);
-    setSubmitNotice(null);
-    const suffix = createRouteSuffix(world.stateVersion);
-    try {
-      const receipt = await submitMutation.mutateAsync({
-        id: asBatchId(`batch-cancel-thru-${suffix}`),
-        commands: [
-          {
-            id: asCommandId(`cmd-cancel-thru-${suffix}`),
-            worldId: world.worldId,
-            airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
-            command: {
-              kind: 'CancelThroughService',
-              throughServiceId: asThroughServiceId(throughServiceId),
-              effectiveFromMinute: defaultSafeEffective,
-            },
-          },
-        ],
-      });
-      setSubmitNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
-      );
     } catch (err) {
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
@@ -711,34 +794,34 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     const hours = curve.hourly.map((h) => `${String(h.localHour).padStart(2, '0')}:00`);
     return {
       tooltip: { trigger: 'axis' },
-      legend: { textStyle: { color: '#cbd5e1', fontSize: 11 }, top: 4 },
+      legend: { textStyle: { color: '#C8C8C8', fontSize: 11 }, top: 4 },
       grid: { left: 48, right: 16, top: 34, bottom: 28 },
-      xAxis: { type: 'category', data: hours, axisLabel: { color: '#94a3b8', fontSize: 10 } },
+      xAxis: { type: 'category', data: hours, axisLabel: { color: '#A1A1A1', fontSize: 10 } },
       yAxis: {
         type: 'value',
-        axisLabel: { color: '#94a3b8', fontSize: 10 },
-        splitLine: { lineStyle: { color: '#1e293b' } },
+        axisLabel: { color: '#A1A1A1', fontSize: 10 },
+        splitLine: { lineStyle: { color: '#2A2A2A' } },
       },
       series: [
         {
           name: 'Leisure',
           type: 'bar',
           stack: 'dem',
-          itemStyle: { color: '#38bdf8' },
+          itemStyle: { color: '#8E95A0' },
           data: curve.hourly.map((h) => Number(h.leisureDemand)),
         },
         {
           name: 'Business',
           type: 'bar',
           stack: 'dem',
-          itemStyle: { color: '#f59e0b' },
+          itemStyle: { color: '#C9A66B' },
           data: curve.hourly.map((h) => Number(h.businessDemand)),
         },
         {
           name: 'Premium',
           type: 'bar',
           stack: 'dem',
-          itemStyle: { color: '#a855f7' },
+          itemStyle: { color: '#65B88A' },
           data: curve.hourly.map((h) => Number(h.premiumDemand)),
         },
       ],
@@ -751,55 +834,103 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     const hours = curve.hourly.map((h) => `${String(h.localHour).padStart(2, '0')}:00`);
     return {
       tooltip: { trigger: 'axis' },
-      legend: { textStyle: { color: '#cbd5e1', fontSize: 11 }, top: 4 },
+      legend: { textStyle: { color: '#C8C8C8', fontSize: 11 }, top: 4 },
       grid: { left: 44, right: 16, top: 34, bottom: 28 },
-      xAxis: { type: 'category', data: hours, axisLabel: { color: '#94a3b8', fontSize: 10 } },
+      xAxis: { type: 'category', data: hours, axisLabel: { color: '#A1A1A1', fontSize: 10 } },
       yAxis: {
         type: 'value',
-        axisLabel: { color: '#94a3b8', fontSize: 10 },
-        splitLine: { lineStyle: { color: '#1e293b' } },
+        axisLabel: { color: '#A1A1A1', fontSize: 10 },
+        splitLine: { lineStyle: { color: '#2A2A2A' } },
       },
       series: [
         {
           name: '60m Peak',
           type: 'line',
           smooth: true,
-          itemStyle: { color: '#38bdf8' },
+          itemStyle: { color: '#C9A66B' },
           data: curve.hourly.map((h) => h.peak60MinMovements),
         },
         {
           name: '15m Peak',
           type: 'line',
           smooth: true,
-          itemStyle: { color: '#fb7185' },
+          itemStyle: { color: '#DF7474' },
           data: curve.hourly.map((h) => h.peak15MinMovements),
         },
         {
           name: 'Proposed',
           type: 'bar',
-          itemStyle: { color: '#34d399' },
+          itemStyle: { color: '#65B88A' },
           data: curve.hourly.map((h) => h.proposedMovements),
         },
       ],
     };
   }, [forecast]);
 
+  const isMutating = submitMutation.isPending || amendMutation.isPending;
+
   return (
     <div className="space-y-4" data-testid="route-editor-screen">
       {submitNotice && (
         <div
           data-testid="route-batch-notice"
-          className="rounded-lg border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200"
+          className="rounded-[5px] border border-[var(--status-positive)]/50 bg-[var(--status-positive)]/12 px-3 py-2 text-xs text-[#A7DFBF]"
         >
           {submitNotice}
         </div>
       )}
 
-      <PanelCard title={t('common:routes.title')}>
-        {/* Row 1: Aircraft assignment & builder structure mode */}
-        <div className="grid gap-3 md:grid-cols-3">
+      {/* Top Schedule Command Bar: Aircraft Selector (Committed + Planned) & Primary Actions */}
+      <PanelCard
+        title={t('common:routes.title')}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="schedule-view-routes-btn"
+              onClick={() => {
+                setActiveScreen('routes');
+              }}
+              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {t('common:routes.viewPortfolioAction')}
+            </button>
+            <button
+              type="button"
+              data-testid="route-autospace-btn"
+              onClick={handleProposeAutoSpace}
+              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {t('common:routes.autoSpaceAction')}
+            </button>
+            <button
+              type="button"
+              data-testid="route-forecast-btn"
+              disabled={forecastMutation.isPending}
+              onClick={() => {
+                void handlePreviewForecast();
+              }}
+              className="at-accent-outline rounded-[4px] border px-2.5 py-1 text-xs font-semibold disabled:opacity-50"
+            >
+              {forecastMutation.isPending ? t('common:routes.forecasting') : t('common:routes.forecastAction')}
+            </button>
+            <button
+              type="button"
+              data-testid="route-submit-btn"
+              disabled={isMutating}
+              onClick={() => {
+                void handleSubmitBatch();
+              }}
+              className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold disabled:opacity-50"
+            >
+              {isMutating ? t('common:routes.submitting') : t('common:routes.submitBatchAction')}
+            </button>
+          </div>
+        }
+      >
+        <div className="grid gap-3 md:grid-cols-4">
           <div>
-            <label htmlFor="route-assign-mode" className="block text-xs text-slate-300">
+            <label htmlFor="route-assign-mode" className="block text-xs text-[var(--text-secondary)]">
               {t('common:routes.assignmentModeLabel')}
             </label>
             <select
@@ -809,7 +940,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               onChange={(e) => {
                 patchDraft({ assignmentMode: e.target.value as 'existing' | 'buy_and_schedule' });
               }}
-              className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
             >
               <option value="existing">{t('common:routes.modeExisting')}</option>
               <option value="buy_and_schedule">{t('common:routes.modeBuyAndSchedule')}</option>
@@ -817,49 +948,86 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
           </div>
 
           {draft.assignmentMode === 'existing' ? (
-            <div>
-              <label htmlFor="route-aircraft-select" className="block text-xs text-slate-300">
+            <div className="md:col-span-2">
+              <label htmlFor="route-aircraft-select" className="block text-xs text-[var(--text-secondary)]">
                 {t('common:routes.aircraftLabel')}
               </label>
               <select
                 id="route-aircraft-select"
                 data-testid="route-aircraft-select"
-                value={selectedAircraft?.id ?? ''}
+                value={selectedAircraftSelectValue}
                 onChange={(e) => {
-                  const chosen = ownedFleet.find((a) => a.id === e.target.value);
+                  const val = e.target.value;
                   const nextStops = [...effectiveStopIds];
-                  if (chosen) nextStops[0] = chosen.maintenanceBaseId;
+                  if (val.startsWith(PLANNED_AIRCRAFT_PREFIX)) {
+                    const key = val.slice(PLANNED_AIRCRAFT_PREFIX.length);
+                    const planned = plannedFleet.find((pf) => pf.planningKey === key);
+                    if (planned) nextStops[0] = planned.plannedBaseId;
+                  } else {
+                    const chosen = ownedFleet.find((a) => a.id === val);
+                    if (chosen) nextStops[0] = chosen.maintenanceBaseId;
+                  }
                   patchDraft({
-                    aircraftId: e.target.value,
+                    aircraftId: val,
                     stopAirportIds: nextStops,
                   });
                 }}
-                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
               >
-                {ownedFleet.length === 0 && <option value="">{t('common:states.empty')}</option>}
-                {ownedFleet.map((ac) => (
-                  <option key={ac.id} value={ac.id}>
-                    {ac.id} ({ac.typeId} · {ac.maintenanceBaseId})
-                  </option>
-                ))}
+                {ownedFleet.length === 0 && plannedFleet.length === 0 && (
+                  <option value="">{t('common:states.empty')}</option>
+                )}
+                {ownedFleet.length > 0 && (
+                  <optgroup label={t('common:routes.ownedAircraftGroup')}>
+                    {ownedFleet.map((ac) => {
+                      const baseAp = airportById.get(ac.maintenanceBaseId);
+                      return (
+                        <option key={ac.id} value={ac.id}>
+                          {ac.id} ({ac.typeId} · {baseAp ? baseAp.iataCode : ac.maintenanceBaseId})
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                )}
+                {plannedFleet.length > 0 && (
+                  <optgroup label={t('common:routes.plannedAircraftGroup')}>
+                    {plannedFleet.map((pf) => {
+                      const baseAp = airportById.get(pf.plannedBaseId);
+                      return (
+                        <option
+                          key={pf.planningKey}
+                          value={`${PLANNED_AIRCRAFT_PREFIX}${pf.planningKey}`}
+                        >
+                          {pf.batchRef} ({pf.typeId} · {baseAp ? baseAp.iataCode : pf.plannedBaseId} ·{' '}
+                          {t('common:fleet.statusPlannedDelivery')})
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                )}
               </select>
-              {ownedFleet.length === 0 && (
-                <p className="mt-1 text-[11px] text-amber-300">{t('common:routes.noAircraftHint')}</p>
+              {ownedFleet.length === 0 && plannedFleet.length === 0 && (
+                <p className="mt-1 text-[11px] text-[#EDD49F]">{t('common:routes.noAircraftHint')}</p>
               )}
-              {effectiveAircraftType && selectedAircraft && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+              {effectiveAircraftType && (selectedAircraft || selectedPlannedAircraft) && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
                   <span>
                     {effectiveAircraftType.name} ·{' '}
                     {t('common:fleet.configuredSeatsSummary', {
                       seats: formatIntegerCount(
-                        getAircraftConfiguredSeats(
-                          effectiveAircraftType,
-                          selectedAircraft.cabinConfig,
-                        ),
+                        selectedPlannedAircraft
+                          ? selectedPlannedAircraft.configuredSeats
+                          : getAircraftConfiguredSeats(
+                              effectiveAircraftType,
+                              selectedAircraft?.cabinConfig,
+                            ),
                         locale,
                       ),
                     })}
                   </span>
+                  {selectedPlannedAircraft && (
+                    <StatusBadge tone="warning" label={t('common:fleet.statusPlannedDelivery')} />
+                  )}
                   {effectiveAircraftType.highPlateauCertified && (
                     <StatusBadge
                       tone="info"
@@ -870,9 +1038,9 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               )}
             </div>
           ) : (
-            <>
+            <div className="grid gap-2 sm:grid-cols-3 md:col-span-2">
               <div>
-                <label htmlFor="route-buy-type" className="block text-xs text-slate-300">
+                <label htmlFor="route-buy-type" className="block text-xs text-[var(--text-secondary)]">
                   {t('common:routes.buyTypeLabel')}
                 </label>
                 {aircraftTypes.length <= 20 ? (
@@ -883,7 +1051,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     onChange={(e) => {
                       patchDraft({ buyTypeId: e.target.value });
                     }}
-                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                    className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                   >
                     {aircraftTypes.map((at) => (
                       <option key={at.id} value={at.id}>
@@ -892,30 +1060,15 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     ))}
                   </select>
                 ) : (
-                  <div className="mt-1 space-y-1.5">
+                  <div className="mt-1 space-y-1">
                     <div
                       data-testid="route-selected-aircraft-summary"
-                      className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                      className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
                     >
                       {effectiveAircraftType ? (
-                        <>
-                          <div className="flex flex-wrap items-center justify-between gap-1">
-                            <span className="font-semibold">{effectiveAircraftType.name}</span>
-                            {effectiveAircraftType.highPlateauCertified && (
-                              <StatusBadge
-                                tone="info"
-                                label={t('common:fleet.highPlateauCertifiedShort')}
-                              />
-                            )}
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-slate-400">
-                            {formatIntegerCount(effectiveAircraftType.economySeats, locale)} ·{' '}
-                            {formatDistanceKm(effectiveAircraftType.rangeMeters, locale)} ·{' '}
-                            {formatDecimalCentsString(effectiveAircraftType.purchasePriceCents, locale)}
-                          </div>
-                        </>
+                        <div className="truncate font-semibold">{effectiveAircraftType.name}</div>
                       ) : (
-                        <span className="text-slate-400">{t('common:states.empty')}</span>
+                        <span className="text-[var(--text-secondary)]">{t('common:states.empty')}</span>
                       )}
                     </div>
                     <button
@@ -924,7 +1077,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                       onClick={() => {
                         setAircraftPickerOpen(true);
                       }}
-                      className="w-full rounded border border-sky-600/80 bg-sky-950/60 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-900/70"
+                      className="at-accent-outline w-full rounded-[4px] border px-2 py-1 text-xs font-medium"
                     >
                       {t('common:routes.browseAircraftMarketAction', {
                         count: aircraftTypes.length,
@@ -934,7 +1087,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 )}
               </div>
               <div>
-                <label htmlFor="route-batch-ref" className="block text-xs text-slate-300">
+                <label htmlFor="route-batch-ref" className="block text-xs text-[var(--text-secondary)]">
                   {t('common:routes.buyBatchRefLabel')}
                 </label>
                 <input
@@ -944,11 +1097,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   onChange={(e) => {
                     patchDraft({ buyBatchRef: e.target.value });
                   }}
-                  className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                 />
               </div>
               <div>
-                <label htmlFor="route-buy-base" className="block text-xs text-slate-300">
+                <label htmlFor="route-buy-base" className="block text-xs text-[var(--text-secondary)]">
                   {t('common:routes.buyBaseLabel')}
                 </label>
                 <select
@@ -958,7 +1111,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   onChange={(e) => {
                     handleStopChange(0, e.target.value);
                   }}
-                  className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                 >
                   {ownedBaseAirports.map((ap) => (
                     <option key={ap.id} value={ap.id}>
@@ -967,11 +1120,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   ))}
                 </select>
               </div>
-            </>
+            </div>
           )}
 
           <div>
-            <label htmlFor="route-structure-mode" className="block text-xs text-slate-300">
+            <label htmlFor="route-structure-mode" className="block text-xs text-[var(--text-secondary)]">
               {t('common:routes.structureModeLabel')}
             </label>
             <select
@@ -986,891 +1139,368 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   patchDraft({ structureMode: nextMode });
                 }
               }}
-              className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
             >
               <option value="chain">{t('common:routes.structureModeChain')}</option>
               <option value="custom">{t('common:routes.structureModeCustom')}</option>
             </select>
           </div>
         </div>
+      </PanelCard>
 
-        {/* Stop-Chain Builder (2..5 Airports) OR Custom Rotation Legs Table */}
-        {draft.structureMode === 'chain' ? (
-          <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3" data-testid="stop-chain-builder">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <strong className="text-xs font-semibold text-slate-200">
-                {t('common:routes.stopChainTitle')}
-              </strong>
+      {/* Primary 2-Column Split: Gantt Timetable Above the Fold (Left) + Compact Route Inspector (Right) */}
+      <div className="grid items-start gap-4 xl:grid-cols-12">
+        <div className="space-y-4 xl:col-span-7">
+          {/* Weekly 10,080-Minute Aircraft Gantt Timeline (Primary Surface Above the Fold) */}
+          <PanelCard
+            title={t('common:routes.ganttTitle')}
+            testId="aircraft-gantt-panel"
+            actions={
               <div className="flex flex-wrap items-center gap-2">
-                <label htmlFor="route-loop-pattern" className="text-xs text-slate-300">
-                  {t('common:routes.loopPatternLabel')}
-                </label>
-                <select
-                  id="route-loop-pattern"
-                  data-testid="route-loop-pattern"
-                  value={draft.loopPattern}
-                  onChange={(e) => {
-                    patchDraft({ loopPattern: e.target.value as RouteLoopPattern });
-                  }}
-                  className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
-                >
-                  <option value="out_and_back">{t('common:routes.loopOutAndBack')}</option>
-                  <option value="circular">{t('common:routes.loopCircular')}</option>
-                </select>
-                <button
-                  type="button"
-                  data-testid="route-customize-legs-btn"
-                  onClick={handleSwitchToCustomLegs}
-                  className="rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
-                >
-                  {t('common:routes.customizeLegsAction')}
-                </button>
+                <StatusBadge
+                  tone={ganttLayout.meetsMaintenanceRequirement ? 'success' : 'danger'}
+                  label={
+                    ganttLayout.meetsMaintenanceRequirement
+                      ? t('common:routes.ganttMaintOk', { minutes: ganttLayout.maxBaseMaintenanceGapMinutes })
+                      : t('common:routes.ganttMaintFail', { minutes: ganttLayout.maxBaseMaintenanceGapMinutes })
+                  }
+                />
+                {ganttLayout.bars.some((b) => b.wrapsWeekBoundary) && (
+                  <StatusBadge tone="info" label={t('common:routes.ganttWrapBadge')} />
+                )}
               </div>
-            </div>
-
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
-              {effectiveStopIds.map((stopId, idx) => (
-                <div key={`stop-${String(idx)}`} className="rounded border border-slate-800 bg-slate-900/70 p-2">
-                  <div className="mb-1 flex items-center justify-between gap-1">
-                    <label htmlFor={`route-stop-${String(idx)}`} className="text-[11px] font-medium text-slate-300">
-                      {idx === 0
-                        ? t('common:routes.stopBaseBadge')
-                        : t('common:routes.stopLabel', { index: idx + 1 })}
-                    </label>
-                    {idx >= 2 && (
-                      <button
-                        type="button"
-                        data-testid={`route-remove-stop-${String(idx)}`}
-                        onClick={() => {
-                          handleRemoveStop(idx);
-                        }}
-                        className="text-[11px] text-rose-300 hover:text-rose-200"
-                      >
-                        {t('common:routes.removeStopAction')}
-                      </button>
-                    )}
+            }
+          >
+            {ganttLayout.bars.length === 0 ? (
+              <p className="text-sm text-[var(--text-secondary)]">{t('common:routes.ganttEmpty')}</p>
+            ) : (
+              <div className="space-y-1.5 overflow-x-auto" data-testid="aircraft-gantt-grid">
+                <div className="min-w-[540px]">
+                  <div className="mb-1 flex items-center text-[10px] text-[var(--text-secondary)]">
+                    <div className="w-12 shrink-0" />
+                    <div className="flex flex-1 justify-between px-1 font-mono tabular-nums">
+                      <span>00:00Z</span>
+                      <span>06:00Z</span>
+                      <span>12:00Z</span>
+                      <span>18:00Z</span>
+                      <span>24:00Z</span>
+                    </div>
                   </div>
-                  <select
-                    id={`route-stop-${String(idx)}`}
-                    data-testid={idx === 1 ? 'route-destination' : `route-stop-${String(idx)}`}
-                    disabled={idx === 0 && draft.assignmentMode === 'existing' && selectedAircraft !== null}
-                    value={stopId}
-                    onChange={(e) => {
-                      handleStopChange(idx, e.target.value);
-                    }}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 disabled:opacity-70"
-                  >
-                    {(idx===0 ? ownedBaseAirports : airports).map((ap) => (
-                      <option key={ap.id} value={ap.id}>
-                        {ap.iataCode} — {ap.name} ({ap.region})
-                      </option>
-                    ))}
-                  </select>
-                  {(() => {
-                    const stopAp = airportById.get(stopId);
-                    if (!stopAp) return null;
-                    const plateau = resolveAirportPlateauCategory(stopAp);
+                  {DAY_KEYS.map((dayKey, dayIdx) => {
+                    const dayBars = ganttLayout.bars.filter((b) => b.dayIndex === dayIdx);
                     return (
-                      <div
-                        data-testid={`route-stop-airfield-${String(idx)}`}
-                        className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-slate-400"
-                      >
-                        <StatusBadge
-                          tone={
-                            plateau === 'high_plateau'
-                              ? 'danger'
-                              : plateau === 'plateau'
-                                ? 'warning'
-                                : 'neutral'
-                          }
-                          label={t(`common:airports.plateau.${plateau}`)}
-                        />
-                        <span>
-                          {t('common:routes.airfieldElevRwyBrief', {
-                            elevation: formatIntegerCount(stopAp.elevationMeters, locale),
-                            runway: formatIntegerCount(stopAp.longestRunwayMeters, locale),
+                      <div key={dayKey} className="mb-1 flex items-center gap-2">
+                        <div className="w-10 shrink-0 text-xs font-medium text-[var(--text-secondary)]">
+                          {t(`common:time.daysShort.${dayKey}`)}
+                        </div>
+                        <div className="relative h-7 flex-1 overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
+                          {dayBars.map((bar) => {
+                            const leftPct = (bar.startMinOfDay / 1440) * 100;
+                            const widthPct = Math.max(0.8, ((bar.endMinOfDay - bar.startMinOfDay) / 1440) * 100);
+                            return (
+                              <div
+                                key={bar.id}
+                                title={`${bar.label} (${bar.rotationId})`}
+                                className={`absolute top-0.5 bottom-0.5 flex items-center overflow-hidden rounded-[3px] px-1 text-[10px] font-semibold whitespace-nowrap ${
+                                  bar.kind === 'leg'
+                                    ? 'bg-[var(--accent)] text-[var(--accent-on)]'
+                                    : 'bg-[var(--status-warning)]/70 text-[#121212]'
+                                }`}
+                                style={{ left: `${leftPct.toFixed(2)}%`, width: `${widthPct.toFixed(2)}%` }}
+                              >
+                                <span className="truncate">{bar.label}</span>
+                              </div>
+                            );
                           })}
-                        </span>
+                        </div>
                       </div>
                     );
-                  })()}
+                  })}
+                  <div className="mt-2 flex items-center gap-4 text-[11px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--accent)]" />
+                      {t('common:routes.ganttLegendLeg')}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--status-warning)]/80" />
+                      {t('common:routes.ganttLegendTurn')}
+                    </span>
+                  </div>
                 </div>
-              ))}
-              {effectiveStopIds.length < 5 && (
-                <button
-                  type="button"
-                  data-testid="route-add-stop-btn"
-                  onClick={handleAddStop}
-                  className="flex items-center justify-center rounded border border-dashed border-sky-600/70 bg-sky-950/30 p-2 text-xs font-semibold text-sky-300 hover:bg-sky-950/60"
-                >
-                  + {t('common:routes.addStopAction')}
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3" data-testid="custom-legs-builder">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <strong className="text-xs font-semibold text-slate-200">
-                {t('common:routes.customLegsTitle')}
-              </strong>
-              <button
-                type="button"
-                data-testid="route-add-custom-leg-btn"
-                onClick={handleAddCustomLeg}
-                className="rounded border border-sky-600/70 bg-sky-950/60 px-2.5 py-1 text-xs font-semibold text-sky-200 hover:bg-sky-900/70"
-              >
-                + {t('common:routes.addCustomLegAction')}
-              </button>
-            </div>
-
-            {customLoopBroken && (
-              <p className="mb-2 rounded border border-amber-700/60 bg-amber-950/40 px-2.5 py-1.5 text-xs text-amber-200">
-                ▲ {t('common:routes.customLoopWarning', { base: effectiveBaseAirportId })}
-              </p>
+              </div>
             )}
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-1.5 pr-2">{t('common:routes.colLegOrder')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colLegOrigin')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colLegDest')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colLegDwell')}</th>
-                    <th className="py-1.5">{t('common:fleet.colAction')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {draft.customLegs.map((leg, idx) => (
-                    <tr key={leg.id}>
-                      <td className="py-1.5 pr-2 font-mono text-slate-300">L{idx + 1}</td>
-                      <td className="py-1.5 pr-2">
-                        <select
-                          aria-label={`Leg ${String(idx + 1)} origin`}
-                          value={leg.originId}
-                          onChange={(e) => {
-                            handleUpdateCustomLeg(leg.id, { originId: e.target.value });
-                          }}
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                        >
-                          {airports.map((ap) => (
-                            <option key={ap.id} value={ap.id}>
-                              {ap.iataCode} — {ap.name}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="py-1.5 pr-2">
-                        <select
-                          aria-label={`Leg ${String(idx + 1)} destination`}
-                          value={leg.destinationId}
-                          onChange={(e) => {
-                            handleUpdateCustomLeg(leg.id, { destinationId: e.target.value });
-                          }}
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                        >
-                          {airports.map((ap) => (
-                            <option key={ap.id} value={ap.id}>
-                              {ap.iataCode} — {ap.name}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="py-1.5 pr-2">
-                        <input
-                          type="number"
-                          min={minTurnaround}
-                          max={360}
-                          value={leg.dwellMinutes}
-                          onChange={(e) => {
-                            handleUpdateCustomLeg(leg.id, {
-                              dwellMinutes: Math.max(minTurnaround, Number(e.target.value) || minTurnaround),
-                            });
-                          }}
-                          className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                        />
-                      </td>
-                      <td className="py-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            handleRemoveCustomLeg(leg.id);
-                          }}
-                          className="rounded border border-rose-600/70 px-2 py-0.5 text-[11px] text-rose-200"
-                        >
-                          {t('common:routes.removeCustomLegAction')}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* Local Time Lock + Day Pattern + Dwell + Effective Minute */}
-        <div className="mt-4 grid gap-3 border-t border-slate-800 pt-3 md:grid-cols-4">
-          <div>
-            <label htmlFor="route-lock-mode" className="block text-xs text-slate-300">
-              {t('common:routes.lockModeLabel')}
-            </label>
-            <select
-              id="route-lock-mode"
-              data-testid="route-lock-mode"
-              value={draft.lockMode}
-              onChange={(e) => {
-                patchDraft({ lockMode: e.target.value as TimeLockMode });
-              }}
-              className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
-            >
-              <option value="departure">{t('common:routes.lockDeparture')}</option>
-              <option value="arrival">{t('common:routes.lockArrival')}</option>
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="route-locked-hour" className="block text-xs text-slate-300">
-              {t('common:routes.lockedTimeLabel')}
-            </label>
-            <div className="mt-1 flex gap-1.5">
-              <input
-                id="route-locked-hour"
-                data-testid="route-locked-hour"
-                type="number"
-                min={0}
-                max={23}
-                value={draft.lockedLocalHour}
-                onChange={(e) => {
-                  const h = Math.max(0, Math.min(23, Number(e.target.value) || 0));
-                  patchDraft({ lockedLocalHour: h });
-                }}
-                className="w-1/2 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
-              />
-              <input
-                id="route-locked-minute"
-                aria-label="Locked local minute"
-                type="number"
-                min={0}
-                max={55}
-                step={5}
-                value={draft.lockedLocalMinute}
-                onChange={(e) => {
-                  const m = Math.max(0, Math.min(59, Number(e.target.value) || 0));
-                  patchDraft({ lockedLocalMinute: m });
-                }}
-                className="w-1/2 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="route-day-pattern" className="block text-xs text-slate-300">
-              {t('common:routes.dayPatternLabel')}
-            </label>
-            <select
-              id="route-day-pattern"
-              data-testid="route-day-pattern"
-              value={draft.dayPattern}
-              onChange={(e) => {
-                patchDraft({ dayPattern: e.target.value as DayPatternKind });
-              }}
-              className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
-            >
-              <option value="daily">{t('common:routes.patternDaily')}</option>
-              <option value="weekday">{t('common:routes.patternWeekday')}</option>
-              <option value="custom">{t('common:routes.patternCustom')}</option>
-            </select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label htmlFor="route-dwell" className="block text-xs text-slate-300">
-                {t('common:routes.dwellMinutesLabel')}
-              </label>
-              <input
-                id="route-dwell"
-                data-testid="route-dwell"
-                type="number"
-                min={minTurnaround}
-                max={360}
-                value={draft.dwellMinutes}
-                onChange={(e) => {
-                  patchDraft({
-                    dwellMinutes: Math.max(minTurnaround, Number(e.target.value) || minTurnaround),
-                  });
-                }}
-                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
-              />
-            </div>
-            <div>
-              <label htmlFor="route-effective-min" className="block text-xs text-slate-300">
-                {t('common:routes.effectiveFromLabel')}
-              </label>
-              <input
-                id="route-effective-min"
-                data-testid="route-effective-min"
-                type="number"
-                min={0}
-                placeholder={String(defaultSafeEffective)}
-                value={draft.effectiveFromMinute}
-                onChange={(e) => {
-                  patchDraft({ effectiveFromMinute: e.target.value });
-                }}
-                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
-              />
-            </div>
-          </div>
-        </div>
-
-        {anyIntermediateDwellTooLong && (
-          <p
-            data-testid="dwell-through-warning"
-            className="mt-2 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
-          >
-            ▲ {t('common:routes.dwellThroughWarning')}
-          </p>
-        )}
-
-        {draft.dayPattern === 'custom' && (
-          <div className="mt-2 flex flex-wrap gap-2">
-            {DAY_KEYS.map((key, idx) => (
-              <label key={key} className="inline-flex items-center gap-1 text-xs text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={draft.customDays[idx] ?? false}
-                  onChange={(e) => {
-                    const next = [...draft.customDays] as [
-                      boolean,
-                      boolean,
-                      boolean,
-                      boolean,
-                      boolean,
-                      boolean,
-                      boolean,
-                    ];
-                    next[idx] = e.target.checked;
-                    patchDraft({ customDays: next });
-                  }}
-                />
-                <span>{t(`common:time.daysShort.${key}`)}</span>
-              </label>
-            ))}
-          </div>
-        )}
-
-        {derivedSampleTimes && (
-          <p className="mt-2 text-xs text-sky-200" data-testid="derived-times-summary">
-            {t('common:routes.derivedTimesSummary', derivedSampleTimes)}
-          </p>
-        )}
-        <p className="mt-1 text-[11px] text-slate-400">
-          {t('common:routes.effectiveDefaultHint', {
-            minute: defaultSafeEffective,
-            unfrozen: earliestUnfrozen,
-          })}{' '}
-          · {t('common:time.fixedStandardTimeBadge')}
-        </p>
-
-        {/* Auto-Generated Physical Leg Sub-Segments Table */}
-        <div className="mt-4 border-t border-slate-800 pt-3">
-          <h3 className="mb-2 text-xs font-semibold text-slate-200">
-            {t('common:routes.subSegmentsTitle')} ({resolvedServices.length})
-          </h3>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs" data-testid="route-subsegment-table">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="py-1.5 pr-2">{t('common:routes.colSubRoute')}</th>
-                  <th className="py-1.5 pr-2">{t('common:routes.colSubServiceId')}</th>
-                  <th className="py-1.5 pr-2">{t('common:routes.colSubDistanceBlock')}</th>
-                  <th className="py-1.5 pr-2">{t('common:routes.colSubRefFare')}</th>
-                  <th className="py-1.5 pr-2">{t('common:routes.colSubFareUsd')}</th>
-                  <th className="py-1.5">{t('common:routes.colSubStatus')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {resolvedServices.map((svc, idx) => (
-                  <tr key={svc.pairKey}>
-                    <td className="py-1.5 pr-2 font-mono text-slate-100">
-                      {svc.originIata} → {svc.destinationIata}
-                      <div className="mt-0.5">
-                        <StatusBadge
-                          tone={svc.reusedExisting ? 'info' : 'neutral'}
-                          label={
-                            svc.reusedExisting
-                              ? t('common:routes.badgeExistingService')
-                              : t('common:routes.badgeNewService')
-                          }
-                        />
-                      </div>
-                    </td>
-                    <td className="py-1.5 pr-2">
-                      <input
-                        type="text"
-                        aria-label={`Service ID ${svc.originIata}-${svc.destinationIata}`}
-                        data-testid={idx === 0 ? 'route-out-id' : `sub-service-id-${svc.originIata}-${svc.destinationIata}`}
-                        value={svc.serviceId}
-                        onChange={(e) => {
-                          handleServiceOverride(svc.pairKey, { serviceId: e.target.value });
-                        }}
-                        className="w-36 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100"
-                      />
-                    </td>
-                    <td className="py-1.5 pr-2 text-slate-300">
-                      {formatDistanceKm(svc.distanceMeters, locale)} · {svc.blockMinutes}m
-                    </td>
-                    <td className="py-1.5 pr-2 text-slate-400">
-                      {formatDecimalCentsString(svc.referenceFareCents, locale)}
-                    </td>
-                    <td className="py-1.5 pr-2">
-                      <input
-                        type="number"
-                        min={10}
-                        step={5}
-                        aria-label={`Fare USD ${svc.originIata}-${svc.destinationIata}`}
-                        data-testid={idx === 0 ? 'route-fare' : `sub-service-fare-${svc.originIata}-${svc.destinationIata}`}
-                        value={svc.fareDollars}
-                        onChange={(e) => {
-                          handleServiceOverride(svc.pairKey, { fareDollars: e.target.value });
-                        }}
-                        className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                      />
-                    </td>
-                    <td className="py-1.5">
-                      {svc.issues.length === 0 ? (
-                        <StatusBadge tone="success" label={t('common:routes.badgeFeasible')} />
-                      ) : (
-                        <div className="flex flex-wrap gap-1">
-                          {svc.issues.map((iss, i) => (
-                            <StatusBadge
-                              key={`${iss.kind}-${String(i)}`}
-                              tone="danger"
-                              label={
-                                iss.kind === 'RANGE_EXCEEDED'
-                                  ? t('common:routes.issueRangeExceeded')
-                                  : iss.kind === 'RUNWAY_TOO_SHORT'
-                                    ? t('common:routes.issueRunwayTooShort', { iata: iss.airportCode ?? '' })
-                                    : iss.kind === 'MZFW_EXCEEDED'
-                                      ? t('common:routes.issueMzfwExceeded')
-                                      : iss.kind === 'MLW_OR_DEST_RUNWAY'
-                                        ? t('common:routes.issueMlwOrDestRunway', { iata: iss.airportCode ?? '' })
-                                        : iss.kind === 'MTOW_OR_ORIGIN_RUNWAY'
-                                          ? t('common:routes.issueMtowOrOriginRunway', { iata: iss.airportCode ?? '' })
-                                          : t('common:routes.issueZeroSlots', { iata: iss.airportCode ?? '' })
-                              }
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* Live Payload-Range Envelope, Airfield Constraints & Passenger Boarding Cap */}
-        {effectiveAircraftType &&
-          hasRealAircraftPhysics(effectiveAircraftType) &&
-          resolvedServices.length > 0 && (
-            <div
-              className="mt-4 space-y-3 border-t border-slate-800 pt-3"
-              data-testid="route-physics-panel"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-xs font-semibold text-slate-200">
-                    {t('common:routes.envelopeSectionTitle')}
-                  </h3>
-                  <p className="mt-0.5 text-[11px] text-slate-400">
-                    {t('common:routes.envelopeSectionHint')}
-                  </p>
+            {/* Auto-Space Proposal Review Card (never silently applies!) */}
+            {proposal && (
+              <div
+                data-testid="autospace-proposal-card"
+                className="mt-3 rounded-[5px] border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-[var(--accent)]">{t('common:routes.autoSpaceProposalTitle')}</strong>
+                  <button
+                    type="button"
+                    data-testid="autospace-apply-btn"
+                    onClick={handleApplyProposal}
+                    className="at-accent-btn rounded-[4px] px-3 py-1 font-semibold"
+                  >
+                    {t('common:routes.autoSpaceApplyAction')}
+                  </button>
                 </div>
-                {effectiveAircraftType.highPlateauCertified ? (
-                  <StatusBadge
-                    tone="info"
-                    label={t('common:routes.highPlateauCertifiedInfo')}
-                  />
-                ) : (
-                  <StatusBadge
-                    tone="neutral"
-                    label={t('common:routes.highPlateauNotCertifiedInfo')}
-                  />
+                <p className="mt-1 text-[var(--text-primary)] tabular-nums">
+                  {proposal.proposedDayPattern} ({proposal.rotationsPerWeek}x/wk) ·{' '}
+                  {String(proposal.proposedLocalHour).padStart(2, '0')}:
+                  {String(proposal.proposedLocalMinute).padStart(2, '0')} ·{' '}
+                  {t('common:routes.ganttMaintOk', { minutes: proposal.maxBaseMaintenanceGapMinutes })}
+                </p>
+                <p className="mt-1 text-[11px] text-[var(--text-secondary)]">{t('common:routes.autoSpaceNote')}</p>
+              </div>
+            )}
+          </PanelCard>
+
+          {/* Non-Mutating Live Forecast Preview */}
+          {forecast && (
+            <PanelCard
+              title={t('common:routes.forecastTitle')}
+              testId="forecast-preview-panel"
+              actions={
+                <StatusBadge
+                  tone={forecast.valid ? 'success' : 'danger'}
+                  label={
+                    forecast.valid
+                      ? t('common:routes.forecastValidBadge')
+                      : t('common:routes.forecastInvalidBadge')
+                  }
+                />
+              }
+            >
+              <p
+                className="mb-3 rounded-[4px] border border-[var(--status-warning)]/45 bg-[var(--status-warning)]/10 px-3 py-1.5 text-xs text-[#EDD49F]"
+                data-testid="forecast-disclaimer"
+              >
+                ▲ {t('common:forecast.estimateDisclaimer')}
+              </p>
+
+              {forecast.conflicts.length > 0 && (
+                <ul className="mb-3 space-y-1.5 text-xs text-[#F4B6B6]" data-testid="forecast-conflicts">
+                  {forecast.conflicts.map((c, i) => (
+                    <li
+                      key={`${c.code}-${String(i)}`}
+                      className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-3 py-2"
+                    >
+                      ✕{' '}
+                      {translateApiError(
+                        t,
+                        {
+                          code: c.code,
+                          message: c.message,
+                          ...(c.details ? { details: c.details } : {}),
+                          ...(c.params ? { params: c.params } : {}),
+                        },
+                        locale,
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <MetricTile
+                  label={t('common:routes.forecastPax')}
+                  value={formatIntegerCount(forecast.totals.estimatedPassengers, locale)}
+                />
+                <MetricTile
+                  label={t('common:routes.forecastRev')}
+                  value={formatDecimalCentsString(forecast.totals.estimatedRevenueCents, locale)}
+                />
+                <MetricTile
+                  label={t('common:routes.forecastCost')}
+                  value={formatDecimalCentsString(forecast.totals.estimatedOperatingCostCents, locale)}
+                />
+                <MetricTile
+                  label={t('common:routes.forecastContrib')}
+                  value={formatDecimalCentsString(forecast.totals.estimatedContributionCents, locale)}
+                />
+              </div>
+
+              <div className="mt-4 grid gap-4 lg:grid-cols-2">
+                {demandChartOption && forecast.local24hDemandCurves[0] && (
+                  <div>
+                    <h3 className="mb-1 text-xs font-semibold text-[var(--text-secondary)]">
+                      {t('common:routes.demandChartTitle', {
+                        origin: forecast.local24hDemandCurves[0].originId,
+                        dest: forecast.local24hDemandCurves[0].destinationId,
+                      })}
+                    </h3>
+                    <EChartPanel
+                      option={demandChartOption}
+                      heightPx={220}
+                      ariaLabel={t('common:routes.demandChartTitle', {
+                        origin: forecast.local24hDemandCurves[0].originId,
+                        dest: forecast.local24hDemandCurves[0].destinationId,
+                      })}
+                      testId="forecast-demand-chart"
+                    />
+                  </div>
+                )}
+                {slotChartOption && forecast.airportSlotCurves[0] && (
+                  <div>
+                    <h3 className="mb-1 text-xs font-semibold text-[var(--text-secondary)]">
+                      {t('common:routes.slotChartTitle', {
+                        iata: forecast.airportSlotCurves[0].iataCode,
+                        c60: forecast.airportSlotCurves[0].movementsPerHour,
+                        c15: forecast.airportSlotCurves[0].movementsPer15Minutes,
+                      })}
+                    </h3>
+                    <EChartPanel
+                      option={slotChartOption}
+                      heightPx={220}
+                      ariaLabel={t('common:routes.slotChartTitle', {
+                        iata: forecast.airportSlotCurves[0].iataCode,
+                        c60: forecast.airportSlotCurves[0].movementsPerHour,
+                        c15: forecast.airportSlotCurves[0].movementsPer15Minutes,
+                      })}
+                      testId="forecast-slot-chart"
+                    />
+                  </div>
                 )}
               </div>
 
-              <div className="grid gap-3 lg:grid-cols-2">
-                {resolvedServices.map((svc) => {
-                  const telemetry = svc.dispatchTelemetry;
-                  const origAp = airportById.get(svc.originId);
-                  const destAp = airportById.get(svc.destinationId);
-                  if (!telemetry || !origAp || !destAp) return null;
-
-                  const origPlateau = resolveAirportPlateauCategory(origAp);
-                  const destPlateau = resolveAirportPlateauCategory(destAp);
-                  const fullLoadTelemetry = evaluateLegDispatchTelemetry({
-                    aircraftType: effectiveAircraftType,
-                    cabinConfig: activeAircraftCabinConfig,
-                    maxBoardedPassengers: null,
-                    origin: origAp,
-                    destination: destAp,
-                    distanceMeters: svc.distanceMeters,
-                  });
-                  const capEnabled = svc.maxBoardedPassengers !== null;
-                  const showAutoCapBtn = !fullLoadTelemetry.feasible || !telemetry.feasible;
-                  const impossibleReason = autoCapImpossibleByPair[svc.pairKey];
-
-                  return (
-                    <div
-                      key={svc.pairKey}
-                      data-testid={`leg-envelope-card-${svc.originIata}-${svc.destinationIata}`}
-                      className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="font-mono font-semibold text-slate-100">
-                          {svc.originIata} → {svc.destinationIata}
-                        </div>
-                        <StatusBadge
-                          tone={telemetry.feasible ? 'success' : 'danger'}
-                          label={
-                            telemetry.feasible
-                              ? t('common:routes.envelopeFeasibleBadge')
-                              : t(`common:routes.bottlenecks.${telemetry.bottleneck ?? 'range_exceeded'}`)
-                          }
-                        />
-                      </div>
-
-                      {/* Origin & Destination Airfield Badges */}
-                      <div className="flex flex-wrap gap-2 text-[11px] text-slate-300">
-                        <span className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900/70 px-2 py-0.5">
-                          <span className="font-mono font-semibold text-sky-300">{origAp.iataCode}</span>
-                          <span>
-                            {t('common:routes.airfieldElevRwyBrief', {
-                              elevation: formatIntegerCount(origAp.elevationMeters, locale),
-                              runway: formatIntegerCount(origAp.longestRunwayMeters, locale),
-                            })}
-                          </span>
-                          <StatusBadge
-                            tone={
-                              origPlateau === 'high_plateau'
-                                ? 'danger'
-                                : origPlateau === 'plateau'
-                                  ? 'warning'
-                                  : 'neutral'
-                            }
-                            label={t(`common:airports.plateau.${origPlateau}`)}
-                          />
-                        </span>
-                        <span className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900/70 px-2 py-0.5">
-                          <span className="font-mono font-semibold text-sky-300">{destAp.iataCode}</span>
-                          <span>
-                            {t('common:routes.airfieldElevRwyBrief', {
-                              elevation: formatIntegerCount(destAp.elevationMeters, locale),
-                              runway: formatIntegerCount(destAp.longestRunwayMeters, locale),
-                            })}
-                          </span>
-                          <StatusBadge
-                            tone={
-                              destPlateau === 'high_plateau'
-                                ? 'danger'
-                                : destPlateau === 'plateau'
-                                  ? 'warning'
-                                  : 'neutral'
-                            }
-                            label={t(`common:airports.plateau.${destPlateau}`)}
-                          />
-                        </span>
-                      </div>
-
-                      {/* Directional Passenger Boarding Cap Control */}
-                      <div className="space-y-2 rounded border border-slate-800/90 bg-slate-900/60 p-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="inline-flex items-center gap-1.5 font-medium text-slate-200">
-                            <input
-                              type="checkbox"
-                              data-testid={`leg-cap-toggle-${svc.originIata}-${svc.destinationIata}`}
-                              checked={capEnabled}
-                              onChange={(e) => {
-                                handleServiceOverride(svc.pairKey, {
-                                  maxBoardedPassengers: e.target.checked
-                                    ? telemetry.configuredSeats
-                                    : null,
-                                });
-                              }}
-                            />
-                            <span>
-                              {capEnabled
-                                ? t('common:routes.boardingCapActiveLabel', {
-                                    cap: formatIntegerCount(telemetry.effectivePassengerCap, locale),
-                                    seats: formatIntegerCount(telemetry.configuredSeats, locale),
-                                  })
-                                : t('common:routes.boardingCapUncappedLabel', {
-                                    seats: formatIntegerCount(telemetry.configuredSeats, locale),
-                                  })}
-                            </span>
-                          </label>
-
-                          {showAutoCapBtn && (
-                            <button
-                              type="button"
-                              data-testid={`leg-autocap-btn-${svc.originIata}-${svc.destinationIata}`}
-                              onClick={() => {
-                                handleAutoCapLeg(svc);
-                              }}
-                              className="rounded border border-amber-500/70 bg-amber-950/60 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-900/70"
-                            >
-                              {t('common:routes.autoCapToFitAction')}
-                            </button>
-                          )}
-                        </div>
-
-                        {capEnabled && (
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="range"
-                              min={1}
-                              max={telemetry.configuredSeats}
-                              aria-label={t('common:routes.boardingCapSliderAria', {
-                                origin: svc.originIata,
-                                dest: svc.destinationIata,
-                              })}
-                              data-testid={`leg-cap-slider-${svc.originIata}-${svc.destinationIata}`}
-                              value={telemetry.effectivePassengerCap}
-                              onChange={(e) => {
-                                handleServiceOverride(svc.pairKey, {
-                                  maxBoardedPassengers: Math.max(
-                                    1,
-                                    Math.min(telemetry.configuredSeats, Number(e.target.value) || 1),
-                                  ),
-                                });
-                              }}
-                              className="flex-1 accent-sky-500"
-                            />
-                            <input
-                              type="number"
-                              min={1}
-                              max={telemetry.configuredSeats}
-                              aria-label={t('common:routes.boardingCapInputAria', {
-                                origin: svc.originIata,
-                                dest: svc.destinationIata,
-                              })}
-                              data-testid={`leg-cap-input-${svc.originIata}-${svc.destinationIata}`}
-                              value={telemetry.effectivePassengerCap}
-                              onChange={(e) => {
-                                const parsed = Math.trunc(Number(e.target.value) || 1);
-                                handleServiceOverride(svc.pairKey, {
-                                  maxBoardedPassengers: Math.max(
-                                    1,
-                                    Math.min(telemetry.configuredSeats, parsed),
-                                  ),
-                                });
-                              }}
-                              className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-slate-100"
-                            />
-                          </div>
-                        )}
-
-                        {impossibleReason && (
-                          <p
-                            data-testid={`leg-autocap-impossible-${svc.originIata}-${svc.destinationIata}`}
-                            className="rounded border border-rose-700/70 bg-rose-950/50 px-2 py-1 text-[11px] text-rose-200"
-                          >
-                            ✕{' '}
-                            {t('common:routes.autoCapImpossible', {
-                              reason: t(`common:routes.bottlenecks.${impossibleReason}`),
-                            })}
-                          </p>
-                        )}
-                      </div>
-
-                      {/* Live Dispatch Telemetry Metrics */}
-                      <div className="grid grid-cols-2 gap-2 text-[11px]">
-                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
-                          <div className="text-slate-400">{t('common:routes.telemetryDistance')}</div>
-                          <div
-                            className={`mt-0.5 font-mono font-semibold ${
-                              telemetry.envelope.allowed &&
-                              telemetry.distanceMeters <= telemetry.maxAllowedDistanceMeters
-                                ? 'text-emerald-300'
-                                : 'text-rose-300'
-                            }`}
-                          >
-                            {formatDistanceKm(telemetry.distanceMeters, locale)} /{' '}
-                            {formatDistanceKm(telemetry.maxAllowedDistanceMeters, locale)}
-                          </div>
-                        </div>
-
-                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
-                          <div className="text-slate-400">{t('common:routes.telemetryTowMtow')}</div>
-                          <div className="mt-0.5 font-mono font-semibold text-slate-100">
-                            {telemetry.plannedTowKg !== null
-                              ? `${formatIntegerCount(telemetry.plannedTowKg, locale)} kg`
-                              : '—'}{' '}
-                            /{' '}
-                            {telemetry.effectiveMtowKg !== null
-                              ? `${formatIntegerCount(telemetry.effectiveMtowKg, locale)} kg`
-                              : '—'}
-                          </div>
-                          {telemetry.mtowGoverningLimit && (
-                            <div className="mt-0.5 text-[10px] text-sky-300">
-                              {t(`common:routes.mtowLimit.${telemetry.mtowGoverningLimit}`)}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
-                          <div className="text-slate-400">{t('common:routes.telemetryRunwayTo')}</div>
-                          <div
-                            className={`mt-0.5 font-mono font-semibold ${
-                              telemetry.requiredRunway &&
-                              telemetry.requiredRunway.requiredTakeoffRunwayMeters <=
-                                origAp.longestRunwayMeters
-                                ? 'text-emerald-300'
-                                : 'text-rose-300'
-                            }`}
-                          >
-                            {telemetry.requiredRunway
-                              ? `${formatIntegerCount(telemetry.requiredRunway.requiredTakeoffRunwayMeters, locale)} m`
-                              : '—'}{' '}
-                            / {formatIntegerCount(origAp.longestRunwayMeters, locale)} m
-                          </div>
-                        </div>
-
-                        <div className="rounded border border-slate-800/80 bg-slate-900/50 p-2">
-                          <div className="text-slate-400">{t('common:routes.telemetryRunwayLdg')}</div>
-                          <div
-                            className={`mt-0.5 font-mono font-semibold ${
-                              telemetry.requiredRunway &&
-                              telemetry.requiredRunway.requiredLandingRunwayMeters <=
-                                destAp.longestRunwayMeters
-                                ? 'text-emerald-300'
-                                : 'text-rose-300'
-                            }`}
-                          >
-                            {telemetry.requiredRunway
-                              ? `${formatIntegerCount(telemetry.requiredRunway.requiredLandingRunwayMeters, locale)} m`
-                              : '—'}{' '}
-                            / {formatIntegerCount(destAp.longestRunwayMeters, locale)} m
-                          </div>
-                        </div>
-
-                        <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800/80 bg-slate-900/50 px-2.5 py-1.5">
-                          <span className="text-slate-400">
-                            {t('common:routes.telemetryTripFuel')}
-                          </span>
-                          <span
-                            data-testid={`leg-trip-fuel-${svc.originIata}-${svc.destinationIata}`}
-                            className="font-mono font-semibold text-amber-200"
-                          >
-                            {telemetry.fuelBurn
-                              ? t('common:routes.telemetryTripFuelValue', {
-                                  tripKg: formatIntegerCount(telemetry.fuelBurn.tripFuelBurnKg, locale),
-                                  reserveKg: formatIntegerCount(telemetry.fuelBurn.reserveFuelKg, locale),
-                                })
-                              : '—'}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+              {forecast.occurrences.length > 0 && (
+                <div className="mt-4 overflow-x-auto">
+                  <h3 className="mb-2 text-xs font-semibold text-[var(--text-secondary)]">
+                    {t('common:routes.occTableTitle')}
+                  </h3>
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="py-1.5 pr-3">{t('common:routes.colOccLeg')}</th>
+                        <th className="py-1.5 pr-3">{t('common:routes.colOccLocalDep')}</th>
+                        <th className="py-1.5 pr-3">{t('common:routes.colOccPax')}</th>
+                        <th className="py-1.5 pr-3">{t('common:routes.colOccLf')}</th>
+                        <th className="py-1.5 pr-3">{t('common:routes.colOccRev')}</th>
+                        <th className="py-1.5">{t('common:routes.colOccContrib')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                      {forecast.occurrences.slice(0, 14).map((occ) => (
+                        <tr key={occ.occurrenceId}>
+                          <td className="py-1.5 pr-3 font-mono text-[var(--text-primary)]">
+                            {occ.serviceId} ({occ.originId}→{occ.destinationId})
+                          </td>
+                          <td className="py-1.5 pr-3 font-mono text-[var(--text-secondary)] tabular-nums">
+                            {occ.departureMinute}m
+                          </td>
+                          <td className="py-1.5 pr-3 text-[var(--text-primary)] tabular-nums">
+                            {occ.estimatedBookedSeats} / {occ.capacity}
+                          </td>
+                          <td className="py-1.5 pr-3 text-[var(--text-primary)] tabular-nums">
+                            {formatBpsPercent(occ.estimatedLoadFactorBps, locale)}
+                          </td>
+                          <td className="py-1.5 pr-3 text-[var(--text-primary)] tabular-nums">
+                            {formatDecimalCentsString(occ.estimatedRevenueCents, locale)}
+                          </td>
+                          <td className="py-1.5 text-[var(--text-primary)] tabular-nums">
+                            {formatDecimalCentsString(occ.estimatedContributionCents, locale)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </PanelCard>
           )}
 
-        {/* Auto-Generated Contiguous 2+ Leg Through-Services Table */}
-        <div className="mt-4 border-t border-slate-800 pt-3">
-          <h3 className="mb-2 text-xs font-semibold text-slate-200">
-            {t('common:routes.autoThroughTitle')} ({resolvedThroughOffers.filter((o) => o.enabled).length}/
-            {resolvedThroughOffers.length})
-          </h3>
-          {resolvedThroughOffers.length === 0 ? (
-            <p className="text-xs text-slate-400">{t('common:routes.autoThroughEmpty')}</p>
-          ) : (
+          {/* Auto-Generated Physical Leg Sub-Segments & Through-Services Tables */}
+          <PanelCard
+            title={`${t('common:routes.subSegmentsTitle')} (${String(resolvedServices.length)})`}
+          >
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs" data-testid="route-through-table">
-                <thead className="border-b border-slate-800 text-slate-400">
+              <table className="w-full text-left text-xs" data-testid="route-subsegment-table">
+                <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
                   <tr>
-                    <th className="py-1.5 pr-2">{t('common:routes.colThroughEnable')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colThroughOd')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colThroughId')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colThroughLegs')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colThroughRefFare')}</th>
-                    <th className="py-1.5 pr-2">{t('common:routes.colThroughFareUsd')}</th>
-                    <th className="py-1.5">{t('common:routes.colThroughEligibility')}</th>
+                    <th className="py-1.5 pr-2">{t('common:routes.colSubRoute')}</th>
+                    <th className="py-1.5 pr-2">{t('common:routes.colSubServiceId')}</th>
+                    <th className="py-1.5 pr-2">{t('common:routes.colSubDistanceBlock')}</th>
+                    <th className="py-1.5 pr-2">{t('common:routes.colSubRefFare')}</th>
+                    <th className="py-1.5 pr-2">{t('common:routes.colSubFareUsd')}</th>
+                    <th className="py-1.5">{t('common:routes.colSubStatus')}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {resolvedThroughOffers.map((offer) => (
-                    <tr key={offer.chainKey}>
-                      <td className="py-1.5 pr-2">
-                        <input
-                          type="checkbox"
-                          aria-label={`Include through-service ${offer.originIata} to ${offer.destinationIata}`}
-                          data-testid={`through-toggle-${offer.originIata}-${offer.destinationIata}`}
-                          disabled={!offer.detourValid}
-                          checked={offer.enabled}
-                          onChange={(e) => {
-                            handleThroughOverride(offer.chainKey, { enabled: e.target.checked });
-                          }}
-                        />
-                      </td>
-                      <td className="py-1.5 pr-2 font-mono text-slate-100">
-                        {offer.originIata} → {offer.destinationIata}
-                        <div className="text-[11px] text-slate-400">via {offer.viaIatas.join(', ')}</div>
+                <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                  {resolvedServices.map((svc, idx) => (
+                    <tr key={svc.pairKey}>
+                      <td className="py-1.5 pr-2 font-mono text-[var(--text-primary)]">
+                        {svc.originIata} → {svc.destinationIata}
+                        <div className="mt-0.5">
+                          <StatusBadge
+                            tone={svc.reusedExisting ? 'info' : 'neutral'}
+                            label={
+                              svc.reusedExisting
+                                ? t('common:routes.badgeExistingService')
+                                : t('common:routes.badgeNewService')
+                            }
+                          />
+                        </div>
                       </td>
                       <td className="py-1.5 pr-2">
                         <input
                           type="text"
-                          aria-label={`Through service ID ${offer.originIata}-${offer.destinationIata}`}
-                          data-testid={`through-id-${offer.originIata}-${offer.destinationIata}`}
-                          value={offer.throughServiceId}
+                          aria-label={`Service ID ${svc.originIata}-${svc.destinationIata}`}
+                          data-testid={idx === 0 ? 'route-out-id' : `sub-service-id-${svc.originIata}-${svc.destinationIata}`}
+                          value={svc.serviceId}
                           onChange={(e) => {
-                            handleThroughOverride(offer.chainKey, { throughServiceId: e.target.value });
+                            handleServiceOverride(svc.pairKey, { serviceId: e.target.value });
                           }}
-                          className="w-40 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100"
+                          className="w-36 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"
                         />
                       </td>
-                      <td className="py-1.5 pr-2 font-mono text-[11px] text-slate-300">
-                        {offer.legServiceIds.join(' → ')}
+                      <td className="py-1.5 pr-2 text-[var(--text-secondary)] tabular-nums">
+                        {formatDistanceKm(svc.distanceMeters, locale)} · {svc.blockMinutes}m
                       </td>
-                      <td className="py-1.5 pr-2 text-slate-400">
-                        {formatDecimalCentsString(offer.referenceFareCents, locale)}
+                      <td className="py-1.5 pr-2 text-[var(--text-secondary)] tabular-nums">
+                        {formatDecimalCentsString(svc.referenceFareCents, locale)}
                       </td>
                       <td className="py-1.5 pr-2">
                         <input
                           type="number"
                           min={10}
                           step={5}
-                          aria-label={`Through fare USD ${offer.originIata}-${offer.destinationIata}`}
-                          data-testid={`through-fare-${offer.originIata}-${offer.destinationIata}`}
-                          value={offer.fareDollars}
+                          aria-label={`Fare USD ${svc.originIata}-${svc.destinationIata}`}
+                          data-testid={idx === 0 ? 'route-fare' : `sub-service-fare-${svc.originIata}-${svc.destinationIata}`}
+                          value={svc.fareDollars}
                           onChange={(e) => {
-                            handleThroughOverride(offer.chainKey, { fareDollars: e.target.value });
+                            handleServiceOverride(svc.pairKey, { fareDollars: e.target.value });
                           }}
-                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                          className="w-24 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)] tabular-nums"
                         />
                       </td>
                       <td className="py-1.5">
-                        {!offer.detourValid ? (
-                          <StatusBadge
-                            tone="danger"
-                            label={t('common:routes.throughDetourExceeded', {
-                              ratio: offer.detourRatio.toFixed(2),
-                            })}
-                          />
-                        ) : offer.dwellExceedsMax ? (
-                          <StatusBadge tone="warning" label={t('common:routes.throughDwellTooLong')} />
+                        {svc.issues.length === 0 ? (
+                          <StatusBadge tone="success" label={t('common:routes.badgeFeasible')} />
                         ) : (
-                          <StatusBadge
-                            tone="success"
-                            label={t('common:routes.throughEligibleBadge', {
-                              ratio: offer.detourRatio.toFixed(2),
-                            })}
-                          />
+                          <div className="flex flex-wrap gap-1">
+                            {svc.issues.map((iss, i) => (
+                              <StatusBadge
+                                key={`${iss.kind}-${String(i)}`}
+                                tone="danger"
+                                label={
+                                  iss.kind === 'RANGE_EXCEEDED'
+                                    ? t('common:routes.issueRangeExceeded')
+                                    : iss.kind === 'RUNWAY_TOO_SHORT'
+                                      ? t('common:routes.issueRunwayTooShort', { iata: iss.airportCode ?? '' })
+                                      : iss.kind === 'MZFW_EXCEEDED'
+                                        ? t('common:routes.issueMzfwExceeded')
+                                        : iss.kind === 'MLW_OR_DEST_RUNWAY'
+                                          ? t('common:routes.issueMlwOrDestRunway', { iata: iss.airportCode ?? '' })
+                                          : iss.kind === 'MTOW_OR_ORIGIN_RUNWAY'
+                                            ? t('common:routes.issueMtowOrOriginRunway', { iata: iss.airportCode ?? '' })
+                                            : t('common:routes.issueZeroSlots', { iata: iss.airportCode ?? '' })
+                                }
+                              />
+                            ))}
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -1878,412 +1508,803 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 </tbody>
               </table>
             </div>
-          )}
-        </div>
 
-        {/* Actions */}
-        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
-          <button
-            type="button"
-            data-testid="route-autospace-btn"
-            onClick={handleProposeAutoSpace}
-            className="rounded-lg border border-indigo-500/70 bg-indigo-950/60 px-3 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/70"
-          >
-            {t('common:routes.autoSpaceAction')}
-          </button>
-          <button
-            type="button"
-            data-testid="route-forecast-btn"
-            disabled={forecastMutation.isPending}
-            onClick={() => {
-              void handlePreviewForecast();
-            }}
-            className="rounded-lg border border-sky-500/70 bg-sky-950/60 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
-          >
-            {forecastMutation.isPending ? t('common:routes.forecasting') : t('common:routes.forecastAction')}
-          </button>
-          <button
-            type="button"
-            data-testid="route-submit-btn"
-            disabled={submitMutation.isPending}
-            onClick={() => {
-              void handleSubmitBatch();
-            }}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-          >
-            {submitMutation.isPending ? t('common:routes.submitting') : t('common:routes.submitBatchAction')}
-          </button>
-        </div>
-
-        {/* Auto-Space Proposal Review Card (never silently applies!) */}
-        {proposal && (
-          <div
-            data-testid="autospace-proposal-card"
-            className="mt-3 rounded-lg border border-indigo-600/60 bg-indigo-950/40 p-3 text-xs"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <strong className="text-indigo-200">{t('common:routes.autoSpaceProposalTitle')}</strong>
-              <button
-                type="button"
-                data-testid="autospace-apply-btn"
-                onClick={handleApplyProposal}
-                className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-500"
-              >
-                {t('common:routes.autoSpaceApplyAction')}
-              </button>
-            </div>
-            <p className="mt-1 text-slate-300">
-              {proposal.proposedDayPattern} ({proposal.rotationsPerWeek}x/wk) ·{' '}
-              {String(proposal.proposedLocalHour).padStart(2, '0')}:
-              {String(proposal.proposedLocalMinute).padStart(2, '0')} ·{' '}
-              {t('common:routes.ganttMaintOk', { minutes: proposal.maxBaseMaintenanceGapMinutes })}
-            </p>
-            <p className="mt-1 text-[11px] text-slate-400">{t('common:routes.autoSpaceNote')}</p>
-          </div>
-        )}
-      </PanelCard>
-
-      {/* Weekly 10,080-Minute Aircraft Gantt Timeline */}
-      <PanelCard
-        title={t('common:routes.ganttTitle')}
-        testId="aircraft-gantt-panel"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge
-              tone={ganttLayout.meetsMaintenanceRequirement ? 'success' : 'danger'}
-              label={
-                ganttLayout.meetsMaintenanceRequirement
-                  ? t('common:routes.ganttMaintOk', { minutes: ganttLayout.maxBaseMaintenanceGapMinutes })
-                  : t('common:routes.ganttMaintFail', { minutes: ganttLayout.maxBaseMaintenanceGapMinutes })
-              }
-            />
-            {ganttLayout.bars.some((b) => b.wrapsWeekBoundary) && (
-              <StatusBadge tone="info" label={t('common:routes.ganttWrapBadge')} />
-            )}
-          </div>
-        }
-      >
-        {ganttLayout.bars.length === 0 ? (
-          <p className="text-sm text-slate-400">{t('common:routes.ganttEmpty')}</p>
-        ) : (
-          <div className="space-y-1.5 overflow-x-auto" data-testid="aircraft-gantt-grid">
-            <div className="min-w-[600px]">
-              <div className="mb-1 flex items-center text-[10px] text-slate-400">
-                <div className="w-14 shrink-0" />
-                <div className="flex flex-1 justify-between px-1 font-mono">
-                  <span>00:00Z</span>
-                  <span>06:00Z</span>
-                  <span>12:00Z</span>
-                  <span>18:00Z</span>
-                  <span>24:00Z</span>
-                </div>
-              </div>
-              {DAY_KEYS.map((dayKey, dayIdx) => {
-                const dayBars = ganttLayout.bars.filter((b) => b.dayIndex === dayIdx);
-                return (
-                  <div key={dayKey} className="mb-1 flex items-center gap-2">
-                    <div className="w-12 shrink-0 text-xs font-medium text-slate-300">
-                      {t(`common:time.daysShort.${dayKey}`)}
-                    </div>
-                    <div className="relative h-7 flex-1 overflow-hidden rounded border border-slate-800 bg-slate-950/80">
-                      {dayBars.map((bar) => {
-                        const leftPct = (bar.startMinOfDay / 1440) * 100;
-                        const widthPct = Math.max(0.8, ((bar.endMinOfDay - bar.startMinOfDay) / 1440) * 100);
-                        return (
-                          <div
-                            key={bar.id}
-                            title={`${bar.label} (${bar.rotationId})`}
-                            className={`absolute top-0.5 bottom-0.5 flex items-center overflow-hidden rounded px-1 text-[10px] font-medium whitespace-nowrap ${
-                              bar.kind === 'leg'
-                                ? 'bg-sky-600/90 text-white'
-                                : 'bg-amber-500/70 text-slate-950'
-                            }`}
-                            style={{ left: `${leftPct.toFixed(2)}%`, width: `${widthPct.toFixed(2)}%` }}
-                          >
-                            <span className="truncate">{bar.label}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-              <div className="mt-2 flex items-center gap-4 text-[11px] text-slate-400">
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block h-2.5 w-3 rounded bg-sky-600" />
-                  {t('common:routes.ganttLegendLeg')}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block h-2.5 w-3 rounded bg-amber-500" />
-                  {t('common:routes.ganttLegendTurn')}
-                </span>
-              </div>
-            </div>
-          </div>
-        )}
-      </PanelCard>
-
-      {/* Non-Mutating Live Forecast Preview */}
-      {forecast && (
-        <PanelCard
-          title={t('common:routes.forecastTitle')}
-          testId="forecast-preview-panel"
-          actions={
-            <StatusBadge
-              tone={forecast.valid ? 'success' : 'danger'}
-              label={
-                forecast.valid
-                  ? t('common:routes.forecastValidBadge')
-                  : t('common:routes.forecastInvalidBadge')
-              }
-            />
-          }
-        >
-          <p
-            className="mb-3 rounded border border-amber-700/50 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
-            data-testid="forecast-disclaimer"
-          >
-            ▲ {t('common:forecast.estimateDisclaimer')}
-          </p>
-
-          {forecast.conflicts.length > 0 && (
-            <ul className="mb-3 space-y-1.5 text-xs text-rose-200" data-testid="forecast-conflicts">
-              {forecast.conflicts.map((c, i) => (
-                <li
-                  key={`${c.code}-${String(i)}`}
-                  className="rounded border border-rose-700/60 bg-rose-950/60 px-3 py-2"
-                >
-                  ✕{' '}
-                  {translateApiError(
-                    t,
-                    {
-                      code: c.code,
-                      message: c.message,
-                      ...(c.details ? { details: c.details } : {}),
-                      ...(c.params ? { params: c.params } : {}),
-                    },
-                    locale,
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <MetricTile
-              label={t('common:routes.forecastPax')}
-              value={formatIntegerCount(forecast.totals.estimatedPassengers, locale)}
-            />
-            <MetricTile
-              label={t('common:routes.forecastRev')}
-              value={formatDecimalCentsString(forecast.totals.estimatedRevenueCents, locale)}
-            />
-            <MetricTile
-              label={t('common:routes.forecastCost')}
-              value={formatDecimalCentsString(forecast.totals.estimatedOperatingCostCents, locale)}
-            />
-            <MetricTile
-              label={t('common:routes.forecastContrib')}
-              value={formatDecimalCentsString(forecast.totals.estimatedContributionCents, locale)}
-            />
-          </div>
-
-          <div className="mt-4 grid gap-4 lg:grid-cols-2">
-            {demandChartOption && forecast.local24hDemandCurves[0] && (
-              <div>
-                <h3 className="mb-1 text-xs font-semibold text-slate-300">
-                  {t('common:routes.demandChartTitle', {
-                    origin: forecast.local24hDemandCurves[0].originId,
-                    dest: forecast.local24hDemandCurves[0].destinationId,
-                  })}
-                </h3>
-                <EChartPanel
-                  option={demandChartOption}
-                  heightPx={220}
-                  ariaLabel={t('common:routes.demandChartTitle', {
-                    origin: forecast.local24hDemandCurves[0].originId,
-                    dest: forecast.local24hDemandCurves[0].destinationId,
-                  })}
-                  testId="forecast-demand-chart"
-                />
-              </div>
-            )}
-            {slotChartOption && forecast.airportSlotCurves[0] && (
-              <div>
-                <h3 className="mb-1 text-xs font-semibold text-slate-300">
-                  {t('common:routes.slotChartTitle', {
-                    iata: forecast.airportSlotCurves[0].iataCode,
-                    c60: forecast.airportSlotCurves[0].movementsPerHour,
-                    c15: forecast.airportSlotCurves[0].movementsPer15Minutes,
-                  })}
-                </h3>
-                <EChartPanel
-                  option={slotChartOption}
-                  heightPx={220}
-                  ariaLabel={t('common:routes.slotChartTitle', {
-                    iata: forecast.airportSlotCurves[0].iataCode,
-                    c60: forecast.airportSlotCurves[0].movementsPerHour,
-                    c15: forecast.airportSlotCurves[0].movementsPer15Minutes,
-                  })}
-                  testId="forecast-slot-chart"
-                />
-              </div>
-            )}
-          </div>
-
-          {forecast.occurrences.length > 0 && (
-            <div className="mt-4 overflow-x-auto">
-              <h3 className="mb-2 text-xs font-semibold text-slate-300">{t('common:routes.occTableTitle')}</h3>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-1.5 pr-3">{t('common:routes.colOccLeg')}</th>
-                    <th className="py-1.5 pr-3">{t('common:routes.colOccLocalDep')}</th>
-                    <th className="py-1.5 pr-3">{t('common:routes.colOccPax')}</th>
-                    <th className="py-1.5 pr-3">{t('common:routes.colOccLf')}</th>
-                    <th className="py-1.5 pr-3">{t('common:routes.colOccRev')}</th>
-                    <th className="py-1.5">{t('common:routes.colOccContrib')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {forecast.occurrences.slice(0, 14).map((occ) => (
-                    <tr key={occ.occurrenceId}>
-                      <td className="py-1.5 pr-3 font-mono text-slate-200">
-                        {occ.serviceId} ({occ.originId}→{occ.destinationId})
-                      </td>
-                      <td className="py-1.5 pr-3 font-mono text-slate-300">{occ.departureMinute}m</td>
-                      <td className="py-1.5 pr-3 text-slate-200">
-                        {occ.estimatedBookedSeats} / {occ.capacity}
-                      </td>
-                      <td className="py-1.5 pr-3 text-slate-200">
-                        {formatBpsPercent(occ.estimatedLoadFactorBps, locale)}
-                      </td>
-                      <td className="py-1.5 pr-3 text-slate-200">
-                        {formatDecimalCentsString(occ.estimatedRevenueCents, locale)}
-                      </td>
-                      <td className="py-1.5 text-slate-200">
-                        {formatDecimalCentsString(occ.estimatedContributionCents, locale)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </PanelCard>
-      )}
-
-      {/* Existing Persisted Services & Through-Services (Effective-Dated Discontinuation) */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <PanelCard title={t('common:routes.existingServicesTitle')}>
-          {ownServices.length === 0 ? (
-            <p className="text-xs text-slate-400">{t('common:routes.noServices')}</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs" data-testid="existing-services-table">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-1.5 pr-2">{t('common:airports.colService')}</th>
-                    <th className="py-1.5 pr-2">{t('common:airports.colRoute')}</th>
-                    <th className="py-1.5 pr-2">{t('common:airports.colFare')}</th>
-                    <th className="py-1.5 pr-2">{t('common:airports.colStatus')}</th>
-                    <th className="py-1.5">{t('common:fleet.colAction')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {ownServices.map((svc) => (
-                    <tr key={svc.id}>
-                      <td className="py-1.5 pr-2 font-mono text-slate-200">
-                        <div>{svc.id}</div>
-                        {svc.maxBoardedPassengers !== undefined && svc.maxBoardedPassengers !== null && (
-                          <div className="mt-0.5">
-                            <StatusBadge
-                              tone="warning"
-                              label={t('common:routes.serviceCapBadge', {
-                                cap: formatIntegerCount(svc.maxBoardedPassengers, locale),
-                              })}
+            <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+              <h3 className="mb-2 text-xs font-semibold text-[var(--text-primary)]">
+                {t('common:routes.autoThroughTitle')} ({resolvedThroughOffers.filter((o) => o.enabled).length}/
+                {resolvedThroughOffers.length})
+              </h3>
+              {resolvedThroughOffers.length === 0 ? (
+                <p className="text-xs text-[var(--text-secondary)]">{t('common:routes.autoThroughEmpty')}</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs" data-testid="route-through-table">
+                    <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="py-1.5 pr-2">{t('common:routes.colThroughEnable')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colThroughOd')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colThroughId')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colThroughLegs')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colThroughRefFare')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colThroughFareUsd')}</th>
+                        <th className="py-1.5">{t('common:routes.colThroughEligibility')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                      {resolvedThroughOffers.map((offer) => (
+                        <tr key={offer.chainKey}>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="checkbox"
+                              aria-label={`Include through-service ${offer.originIata} to ${offer.destinationIata}`}
+                              data-testid={`through-toggle-${offer.originIata}-${offer.destinationIata}`}
+                              disabled={!offer.detourValid}
+                              checked={offer.enabled}
+                              onChange={(e) => {
+                                handleThroughOverride(offer.chainKey, { enabled: e.target.checked });
+                              }}
                             />
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-1.5 pr-2 text-slate-300">
-                        {svc.originId} → {svc.destinationId}
-                      </td>
-                      <td className="py-1.5 pr-2 text-slate-200">
-                        {formatDecimalCentsString(svc.fareCents, locale)}
-                      </td>
-                      <td className="py-1.5 pr-2">
-                        <StatusBadge
-                          tone={svc.lifecycle === 'active' ? 'success' : 'warning'}
-                          label={t(`common:lifecycle.${svc.lifecycle}`)}
-                        />
-                      </td>
-                      <td className="py-1.5">
-                        {svc.lifecycle === 'active' && (
+                          </td>
+                          <td className="py-1.5 pr-2 font-mono text-[var(--text-primary)]">
+                            {offer.originIata} → {offer.destinationIata}
+                            <div className="text-[11px] text-[var(--text-secondary)]">
+                              via {offer.viaIatas.join(', ')}
+                            </div>
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="text"
+                              aria-label={`Through service ID ${offer.originIata}-${offer.destinationIata}`}
+                              data-testid={`through-id-${offer.originIata}-${offer.destinationIata}`}
+                              value={offer.throughServiceId}
+                              onChange={(e) => {
+                                handleThroughOverride(offer.chainKey, { throughServiceId: e.target.value });
+                              }}
+                              className="w-40 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"
+                            />
+                          </td>
+                          <td className="py-1.5 pr-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                            {offer.legServiceIds.join(' → ')}
+                          </td>
+                          <td className="py-1.5 pr-2 text-[var(--text-secondary)] tabular-nums">
+                            {formatDecimalCentsString(offer.referenceFareCents, locale)}
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="number"
+                              min={10}
+                              step={5}
+                              aria-label={`Through fare USD ${offer.originIata}-${offer.destinationIata}`}
+                              data-testid={`through-fare-${offer.originIata}-${offer.destinationIata}`}
+                              value={offer.fareDollars}
+                              onChange={(e) => {
+                                handleThroughOverride(offer.chainKey, { fareDollars: e.target.value });
+                              }}
+                              className="w-24 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)] tabular-nums"
+                            />
+                          </td>
+                          <td className="py-1.5">
+                            {!offer.detourValid ? (
+                              <StatusBadge
+                                tone="danger"
+                                label={t('common:routes.throughDetourExceeded', {
+                                  ratio: offer.detourRatio.toFixed(2),
+                                })}
+                              />
+                            ) : offer.dwellExceedsMax ? (
+                              <StatusBadge tone="warning" label={t('common:routes.throughDwellTooLong')} />
+                            ) : (
+                              <StatusBadge
+                                tone="success"
+                                label={t('common:routes.throughEligibleBadge', {
+                                  ratio: offer.detourRatio.toFixed(2),
+                                })}
+                              />
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </PanelCard>
+        </div>
+
+        {/* Right Side Inspector: Stop-Chain / Time-Lock / Flight Envelope */}
+        <div className="space-y-4 xl:col-span-5">
+          <PanelCard
+            title={
+              draft.structureMode === 'chain'
+                ? t('common:routes.stopChainTitle')
+                : t('common:routes.customLegsTitle')
+            }
+            testId="route-inspector-panel"
+            actions={
+              draft.structureMode === 'chain' ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    id="route-loop-pattern"
+                    data-testid="route-loop-pattern"
+                    aria-label={t('common:routes.loopPatternLabel')}
+                    value={draft.loopPattern}
+                    onChange={(e) => {
+                      patchDraft({ loopPattern: e.target.value as RouteLoopPattern });
+                    }}
+                    className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="out_and_back">{t('common:routes.loopOutAndBack')}</option>
+                    <option value="circular">{t('common:routes.loopCircular')}</option>
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="route-customize-legs-btn"
+                    onClick={handleSwitchToCustomLegs}
+                    className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    {t('common:routes.customizeLegsAction')}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="route-add-custom-leg-btn"
+                  onClick={handleAddCustomLeg}
+                  className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-semibold"
+                >
+                  + {t('common:routes.addCustomLegAction')}
+                </button>
+              )
+            }
+          >
+            {draft.structureMode === 'chain' ? (
+              <div className="space-y-2" data-testid="stop-chain-builder">
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {effectiveStopIds.map((stopId, idx) => (
+                    <div
+                      key={`stop-${String(idx)}`}
+                      className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]/70 p-2"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-1">
+                        <label
+                          htmlFor={`route-stop-${String(idx)}`}
+                          className="text-[11px] font-medium text-[var(--text-secondary)]"
+                        >
+                          {idx === 0
+                            ? t('common:routes.stopBaseBadge')
+                            : t('common:routes.stopLabel', { index: idx + 1 })}
+                        </label>
+                        {idx >= 2 && (
                           <button
                             type="button"
+                            data-testid={`route-remove-stop-${String(idx)}`}
                             onClick={() => {
-                              void handleCancelService(svc.id);
+                              handleRemoveStop(idx);
                             }}
-                            className="rounded border border-rose-600/70 bg-rose-950/50 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-900/60"
+                            className="text-[11px] text-[#F4B6B6] hover:underline"
                           >
-                            {t('common:routes.cancelServiceAction')}
+                            {t('common:routes.removeStopAction')}
                           </button>
                         )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </PanelCard>
-
-        <PanelCard title={t('common:routes.existingThroughTitle')}>
-          {ownThrough.length === 0 ? (
-            <p className="text-xs text-slate-400">{t('common:routes.noThroughServices')}</p>
-          ) : (
-            <ul className="space-y-1.5 text-xs" data-testid="existing-through-list">
-              {ownThrough.map((ts) => (
-                <li
-                  key={ts.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/60 px-2.5 py-1.5"
-                >
-                  <div>
-                    <div className="font-mono font-semibold text-slate-100">
-                      {ts.id} ({formatDecimalCentsString(ts.fareCents, locale)})
-                    </div>
-                    <div className="font-mono text-[11px] text-slate-400">
-                      {ts.legServiceIds.join(' → ')}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <StatusBadge
-                      tone={ts.lifecycle === 'active' ? 'success' : 'warning'}
-                      label={t(`common:lifecycle.${ts.lifecycle}`)}
-                    />
-                    {ts.lifecycle === 'active' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void handleCancelThroughService(ts.id);
+                      </div>
+                      <select
+                        id={`route-stop-${String(idx)}`}
+                        data-testid={idx === 1 ? 'route-destination' : `route-stop-${String(idx)}`}
+                        disabled={
+                          idx === 0 &&
+                          draft.assignmentMode === 'existing' &&
+                          (selectedAircraft !== null || selectedPlannedAircraft !== null)
+                        }
+                        value={stopId}
+                        onChange={(e) => {
+                          handleStopChange(idx, e.target.value);
                         }}
-                        className="rounded border border-rose-600/70 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-900/60"
+                        className="w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)] disabled:opacity-70"
                       >
-                        {t('common:routes.cancelThroughAction')}
-                      </button>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </PanelCard>
+                        {(idx === 0 ? ownedBaseAirports : airports).map((ap) => (
+                          <option key={ap.id} value={ap.id}>
+                            {ap.iataCode} — {ap.name} ({ap.region})
+                          </option>
+                        ))}
+                      </select>
+                      {(() => {
+                        const stopAp = airportById.get(stopId);
+                        if (!stopAp) return null;
+                        const plateau = resolveAirportPlateauCategory(stopAp);
+                        return (
+                          <div
+                            data-testid={`route-stop-airfield-${String(idx)}`}
+                            className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+                          >
+                            <StatusBadge
+                              tone={
+                                plateau === 'high_plateau'
+                                  ? 'danger'
+                                  : plateau === 'plateau'
+                                    ? 'warning'
+                                    : 'neutral'
+                              }
+                              label={t(`common:airports.plateau.${plateau}`)}
+                            />
+                            <span className="tabular-nums">
+                              {t('common:routes.airfieldElevRwyBrief', {
+                                elevation: formatIntegerCount(stopAp.elevationMeters, locale),
+                                runway: formatIntegerCount(stopAp.longestRunwayMeters, locale),
+                              })}
+                            </span>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  ))}
+                  {effectiveStopIds.length < 5 && (
+                    <button
+                      type="button"
+                      data-testid="route-add-stop-btn"
+                      onClick={handleAddStop}
+                      className="flex min-h-[68px] items-center justify-center rounded-[4px] border border-dashed border-[var(--accent-border)] bg-[var(--accent-soft)] p-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)]/80"
+                    >
+                      + {t('common:routes.addStopAction')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div data-testid="custom-legs-builder">
+                {customLoopBroken && (
+                  <p className="mb-2 rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/12 px-2.5 py-1.5 text-xs text-[#EDD49F]">
+                    ▲ {t('common:routes.customLoopWarning', { base: effectiveBaseAirportId })}
+                  </p>
+                )}
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="py-1.5 pr-2">{t('common:routes.colLegOrder')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colLegOrigin')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colLegDest')}</th>
+                        <th className="py-1.5 pr-2">{t('common:routes.colLegDwell')}</th>
+                        <th className="py-1.5">{t('common:fleet.colAction')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                      {draft.customLegs.map((leg, idx) => (
+                        <tr key={leg.id}>
+                          <td className="py-1.5 pr-2 font-mono text-[var(--text-secondary)]">L{idx + 1}</td>
+                          <td className="py-1.5 pr-2">
+                            <select
+                              aria-label={`Leg ${String(idx + 1)} origin`}
+                              value={leg.originId}
+                              onChange={(e) => {
+                                handleUpdateCustomLeg(leg.id, { originId: e.target.value });
+                              }}
+                              className="w-28 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-1.5 py-1 text-xs text-[var(--text-primary)]"
+                            >
+                              {airports.map((ap) => (
+                                <option key={ap.id} value={ap.id}>
+                                  {ap.iataCode} — {ap.name}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <select
+                              aria-label={`Leg ${String(idx + 1)} destination`}
+                              value={leg.destinationId}
+                              onChange={(e) => {
+                                handleUpdateCustomLeg(leg.id, { destinationId: e.target.value });
+                              }}
+                              className="w-28 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-1.5 py-1 text-xs text-[var(--text-primary)]"
+                            >
+                              {airports.map((ap) => (
+                                <option key={ap.id} value={ap.id}>
+                                  {ap.iataCode} — {ap.name}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="number"
+                              min={minTurnaround}
+                              max={360}
+                              value={leg.dwellMinutes}
+                              onChange={(e) => {
+                                handleUpdateCustomLeg(leg.id, {
+                                  dwellMinutes: Math.max(minTurnaround, Number(e.target.value) || minTurnaround),
+                                });
+                              }}
+                              className="w-16 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-1.5 py-1 text-xs text-[var(--text-primary)] tabular-nums"
+                            />
+                          </td>
+                          <td className="py-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleRemoveCustomLeg(leg.id);
+                              }}
+                              className="rounded-[4px] border border-[var(--status-negative)]/55 px-2 py-0.5 text-[11px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/15"
+                            >
+                              {t('common:routes.removeCustomLegAction')}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Local Time Lock + Day Pattern + Dwell + Effective Minute */}
+            <div className="mt-4 grid gap-2.5 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="route-lock-mode" className="block text-xs text-[var(--text-secondary)]">
+                  {t('common:routes.lockModeLabel')}
+                </label>
+                <select
+                  id="route-lock-mode"
+                  data-testid="route-lock-mode"
+                  value={draft.lockMode}
+                  onChange={(e) => {
+                    patchDraft({ lockMode: e.target.value as TimeLockMode });
+                  }}
+                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="departure">{t('common:routes.lockDeparture')}</option>
+                  <option value="arrival">{t('common:routes.lockArrival')}</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="route-locked-hour" className="block text-xs text-[var(--text-secondary)]">
+                  {t('common:routes.lockedTimeLabel')}
+                </label>
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    id="route-locked-hour"
+                    data-testid="route-locked-hour"
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={draft.lockedLocalHour}
+                    onChange={(e) => {
+                      const h = Math.max(0, Math.min(23, Number(e.target.value) || 0));
+                      patchDraft({ lockedLocalHour: h });
+                    }}
+                    className="w-1/2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
+                  />
+                  <input
+                    id="route-locked-minute"
+                    aria-label="Locked local minute"
+                    type="number"
+                    min={0}
+                    max={55}
+                    step={5}
+                    value={draft.lockedLocalMinute}
+                    onChange={(e) => {
+                      const m = Math.max(0, Math.min(59, Number(e.target.value) || 0));
+                      patchDraft({ lockedLocalMinute: m });
+                    }}
+                    className="w-1/2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="route-day-pattern" className="block text-xs text-[var(--text-secondary)]">
+                  {t('common:routes.dayPatternLabel')}
+                </label>
+                <select
+                  id="route-day-pattern"
+                  data-testid="route-day-pattern"
+                  value={draft.dayPattern}
+                  onChange={(e) => {
+                    patchDraft({ dayPattern: e.target.value as DayPatternKind });
+                  }}
+                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="daily">{t('common:routes.patternDaily')}</option>
+                  <option value="weekday">{t('common:routes.patternWeekday')}</option>
+                  <option value="custom">{t('common:routes.patternCustom')}</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label htmlFor="route-dwell" className="block text-xs text-[var(--text-secondary)]">
+                    {t('common:routes.dwellMinutesLabel')}
+                  </label>
+                  <input
+                    id="route-dwell"
+                    data-testid="route-dwell"
+                    type="number"
+                    min={minTurnaround}
+                    max={360}
+                    value={draft.dwellMinutes}
+                    onChange={(e) => {
+                      patchDraft({
+                        dwellMinutes: Math.max(minTurnaround, Number(e.target.value) || minTurnaround),
+                      });
+                    }}
+                    className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="route-effective-min" className="block text-xs text-[var(--text-secondary)]">
+                    {t('common:routes.effectiveFromLabel')}
+                  </label>
+                  <input
+                    id="route-effective-min"
+                    data-testid="route-effective-min"
+                    type="number"
+                    min={0}
+                    placeholder={String(defaultSafeEffective)}
+                    value={draft.effectiveFromMinute}
+                    onChange={(e) => {
+                      patchDraft({ effectiveFromMinute: e.target.value });
+                    }}
+                    className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {anyIntermediateDwellTooLong && (
+              <p
+                data-testid="dwell-through-warning"
+                className="mt-2 rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/12 px-3 py-1.5 text-xs text-[#EDD49F]"
+              >
+                ▲ {t('common:routes.dwellThroughWarning')}
+              </p>
+            )}
+
+            {draft.dayPattern === 'custom' && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {DAY_KEYS.map((key, idx) => (
+                  <label key={key} className="inline-flex items-center gap-1 text-xs text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={draft.customDays[idx] ?? false}
+                      onChange={(e) => {
+                        const next = [...draft.customDays] as [
+                          boolean,
+                          boolean,
+                          boolean,
+                          boolean,
+                          boolean,
+                          boolean,
+                          boolean,
+                        ];
+                        next[idx] = e.target.checked;
+                        patchDraft({ customDays: next });
+                      }}
+                    />
+                    <span>{t(`common:time.daysShort.${key}`)}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            {derivedSampleTimes && (
+              <p className="mt-2.5 text-xs text-[var(--accent)] tabular-nums" data-testid="derived-times-summary">
+                {t('common:routes.derivedTimesSummary', derivedSampleTimes)}
+              </p>
+            )}
+            <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+              {t('common:routes.effectiveDefaultHint', {
+                minute: defaultSafeEffective,
+                unfrozen: earliestUnfrozen,
+              })}{' '}
+              · {t('common:time.fixedStandardTimeBadge')}
+            </p>
+          </PanelCard>
+
+          {/* Live Payload-Range Envelope, Airfield Constraints & Passenger Boarding Cap */}
+          {effectiveAircraftType &&
+            hasRealAircraftPhysics(effectiveAircraftType) &&
+            resolvedServices.length > 0 && (
+              <PanelCard
+                title={t('common:routes.envelopeSectionTitle')}
+                testId="route-physics-panel"
+                actions={
+                  effectiveAircraftType.highPlateauCertified ? (
+                    <StatusBadge tone="info" label={t('common:routes.highPlateauCertifiedInfo')} />
+                  ) : (
+                    <StatusBadge
+                      tone="neutral"
+                      label={t('common:routes.highPlateauNotCertifiedInfo')}
+                    />
+                  )
+                }
+              >
+                <p className="mb-3 text-[11px] text-[var(--text-secondary)]">
+                  {t('common:routes.envelopeSectionHint')}
+                </p>
+
+                <div className="space-y-3">
+                  {resolvedServices.map((svc) => {
+                    const telemetry = svc.dispatchTelemetry;
+                    const origAp = airportById.get(svc.originId);
+                    const destAp = airportById.get(svc.destinationId);
+                    if (!telemetry || !origAp || !destAp) return null;
+
+                    const origPlateau = resolveAirportPlateauCategory(origAp);
+                    const destPlateau = resolveAirportPlateauCategory(destAp);
+                    const fullLoadTelemetry = evaluateLegDispatchTelemetry({
+                      aircraftType: effectiveAircraftType,
+                      cabinConfig: activeAircraftCabinConfig,
+                      maxBoardedPassengers: null,
+                      origin: origAp,
+                      destination: destAp,
+                      distanceMeters: svc.distanceMeters,
+                    });
+                    const capEnabled = svc.maxBoardedPassengers !== null;
+                    const showAutoCapBtn = !fullLoadTelemetry.feasible || !telemetry.feasible;
+                    const impossibleReason = autoCapImpossibleByPair[svc.pairKey];
+
+                    return (
+                      <div
+                        key={svc.pairKey}
+                        data-testid={`leg-envelope-card-${svc.originIata}-${svc.destinationIata}`}
+                        className="space-y-2.5 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]/80 p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-mono font-semibold text-[var(--text-primary)]">
+                            {svc.originIata} → {svc.destinationIata}
+                          </div>
+                          <StatusBadge
+                            tone={telemetry.feasible ? 'success' : 'danger'}
+                            label={
+                              telemetry.feasible
+                                ? t('common:routes.envelopeFeasibleBadge')
+                                : t(`common:routes.bottlenecks.${telemetry.bottleneck ?? 'range_exceeded'}`)
+                            }
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                          <span className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5">
+                            <span className="font-mono font-semibold text-[var(--accent)]">{origAp.iataCode}</span>
+                            <span className="tabular-nums">
+                              {t('common:routes.airfieldElevRwyBrief', {
+                                elevation: formatIntegerCount(origAp.elevationMeters, locale),
+                                runway: formatIntegerCount(origAp.longestRunwayMeters, locale),
+                              })}
+                            </span>
+                            <StatusBadge
+                              tone={
+                                origPlateau === 'high_plateau'
+                                  ? 'danger'
+                                  : origPlateau === 'plateau'
+                                    ? 'warning'
+                                    : 'neutral'
+                              }
+                              label={t(`common:airports.plateau.${origPlateau}`)}
+                            />
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5">
+                            <span className="font-mono font-semibold text-[var(--accent)]">{destAp.iataCode}</span>
+                            <span className="tabular-nums">
+                              {t('common:routes.airfieldElevRwyBrief', {
+                                elevation: formatIntegerCount(destAp.elevationMeters, locale),
+                                runway: formatIntegerCount(destAp.longestRunwayMeters, locale),
+                              })}
+                            </span>
+                            <StatusBadge
+                              tone={
+                                destPlateau === 'high_plateau'
+                                  ? 'danger'
+                                  : destPlateau === 'plateau'
+                                    ? 'warning'
+                                    : 'neutral'
+                              }
+                              label={t(`common:airports.plateau.${destPlateau}`)}
+                            />
+                          </span>
+                        </div>
+
+                        <div className="space-y-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                              <input
+                                type="checkbox"
+                                data-testid={`leg-cap-toggle-${svc.originIata}-${svc.destinationIata}`}
+                                checked={capEnabled}
+                                onChange={(e) => {
+                                  handleServiceOverride(svc.pairKey, {
+                                    maxBoardedPassengers: e.target.checked
+                                      ? telemetry.configuredSeats
+                                      : null,
+                                  });
+                                }}
+                              />
+                              <span>
+                                {capEnabled
+                                  ? t('common:routes.boardingCapActiveLabel', {
+                                      cap: formatIntegerCount(telemetry.effectivePassengerCap, locale),
+                                      seats: formatIntegerCount(telemetry.configuredSeats, locale),
+                                    })
+                                  : t('common:routes.boardingCapUncappedLabel', {
+                                      seats: formatIntegerCount(telemetry.configuredSeats, locale),
+                                    })}
+                              </span>
+                            </label>
+
+                            {showAutoCapBtn && (
+                              <button
+                                type="button"
+                                data-testid={`leg-autocap-btn-${svc.originIata}-${svc.destinationIata}`}
+                                onClick={() => {
+                                  handleAutoCapLeg(svc);
+                                }}
+                                className="rounded-[4px] border border-[var(--status-warning)]/60 bg-[var(--status-warning)]/14 px-2.5 py-1 text-[11px] font-semibold text-[#EDD49F] hover:bg-[var(--status-warning)]/22"
+                              >
+                                {t('common:routes.autoCapToFitAction')}
+                              </button>
+                            )}
+                          </div>
+
+                          {capEnabled && (
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="range"
+                                min={1}
+                                max={telemetry.configuredSeats}
+                                aria-label={t('common:routes.boardingCapSliderAria', {
+                                  origin: svc.originIata,
+                                  dest: svc.destinationIata,
+                                })}
+                                data-testid={`leg-cap-slider-${svc.originIata}-${svc.destinationIata}`}
+                                value={telemetry.effectivePassengerCap}
+                                onChange={(e) => {
+                                  handleServiceOverride(svc.pairKey, {
+                                    maxBoardedPassengers: Math.max(
+                                      1,
+                                      Math.min(telemetry.configuredSeats, Number(e.target.value) || 1),
+                                    ),
+                                  });
+                                }}
+                                className="flex-1 accent-[var(--accent)]"
+                              />
+                              <input
+                                type="number"
+                                min={1}
+                                max={telemetry.configuredSeats}
+                                aria-label={t('common:routes.boardingCapInputAria', {
+                                  origin: svc.originIata,
+                                  dest: svc.destinationIata,
+                                })}
+                                data-testid={`leg-cap-input-${svc.originIata}-${svc.destinationIata}`}
+                                value={telemetry.effectivePassengerCap}
+                                onChange={(e) => {
+                                  const parsed = Math.trunc(Number(e.target.value) || 1);
+                                  handleServiceOverride(svc.pairKey, {
+                                    maxBoardedPassengers: Math.max(
+                                      1,
+                                      Math.min(telemetry.configuredSeats, parsed),
+                                    ),
+                                  });
+                                }}
+                                className="w-20 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-center font-mono text-xs text-[var(--text-primary)] tabular-nums"
+                              />
+                            </div>
+                          )}
+
+                          {impossibleReason && (
+                            <p
+                              data-testid={`leg-autocap-impossible-${svc.originIata}-${svc.destinationIata}`}
+                              className="rounded-[4px] border border-[var(--status-negative)]/60 bg-[var(--status-negative)]/12 px-2 py-1 text-[11px] text-[#F4B6B6]"
+                            >
+                              ✕{' '}
+                              {t('common:routes.autoCapImpossible', {
+                                reason: t(`common:routes.bottlenecks.${impossibleReason}`),
+                              })}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2 text-[11px]">
+                          <div className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2">
+                            <div className="text-[var(--text-secondary)]">{t('common:routes.telemetryDistance')}</div>
+                            <div
+                              className={`mt-0.5 font-mono font-semibold tabular-nums ${
+                                telemetry.envelope.allowed &&
+                                telemetry.distanceMeters <= telemetry.maxAllowedDistanceMeters
+                                  ? 'text-[var(--status-positive)]'
+                                  : 'text-[var(--status-negative)]'
+                              }`}
+                            >
+                              {formatDistanceKm(telemetry.distanceMeters, locale)} /{' '}
+                              {formatDistanceKm(telemetry.maxAllowedDistanceMeters, locale)}
+                            </div>
+                          </div>
+
+                          <div className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2">
+                            <div className="text-[var(--text-secondary)]">{t('common:routes.telemetryTowMtow')}</div>
+                            <div className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                              {telemetry.plannedTowKg !== null
+                                ? `${formatIntegerCount(telemetry.plannedTowKg, locale)} kg`
+                                : '—'}{' '}
+                              /{' '}
+                              {telemetry.effectiveMtowKg !== null
+                                ? `${formatIntegerCount(telemetry.effectiveMtowKg, locale)} kg`
+                                : '—'}
+                            </div>
+                            {telemetry.mtowGoverningLimit && (
+                              <div className="mt-0.5 text-[10px] text-[var(--accent)]">
+                                {t(`common:routes.mtowLimit.${telemetry.mtowGoverningLimit}`)}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2">
+                            <div className="text-[var(--text-secondary)]">{t('common:routes.telemetryRunwayTo')}</div>
+                            <div
+                              className={`mt-0.5 font-mono font-semibold tabular-nums ${
+                                telemetry.requiredRunway &&
+                                telemetry.requiredRunway.requiredTakeoffRunwayMeters <=
+                                  origAp.longestRunwayMeters
+                                  ? 'text-[var(--status-positive)]'
+                                  : 'text-[var(--status-negative)]'
+                              }`}
+                            >
+                              {telemetry.requiredRunway
+                                ? `${formatIntegerCount(telemetry.requiredRunway.requiredTakeoffRunwayMeters, locale)} m`
+                                : '—'}{' '}
+                              / {formatIntegerCount(origAp.longestRunwayMeters, locale)} m
+                            </div>
+                          </div>
+
+                          <div className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2">
+                            <div className="text-[var(--text-secondary)]">{t('common:routes.telemetryRunwayLdg')}</div>
+                            <div
+                              className={`mt-0.5 font-mono font-semibold tabular-nums ${
+                                telemetry.requiredRunway &&
+                                telemetry.requiredRunway.requiredLandingRunwayMeters <=
+                                  destAp.longestRunwayMeters
+                                  ? 'text-[var(--status-positive)]'
+                                  : 'text-[var(--status-negative)]'
+                              }`}
+                            >
+                              {telemetry.requiredRunway
+                                ? `${formatIntegerCount(telemetry.requiredRunway.requiredLandingRunwayMeters, locale)} m`
+                                : '—'}{' '}
+                              / {formatIntegerCount(destAp.longestRunwayMeters, locale)} m
+                            </div>
+                          </div>
+
+                          <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-2.5 py-1.5">
+                            <span className="text-[var(--text-secondary)]">
+                              {t('common:routes.telemetryTripFuel')}
+                            </span>
+                            <span
+                              data-testid={`leg-trip-fuel-${svc.originIata}-${svc.destinationIata}`}
+                              className="font-mono font-semibold text-[#EDD49F] tabular-nums"
+                            >
+                              {telemetry.fuelBurn
+                                ? t('common:routes.telemetryTripFuelValue', {
+                                    tripKg: formatIntegerCount(telemetry.fuelBurn.tripFuelBurnKg, locale),
+                                    reserveKg: formatIntegerCount(telemetry.fuelBurn.reserveFuelKg, locale),
+                                  })
+                                : '—'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </PanelCard>
+            )}
+        </div>
       </div>
 
       {aircraftPickerOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
           aria-labelledby="route-aircraft-picker-title"
@@ -2294,11 +2315,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             }
           }}
         >
-          <div className="flex max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+          <div className="flex max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3">
               <h2
                 id="route-aircraft-picker-title"
-                className="text-base font-semibold text-slate-100"
+                className="text-base font-semibold text-[var(--text-primary)]"
               >
                 {t('common:routes.selectAircraftModalTitle')}
               </h2>
@@ -2308,7 +2329,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 onClick={() => {
                   setAircraftPickerOpen(false);
                 }}
-                className="rounded border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
               >
                 {t('common:saves.closeAction')}
               </button>

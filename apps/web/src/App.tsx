@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -13,15 +13,16 @@ import {
   ExitedScreen,
   type SessionLeaveDialogMode,
 } from './components/ExitGameDialog.js';
+import { FloatingToolbar } from './components/FloatingToolbar.js';
+import { GameDialog } from './components/GameDialog.js';
+import { GameHUD, type HudSaveStatusBadge } from './components/GameHUD.js';
 import { InGameMenuModal } from './components/InGameMenuModal.js';
+import { QueuedPlansModal } from './components/QueuedPlansModal.js';
 import { SaveLoadModal } from './components/SaveLoadModal.js';
-import { StatusBadge } from './components/UiPrimitives.js';
-import {
-  formatDecimalCentsString,
-  formatWeekNumber,
-  translateApiError,
-} from './i18n/format.js';
-import { SUPPORTED_LOCALES, type SupportedLocale } from './i18n/index.js';
+import { useAdvanceWeekController } from './hooks/useAdvanceWeekController.js';
+import { useGlobalGameShortcuts } from './hooks/useKeyboardShortcuts.js';
+import { formatWeekNumber, translateApiError } from './i18n/format.js';
+import type { SupportedLocale } from './i18n/index.js';
 import { AirportMarketScreen } from './screens/AirportMarketScreen.js';
 import { FleetScreen } from './screens/FleetScreen.js';
 import { GlobePrototypeView } from './screens/GlobePrototypeView.js';
@@ -30,21 +31,11 @@ import { OverviewScreen } from './screens/OverviewScreen.js';
 import { ReportsScreen } from './screens/ReportsScreen.js';
 import { RivalsScreen } from './screens/RivalsScreen.js';
 import { RouteEditorScreen } from './screens/RouteEditorScreen.js';
+import { RoutesPortfolioScreen } from './screens/RoutesPortfolioScreen.js';
 import { SettingsScreen } from './screens/SettingsScreen.js';
 import { WorldMapScreen } from './screens/WorldMapScreen.js';
 import { useAppStore, type AppScreenId } from './state/useAppStore.js';
 import { applyAppearanceTokensToDocument } from './theme/tokens.js';
-
-const WORLD_SCREENS: readonly AppScreenId[] = [
-  'overview',
-  'map',
-  'airports',
-  'fleet',
-  'routes',
-  'reports',
-  'rivals',
-  'settings',
-];
 
 interface ExitedState {
   readonly savedOrClean: boolean;
@@ -53,6 +44,18 @@ interface ExitedState {
 interface AppShellProps {
   readonly onEnteredExited: (state: ExitedState) => void;
 }
+
+const WORKSPACE_TITLE_KEY: Readonly<Record<Exclude<AppScreenId, 'map'>, string>> = {
+  overview: 'common:nav.overview',
+  airports: 'common:nav.airports',
+  fleet: 'common:toolbar.fleet',
+  aircraft: 'common:toolbar.aircraft',
+  routes: 'common:toolbar.routes',
+  schedule: 'common:toolbar.schedule',
+  reports: 'common:toolbar.finance',
+  rivals: 'common:toolbar.rivals',
+  settings: 'common:nav.settings',
+};
 
 function invokeDesktopWindowClose(): void {
   if (typeof window === 'undefined') return;
@@ -81,6 +84,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const setMainMenuView = useAppStore((s) => s.setMainMenuView);
   const activeJobId = useAppStore((s) => s.activeJobId);
   const setActiveJobId = useAppStore((s) => s.setActiveJobId);
+  const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
   const routeEditorDirty = useAppStore((s) => s.routeEditorDirty);
   const lastError = useAppStore((s) => s.lastError);
   const setLastError = useAppStore((s) => s.setLastError);
@@ -102,6 +106,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [inGameMenuOpen, setInGameMenuOpen] = useState(false);
   const [saveLoadOpen, setSaveLoadOpen] = useState(false);
+  const [queuedPlansOpen, setQueuedPlansOpen] = useState(false);
   const [leaveDialogMode, setLeaveDialogMode] = useState<SessionLeaveDialogMode | null>(null);
   const [isExiting, setIsExiting] = useState(false);
 
@@ -117,11 +122,19 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     world?.stateVersion,
     world?.planQueueRevision ?? 0,
   );
-  const pendingPlanCount =
-    planProjectionQuery.data?.pendingPlans.length ??
-    (world ? world.recentBatches.filter((b) => b.status === 'PENDING').length : 0);
+  const planProjection = planProjectionQuery.data ?? null;
 
-  const isWorldBusy = activeJobId !== null || world?.status === 'RUNNING';
+  const advanceController = useAdvanceWeekController(world);
+
+  const pendingPlanCount =
+    planProjection?.pendingPlans.length ??
+    (world
+      ? world.recentBatches.filter(
+          (b) => b.airlineId === world.playerAirlineId && b.status === 'PENDING',
+        ).length
+      : 0);
+
+  const isWorldBusy = activeJobId !== null || world?.status === 'RUNNING' || advanceController.isAdvancing;
 
   const hasUnsavedTurns =
     world !== null &&
@@ -130,44 +143,66 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const hasPendingBatches = world !== null && pendingPlanCount > 0;
   const hasUnsavedProgress = hasUnsavedTurns || hasUnsavedDrafts || hasPendingBatches;
 
-  const saveStatusBadge = useMemo(() => {
-    if (!world) return null;
+  const isUpdatingData =
+    (worldQuery.isFetching && worldQuery.isPlaceholderData) ||
+    (planProjectionQuery.isFetching && planProjectionQuery.isPlaceholderData);
+
+  const saveStatusBadge = useMemo<HudSaveStatusBadge | null>(() => {
+    if (!world) {
+      return null;
+    }
+    if (hasUnsavedDrafts) {
+      return {
+        tone: 'warning',
+        label: t('common:header.saveStatusUnsaved'),
+      };
+    }
     if (
-      !hasUnsavedProgress &&
+      !hasPendingBatches &&
       world.latestSave &&
       world.latestSave.slotKind === 'manual' &&
       world.latestSave.stateVersion === world.stateVersion
     ) {
       return {
-        tone: 'success' as const,
+        tone: 'success',
         label: t('common:header.saveStatusSaved', { name: world.latestSave.name }),
       };
     }
     if (
+      !hasPendingBatches &&
       world.latestSave &&
       world.latestSave.slotKind === 'autosave' &&
-      world.latestSave.stateVersion === world.stateVersion &&
-      !hasUnsavedDrafts &&
-      !hasPendingBatches
+      world.latestSave.stateVersion === world.stateVersion
     ) {
       return {
-        tone: 'info' as const,
+        tone: 'info',
         label: t('common:header.saveStatusAutosaved', {
           week: formatWeekNumber(world.latestSave.simMinute),
         }),
       };
     }
-    if (!hasUnsavedProgress && world.latestSave) {
-      return {
-        tone: 'success' as const,
-        label: t('common:header.saveStatusSaved', { name: world.latestSave.name }),
-      };
-    }
-    return {
-      tone: 'warning' as const,
-      label: t('common:header.saveStatusUnsaved'),
-    };
-  }, [hasPendingBatches, hasUnsavedDrafts, hasUnsavedProgress, t, world]);
+    return null;
+  }, [hasPendingBatches, hasUnsavedDrafts, t, world]);
+
+  const isWorkspaceOpen = activeScreen !== 'map';
+  const hasOpenModal =
+    !suspendedForMapPick &&
+    (inGameMenuOpen ||
+      saveLoadOpen ||
+      queuedPlansOpen ||
+      leaveDialogMode !== null ||
+      Boolean(world?.pausedForBankruptcy));
+
+  const handleBackToMap = useCallback(() => {
+    setActiveScreen('map');
+  }, [setActiveScreen]);
+
+  useGlobalGameShortcuts({
+    enabled: activeWorldId !== null && !isExiting,
+    hasOpenModal,
+    activeScreen,
+    onBackToMap: handleBackToMap,
+  });
 
   const handleLanguageChange = (nextLocale: SupportedLocale) => {
     void i18n.changeLanguage(nextLocale);
@@ -184,6 +219,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
       setLeaveDialogMode(null);
       setInGameMenuOpen(false);
       setSaveLoadOpen(false);
+      setQueuedPlansOpen(false);
       leaveWorldToMainMenu();
       void qc.invalidateQueries({ queryKey: ['worlds'] });
       void qc.invalidateQueries({ queryKey: ['saves', 'all'] });
@@ -213,6 +249,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
       setLeaveDialogMode(null);
       setInGameMenuOpen(false);
       setSaveLoadOpen(false);
+      setQueuedPlansOpen(false);
       qc.clear();
       onEnteredExited({ savedOrClean });
       invokeDesktopWindowClose();
@@ -223,6 +260,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     setLeaveDialogMode(null);
     setInGameMenuOpen(false);
     setSaveLoadOpen(false);
+    setQueuedPlansOpen(false);
     setIsExiting(false);
     leaveWorldToMainMenu();
   };
@@ -233,7 +271,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
         <div
           role="status"
           data-testid="recovery-notice-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-primary)]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--text-primary)] shadow-lg"
         >
           <div>
             <span className="font-semibold">{t('common:recovery.bannerTitle')}: </span>
@@ -261,7 +299,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
         <div
           role="alert"
           data-testid="api-error-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#DF7474]/60 bg-[#DF7474]/18 px-3 py-2 text-xs text-[#F7C6C6]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-[#DF7474]/65 bg-[#2A1919] px-3 py-2 text-xs text-[#F7C6C6] shadow-lg"
         >
           <span>
             ✕ [{lastError.code}] {translateApiError(t, lastError, currentLocale)}
@@ -271,7 +309,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
             onClick={() => {
               setLastError(null);
             }}
-            className="rounded border border-[#DF7474]/60 px-2 py-0.5 text-xs text-[#F7C6C6] hover:bg-[#DF7474]/25"
+            className="rounded-[4px] border border-[#DF7474]/60 px-2 py-0.5 text-xs text-[#F7C6C6] hover:bg-[#DF7474]/25"
           >
             {t('common:states.dismiss')}
           </button>
@@ -284,18 +322,20 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   if (activeWorldId === null) {
     return (
       <div className="min-h-screen bg-[var(--bg-workspace)] text-[var(--text-primary)]">
-        {(recoveryNotice !== null || lastError !== null) && (
-          <div className="mx-auto max-w-5xl space-y-2 px-6 pt-3">{renderNotifications()}</div>
-        )}
-        <MainMenuScreen
-          locale={currentLocale}
-          deploymentMode={deploymentMode}
-          isExiting={isExiting}
-          onChangeLocale={handleLanguageChange}
-          onRequestExitDesktop={() => {
-            setLeaveDialogMode('exit_to_desktop');
-          }}
-        />
+        <div inert={leaveDialogMode !== null} aria-hidden={leaveDialogMode !== null ? 'true' : undefined}>
+          {(recoveryNotice !== null || lastError !== null) && (
+            <div className="mx-auto max-w-5xl space-y-2 px-6 pt-3">{renderNotifications()}</div>
+          )}
+          <MainMenuScreen
+            locale={currentLocale}
+            deploymentMode={deploymentMode}
+            isExiting={isExiting}
+            onChangeLocale={handleLanguageChange}
+            onRequestExitDesktop={() => {
+              setLeaveDialogMode('exit_to_desktop');
+            }}
+          />
+        </div>
         {leaveDialogMode !== null && (
           <ExitGameDialog
             mode={leaveDialogMode}
@@ -314,222 +354,210 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     );
   }
 
+  const isMapInert = isWorkspaceOpen || hasOpenModal;
+  const hasNotifications = recoveryNotice !== null || lastError !== null;
+
   return (
     <div
-      className="min-h-screen bg-[var(--bg-workspace)] text-[var(--text-primary)]"
+      className="relative h-[100dvh] w-[100vw] overflow-hidden bg-[var(--bg-workspace)] text-[var(--text-primary)]"
       data-testid="gameplay-shell"
     >
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <button
-              type="button"
-              data-testid="header-ingame-menu-btn"
-              disabled={isExiting}
-              onClick={() => {
-                setInGameMenuOpen(true);
-              }}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
-            >
-              ☰ {t('common:inGameMenu.buttonLabel')}
-            </button>
-            <div className="min-w-0">
-              <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
-                {t('common:appTitle')}
-              </h1>
-              <p className="text-xs text-[var(--text-secondary)]">{t('common:subtitle')}</p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            {world ? (
-              <>
-                <span
-                  className="font-semibold text-[var(--accent)]"
-                  data-testid="header-airline-name"
-                >
-                  {world.player.name}
-                </span>
-                <StatusBadge
-                  tone={
-                    world.status === 'READY'
-                      ? 'success'
-                      : world.status === 'RUNNING'
-                        ? 'info'
-                        : 'danger'
-                  }
-                  label={t(`common:worldStatus.${world.status}`)}
-                />
-                <span
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-0.5 font-mono tabular-nums"
-                  data-testid="header-week"
-                >
-                  {t('common:header.weekBadge', { week: formatWeekNumber(world.simMinute) })}
-                </span>
-                <span
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-0.5 font-mono tabular-nums"
-                  data-testid="header-version"
-                >
-                  {t('common:header.versionBadge', { version: world.stateVersion })}
-                </span>
-                {pendingPlanCount > 0 && (
-                  <span
-                    className="rounded border border-[#D6AD60]/55 bg-[#D6AD60]/15 px-2 py-0.5 font-semibold text-[#EDD49F] tabular-nums"
-                    data-testid="header-queued-plans"
-                  >
-                    {t('common:saves.pendingPlansBadge', { count: pendingPlanCount })}
-                  </span>
-                )}
-                <span
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-0.5 font-semibold text-[#A7DFBF] tabular-nums"
-                  data-testid="header-cash"
-                >
-                  {t('common:header.cashLabel')}:{' '}
-                  {formatDecimalCentsString(world.player.cashCents, currentLocale)}
-                </span>
-                {saveStatusBadge && (
-                  <span data-testid="header-save-status">
-                    <StatusBadge tone={saveStatusBadge.tone} label={saveStatusBadge.label} />
-                  </span>
-                )}
-                <button
-                  type="button"
-                  data-testid="header-save-load-btn"
-                  disabled={isExiting}
-                  onClick={() => {
-                    setSaveLoadOpen(true);
-                  }}
-                  className="at-accent-outline rounded border px-2.5 py-1 font-medium disabled:opacity-50"
-                >
-                  {t('common:header.saveLoadAction')}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRefresh}
-                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-                >
-                  {t('common:header.refreshAction')}
-                </button>
-              </>
-            ) : (
-              <span className="text-[var(--text-secondary)]">
-                {t('common:states.loading')}
-              </span>
-            )}
-
-            {deploymentMode === 'local_singleplayer' && (
-              <button
-                type="button"
-                data-testid="header-exit-game-btn"
-                disabled={isWorldBusy || isExiting}
-                onClick={() => {
-                  setLeaveDialogMode('exit_to_desktop');
-                }}
-                className="rounded border border-[#DF7474]/55 bg-[#DF7474]/15 px-2.5 py-1 font-medium text-[#F4B6B6] hover:bg-[#DF7474]/25 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {t('common:header.exitGameAction')}
-              </button>
-            )}
-
-            <label htmlFor="language-select" className="ml-2 text-[var(--text-secondary)]">
-              {t('common:languageSelectorLabel')}
-            </label>
-            <select
-              id="language-select"
-              aria-label={t('common:languageSelectorLabel')}
-              value={currentLocale}
-              onChange={(event) => {
-                handleLanguageChange(event.target.value as SupportedLocale);
-              }}
-              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-[var(--text-primary)]"
-            >
-              {SUPPORTED_LOCALES.map((locale) => (
-                <option key={locale} value={locale}>
-                  {t(`common:languages.${locale}`)}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <nav
-          aria-label={t('common:nav.ariaLabel')}
-          className="mx-auto mt-3 flex max-w-7xl flex-wrap gap-1.5"
-        >
-          {WORLD_SCREENS.map((screenId) => {
-            const disabled = !world;
-            const active = activeScreen === screenId;
-            return (
-              <button
-                key={screenId}
-                type="button"
-                data-testid={`nav-${screenId}`}
-                aria-current={active ? 'page' : undefined}
-                disabled={disabled}
-                onClick={() => {
-                  setActiveScreen(screenId);
-                }}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition focus:outline-none ${
-                  active
-                    ? 'at-accent-btn font-semibold'
-                    : 'border border-[var(--border-subtle)] bg-[var(--bg-workspace)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40'
-                }`}
-              >
-                {t(`common:nav.${screenId}`)}
-              </button>
-            );
-          })}
-        </nav>
-      </header>
-
-      <main
-        className="mx-auto max-w-7xl space-y-4"
-        style={{ padding: 'var(--shell-pad)' }}
+      {/* Persistent Edge-to-Edge WorldMapCanvas Layer (never display:none; inert + suspended when covered) */}
+      <div
+        data-testid="persistent-map-layer"
+        inert={isMapInert}
+        aria-hidden={isMapInert ? 'true' : undefined}
+        className="absolute inset-0 z-0 h-full w-full"
       >
-        {renderNotifications()}
-
-        {worldQuery.isStale && world && (
-          <div
-            role="status"
-            data-testid="stale-data-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#D6AD60]/55 bg-[#D6AD60]/15 px-3 py-2 text-xs text-[#EDD49F]"
-          >
-            <span>▲ {t('common:states.staleData', { version: world.stateVersion })}</span>
-            <button
-              type="button"
-              onClick={handleRefresh}
-              className="rounded border border-[#D6AD60]/55 px-2 py-0.5 text-xs font-medium text-[#F3DFB3]"
-            >
-              {t('common:header.refreshAction')}
-            </button>
+        {world ? (
+          <WorldMapScreen
+            world={world}
+            locale={currentLocale}
+            suspended={isWorkspaceOpen}
+            dimmed={hasOpenModal && !isWorkspaceOpen}
+          />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center bg-[var(--bg-workspace)] text-sm text-[var(--text-secondary)]">
+            {t('common:states.loading')}
           </div>
         )}
+      </div>
 
-        {worldQuery.isLoading && (
-          <p className="text-sm text-[var(--text-secondary)]">{t('common:states.loading')}</p>
-        )}
+      {/* Interactive Shell Layer (inert whenever a modal dialog is open) */}
+      <div
+        data-testid="gameplay-chrome-layer"
+        inert={hasOpenModal}
+        aria-hidden={hasOpenModal ? 'true' : undefined}
+        className={`relative z-10 flex h-full w-full flex-col ${
+          isWorkspaceOpen ? 'pointer-events-auto bg-[var(--bg-workspace)]' : 'pointer-events-none'
+        }`}
+      >
         {world && (
-          <>
-            {activeScreen === 'overview' && <OverviewScreen world={world} locale={currentLocale} />}
-            {activeScreen === 'map' && <WorldMapScreen world={world} locale={currentLocale} />}
-            {activeScreen === 'airports' && (
-              <AirportMarketScreen world={world} locale={currentLocale} />
-            )}
-            {activeScreen === 'fleet' && <FleetScreen world={world} locale={currentLocale} />}
-            {activeScreen === 'routes' && <RouteEditorScreen world={world} locale={currentLocale} />}
-            {activeScreen === 'reports' && <ReportsScreen world={world} locale={currentLocale} />}
-            {activeScreen === 'rivals' && <RivalsScreen world={world} locale={currentLocale} />}
-            {activeScreen === 'settings' && (
-              <SettingsScreen
-                world={world}
-                locale={currentLocale}
-                onChangeLocale={handleLanguageChange}
-              />
-            )}
-          </>
+          <GameHUD
+            world={world}
+            planProjection={planProjection}
+            locale={currentLocale}
+            activeScreen={activeScreen}
+            advanceController={advanceController}
+            saveStatusBadge={saveStatusBadge}
+            isUpdatingData={isUpdatingData}
+            isExiting={isExiting}
+            onOpenQueuedPlans={() => {
+              setQueuedPlansOpen(true);
+            }}
+            onOpenSaveLoad={() => {
+              setSaveLoadOpen(true);
+            }}
+            onOpenScreen={(screen) => {
+              setActiveScreen(screen);
+            }}
+          />
         )}
-      </main>
 
+        {/* Middle viewport slot: transparent passthrough on Map, opaque scrollable workspace overlay otherwise */}
+        {!isWorkspaceOpen ? (
+          <div className="pointer-events-none relative min-h-0 flex-1">
+            {hasNotifications && (
+              <div className="pointer-events-auto absolute left-1/2 top-3 z-30 w-full max-w-2xl -translate-x-1/2 space-y-2 px-3">
+                {renderNotifications()}
+              </div>
+            )}
+          </div>
+        ) : (
+          world && (
+            <div
+              data-testid="workspace-overlay"
+              className="pointer-events-auto flex min-h-0 flex-1 flex-col bg-[var(--bg-workspace)]"
+            >
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-4 py-2">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    data-testid="workspace-back-to-map-btn"
+                    onClick={handleBackToMap}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+                  >
+                    <span aria-hidden="true">←</span>
+                    <span>{t('common:workspace.backToMap')}</span>
+                  </button>
+                  <h1
+                    data-testid="workspace-title"
+                    className="text-sm font-semibold text-[var(--text-primary)]"
+                  >
+                    {t(WORKSPACE_TITLE_KEY[activeScreen])}
+                  </h1>
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    data-testid="workspace-save-load-btn"
+                    disabled={isExiting}
+                    onClick={() => {
+                      setSaveLoadOpen(true);
+                    }}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50 xl:hidden"
+                  >
+                    {t('common:header.saveLoadAction')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="workspace-refresh-btn"
+                    onClick={handleRefresh}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    {t('common:header.refreshAction')}
+                  </button>
+                </div>
+              </div>
+
+              <main
+                data-testid="workspace-scroll-body"
+                className="min-h-0 flex-1 overflow-y-auto"
+                style={{ padding: 'var(--shell-pad)' }}
+              >
+                <div className="w-full space-y-4 pb-24">
+                  {renderNotifications()}
+
+                  {activeScreen === 'overview' && (
+                    <OverviewScreen
+                      world={world}
+                      planProjection={planProjection}
+                      locale={currentLocale}
+                      onOpenQueuedPlans={() => {
+                        setQueuedPlansOpen(true);
+                      }}
+                    />
+                  )}
+                  {activeScreen === 'airports' && (
+                    <AirportMarketScreen world={world} locale={currentLocale} />
+                  )}
+                  {activeScreen === 'fleet' && (
+                    <FleetScreen
+                      world={world}
+                      locale={currentLocale}
+                      mode="fleet"
+                      onOpenQueuedPlans={() => {
+                        setQueuedPlansOpen(true);
+                      }}
+                    />
+                  )}
+                  {activeScreen === 'aircraft' && (
+                    <FleetScreen
+                      world={world}
+                      locale={currentLocale}
+                      mode="aircraft"
+                      onOpenQueuedPlans={() => {
+                        setQueuedPlansOpen(true);
+                      }}
+                    />
+                  )}
+                  {activeScreen === 'routes' && (
+                    <RoutesPortfolioScreen
+                      world={world}
+                      locale={currentLocale}
+                      onOpenQueuedPlans={() => {
+                        setQueuedPlansOpen(true);
+                      }}
+                    />
+                  )}
+                  {activeScreen === 'schedule' && (
+                    <RouteEditorScreen world={world} locale={currentLocale} />
+                  )}
+                  {activeScreen === 'reports' && (
+                    <ReportsScreen world={world} locale={currentLocale} />
+                  )}
+                  {activeScreen === 'rivals' && (
+                    <RivalsScreen world={world} locale={currentLocale} />
+                  )}
+                  {activeScreen === 'settings' && (
+                    <SettingsScreen
+                      world={world}
+                      locale={currentLocale}
+                      onChangeLocale={handleLanguageChange}
+                    />
+                  )}
+                </div>
+              </main>
+            </div>
+          )
+        )}
+
+        {world && (
+          <FloatingToolbar
+            activeScreen={activeScreen}
+            isExiting={isExiting}
+            onOpenMenu={() => {
+              setInGameMenuOpen(true);
+            }}
+            onSelectScreen={(screen) => {
+              setActiveScreen(screen);
+            }}
+          />
+        )}
+      </div>
+
+      {/* Accessible Modal Stack (outside inert background layer) */}
       {inGameMenuOpen && world && (
         <InGameMenuModal
           world={world}
@@ -574,6 +602,23 @@ function AppShell({ onEnteredExited }: AppShellProps) {
         />
       )}
 
+      {queuedPlansOpen && world && (
+        <QueuedPlansModal
+          open={queuedPlansOpen}
+          world={world}
+          planProjection={planProjection}
+          isLoadingProjection={planProjectionQuery.isLoading}
+          locale={currentLocale}
+          isWorldBusy={isWorldBusy}
+          onClose={() => {
+            setQueuedPlansOpen(false);
+          }}
+          onJumpToWorkspace={(screen) => {
+            setActiveScreen(screen);
+          }}
+        />
+      )}
+
       {leaveDialogMode !== null && (
         <ExitGameDialog
           mode={leaveDialogMode}
@@ -593,14 +638,15 @@ function AppShell({ onEnteredExited }: AppShellProps) {
 
       {/* Authoritative Bankruptcy Pause Dialog */}
       {world?.pausedForBankruptcy && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="bankruptcy-dialog-title"
-          data-testid="bankruptcy-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        <GameDialog
+          open
+          titleId="bankruptcy-dialog-title"
+          testId="bankruptcy-dialog"
+          maxWidthClass="max-w-md"
+          borderClass="border-[#DF7474]/70"
+          dismissible={false}
         >
-          <div className="w-full max-w-md rounded-xl border border-[#DF7474]/70 bg-[var(--bg-surface-elevated)] p-5 shadow-xl">
+          <div className="p-5">
             <h2 id="bankruptcy-dialog-title" className="text-base font-bold text-[#F4B6B6]">
               ✕ {t('common:bankruptcy.title')}
             </h2>
@@ -629,7 +675,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
               </button>
             </div>
           </div>
-        </div>
+        </GameDialog>
       )}
     </div>
   );

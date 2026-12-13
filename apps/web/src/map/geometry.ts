@@ -1,4 +1,9 @@
-import type { InterpolatedFlightPosition, MapFlightView, MapGeoPoint } from './types.js';
+import type {
+  InterpolatedFlightPosition,
+  MapFlightView,
+  MapGeoPoint,
+  MapProjectionMode,
+} from './types.js';
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -6,6 +11,9 @@ const EPSILON = 1e-12;
 const DEFAULT_CRUISE_ALTITUDE_METERS = 10_500;
 const DEFAULT_PLAYER_FLIGHT_COLOR: readonly [number, number, number, number] = [56, 189, 248, 255];
 const DEFAULT_RIVAL_FLIGHT_COLOR: readonly [number, number, number, number] = [251, 146, 60, 235];
+
+/** Exact Web Mercator maximum renderable latitude (±85.05112878°, UI_DESIGN_v0.2.2 §4.3). */
+export const MERCATOR_MAX_LAT_DEG = 85.05112878;
 
 export interface UnitVec3 {
   readonly x: number;
@@ -280,8 +288,167 @@ export function splitPolylineAtAntimeridian(
 }
 
 /**
+ * Clips an antimeridian-safe polyline segment to `[-maxAbsLat, +maxAbsLat]`, inserting exact
+ * boundary intersection vertices at `±maxAbsLat` and splitting out-of-range polar spans into
+ * separate disconnected segments (never flattening or drawing horizontal join lines across gaps).
+ */
+export function clipAntimeridianSegmentToLatitudeRange(
+  segment: readonly (readonly [number, number, number])[],
+  maxAbsLat: number = MERCATOR_MAX_LAT_DEG,
+): (readonly [number, number, number])[][] {
+  if (segment.length < 2) {
+    return [];
+  }
+  const bound = Math.max(0.001, Math.min(90, Math.abs(maxAbsLat)));
+  const outSegments: (readonly [number, number, number])[][] = [];
+  let current: (readonly [number, number, number])[] = [];
+
+  const isInside = (lat: number): boolean => Math.abs(lat) <= bound + EPSILON;
+  const clampBound = (lat: number): number =>
+    lat > bound ? bound : lat < -bound ? -bound : lat;
+
+  const pushUnique = (
+    target: (readonly [number, number, number])[],
+    pt: readonly [number, number, number],
+  ): void => {
+    const last = target[target.length - 1];
+    if (
+      last &&
+      Math.abs(last[0] - pt[0]) <= 1e-10 &&
+      Math.abs(last[1] - pt[1]) <= 1e-10 &&
+      Math.abs(last[2] - pt[2]) <= 1e-6
+    ) {
+      return;
+    }
+    target.push(pt);
+  };
+
+  const interpolateAtLat = (
+    a: readonly [number, number, number],
+    b: readonly [number, number, number],
+    targetLat: number,
+  ): readonly [number, number, number] => {
+    const dLat = b[1] - a[1];
+    const frac = Math.abs(dLat) > EPSILON ? (targetLat - a[1]) / dLat : 0.5;
+    const t = Math.max(0, Math.min(1, frac));
+    return [a[0] + (b[0] - a[0]) * t, targetLat, a[2] + (b[2] - a[2]) * t];
+  };
+
+  const first = segment[0];
+  if (first && isInside(first[1])) {
+    current.push([first[0], clampBound(first[1]), first[2]]);
+  }
+
+  for (let i = 1; i < segment.length; i += 1) {
+    const prev = segment[i - 1];
+    const next = segment[i];
+    if (!prev || !next) continue;
+
+    const prevIn = isInside(prev[1]);
+    const nextIn = isInside(next[1]);
+
+    if (prevIn && nextIn) {
+      if (current.length === 0) {
+        pushUnique(current, [prev[0], clampBound(prev[1]), prev[2]]);
+      }
+      pushUnique(current, [next[0], clampBound(next[1]), next[2]]);
+    } else if (prevIn && !nextIn) {
+      const exitLat = next[1] > 0 ? bound : -bound;
+      const cross = interpolateAtLat(prev, next, exitLat);
+      if (current.length === 0) {
+        pushUnique(current, [prev[0], clampBound(prev[1]), prev[2]]);
+      }
+      pushUnique(current, cross);
+      if (current.length >= 2) {
+        outSegments.push(current);
+      }
+      current = [];
+    } else if (!prevIn && nextIn) {
+      const enterLat = prev[1] > 0 ? bound : -bound;
+      const cross = interpolateAtLat(prev, next, enterLat);
+      if (current.length >= 2) {
+        outSegments.push(current);
+      }
+      current = [];
+      pushUnique(current, cross);
+      pushUnique(current, [next[0], clampBound(next[1]), next[2]]);
+    } else if (Math.sign(prev[1]) !== Math.sign(next[1])) {
+      // Crosses directly from one polar cap to the opposite polar cap through the valid band
+      const firstBound = prev[1] > 0 ? bound : -bound;
+      const secondBound = next[1] > 0 ? bound : -bound;
+      const enterPt = interpolateAtLat(prev, next, firstBound);
+      const exitPt = interpolateAtLat(prev, next, secondBound);
+      const spanSeg: (readonly [number, number, number])[] = [];
+      pushUnique(spanSeg, enterPt);
+      pushUnique(spanSeg, exitPt);
+      if (spanSeg.length >= 2) {
+        outSegments.push(spanSeg);
+      }
+    }
+    // Else both points lie outside on the same polar cap -> omit completely.
+  }
+
+  if (current.length >= 2) {
+    outSegments.push(current);
+  }
+  return outSegments;
+}
+
+/**
+ * Splits a polyline at the ±180° antimeridian and clips polar portions beyond `±maxAbsLat`
+ * so Mercator rendering never produces infinite Y projections or artificial horizontal join lines.
+ */
+export function clipPolylineToMercatorLatitude(
+  points: readonly (readonly [number, number] | readonly [number, number, number])[],
+  maxAbsLat: number = MERCATOR_MAX_LAT_DEG,
+): (readonly [number, number, number])[][] {
+  const antiSegments = splitPolylineAtAntimeridian(points);
+  const clipped: (readonly [number, number, number])[][] = [];
+  for (const seg of antiSegments) {
+    clipped.push(...clipAntimeridianSegmentToLatitudeRange(seg, maxAbsLat));
+  }
+  return clipped;
+}
+
+/**
+ * Refines a great-circle crossing of `±targetLat` on `[tLow, tHigh]` via spherical bisection so
+ * the clipped endpoint lies accurately on the true spherical great circle.
+ */
+function bisectGreatCircleLatitudeCrossing(
+  from: MapGeoPoint,
+  to: MapGeoPoint,
+  tA: number,
+  latA: number,
+  tB: number,
+  targetLat: number,
+): number {
+  let lo = tA;
+  let hi = tB;
+  let fLo = latA - targetLat;
+  for (let iter = 0; iter < 28; iter += 1) {
+    const mid = 0.5 * (lo + hi);
+    const midPt = slerpGreatCircle(from, to, mid);
+    const fMid = midPt.lat - targetLat;
+    if (Math.abs(fMid) <= 1e-8) {
+      return mid;
+    }
+    if ((fLo < 0 && fMid < 0) || (fLo > 0 && fMid > 0)) {
+      lo = mid;
+      fLo = fMid;
+    } else {
+      hi = mid;
+    }
+  }
+  return 0.5 * (lo + hi);
+}
+
+/**
  * Generates antimeridian-split great-circle arc coordinate segments between `from` and `to`,
  * with optional smooth parabolic altitude profile (for 3D globe visual separation).
+ *
+ * When `projection === 'mercator'`, segments are additionally intersected and split cleanly at
+ * `±maxLatitudeDeg` (default `±85.05112878°`), omitting polar out-of-range portions without
+ * artificial horizontal join lines. Globe mode retains full unclipped spherical geometry.
  */
 export function buildGreatCircleArcSegments(
   from: MapGeoPoint,
@@ -289,21 +456,97 @@ export function buildGreatCircleArcSegments(
   options?: {
     readonly steps?: number;
     readonly peakAltitudeMeters?: number;
+    readonly projection?: MapProjectionMode;
+    readonly maxLatitudeDeg?: number;
   },
 ): (readonly [number, number, number])[][] {
   const angleRad = greatCircleCentralAngleRad(from, to);
   const autoSteps = Math.max(8, Math.min(64, Math.ceil((angleRad * RAD_TO_DEG) / 3)));
   const steps = Math.max(2, options?.steps ?? autoSteps);
   const peakAlt = Math.max(0, options?.peakAltitudeMeters ?? 0);
+  const projection: MapProjectionMode = options?.projection ?? 'globe';
+  const maxLat = Math.max(0.001, Math.min(90, Math.abs(options?.maxLatitudeDeg ?? MERCATOR_MAX_LAT_DEG)));
 
-  const sampled: (readonly [number, number, number])[] = [];
-  for (let i = 0; i <= steps; i += 1) {
-    const t = i / steps;
+  interface SampledParamPoint {
+    readonly t: number;
+    readonly lon: number;
+    readonly lat: number;
+    readonly alt: number;
+  }
+
+  const sampleAt = (t: number): SampledParamPoint => {
     const pt = slerpGreatCircle(from, to, t);
     const alt = peakAlt > 0 ? Math.sin(Math.PI * t) * peakAlt : 0;
-    sampled.push([pt.lon, pt.lat, alt]);
+    return { t, lon: pt.lon, lat: pt.lat, alt };
+  };
+
+  // Initial uniform parametric sampling along the spherical great circle
+  const initialSamples: SampledParamPoint[] = [];
+  for (let i = 0; i <= steps; i += 1) {
+    initialSamples.push(sampleAt(i / steps));
   }
-  return splitPolylineAtAntimeridian(sampled);
+
+  if (projection !== 'mercator') {
+    const rawPts: (readonly [number, number, number])[] = initialSamples.map((s) => [
+      s.lon,
+      s.lat,
+      s.alt,
+    ]);
+    return splitPolylineAtAntimeridian(rawPts);
+  }
+
+  // In Mercator, also check high-latitude midpoints so coarse step counts cannot miss a polar crest
+  const refinedBase: SampledParamPoint[] = [];
+  for (let i = 0; i < initialSamples.length; i += 1) {
+    const curr = initialSamples[i];
+    if (!curr) continue;
+    refinedBase.push(curr);
+    const next = initialSamples[i + 1];
+    if (
+      next &&
+      (Math.abs(curr.lat) > maxLat - 8 || Math.abs(next.lat) > maxLat - 8)
+    ) {
+      // Subdivide high-latitude spans into 4 sub-intervals to capture spherical polar crests accurately
+      for (let sub = 1; sub <= 3; sub += 1) {
+        refinedBase.push(sampleAt(curr.t + ((next.t - curr.t) * sub) / 4));
+      }
+    }
+  }
+
+  // Insert exact spherically bisected crossing vertices whenever a span crosses ±maxLat
+  const sampledWithCrossings: (readonly [number, number, number])[] = [];
+  for (let i = 0; i < refinedBase.length; i += 1) {
+    const curr = refinedBase[i];
+    if (!curr) continue;
+    sampledWithCrossings.push([curr.lon, curr.lat, curr.alt]);
+    const next = refinedBase[i + 1];
+    if (!next) continue;
+
+    const boundsToCheck = [maxLat, -maxLat];
+    const crossingTs: { readonly t: number; readonly bound: number }[] = [];
+    for (const bound of boundsToCheck) {
+      const aDiff = curr.lat - bound;
+      const bDiff = next.lat - bound;
+      if ((aDiff < -EPSILON && bDiff > EPSILON) || (aDiff > EPSILON && bDiff < -EPSILON)) {
+        const crossT = bisectGreatCircleLatitudeCrossing(
+          from,
+          to,
+          curr.t,
+          curr.lat,
+          next.t,
+          bound,
+        );
+        crossingTs.push({ t: crossT, bound });
+      }
+    }
+    crossingTs.sort((a, b) => a.t - b.t);
+    for (const crossing of crossingTs) {
+      const pt = sampleAt(crossing.t);
+      sampledWithCrossings.push([pt.lon, crossing.bound, pt.alt]);
+    }
+  }
+
+  return clipPolylineToMercatorLatitude(sampledWithCrossings, maxLat);
 }
 
 /**

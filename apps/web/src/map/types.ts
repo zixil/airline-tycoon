@@ -86,6 +86,13 @@ export interface MapCameraView {
   readonly pitch?: number;
 }
 
+export interface MapCameraController {
+  readonly getCamera: () => MapCameraView | null;
+  readonly setCamera: (camera: MapCameraView) => void;
+  readonly zoomBy: (delta: number) => void;
+  readonly focusPoint: (lon: number, lat: number, zoom?: number) => void;
+}
+
 export interface MapRendererProps {
   readonly airports: readonly MapAirportView[];
   readonly routes: readonly MapRouteView[];
@@ -99,6 +106,12 @@ export interface MapRendererProps {
   readonly iconOrientationMode?: MapIconOrientationMode;
   readonly selectedAirportId?: AirportId | null;
   readonly initialCamera?: MapCameraView;
+  /** Active semantic accent hex color (e.g. `#C9A66B`) used for own routes and base highlights. */
+  readonly accentColorHex?: string;
+  /** When true, disables world repetition in Mercator so continents never duplicate horizontally. */
+  readonly singleWorldMercator?: boolean;
+  /** Suspends hover picking and unnecessary redraws while the canvas is covered by an opaque workspace. */
+  readonly suspended?: boolean;
   readonly onSelectAirport?: (airportId: AirportId | null) => void;
   readonly onTelemetry?: (telemetry: MapRuntimeTelemetry) => void;
 }
@@ -121,6 +134,8 @@ export interface CardinalProbeScreenMeasurement {
 }
 
 export interface MapRuntimeTelemetry {
+  readonly instanceId?: number;
+  readonly suspended?: boolean;
   readonly webgl2Supported: boolean;
   readonly workerLoaded: boolean;
   readonly workerUrl: string;
@@ -142,6 +157,9 @@ export interface MapRuntimeTelemetry {
   readonly p50FrameMs: number;
   readonly p95FrameMs: number;
   readonly iconOrientationMode: MapIconOrientationMode;
+  readonly cameraCenterLon?: number;
+  readonly cameraCenterLat?: number;
+  readonly cameraZoom?: number;
   readonly errors: readonly string[];
 }
 
@@ -150,6 +168,9 @@ export interface MapDebugBridge {
   readonly measureCardinalProbes: () => readonly CardinalProbeScreenMeasurement[];
   readonly setProjection: (mode: MapProjectionMode) => void;
   readonly setCamera: (camera: MapCameraView) => void;
+  readonly getCamera?: () => MapCameraView | null;
+  readonly zoomBy?: (delta: number) => void;
+  readonly focusPoint?: (lon: number, lat: number, zoom?: number) => void;
   readonly resetFrameStats: () => void;
 }
 
@@ -165,6 +186,9 @@ export interface MapRendererAdapter {
   update(nextProps: MapRendererProps): void;
   setProjection(mode: MapProjectionMode): void;
   setCamera(camera: MapCameraView): void;
+  getCamera?(): MapCameraView | null;
+  zoomBy?(delta: number): void;
+  focusPoint?(lon: number, lat: number, zoom?: number): void;
   resetFrameStats(): void;
   measureCardinalProbes(): readonly CardinalProbeScreenMeasurement[];
   getTelemetry(): MapRuntimeTelemetry;

@@ -82,7 +82,7 @@ export function AircraftMarketPicker({
   return (
     <div className="space-y-3" data-testid="aircraft-market-picker">
       {(hasExtended || aircraftTypes.length > 10) && (
-        <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+        <div className="space-y-2.5 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-[220px] flex-1 items-center gap-2">
               <label htmlFor="aircraft-market-search" className="sr-only">
@@ -97,10 +97,10 @@ export function AircraftMarketPicker({
                 onChange={(e) => {
                   setSearch(e.target.value);
                 }}
-                className="w-full max-w-sm rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                className="w-full max-w-sm rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]"
               />
               <span
-                className="text-xs text-slate-400 whitespace-nowrap"
+                className="text-xs text-[var(--text-secondary)] whitespace-nowrap"
                 data-testid="aircraft-market-count"
               >
                 {t('fleet.marketMatchCount', {
@@ -115,7 +115,7 @@ export function AircraftMarketPicker({
                 role="group"
                 aria-label={t('fleet.eraToggleLabel')}
                 data-testid="aircraft-era-toggle"
-                className="inline-flex overflow-hidden rounded border border-slate-700 bg-slate-900 text-xs"
+                className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs"
               >
                 <button
                   type="button"
@@ -126,8 +126,8 @@ export function AircraftMarketPicker({
                   }}
                   className={`px-2.5 py-1 font-medium transition ${
                     era === 'all_eras'
-                      ? 'bg-sky-600 text-white'
-                      : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
+                      ? 'at-accent-btn font-semibold'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {t('fleet.eraAll', { count: aircraftTypes.length })}
@@ -139,10 +139,10 @@ export function AircraftMarketPicker({
                   onClick={() => {
                     setEra('in_production');
                   }}
-                  className={`border-l border-slate-700 px-2.5 py-1 font-medium transition ${
+                  className={`border-l border-[var(--border-subtle)] px-2.5 py-1 font-medium transition ${
                     era === 'in_production'
-                      ? 'bg-sky-600 text-white'
-                      : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
+                      ? 'at-accent-btn font-semibold'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {t('fleet.eraInProduction', { count: inProductionCount })}
@@ -170,14 +170,14 @@ export function AircraftMarketPicker({
                     onClick={() => {
                       setCategory(cat);
                     }}
-                    className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                    className={`rounded-[4px] border px-2.5 py-1 text-xs font-medium transition ${
                       active
-                        ? 'border-sky-500 bg-sky-600/90 text-white'
-                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-slate-100'
+                        ? 'at-accent-btn border-transparent font-semibold'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     {t(`fleet.categories.${cat}`)}{' '}
-                    <span className={active ? 'text-sky-100' : 'text-slate-400'}>({count})</span>
+                    <span className={active ? 'opacity-80' : 'text-[var(--text-secondary)]'}>({count})</span>
                   </button>
                 );
               })}
@@ -218,13 +218,13 @@ export function AircraftMarketPicker({
                   <tr
                     key={acType.id}
                     data-testid={`aircraft-catalog-row-${acType.id}`}
-                    className={isSelected ? 'bg-sky-950/40' : undefined}
+                    className={isSelected ? 'bg-[var(--accent-soft)]' : undefined}
                   >
                     <td className="py-2 pr-3">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-slate-100">{acType.name}</span>
+                        <span className="font-semibold text-[var(--text-primary)]">{acType.name}</span>
                         {acType.icaoTypeCode && (
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                          <span className="rounded-[3px] bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent)]">
                             {acType.icaoTypeCode}
                           </span>
                         )}
@@ -347,7 +347,7 @@ export function AircraftMarketPicker({
                           onClick={() => {
                             onAction(acType);
                           }}
-                          className="rounded bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                          className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition disabled:opacity-50"
                         >
                           {actionPending ? t('fleet.buying') : t('fleet.buyAction')}
                         </button>
@@ -358,10 +358,10 @@ export function AircraftMarketPicker({
                           onClick={() => {
                             onAction(acType);
                           }}
-                          className={`rounded px-3 py-1 text-xs font-semibold ${
+                          className={`rounded-[4px] px-3 py-1 text-xs font-semibold transition ${
                             isSelected
-                              ? 'border border-emerald-500 bg-emerald-950/60 text-emerald-200'
-                              : 'bg-sky-600 text-white hover:bg-sky-500'
+                              ? 'border border-[var(--status-positive)]/60 bg-[var(--status-positive)]/15 text-[#A7DFBF]'
+                              : 'at-accent-btn'
                           }`}
                         >
                           {isSelected ? t('fleet.selectedAction') : t('fleet.selectAction')}

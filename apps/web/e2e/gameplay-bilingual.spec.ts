@@ -217,6 +217,67 @@ async function openNewGameSetupFromMainMenu(page: Page): Promise<void> {
   });
 }
 
+async function waitForMapShell(page: Page, timeout = 25_000): Promise<void> {
+  await expect(page.getByTestId('gameplay-shell')).toBeVisible({ timeout });
+  await expect(page.getByTestId('game-hud')).toBeVisible({ timeout });
+  await expect(page.getByTestId('floating-toolbar')).toBeVisible({ timeout });
+  await expect(page.getByTestId('world-map-screen')).toBeVisible({ timeout });
+}
+
+async function backToMap(page: Page): Promise<void> {
+  const backBtn = page.getByTestId('workspace-back-to-map-btn');
+  if ((await backBtn.count()) > 0) {
+    await backBtn.click();
+  }
+  await expect(page.getByTestId('workspace-overlay')).toHaveCount(0);
+  await expect(page.getByTestId('world-map-screen')).toBeVisible();
+}
+
+async function openSettingsFromMenu(page: Page): Promise<void> {
+  await page.getByTestId('header-ingame-menu-btn').click();
+  await expect(page.getByTestId('ingame-menu-dialog')).toBeVisible();
+  await page.getByTestId('ingame-menu-settings-btn').click();
+  await expect(page.getByTestId('settings-screen')).toBeVisible();
+}
+
+async function switchInGameLocale(
+  page: Page,
+  locale: 'en' | 'zh-CN',
+  returnToTestId?: string,
+): Promise<void> {
+  const settingsSelect = page.getByTestId('settings-language-select');
+  const alreadyInSettings = await settingsSelect.isVisible();
+  if (!alreadyInSettings) {
+    await openSettingsFromMenu(page);
+  }
+  await settingsSelect.selectOption(locale);
+  await expect(page.locator('html')).toHaveAttribute('lang', locale);
+  if (returnToTestId) {
+    await page.getByTestId(returnToTestId).click();
+  } else if (!alreadyInSettings) {
+    await backToMap(page);
+  }
+}
+
+async function openSaveLoadModal(page: Page): Promise<void> {
+  const hudBtn = page.getByTestId('header-save-load-btn');
+  if (await hudBtn.isVisible()) {
+    await hudBtn.click();
+  } else {
+    await page.getByTestId('header-ingame-menu-btn').click();
+    await expect(page.getByTestId('ingame-menu-dialog')).toBeVisible();
+    await page.getByTestId('ingame-menu-save-btn').click();
+  }
+  await expect(page.getByTestId('save-load-modal')).toBeVisible();
+}
+
+async function openExitDesktopFromMenu(page: Page): Promise<void> {
+  await page.getByTestId('header-ingame-menu-btn').click();
+  await expect(page.getByTestId('ingame-menu-dialog')).toBeVisible();
+  await page.getByTestId('ingame-menu-exit-desktop-btn').click();
+  await expect(page.getByTestId('exit-game-dialog')).toBeVisible();
+}
+
 test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', () => {
   test('core gameplay flow: create world -> buy aircraft -> schedule Gantt + forecast -> advance week -> inspect reports -> export & import save', async ({
     page,
@@ -246,15 +307,17 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-home-airport').selectOption('APT_WST');
       await page.getByTestId('setup-create-submit').click();
 
-      // Overview screen loads at Week 1, v0
-      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      // Map-first shell loads at Week 1, v0; open Overview to check initial KPIs
+      await waitForMapShell(page);
       await expect(page.getByTestId('header-airline-name')).toHaveText('Cascade Air Lines');
       await expect(page.getByTestId('header-week')).toContainText('Week 1');
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
       await expect(page.getByTestId('overview-kpi-cash')).toContainText('$100,000,000.00');
 
-      // Buy AC_NB_180 (SYN-N180) aircraft in Fleet screen
-      await page.getByTestId('nav-fleet').click();
-      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      // Buy AC_NB_180 (SYN-N180) aircraft in Aircraft Market screen
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
       await page.getByTestId('buy-aircraft-AC_NB_180').click();
       await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
 
@@ -265,8 +328,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 0');
 
-      // Open Route & Aircraft Gantt Timeline Editor
-      await page.getByTestId('nav-routes').click();
+      // Open Schedule & Weekly Aircraft Gantt Timeline Editor
+      await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('route-editor-screen')).toBeVisible();
       await page.getByTestId('route-destination').selectOption('APT_PAC');
       await page.getByTestId('route-fare').fill('150');
@@ -313,9 +376,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('reports-profit-chart')).toBeVisible();
       await expect(page.getByTestId('reports-kpi-chart')).toBeVisible();
 
-      // Visit Map, Airport Market & Rivals screens to confirm all 9 screens render cleanly
-      await page.getByTestId('nav-map').click();
-      await expect(page.getByTestId('world-map-screen')).toBeVisible();
+      // Return to persistent World Map, then inspect Airport Market & Rivals workspaces
+      await backToMap(page);
       const mapWaitTimeoutMs = process.env.CI === 'true' ? 60_000 : 25_000;
       await page.waitForFunction(
         () => {
@@ -353,8 +415,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('rivals-screen')).toBeVisible();
 
       // Export save JSON & re-import as a restored playable world
-      await page.getByTestId('nav-settings').click();
-      await expect(page.getByTestId('settings-screen')).toBeVisible();
+      await openSettingsFromMenu(page);
       const downloadPromise = page.waitForEvent('download');
       await page.getByTestId('settings-export-btn').click();
       const download = await downloadPromise;
@@ -370,8 +431,9 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(exportedJson.stateHash).toMatch(/^[a-f0-9]{64}$/);
 
       await page.getByTestId('settings-import-file').setInputFiles(exportedPath);
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 20_000 });
+      await waitForMapShell(page, 20_000);
       await expect(page.getByTestId('header-week')).toContainText('Week 3');
+      await page.getByTestId('nav-overview').click();
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 2');
 
       expect(blockedExternal).toEqual([]);
@@ -419,12 +481,12 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-seed').fill('m2d-zh-ime-seed');
       await page.getByTestId('setup-create-submit').click();
 
-      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      await waitForMapShell(page);
       await expect(page.getByTestId('header-airline-name')).toHaveText('东方天际航空');
 
       // Trigger structured INSUFFICIENT_CASH error in zh-CN (AC_VL_460 / SYN-V460 costs $210M vs $100M cash)
-      await page.getByTestId('nav-fleet').click();
-      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
       await page.getByTestId('buy-aircraft-AC_VL_460').click();
       const errBanner = page.getByTestId('api-error-banner');
       await expect(errBanner).toBeVisible();
@@ -434,23 +496,25 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(errTextZh).toContain('210,000,000.00');
       expect(errTextZh).toContain('100,000,000.00');
 
-      // Open Route Editor, populate unsaved form inputs, then switch zh-CN -> en -> zh-CN live mid-editor
-      await page.getByTestId('nav-routes').click();
+      // Open Schedule Editor, populate unsaved form inputs, then switch zh-CN -> en -> zh-CN via Menu -> Settings
+      await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      const versionBefore = await page.getByTestId('header-version').textContent();
+      const versionBefore = await page.getByTestId('game-hud').getAttribute('data-world-version');
 
       await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
       await page.getByTestId('route-out-id').fill('SVC_CN_DRAFT');
       await page.getByTestId('route-fare').fill('225');
+      // Dirty draft must display the Unsaved changes HUD cue
+      await expect(page.getByTestId('header-save-status')).toContainText('有未保存更改');
 
-      // Live switch zh-CN -> en
-      await page.locator('#language-select').selectOption('en');
-      expect(await page.evaluate(() => document.documentElement.lang)).toBe('en');
-      await expect(page.getByRole('heading', { name: 'Airline Tycoon' })).toBeVisible();
+      // Live switch zh-CN -> en via Menu -> Settings and return to Schedule
+      await switchInGameLocale(page, 'en', 'nav-schedule');
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('workspace-back-to-map-btn')).toContainText('Back to map');
       // Unsaved draft values and world version must remain intact!
       expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_CN_DRAFT');
       expect(await page.getByTestId('route-fare').inputValue()).toBe('225');
-      expect(await page.getByTestId('header-version').textContent()).toBe(versionBefore);
+      expect(await page.getByTestId('game-hud').getAttribute('data-world-version')).toBe(versionBefore);
 
       // Verify layout overflow/clipping bounds in English
       const enOverflow = await page.evaluate(
@@ -460,9 +524,9 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       const ganttBoxEn = await page.getByTestId('aircraft-gantt-panel').boundingBox();
       expect(ganttBoxEn && ganttBoxEn.width > 300 && ganttBoxEn.height > 120).toBe(true);
 
-      // Live switch en -> zh-CN and verify layout overflow/clipping in Simplified Chinese
-      await page.locator('#language-select').selectOption('zh-CN');
-      expect(await page.evaluate(() => document.documentElement.lang)).toBe('zh-CN');
+      // Live switch en -> zh-CN via Menu -> Settings and verify layout overflow/clipping in Simplified Chinese
+      await switchInGameLocale(page, 'zh-CN', 'nav-schedule');
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
       expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_CN_DRAFT');
       const zhOverflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
@@ -504,7 +568,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-home-airport').selectOption('APT_WST');
       await page.getByTestId('setup-create-submit').click();
 
-      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      await waitForMapShell(page);
 
       // Fetch created worldId from API list for direct read-model verification after week advance
       const worldsResp = await fetch(`${harness.baseUrl}/api/v1/worlds`);
@@ -514,8 +578,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       const worldId = worldsJson.worlds[0]?.worldId ?? '';
       expect(worldId.length).toBeGreaterThan(0);
 
-      // Go straight to Routes & Gantt with ZERO pre-existing services and ZERO owned aircraft
-      await page.getByTestId('nav-routes').click();
+      // Go straight to Schedule with ZERO pre-existing services and ZERO owned aircraft
+      await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('route-editor-screen')).toBeVisible();
 
       // Use Atomic Buy + Schedule (AC_NB_180)
@@ -641,7 +705,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-airport-search').fill('WST');
       await page.getByTestId('setup-home-airport').selectOption('APT_WST');
       await page.getByTestId('setup-create-submit').click();
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await waitForMapShell(page, 25_000);
 
       // 1. Rivals Screen: verify bilateral partnership panel (0 / 3), zero alliance terminology, and submit OfferPartnership
       await page.getByTestId('nav-rivals').click();
@@ -665,7 +729,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('outgoing-offer-AIRLINE_AI_1')).toBeVisible();
 
       // 2. Settings Screen: inspect effective partner cap hint and set world cap to 0
-      await page.getByTestId('nav-settings').click();
+      await openSettingsFromMenu(page);
       await expect(page.getByTestId('settings-partner-cap-hint')).toContainText('3');
       await page.getByTestId('settings-partner-limit').fill('0');
       await page.getByTestId('settings-partner-save').click();
@@ -687,9 +751,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('weekly-mix-w1')).toBeVisible();
       await expect(page.getByTestId('weekly-kpi-table')).toContainText('Local / Through / Transfer');
 
-      // 4. Live en -> zh-CN switch: verify bilingual partnership & transfer mix labels with zero errors
-      await page.locator('#language-select').selectOption('zh-CN');
-      await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+      // 4. Live en -> zh-CN switch via Menu -> Settings: verify bilingual partnership & transfer mix labels with zero errors
+      await switchInGameLocale(page, 'zh-CN', 'nav-reports');
       await expect(page.getByTestId('weekly-kpi-table')).toContainText('直飞 / 经停 / 中转');
       await expect(page.getByTestId('reports-passenger-mix-chart')).toBeVisible();
 
@@ -736,15 +799,16 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-airport-search').fill('WST');
       await page.getByTestId('setup-home-airport').selectOption('APT_WST');
       await page.getByTestId('setup-create-submit').click();
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await waitForMapShell(page, 25_000);
       await expect(page.getByTestId('header-week')).toContainText('Week 1');
-      await expect(page.getByTestId('header-save-status')).toContainText('Unsaved changes');
+      // Clean boot must NOT show a false "Unsaved changes" pill or stale-data warning banner
+      await expect(page.getByTestId('header-save-status')).toHaveCount(0);
+      await expect(page.getByTestId('stale-data-banner')).toHaveCount(0);
 
       const week1Cash = (await page.getByTestId('header-cash').textContent()) ?? '';
 
       // 1. Create named Manual Save at Week 1
-      await page.getByTestId('header-save-load-btn').click();
-      await expect(page.getByTestId('save-load-modal')).toBeVisible();
+      await openSaveLoadModal(page);
       await page.getByTestId('save-slot-name-input').fill('Week 1 Baseline');
       await page.getByTestId('save-slot-create-btn').click();
       await expect(page.getByTestId('save-load-notice')).toContainText('Week 1 Baseline');
@@ -762,8 +826,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       });
 
       // Open Save / Load modal and verify both AUTOSAVE and MANUAL slots exist
-      await page.getByTestId('header-save-load-btn').click();
-      await expect(page.getByTestId('save-load-modal')).toBeVisible();
+      await openSaveLoadModal(page);
       const autosaveRow = page.locator('[data-testid^="save-slot-row-"][data-slot-kind="autosave"]').first();
       await expect(autosaveRow).toBeVisible();
       await expect(autosaveRow).toContainText('AUTOSAVE');
@@ -807,10 +870,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         .first()
         .locator('[data-testid^="setup-load-save-"]')
         .click();
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 15_000 });
+      await waitForMapShell(page, 15_000);
 
       // 5. Verify Settings Autosave toggle persists
-      await page.getByTestId('nav-settings').click();
+      await openSettingsFromMenu(page);
       const autosaveToggle = page.getByTestId('settings-autosave-toggle');
       await expect(autosaveToggle).toBeChecked();
       await autosaveToggle.uncheck();
@@ -819,17 +882,16 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await autosaveToggle.check();
       await expect(page.getByTestId('settings-notice')).toContainText('Weekly autosave enabled.');
 
-      // 6. Toggle en -> zh-CN across Save / Load modal and Exit Game warning dialog
-      await page.locator('#language-select').selectOption('zh-CN');
+      // 6. Toggle en -> zh-CN via Settings across Save / Load modal and Exit Game warning dialog
+      await page.getByTestId('settings-language-select').selectOption('zh-CN');
       await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
 
-      await page.getByTestId('header-save-load-btn').click();
+      await openSaveLoadModal(page);
       await expect(page.getByTestId('save-load-modal')).toContainText('存档 / 读档');
       await expect(page.getByTestId('save-load-modal')).toContainText('手动存档');
       await page.getByTestId('save-load-close-btn').click();
 
-      await page.getByTestId('header-exit-game-btn').click();
-      await expect(page.getByTestId('exit-game-dialog')).toBeVisible();
+      await openExitDesktopFromMenu(page);
       await expect(page.getByTestId('exit-game-warning')).toContainText(
         '确定要退出游戏吗？未保存的游戏进度可能会丢失。',
       );
@@ -837,10 +899,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(zhDialogText.includes('服务器')).toBe(false);
       await page.getByTestId('exit-cancel-btn').click();
 
-      // Switch back to English and verify English Exit dialog copy
-      await page.locator('#language-select').selectOption('en');
+      // Switch back to English via Settings and verify English Exit dialog copy
+      await page.getByTestId('settings-language-select').selectOption('en');
       await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-      await page.getByTestId('header-exit-game-btn').click();
+      await openExitDesktopFromMenu(page);
       await expect(page.getByTestId('exit-game-warning')).toContainText(
         'Are you sure you want to exit? Any unsaved progress may be lost.',
       );
@@ -933,7 +995,9 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-airport-search').fill('WST');
       await page.getByTestId('setup-home-airport').selectOption('APT_WST');
       await page.getByTestId('setup-create-submit').click();
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await waitForMapShell(page, 25_000);
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
       await expect(page.getByTestId('overview-operating-bases')).toBeVisible();
       await expect(page.getByTestId('overview-base-badge-WST')).toBeVisible();
 
@@ -982,9 +1046,9 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('airport-shared-hub-badge')).toBeVisible();
       await expect(page.getByTestId('airport-rival-bases')).toContainText('Rival Base');
 
-      // 5. Buy an aircraft at Base #2 on Fleet screen, then advance to Week 3
-      await page.getByTestId('nav-fleet').click();
-      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      // 5. Buy an aircraft at Base #2 on Aircraft Market screen, then advance to Week 3
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
       const base2OptionValue = await page.evaluate((iata) => {
         const sel = document.querySelector('[data-testid="fleet-delivery-base"]');
         if (!(sel instanceof HTMLSelectElement)) return '';
@@ -1045,8 +1109,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('airport-close-base-reason')).toContainText('aircraft stationed here');
 
       // 8. Live en -> zh-CN localization check across multi-base screens & World Map
-      await page.locator('#language-select').selectOption('zh-CN');
-      await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+      await switchInGameLocale(page, 'zh-CN', 'nav-airports');
       await expect(page.getByTestId('airport-your-base-badge')).toContainText('我方基地');
       await expect(page.getByTestId('airport-shared-hub-badge')).toContainText('共享枢纽');
       await expect(page.getByTestId('airport-close-base-reason')).toContainText('驻场于此');
@@ -1057,14 +1120,12 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('nav-rivals').click();
       await expect(page.getByTestId('rivals-table')).toContainText('运营基地');
 
-      await page.getByTestId('nav-map').click();
-      await expect(page.getByTestId('world-map-screen')).toBeVisible();
+      await backToMap(page);
       await expect(page.getByTestId('live-map-player-base-badge')).toContainText('我方基地');
       await expect(page.getByTestId('live-map-rival-base-badge')).toContainText('对手基地');
 
       // Switch back to English cleanly
-      await page.locator('#language-select').selectOption('en');
-      await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+      await switchInGameLocale(page, 'en');
       await expect(page.getByTestId('live-map-player-base-badge')).toContainText('Your Base');
 
       // 9. Increment C: Unassign previously scheduled daily aircraft at Base #2 if Monday commitments exist
@@ -1106,11 +1167,11 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(rebaseBtn).toBeDisabled();
 
       // Check zh-CN copy on the pending rebase badge before advancing week
-      await page.locator('#language-select').selectOption('zh-CN');
+      await switchInGameLocale(page, 'zh-CN', 'nav-fleet');
       await expect(page.locator('[data-testid^="pending-rebase-badge-"]').first()).toContainText(
         '下周转场至 WST',
       );
-      await page.locator('#language-select').selectOption('en');
+      await switchInGameLocale(page, 'en', 'nav-fleet');
 
       // Advance week so RebaseAircraft executes
       await page.getByTestId('nav-overview').click();
@@ -1214,23 +1275,25 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-home-airport').selectOption('APT_WST');
       await page.getByTestId('setup-create-submit').click();
 
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await waitForMapShell(page, 25_000);
       await expect(page.getByTestId('nav-setup')).toHaveCount(0);
 
-      // 5. Queue a mid-turn plan (BuyAircraft) and verify header badge + /plan-projection API
-      await page.getByTestId('nav-fleet').click();
+      // 5. Queue a mid-turn plan (BuyAircraft) in Aircraft Market and verify header badge + /plan-projection API
+      await page.getByTestId('nav-aircraft').click();
       await page.getByTestId('buy-aircraft-AC_NB_180').click();
       await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
-      await expect(page.getByTestId('header-queued-plans')).toContainText('1 queued plan(s)');
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
+      await expect(page.getByTestId('header-queued-plans')).toContainText('Queued Plans');
 
-      // 6. Populate an unsaved Route Editor draft, then switch accent/density/locale and confirm world & draft survive untouched
-      await page.getByTestId('nav-routes').click();
+      // 6. Populate an unsaved Schedule Editor draft, then switch locale via Menu -> Settings and confirm world & draft survive untouched
+      await page.getByTestId('nav-schedule').click();
       await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
       await page.getByTestId('route-out-id').fill('SVC_P01_KEEP');
-      await page.locator('#language-select').selectOption('zh-CN');
-      await expect(page.getByTestId('header-queued-plans')).toContainText('1 项待执行计划');
+      await switchInGameLocale(page, 'zh-CN', 'nav-schedule');
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
+      await expect(page.getByTestId('header-queued-plans')).toContainText('待执行计划');
       expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_P01_KEEP');
-      await page.locator('#language-select').selectOption('en');
+      await switchInGameLocale(page, 'en', 'nav-schedule');
       expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_P01_KEEP');
 
       // 7. In-Game Menu -> Exit to Main Menu -> verify truthful durable-turn & preserved-queued-plans copy -> Save & Return to Menu
@@ -1261,11 +1324,446 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         .click();
 
       // 8. Confirm loaded campaign still has the mid-turn queued plan intact and executes it on Advance 1 Week!
-      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByTestId('header-queued-plans')).toContainText('1 queued plan(s)');
+      await waitForMapShell(page, 15_000);
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await page.getByTestId('nav-overview').click();
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 0');
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('UI_DESIGN v0.2.2 P0-2: edge-to-edge map shell, Mercator default + persisted Globe toggle, persistent covered canvas flat idle frameCount, accessible modal/IME guards, Queued Plans cancel & responsive en/zh-CN layout', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    const screenshotDir = process.env.AIRLINE_TYCOON_P02_SCREENSHOT_DIR ?? '';
+    const captureShot = async (filename: string) => {
+      if (!screenshotDir) return;
+      fs.mkdirSync(screenshotDir, { recursive: true });
+      await page.screenshot({
+        path: path.join(screenshotDir, filename),
+        fullPage: false,
+        animations: 'disabled',
+      });
+    };
+
+    try {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await openNewGameSetupFromMainMenu(page);
+
+      await page.getByTestId('setup-airline-name').fill('Meridian Air');
+      await page.getByTestId('setup-world-name').fill('P0-2 Map Shell World');
+      await page.getByTestId('setup-seed').fill('e2e-p02-shell-01');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+
+      await waitForMapShell(page, 25_000);
+
+      // 1. Edge-to-edge viewport map with zero permanent sidebar, zero page-wide scroll, and Mercator default
+      const mapWaitTimeoutMs = process.env.CI === 'true' ? 60_000 : 25_000;
+      await page.waitForFunction(
+        () => {
+          const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
+          return Boolean(t && t.styleLoaded && t.workerLoaded && t.airportCount > 0);
+        },
+        undefined,
+        { timeout: mapWaitTimeoutMs },
+      );
+
+      const shellMetrics = await page.evaluate(() => {
+        const mapBox = document
+          .querySelector('[data-testid="world-map-canvas-wrapper"]')
+          ?.getBoundingClientRect();
+        const telemetry = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          scrollWidth: document.documentElement.scrollWidth,
+          scrollHeight: document.documentElement.scrollHeight,
+          mapWidth: mapBox?.width ?? 0,
+          mapHeight: mapBox?.height ?? 0,
+          projection: telemetry?.projection ?? null,
+          instanceId: telemetry?.instanceId ?? 0,
+        };
+      });
+      expect(shellMetrics.mapWidth).toBe(shellMetrics.innerWidth);
+      expect(shellMetrics.mapHeight).toBe(shellMetrics.innerHeight);
+      expect(shellMetrics.scrollWidth).toBeLessThanOrEqual(shellMetrics.innerWidth + 2);
+      expect(shellMetrics.scrollHeight).toBeLessThanOrEqual(shellMetrics.innerHeight + 2);
+      expect(shellMetrics.projection).toBe('mercator');
+      expect(shellMetrics.instanceId).toBeGreaterThan(0);
+
+      // Verify clean HUD initial metrics: "—" for profit before any completed week, 1 base WST, 0 queued plans, UTC clock,
+      // zero false stale banner, zero false Unsaved changes pill, zero diagnostic v0 label or HUD language selector
+      await expect(page.getByTestId('hud-weekly-profit')).toHaveText('—');
+      await expect(page.getByTestId('hud-operating-bases')).toContainText('WST');
+      await expect(page.getByTestId('hud-utc-clock')).toContainText('UTC');
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0');
+      await expect(page.getByTestId('stale-data-banner')).toHaveCount(0);
+      await expect(page.getByTestId('header-save-status')).toHaveCount(0);
+      await expect(page.locator('#language-select')).toHaveCount(0);
+      const hudInitialText = (await page.getByTestId('game-hud').textContent()) ?? '';
+      expect(hudInitialText).not.toMatch(/\bv0\b/);
+
+      // 2. Test floating Map Controls (Search jump, Layers popover, Zoom +/-, Projection toggle + persistence)
+      await page.getByTestId('map-search-toggle-btn').click();
+      await expect(page.getByTestId('map-search-popover')).toBeVisible();
+      await page.getByTestId('map-search-input').fill('PAC');
+      await page.getByTestId('map-search-result-PAC').click();
+      await expect(page.getByTestId('live-map-selected-airport')).toContainText('PAC');
+
+      await page.getByTestId('map-layers-toggle-btn').click();
+      await expect(page.getByTestId('map-layers-popover')).toBeVisible();
+      await page.getByTestId('map-label-mode-iata').click();
+      await page.getByTestId('map-layers-toggle-btn').click();
+
+      // Toggle Mercator -> Globe and confirm localStorage persistence + preserved geographic focus
+      await page.getByTestId('map-projection-toggle-btn').click();
+      await page.waitForFunction(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.projection === 'globe',
+      );
+      expect(await page.evaluate(() => window.localStorage.getItem('airline-tycoon.mapProjection'))).toBe(
+        'globe',
+      );
+
+      // Toggle back to Mercator and set a specific camera position to verify workspace preservation
+      await page.getByTestId('map-projection-toggle-btn').click();
+      await page.waitForFunction(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.projection === 'mercator',
+      );
+      await page.evaluate(() => {
+        window.__AIRLINE_TYCOON_MAP_DEBUG__?.setCamera({
+          centerLon: -95.25,
+          centerLat: 34.5,
+          zoom: 4.25,
+        });
+      });
+
+      // Wait for map to settle to paused-idle before opening workspaces
+      const waitIdleFrames = async (): Promise<number> => {
+        for (let attempt = 0; attempt < 12; attempt += 1) {
+          const a = await page.evaluate(
+            () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+          );
+          await page.waitForTimeout(300);
+          const b = await page.evaluate(
+            () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+          );
+          if (a === b) return b;
+        }
+        return await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+        );
+      };
+
+      const cameraBeforeWorkspaces = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getCamera?.() ?? null,
+      );
+      const framesBeforeWorkspaces = await waitIdleFrames();
+
+      // 3. Repeated full-screen workspace transitions & distinct workspace separation:
+      //    Fleet (Owned/Planned only) !== Aircraft (Market catalog), Routes (Portfolio) !== Schedule (Gantt above fold)
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      await expect(page.getByTestId('aircraft-market-screen')).toHaveCount(0);
+      await expect(page.getByTestId('aircraft-market-table')).toHaveCount(0);
+      await expect(page.getByTestId('workspace-back-to-map-btn')).toBeVisible();
+      await expect(page.getByTestId('stale-data-banner')).toHaveCount(0);
+
+      // Covered map MUST remain mounted (non-zero box, not display:none), inert, aria-hidden, and suspended with flat frameCount
+      const coveredState = await page.evaluate(() => {
+        const layer = document.querySelector('[data-testid="persistent-map-layer"]');
+        const canvasWrapper = document.querySelector('[data-testid="world-map-canvas-wrapper"]');
+        const style = layer ? getComputedStyle(layer) : null;
+        const rect = canvasWrapper?.getBoundingClientRect();
+        const telemetry = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
+        return {
+          display: style?.display ?? '',
+          inert: layer?.hasAttribute('inert') ?? false,
+          ariaHidden: layer?.getAttribute('aria-hidden') ?? null,
+          width: rect?.width ?? 0,
+          height: rect?.height ?? 0,
+          suspended: telemetry?.suspended ?? false,
+          instanceId: telemetry?.instanceId ?? 0,
+          frameCount: telemetry?.frameCount ?? 0,
+        };
+      });
+      expect(coveredState.display).not.toBe('none');
+      expect(coveredState.inert).toBe(true);
+      expect(coveredState.ariaHidden).toBe('true');
+      expect(coveredState.width).toBeGreaterThan(0);
+      expect(coveredState.height).toBeGreaterThan(0);
+      expect(coveredState.suspended).toBe(true);
+      expect(coveredState.instanceId).toBe(shellMetrics.instanceId);
+
+      await page.waitForTimeout(450);
+      const framesWhileCoveredFleet = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(framesWhileCoveredFleet).toBe(coveredState.frameCount);
+
+      // Return to map via Back to map
+      await backToMap(page);
+      const afterFleetReturn = await page.evaluate(() => ({
+        telemetry: window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
+        camera: window.__AIRLINE_TYCOON_MAP_DEBUG__?.getCamera?.() ?? null,
+      }));
+      expect(afterFleetReturn.telemetry?.instanceId).toBe(shellMetrics.instanceId);
+      expect(afterFleetReturn.telemetry?.suspended).toBe(false);
+      expect(afterFleetReturn.telemetry?.frameCount).toBe(framesBeforeWorkspaces);
+      expect(afterFleetReturn.camera?.centerLon).toBeCloseTo(
+        cameraBeforeWorkspaces?.centerLon ?? 0,
+        2,
+      );
+      expect(afterFleetReturn.camera?.centerLat).toBeCloseTo(
+        cameraBeforeWorkspaces?.centerLat ?? 0,
+        2,
+      );
+      expect(afterFleetReturn.camera?.zoom).toBeCloseTo(cameraBeforeWorkspaces?.zoom ?? 0, 2);
+
+      // Open Schedule -> verify Gantt is visible above the fold & flat covered frameCount -> return via Escape (with IME guard)
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('routes-portfolio-screen')).toHaveCount(0);
+      const ganttAboveFoldBox = await page.getByTestId('aircraft-gantt-panel').boundingBox();
+      expect(ganttAboveFoldBox && ganttAboveFoldBox.y < 360).toBe(true);
+
+      // Dispatch IME-composing Escape (keyCode 229) -> must NOT close workspace!
+      await page.evaluate(() => {
+        const evt = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(evt, 'keyCode', { value: 229 });
+        window.dispatchEvent(evt);
+      });
+      await expect(page.getByTestId('workspace-overlay')).toBeVisible();
+
+      const coveredScheduleStart = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      await page.waitForTimeout(400);
+      const coveredScheduleEnd = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(coveredScheduleEnd).toBe(coveredScheduleStart);
+
+      // Normal Escape returns cleanly to map with exact same instance & flat idle frameCount
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('workspace-overlay')).toHaveCount(0);
+      await page.waitForTimeout(450);
+      const afterScheduleReturn = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
+      );
+      expect(afterScheduleReturn?.instanceId).toBe(shellMetrics.instanceId);
+      expect(afterScheduleReturn?.frameCount).toBe(framesBeforeWorkspaces);
+
+      // 4. Queue a plan (BuyAircraft in Aircraft Market), verify Planned Fleet in Fleet & Schedule selector, open Queued Plans modal, test inertness/focus/IME/cancel
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
+      await expect(page.getByTestId('fleet-screen')).toHaveCount(0);
+      await captureShot('p021-aircraft-en.png');
+
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
+      await expect(page.getByTestId('hud-planned-fleet-cue')).toContainText('+1 planned');
+      await expect(page.getByTestId('hud-projected-cash')).toBeVisible();
+
+      // Verify Planned Fleet appears in Fleet workspace AND in Schedule's aircraft selector
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('planned-fleet-panel')).toBeVisible();
+      await expect(page.getByTestId('planned-fleet-table')).toContainText('Narrowbody 180');
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-aircraft-select')).toContainText('Planned');
+      await backToMap(page);
+
+      const queuedTrigger = page.getByTestId('header-queued-plans');
+      await queuedTrigger.focus();
+      await queuedTrigger.click();
+      await expect(page.getByTestId('queued-plans-modal')).toBeVisible();
+      await expect(page.getByTestId('queued-plans-list')).toContainText('Narrowbody 180');
+      await expect(page.getByTestId('queued-plans-list')).toContainText('WST');
+
+      // Background map & chrome layer must both be strictly inert while modal is open
+      const modalInertCheck = await page.evaluate(() => ({
+        mapInert:
+          document.querySelector('[data-testid="persistent-map-layer"]')?.hasAttribute('inert') ??
+          false,
+        chromeInert:
+          document.querySelector('[data-testid="gameplay-chrome-layer"]')?.hasAttribute('inert') ??
+          false,
+        activeInsideModal:
+          document
+            .querySelector('[data-testid="queued-plans-modal"]')
+            ?.contains(document.activeElement) ?? false,
+      }));
+      expect(modalInertCheck.mapInert).toBe(true);
+      expect(modalInertCheck.chromeInert).toBe(true);
+      expect(modalInertCheck.activeInsideModal).toBe(true);
+
+      // IME Escape inside modal must NOT dismiss modal
+      await page.evaluate(() => {
+        const evt = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(evt, 'keyCode', { value: 229 });
+        document.dispatchEvent(evt);
+      });
+      await expect(page.getByTestId('queued-plans-modal')).toBeVisible();
+
+      // Normal Escape closes modal and restores focus to Queued Plans button
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('queued-plans-modal')).toHaveCount(0);
+      await expect(queuedTrigger).toBeFocused();
+
+      // Reopen Queued Plans modal and cancel the queued plan via DELETE /commands/:batchId
+      await queuedTrigger.click();
+      await expect(page.getByTestId('queued-plans-modal')).toBeVisible();
+      await page.locator('[data-testid^="queued-plan-cancel-"]').first().click();
+      await expect(page.getByTestId('queued-plans-notice')).toBeVisible();
+      await expect(page.getByTestId('queued-plans-empty')).toBeVisible();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0');
+      await page.getByTestId('queued-plans-close-btn').click();
+      await expect(page.getByTestId('hud-projected-cash')).toHaveCount(0);
+
+      // 5. Create & commit an active route (WST <-> PAC), advance Week 1 -> Week 2, verify zero stale banner at rest,
+      //    and capture all P0-2.1 visual sign-off screenshots!
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await page.getByTestId('route-buy-type').selectOption('AC_NB_180');
+      await page.getByTestId('route-destination').selectOption('APT_PAC');
+      await page.getByTestId('route-fare').fill('165');
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible();
+
+      // Advance Week 1 -> Week 2
+      await backToMap(page);
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await expect(page.getByTestId('stale-data-banner')).toHaveCount(0);
+
+      // Capture Mercator map screenshot with an active committed own route (WST <-> PAC) in active accent color
+      await page.evaluate(() => {
+        window.__AIRLINE_TYCOON_MAP_DEBUG__?.setCamera({
+          centerLon: -105,
+          centerLat: 36,
+          zoom: 2.3,
+        });
+      });
+      await waitIdleFrames();
+      await captureShot('p021-map-active-route-en.png');
+
+      // Queue one more aircraft purchase (Compact Narrowbody 132, $44M) so Fleet screenshot showcases BOTH Owned Fleet and Planned Fleet
+      await page.getByTestId('nav-aircraft').click();
+      await page.locator('[data-testid^="buy-aircraft-"]').first().click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('owned-fleet-table')).toBeVisible();
+      await expect(page.getByTestId('planned-fleet-panel')).toBeVisible();
+      await expect(page.getByTestId('stale-data-banner')).toHaveCount(0);
+      await captureShot('p021-fleet-en.png');
+
+      // Routes Portfolio screenshot (distinct from Schedule!)
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await expect(page.getByTestId('route-editor-screen')).toHaveCount(0);
+      await expect(page.getByTestId('existing-services-table')).toContainText('WST');
+      await expect(page.getByTestId('existing-services-table')).toContainText('PAC');
+      await captureShot('p021-routes-en.png');
+
+      // Schedule screenshot (Gantt above fold with owned + planned aircraft in dropdown)
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('aircraft-gantt-panel')).toBeVisible();
+      await captureShot('p021-schedule-en.png');
+
+      // Finance screenshot (localized ledger accounts, Graphite charts)
+      await page.getByTestId('nav-reports').click();
+      await expect(page.getByTestId('reports-screen')).toBeVisible();
+      await expect(page.getByTestId('ledger-audit-table')).toContainText('Cash');
+      await expect(page.getByTestId('ledger-audit-table')).not.toContainText('ticket_revenue');
+      await captureShot('p021-finance-en.png');
+
+      // Rivals screenshot (zero raw AIRLINE_AI_1..5 visible subtitles)
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('rivals-screen')).toBeVisible();
+      const rivalsText = (await page.getByTestId('rivals-table').textContent()) ?? '';
+      expect(rivalsText).not.toContain('AIRLINE_AI_');
+      await captureShot('p021-rivals-en.png');
+
+      // Switch to zh-CN via Menu -> Settings and capture bilingual map shell
+      await switchInGameLocale(page, 'zh-CN');
+      await waitIdleFrames();
+      await captureShot('p021-map-active-route-zh.png');
+
+      // 6. Layout / overflow checks across 1280x720, 1440x900, 1920x1080, 2560x1440 in both en and zh-CN
+      const viewports = [
+        { width: 1280, height: 720 },
+        { width: 1440, height: 900 },
+        { width: 1920, height: 1080 },
+        { width: 2560, height: 1440 },
+      ] as const;
+
+      for (const locale of ['en', 'zh-CN'] as const) {
+        await switchInGameLocale(page, locale);
+        for (const vp of viewports) {
+          await page.setViewportSize(vp);
+          const mapOverflow = await page.evaluate(() => ({
+            dx: document.documentElement.scrollWidth - window.innerWidth,
+            dy: document.documentElement.scrollHeight - window.innerHeight,
+          }));
+          expect(
+            mapOverflow.dx,
+            `Map horizontal overflow (${locale} ${String(vp.width)}x${String(vp.height)})`,
+          ).toBeLessThanOrEqual(4);
+          expect(
+            mapOverflow.dy,
+            `Map vertical overflow (${locale} ${String(vp.width)}x${String(vp.height)})`,
+          ).toBeLessThanOrEqual(4);
+
+          await page.getByTestId('nav-overview').click();
+          await expect(page.getByTestId('overview-screen')).toBeVisible();
+          const wsOverflow = await page.evaluate(() => ({
+            dx: document.documentElement.scrollWidth - window.innerWidth,
+            dy: document.documentElement.scrollHeight - window.innerHeight,
+          }));
+          expect(
+            wsOverflow.dx,
+            `Workspace horizontal overflow (${locale} ${String(vp.width)}x${String(vp.height)})`,
+          ).toBeLessThanOrEqual(4);
+          expect(
+            wsOverflow.dy,
+            `Workspace vertical overflow (${locale} ${String(vp.width)}x${String(vp.height)})`,
+          ).toBeLessThanOrEqual(4);
+          await backToMap(page);
+        }
+      }
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);
