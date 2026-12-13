@@ -63,7 +63,9 @@
       "autosave": "自动存档"
     },
     "metaLine": "{{airline}} · 第 {{week}} 周 · {{cash}} · {{fleet}} 架飞机 · {{routes}} 条航线",
-    "updatedAtLabel": "保存于 {{timestamp}}"
+    "updatedAtLabel": "保存于 {{timestamp}}",
+    "pendingPlansBadge": "{{count}} 项待执行计划",
+    "basesInline": "基地：{{bases}}"
   },
   "exitGame": {
     "buttonLabel": "退出游戏",
@@ -84,7 +86,62 @@
     "exitedSavedTitle": "游戏已退出，存档已安全保存",
     "exitedSavedBody": "您的游戏进度已安全保存，现在可以关闭此窗口。",
     "exitedUnsavedTitle": "游戏已退出",
-    "exitedUnsavedBody": "航空大亨已安全关闭，现在可以关闭此窗口。"
+    "exitedUnsavedBody": "航空大亨已安全关闭，现在可以关闭此窗口。",
+    "leaveToMenuTitle": "返回主菜单",
+    "leaveToMenuWarning": "确定要返回主菜单吗？尚未提交的编辑器草稿将被清空。",
+    "durableTurnsNote": "已完成的周次与已排队的计划会保留在当前战役时间线中。",
+    "queuedPlansPreservedItem": "{{count}} 项已排队计划已保存在战役队列中等待下周执行（手动存档与导出亦会完整保留）。",
+    "leaveWithoutNamedSaveAction": "直接返回主菜单",
+    "saveAndLeaveAction": "保存并返回主菜单"
+  },
+  "mainMenu": {
+    "navAriaLabel": "主菜单操作",
+    "welcomeTitle": "执掌全球航空网络",
+    "welcomeSubtitle": "规划机队采购、枢纽基地与每周航班时刻，与公平 AI 对手同场竞技。",
+    "resumeAction": "继续游戏",
+    "loadGameAction": "读取存档",
+    "newGameAction": "新游戏",
+    "settingsAction": "设置",
+    "exitToDesktopAction": "退出至桌面",
+    "backToMenuAction": "返回主菜单",
+    "resumePreviewTitle": "最近战役",
+    "basesLabel": "运营基地",
+    "queuedPlansLabel": "待执行计划",
+    "emptyCampaignTitle": "准备启航",
+    "emptyCampaignBody": "开启全新的单人航空战役，或导入经过校验的 JSON 存档包。",
+    "importHint": "将跨平台存档包（含周内待执行计划）导入为新的本地战役世界。"
+  },
+  "inGameMenu": {
+    "buttonLabel": "菜单",
+    "title": "游戏菜单",
+    "resumeAction": "继续游戏",
+    "saveAction": "保存游戏",
+    "loadAction": "读取存档",
+    "settingsAction": "设置",
+    "exportImportAction": "导出 / 导入存档",
+    "exitToMainMenuAction": "返回主菜单",
+    "exitToDesktopAction": "退出至桌面"
+  },
+  "appearance": {
+    "sectionTitle": "界面主题、强调色与密度",
+    "densityLabel": "界面密度",
+    "densities": {
+      "comfortable": "舒适",
+      "compact": "紧凑"
+    },
+    "accentLabel": "强调色",
+    "themeGraphiteBadge": "石墨暗色",
+    "accents": {
+      "champagne": "香槟金",
+      "crimson": "绯红",
+      "jade": "翡翠绿",
+      "orchid": "兰紫",
+      "tangerine": "橘橙",
+      "silver": "银灰",
+      "sky": "天青"
+    },
+    "customAccentLabel": "航司自定义主题色",
+    "resetAction": "恢复默认"
   },
   "states": {
     "loading": "正在加载数据…",

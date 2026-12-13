@@ -858,7 +858,204 @@ function defineParitySuite(label: string, factory: () => Promise<Persistence>) {
         expect(reportsAfterRewind.map((r) => r.week)).toEqual([1]);
         expect(await persistence.worlds.listWorldSavesByWorld(worldId)).toHaveLength(4);
 
-        // Delete a save slot
+        // ADR 0012: Plan queue fencing, in-place queue_order amendment, atomic cancel/amend,
+        // single-row world_last_week_replays, and mid-turn pendingPlans restore parity.
+        expect(rewound.planQueueRevision).toBe(0);
+        const p1BatchId = asBatchId(`plan-1-${suffix}`);
+        const p2BatchId = asBatchId(`plan-2-${suffix}`);
+        const p3BatchId = asBatchId(`plan-3-${suffix}`);
+        const makePlanBatch = (bId: ReturnType<typeof asBatchId>, svcCode: string, fareCents: number): CommandBatch => ({
+          id: bId,
+          commands: [
+            {
+              id: asCommandId(`${bId}-cmd-${svcCode}`),
+              worldId,
+              airlineId: asAirlineId('AIRLINE_PLAYER'),
+              expectedVersion: 1,
+              command: {
+                kind: 'UpsertService',
+                serviceId: asServiceId(svcCode),
+                originId: asAirportId('APT_WST'),
+                destinationId: asAirportId('APT_EST'),
+                fareCents,
+              },
+            },
+          ],
+        });
+
+        const enq1 = await persistence.worlds.enqueueCommandBatch(makePlanBatch(p1BatchId, 'SVC_P1', 21_000), {
+          expectedQueueRevision: 0,
+          idempotencyKey: `idem-p1-${suffix}`,
+          label: 'Plan 1',
+        });
+        expect(enq1.deduplicated).toBe(false);
+        expect(enq1.queueOrder).toBe(0);
+        expect(enq1.planRevision).toBe(1);
+        expect(enq1.planQueueRevision).toBe(1);
+
+        // Idempotency key deduplicates even if retried with a different batchId
+        const dedupByIdem = await persistence.worlds.enqueueCommandBatch(
+          makePlanBatch(asBatchId(`plan-1-retry-${suffix}`), 'SVC_P1', 21_000),
+          { idempotencyKey: `idem-p1-${suffix}` },
+        );
+        expect(dedupByIdem.deduplicated).toBe(true);
+        expect(dedupByIdem.batchId).toBe(p1BatchId);
+
+        // Stale expectedQueueRevision -> STALE_VERSION
+        await expect(
+          persistence.worlds.enqueueCommandBatch(makePlanBatch(p2BatchId, 'SVC_P2', 22_000), {
+            expectedQueueRevision: 0,
+          }),
+        ).rejects.toThrow(PersistenceConflictError);
+
+        const enq2 = await persistence.worlds.enqueueCommandBatch(makePlanBatch(p2BatchId, 'SVC_P2', 22_000), {
+          expectedQueueRevision: 1,
+          label: 'Plan 2',
+        });
+        expect(enq2.queueOrder).toBe(1);
+        expect(enq2.planQueueRevision).toBe(2);
+
+        const enq3 = await persistence.worlds.enqueueCommandBatch(makePlanBatch(p3BatchId, 'SVC_P3', 23_000), {
+          expectedQueueRevision: 2,
+          label: 'Plan 3',
+        });
+        expect(enq3.queueOrder).toBe(2);
+        expect(enq3.planQueueRevision).toBe(3);
+
+        // Failed validateBeforeWrite during amend aborts cleanly and preserves Plan 2 untouched
+        await expect(
+          persistence.worlds.amendPendingCommandBatch({
+            worldId,
+            batchId: p2BatchId,
+            expectedWorldVersion: 1,
+            expectedQueueRevision: 3,
+            expectedPlanRevision: 1,
+            batch: makePlanBatch(p2BatchId, 'SVC_P2', 99_000),
+            validateBeforeWrite: () => {
+              throw new Error('domain-rejected-amend');
+            },
+          }),
+        ).rejects.toThrow('domain-rejected-amend');
+
+        // Successful amend preserves queueOrder=1 in-place while incrementing planRevision=2 and planQueueRevision=4
+        const amended2 = await persistence.worlds.amendPendingCommandBatch({
+          worldId,
+          batchId: p2BatchId,
+          expectedWorldVersion: 1,
+          expectedQueueRevision: 3,
+          expectedPlanRevision: 1,
+          batch: makePlanBatch(p2BatchId, 'SVC_P2', 26_500),
+          label: 'Plan 2 Amended',
+        });
+        expect(amended2.batch.queueOrder).toBe(1);
+        expect(amended2.batch.planRevision).toBe(2);
+        expect(amended2.planQueueRevision).toBe(4);
+
+        const orderedPlans = await persistence.worlds.listPendingPlans(worldId, 1);
+        expect(orderedPlans.map((p) => p.batchId)).toEqual([p1BatchId, p2BatchId, p3BatchId]);
+        expect(orderedPlans[1]?.batch.commands[0]?.command).toMatchObject({
+          kind: 'UpsertService',
+          fareCents: 26_500,
+        });
+
+        // Atomic cancel of Plan 1 + companion amend of Plan 3
+        const cancelled = await persistence.worlds.cancelPendingCommandBatches({
+          worldId,
+          targetBatchId: p1BatchId,
+          expectedWorldVersion: 1,
+          expectedQueueRevision: 4,
+          expectedPlanRevision: 1,
+          amendBatches: [
+            {
+              batchId: p3BatchId,
+              expectedPlanRevision: 1,
+              batch: makePlanBatch(p3BatchId, 'SVC_P3', 27_500),
+              label: 'Plan 3 Adjusted',
+            },
+          ],
+        });
+        expect(cancelled.planQueueRevision).toBe(5);
+        expect(cancelled.cancelledBatchIds).toEqual([p1BatchId]);
+        expect(cancelled.amendedBatchIds).toEqual([p3BatchId]);
+
+        const remainingPending = await persistence.worlds.listPendingPlans(worldId, 1);
+        expect(remainingPending.map((p) => p.batchId)).toEqual([p2BatchId, p3BatchId]);
+        expect(remainingPending[1]?.planRevision).toBe(2);
+
+        // Single-row world_last_week_replays overwrites in-place per worldId
+        await persistence.worlds.upsertLastWeekReplay({
+          worldId,
+          weekIndex: 0,
+          stateVersion: 1,
+          payloadJson: { weekIndex: 0, flights: [{ id: 'occ-0' }] },
+        });
+        await persistence.worlds.upsertLastWeekReplay({
+          worldId,
+          weekIndex: 1,
+          stateVersion: 2,
+          payloadJson: { weekIndex: 1, flights: [{ id: 'occ-1' }] },
+        });
+        const latestReplay = await persistence.worlds.getLastWeekReplay(worldId);
+        expect(latestReplay?.weekIndex).toBe(1);
+        expect(latestReplay?.stateVersion).toBe(2);
+
+        // Save slot operatingBaseIds & pendingPlanCount + mid-turn restoreWorldFromSave
+        const midTurnSave = await persistence.worlds.upsertWorldSave({
+          saveId: asSaveId(`save-midturn-${suffix}`),
+          worldId,
+          slotKind: 'manual',
+          name: 'Mid-Turn Queued Plans',
+          airlineName: 'Parity Air',
+          operatingBaseIds: [asAirportId('APT_WST'), asAirportId('APT_EST')],
+          simMinute: asSimMinute(10_080),
+          weekNumber: 1,
+          cashCents: 95_000_000n,
+          fleetCount: 1,
+          routeCount: 2,
+          pendingPlanCount: remainingPending.length,
+          stateVersion: 1,
+          stateHash: 'b'.repeat(64),
+          compressedByteLength: 5_120,
+        });
+        expect(midTurnSave.operatingBaseIds).toEqual(['APT_WST', 'APT_EST']);
+        expect(midTurnSave.pendingPlanCount).toBe(2);
+
+        const restoredMidTurn = await persistence.worlds.restoreWorldFromSave({
+          worldId,
+          ownerId: 'player-1',
+          name: 'Parity World',
+          seed: 'parity-seed',
+          rulesVersion: '0.3.4-m0',
+          catalogId: bundle.catalogId,
+          catalogVersion: bundle.version,
+          schemaVersion: 1,
+          stateVersion: 1,
+          planQueueRevision: 5,
+          simMinute: asSimMinute(10_080),
+          eventCursor: '10080:30:0',
+          stateJson: { version: 1 },
+          stateHash: 'sha256-v1',
+          lastManualSaveVersion: 1,
+          pendingPlans: remainingPending.map((p) => ({
+            batch: p.batch,
+            queueOrder: p.queueOrder,
+            planRevision: p.planRevision,
+            idempotencyKey: p.idempotencyKey,
+            label: p.label,
+          })),
+          lastWeekReplay: {
+            weekIndex: 0,
+            stateVersion: 1,
+            payloadJson: { weekIndex: 0, flights: [] },
+          },
+        });
+        expect(restoredMidTurn.planQueueRevision).toBe(5);
+        const restoredPlans = await persistence.worlds.listPendingPlans(worldId, 1);
+        expect(restoredPlans.map((p) => p.batchId)).toEqual([p2BatchId, p3BatchId]);
+        expect((await persistence.worlds.getLastWeekReplay(worldId))?.weekIndex).toBe(0);
+
+        // Delete save slots
+        expect(await persistence.worlds.deleteWorldSave(midTurnSave.saveId)).toBe(true);
         expect(await persistence.worlds.deleteWorldSave(manualSaveId)).toBe(true);
         expect(await persistence.worlds.getWorldSave(manualSaveId)).toBeNull();
       } finally {

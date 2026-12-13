@@ -7,11 +7,11 @@ export interface StatusBadgeProps {
 }
 
 const TONE_CLASSES: Readonly<Record<StatusBadgeProps['tone'], string>> = {
-  neutral: 'border-slate-600 bg-slate-800/80 text-slate-200',
-  success: 'border-emerald-500/60 bg-emerald-950/70 text-emerald-200',
-  warning: 'border-amber-500/60 bg-amber-950/70 text-amber-200',
-  danger: 'border-rose-500/60 bg-rose-950/70 text-rose-200',
-  info: 'border-sky-500/60 bg-sky-950/70 text-sky-200',
+  neutral: 'border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-primary)]',
+  success: 'border-[#65B88A]/55 bg-[#65B88A]/15 text-[#A7DFBF]',
+  warning: 'border-[#D6AD60]/55 bg-[#D6AD60]/15 text-[#EDD49F]',
+  danger: 'border-[#DF7474]/55 bg-[#DF7474]/15 text-[#F4B6B6]',
+  info: 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]',
 };
 
 const TONE_ICONS: Readonly<Record<StatusBadgeProps['tone'], string>> = {
@@ -50,12 +50,13 @@ export function PanelCard({
   return (
     <section
       data-testid={testId}
-      className="rounded-xl border border-slate-700/80 bg-slate-900/80 p-4 shadow-sm"
+      style={{ padding: 'var(--card-pad)' }}
+      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-sm"
     >
       {(title !== undefined || actions !== undefined) && (
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
           {title !== undefined && (
-            <h2 className="text-base font-semibold text-slate-100">{title}</h2>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">{title}</h2>
           )}
           {actions !== undefined && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>
@@ -79,11 +80,15 @@ export function MetricTile({
   return (
     <div
       data-testid={testId}
-      className="rounded-lg border border-slate-800 bg-slate-950/70 p-3"
+      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
     >
-      <div className="text-xs font-medium text-slate-400">{label}</div>
-      <div className="mt-1 text-lg font-semibold text-slate-100 break-words">{value}</div>
-      {subtext !== undefined && <div className="mt-0.5 text-xs text-slate-400">{subtext}</div>}
+      <div className="text-xs font-medium text-[var(--text-secondary)]">{label}</div>
+      <div className="mt-1 text-lg font-semibold text-[var(--text-primary)] tabular-nums break-words">
+        {value}
+      </div>
+      {subtext !== undefined && (
+        <div className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">{subtext}</div>
+      )}
     </div>
   );
 }

@@ -10,6 +10,7 @@ import {
   createCatalogIndex,
   deserializeWorldStateFromJson,
   formatEventCursor,
+  getAirlineOperatingBaseIds,
   registerPrebuiltStaticCatalogOdDemandTable,
   serializeCanonicalWorldState,
   sha256Bytes,
@@ -85,6 +86,7 @@ function buildPlayerSaveSummary(state: WorldState): PlayerSaveSummary | undefine
   }
   return {
     airlineName: player.name,
+    operatingBaseIds: [...getAirlineOperatingBaseIds(player)],
     cashCents: player.ledger.cash.toString(10),
     fleetCount,
     routeCount,
@@ -131,7 +133,12 @@ function mapBatchOutcomes(
       batchId: stepOutcome.batchId,
       status: batchStatus,
       outcomeJson: stepOutcome.ok
-        ? { ok: true }
+        ? {
+            ok: true,
+            ...(stepOutcome.resolvedAircraftRefs !== undefined
+              ? { resolvedAircraftRefs: stepOutcome.resolvedAircraftRefs }
+              : {}),
+          }
         : {
             ok: false,
             ...(stepOutcome.failedCommandId !== undefined
@@ -388,6 +395,8 @@ export class WorldComputeWorkerEngine {
                 : {}),
               ...(this.computePool ? { parallelExecutor: this.computePool } : {}),
               aiPlanningHook: this.aiPlanningHook,
+              captureServiceTraffic: true,
+              captureLastWeekReplay: true,
               profiler: stageProfiler,
             });
           } finally {
@@ -437,16 +446,41 @@ export class WorldComputeWorkerEngine {
                 }
               : undefined;
 
+          const trafficByWeek = new Map<
+            number,
+            NonNullable<typeof step.weeklyServiceTraffic>[number]['byAirline']
+          >();
+          for (const wt of step.weeklyServiceTraffic ?? []) {
+            trafficByWeek.set(wt.weekIndex, wt.byAirline);
+          }
+
           const weeklyReports: ComputedWeeklyReportDelta[] = [];
           for (const wr of step.weekReports) {
+            const weekTrafficByAirline = trafficByWeek.get(wr.weekIndex);
             for (const [airlineId, airlineReport] of Object.entries(wr.airlines)) {
+              const metricsJson = JSON.parse(canonicalJsonStringify(airlineReport)) as Record<
+                string,
+                unknown
+              >;
+              const serviceTraffic = weekTrafficByAirline?.[airlineId];
+              if (serviceTraffic !== undefined) {
+                metricsJson.serviceTraffic = serviceTraffic.map((item) => ({
+                  serviceId: item.serviceId,
+                  airlineId: item.airlineId,
+                  originId: item.originId,
+                  destinationId: item.destinationId,
+                  departures: item.departures,
+                  offeredSeats: item.offeredSeats.toString(10),
+                  boardedPassengers: item.boardedPassengers.toString(10),
+                  loadFactorBps: item.loadFactorBps,
+                  legRevenueCents: item.legRevenueCents.toString(10),
+                  legOperatingCostCents: item.legOperatingCostCents.toString(10),
+                }));
+              }
               weeklyReports.push({
                 week: wr.weekIndex,
                 airlineId,
-                metricsJson: JSON.parse(canonicalJsonStringify(airlineReport)) as Record<
-                  string,
-                  unknown
-                >,
+                metricsJson,
               });
             }
           }
@@ -503,6 +537,9 @@ export class WorldComputeWorkerEngine {
               settlementId: entry.settlementId,
             })),
             weeklyReports,
+            ...(step.lastCompletedWeekReplay !== undefined && step.lastCompletedWeekReplay !== null
+              ? { lastCompletedWeekReplay: step.lastCompletedWeekReplay }
+              : {}),
             batchOutcomes: mapBatchOutcomes(step.batchOutcomes),
             chunkPerf: {
               simulationTotalMs: roundMs(Math.max(0, advanceTotalMs - profile.aiPlanningTotalMs)),

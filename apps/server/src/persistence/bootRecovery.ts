@@ -222,8 +222,21 @@ export async function runServerStartupRecovery(params: {
         initialStateJson: verified.stateJson,
         initialStateHash: verified.stateHash,
         initialVersion: verified.state.currentVersion,
+        initialPlanQueueRevision: verified.planQueueRevision,
         simMinute: asSimMinute(Number(verified.state.clock.simMinute)),
         eventCursor: formatEventCursor(verified.state.clock),
+        ...(verified.pendingPlans.length > 0
+          ? { initialPendingPlans: verified.pendingPlans }
+          : {}),
+        ...(verified.lastWeekReplay !== null
+          ? {
+              initialLastWeekReplay: {
+                weekIndex: verified.lastWeekReplay.weekIndex,
+                stateVersion: verified.state.currentVersion,
+                payloadJson: verified.lastWeekReplay,
+              },
+            }
+          : {}),
       });
       timings.dbPersistMs += nowMs() - tPersist;
       restoredWorldVersions.set(verified.state.worldId, verified.state.currentVersion);
@@ -309,18 +322,32 @@ export async function runServerStartupRecovery(params: {
         catalogVersion: primary.state.catalogVersion,
         schemaVersion: primary.state.schemaVersion,
         stateVersion: primary.state.currentVersion,
+        planQueueRevision: primary.planQueueRevision,
         simMinute: asSimMinute(Number(primary.state.clock.simMinute)),
         eventCursor: formatEventCursor(primary.state.clock),
         stateJson: primary.stateJson,
         stateHash: primary.stateHash,
         lastManualSaveVersion: primary.slotKind === 'manual' ? primary.stateVersion : null,
         weeklyReports: primary.weeklyReports,
+        ...(primary.pendingPlans.length > 0 ? { pendingPlans: primary.pendingPlans } : {}),
+        ...(primary.lastWeekReplay !== null
+          ? {
+              lastWeekReplay: {
+                weekIndex: primary.lastWeekReplay.weekIndex,
+                stateVersion: primary.state.currentVersion,
+                payloadJson: primary.lastWeekReplay,
+              },
+            }
+          : {}),
       });
 
       if (!(await shadowVault.hasWorldSnapshot(worldId))) {
         await shadowVault.writeWorldSnapshot({
           worldId: primary.worldId,
           version: primary.state.currentVersion,
+          planQueueRevision: primary.planQueueRevision,
+          pendingPlans: primary.pendingPlans,
+          lastWeekReplay: primary.lastWeekReplay,
           stateHash: primary.stateHash,
           canonicalStateBytes: primary.canonicalStateBytes,
         });
@@ -346,11 +373,13 @@ export async function runServerStartupRecovery(params: {
         slotKind: env.slotKind,
         name: env.name,
         airlineName: env.airlineName,
+        ...(env.operatingBaseIds !== undefined ? { operatingBaseIds: env.operatingBaseIds } : {}),
         simMinute: env.simMinute,
         weekNumber: env.weekNumber,
         cashCents: env.cashCents,
         fleetCount: env.fleetCount,
         routeCount: env.routeCount,
+        pendingPlanCount: env.pendingPlans.length,
         stateVersion: env.stateVersion,
         stateHash: env.stateHash,
         compressedByteLength: env.compressedByteLength,

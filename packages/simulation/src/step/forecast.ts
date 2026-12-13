@@ -9,6 +9,7 @@ import {
   type AircraftId,
   type AirlineId,
   type AirportId,
+  type BatchId,
   type CommandBatch,
   type ForecastResponse,
   type OccurrenceId,
@@ -77,7 +78,10 @@ export function normalizeDomainErrorDetails(
  * - strips non-canonical `operationalMeta` (including `lastAiDecisionLogs`)
  * so forecasts never leak hidden rival plans while preserving rival active/public schedules.
  */
-function stripHiddenRivalPendingRevisions(state: WorldState, actorAirlineId: AirlineId): WorldState {
+export function stripHiddenRivalPendingRevisions(
+  state: WorldState,
+  actorAirlineId: AirlineId,
+): WorldState {
   const simMin = state.clock.simMinute;
   const nextSchedules: Record<string, (typeof state.schedules)[string]> = {};
   let schedulesChanged = false;
@@ -429,23 +433,43 @@ export function forecastCommandBatch(params: {
   readonly batch: CommandBatch;
   readonly nextBoundaryMinute: SimMinute;
   readonly ownPendingBatches?: readonly CommandBatch[];
+  readonly replaceBatchId?: BatchId;
 }): ForecastResponse {
-  const { state, catalog, airlineId, batch, nextBoundaryMinute, ownPendingBatches } = params;
+  const {
+    state,
+    catalog,
+    airlineId,
+    batch,
+    nextBoundaryMinute,
+    ownPendingBatches,
+    replaceBatchId,
+  } = params;
 
-  // 1. Build isolated baseline state with rival hidden future revisions stripped and own queued batches applied.
+  const pendingList = ownPendingBatches ?? [];
+  const replaceIdx =
+    replaceBatchId !== undefined ? pendingList.findIndex((b) => b.id === replaceBatchId) : -1;
+  const prefixBatches = replaceIdx >= 0 ? pendingList.slice(0, replaceIdx) : pendingList;
+  const suffixBatches = replaceIdx >= 0 ? pendingList.slice(replaceIdx + 1) : [];
+
+  // 1. Build isolated baseline state with rival hidden future revisions stripped and prefix queued batches applied.
   let baseState = stripHiddenRivalPendingRevisions(state, airlineId);
-  if (ownPendingBatches && ownPendingBatches.length > 0) {
-    for (const pending of ownPendingBatches) {
-      const applied = applyCommandBatch({
-        state: baseState,
-        batch: pending,
-        catalog,
-        nextBoundaryMinute,
-        materializeOccurrences: true,
-      });
-      if (applied.ok) {
-        baseState = applied.state;
-      }
+  for (const pending of prefixBatches) {
+    const normalizedPending: CommandBatch = {
+      id: pending.id,
+      commands: pending.commands.map((env) => ({
+        ...env,
+        expectedVersion: baseState.currentVersion,
+      })),
+    };
+    const applied = applyCommandBatch({
+      state: baseState,
+      batch: normalizedPending,
+      catalog,
+      nextBoundaryMinute,
+      materializeOccurrences: true,
+    });
+    if (applied.ok) {
+      baseState = applied.state;
     }
   }
 
@@ -571,8 +595,48 @@ export function forecastCommandBatch(params: {
     materializeOccurrences: true,
   });
 
+  // When forecasting an in-place amendment (`replaceBatchId`), re-validate all downstream queued plans
+  // so breaking a later dependent plan surfaces a structured conflict before submission.
+  let postQueueState: WorldState | null = batchResult.ok ? batchResult.state : null;
+  let downstreamFailure: {
+    readonly failedBatchId: BatchId;
+    readonly error: DomainValidationError;
+    readonly failedCommandId?: CommandBatch['commands'][number]['id'];
+  } | null = null;
+
+  if (postQueueState !== null && suffixBatches.length > 0) {
+    for (const downstream of suffixBatches) {
+      const normalizedDownstream: CommandBatch = {
+        id: downstream.id,
+        commands: downstream.commands.map((env) => ({
+          ...env,
+          expectedVersion: postQueueState?.currentVersion ?? baseState.currentVersion,
+        })),
+      };
+      const downstreamRes = applyCommandBatch({
+        state: postQueueState,
+        batch: normalizedDownstream,
+        catalog,
+        nextBoundaryMinute,
+        materializeOccurrences: true,
+      });
+      if (!downstreamRes.ok) {
+        downstreamFailure = {
+          failedBatchId: downstream.id,
+          error: downstreamRes.error,
+          ...(downstreamRes.failedCommandId !== undefined
+            ? { failedCommandId: downstreamRes.failedCommandId }
+            : {}),
+        };
+        postQueueState = null;
+        break;
+      }
+      postQueueState = downstreamRes.state;
+    }
+  }
+
   // Resolve OD pairs & airports from services present in candidate (or baseline if failed).
-  const lookupState = batchResult.ok ? batchResult.state : baseState;
+  const lookupState = postQueueState ?? (batchResult.ok ? batchResult.state : baseState);
   for (const svcId of touchedServiceIds) {
     const svc = lookupState.services[svcId];
     if (svc) {
@@ -617,20 +681,45 @@ export function forecastCommandBatch(params: {
   );
 
   // Compute global 24h airport slot occupancy/capacity curves.
+  // When replacing an existing batch, baseline ring movements include downstream queued plans without the old replaced batch.
+  let baselineForSlots = baseState;
+  if (suffixBatches.length > 0) {
+    for (const downstream of suffixBatches) {
+      const normalizedDownstream: CommandBatch = {
+        id: downstream.id,
+        commands: downstream.commands.map((env) => ({
+          ...env,
+          expectedVersion: baselineForSlots.currentVersion,
+        })),
+      };
+      const appliedDownstream = applyCommandBatch({
+        state: baselineForSlots,
+        batch: normalizedDownstream,
+        catalog,
+        nextBoundaryMinute,
+        materializeOccurrences: true,
+      });
+      if (appliedDownstream.ok) {
+        baselineForSlots = appliedDownstream.state;
+      }
+    }
+  }
+
   const existingMovementsByAirport = collectAirportRingMovements({
-    state: baseState,
+    state: baselineForSlots,
     catalog,
     airportIds: touchedAirportIds,
     horizonStartMinute: forecastEpochMinute,
   });
-  const proposedMovementsByAirport = batchResult.ok
-    ? collectAirportRingMovements({
-        state: batchResult.state,
-        catalog,
-        airportIds: touchedAirportIds,
-        horizonStartMinute: forecastEpochMinute,
-      })
-    : existingMovementsByAirport;
+  const proposedMovementsByAirport =
+    postQueueState !== null
+      ? collectAirportRingMovements({
+          state: postQueueState,
+          catalog,
+          airportIds: touchedAirportIds,
+          horizonStartMinute: forecastEpochMinute,
+        })
+      : existingMovementsByAirport;
 
   const airportSlotCurves: ForecastResponse['airportSlotCurves'] = [...touchedAirportIds]
     .sort(compareCodepoint)
@@ -643,10 +732,19 @@ export function forecastCommandBatch(params: {
       }),
     );
 
-  if (!batchResult.ok) {
+  if (!batchResult.ok || downstreamFailure !== null || postQueueState === null) {
+    const activeError = !batchResult.ok
+      ? batchResult.error
+      : (downstreamFailure?.error ?? {
+          code: 'INVALID_INPUT',
+          message: 'Forecast queue validation failed',
+        });
+    const activeFailedCommandId = !batchResult.ok
+      ? batchResult.failedCommandId
+      : downstreamFailure?.failedCommandId;
     const errAcId =
-      typeof batchResult.error.details?.aircraftId === 'string'
-        ? (batchResult.error.details.aircraftId as AircraftId)
+      typeof activeError.details?.aircraftId === 'string'
+        ? (activeError.details.aircraftId as AircraftId)
         : undefined;
     const extraDetails: Record<string, unknown> = {};
     if (errAcId !== undefined) {
@@ -654,6 +752,10 @@ export function forecastCommandBatch(params: {
       if (safeMin !== undefined) {
         extraDetails.earliestSafeMinute = safeMin;
       }
+    }
+    if (downstreamFailure !== null) {
+      extraDetails.downstreamFailedBatchId = downstreamFailure.failedBatchId;
+      extraDetails.failedBatchId = downstreamFailure.failedBatchId;
     }
 
     return {
@@ -663,13 +765,13 @@ export function forecastCommandBatch(params: {
       valid: false,
       conflicts: [
         {
-          code: batchResult.error.code,
-          message: batchResult.error.message,
-          ...(batchResult.failedCommandId !== undefined
-            ? { failedCommandId: batchResult.failedCommandId }
+          code: activeError.code,
+          message: activeError.message,
+          ...(activeFailedCommandId !== undefined
+            ? { failedCommandId: activeFailedCommandId }
             : {}),
-          details: normalizeDomainErrorDetails(batchResult.error, extraDetails),
-          ...(batchResult.error.params !== undefined ? { params: batchResult.error.params } : {}),
+          details: normalizeDomainErrorDetails(activeError, extraDetails),
+          ...(activeError.params !== undefined ? { params: activeError.params } : {}),
         },
       ],
       earliestSafeTransitions,
@@ -687,11 +789,11 @@ export function forecastCommandBatch(params: {
 
   // 4. Valid batch: run isolated booking allocation at forecastEpochMinute to estimate per-occurrence load & contribution.
   const candidateForAlloc: WorldState = {
-    ...batchResult.state,
+    ...postQueueState,
     cohortGenerationWatermarkMinute:
-      batchResult.state.cohortGenerationWatermarkMinute > forecastEpochMinute
+      postQueueState.cohortGenerationWatermarkMinute > forecastEpochMinute
         ? forecastEpochMinute
-        : batchResult.state.cohortGenerationWatermarkMinute,
+        : postQueueState.cohortGenerationWatermarkMinute,
   };
 
   const alloc = allocateBookingEpoch({

@@ -12,8 +12,9 @@ import {
   useSubmitCommandBatchMutation,
   useUpdateWorldSettingsMutation,
 } from '../api/index.js';
+import { AppearanceControls } from '../components/AppearanceControls.js';
 import { PanelCard } from '../components/UiPrimitives.js';
-import { SUPPORTED_LOCALES, type SupportedLocale } from '../i18n/index.js';
+import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 
 export interface SettingsScreenProps {
@@ -155,33 +156,11 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
   return (
     <div className="grid gap-4 lg:grid-cols-2" data-testid="settings-screen">
       <div className="space-y-4">
-        <PanelCard title={t('settings.languageSectionTitle')}>
-          <div className="space-y-2">
-            <label htmlFor="settings-language-select" className="block text-xs text-slate-300">
-              {t('languageSelectorLabel')}
-            </label>
-            <select
-              id="settings-language-select"
-              data-testid="settings-language-select"
-              value={locale}
-              onChange={(e) => {
-                onChangeLocale(e.target.value as SupportedLocale);
-              }}
-              className="w-full max-w-xs rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-            >
-              {SUPPORTED_LOCALES.map((loc) => (
-                <option key={loc} value={loc}>
-                  {t(`languages.${loc}`)}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-slate-400">{t('settings.languageHint')}</p>
-          </div>
-        </PanelCard>
+        <AppearanceControls locale={locale} onChangeLocale={onChangeLocale} />
 
         <PanelCard title={t('settings.autosaveSectionTitle')}>
           <div className="space-y-2">
-            <label className="flex cursor-pointer items-center gap-3 text-sm text-slate-100">
+            <label className="flex cursor-pointer items-center gap-3 text-sm text-[var(--text-primary)]">
               <input
                 type="checkbox"
                 data-testid="settings-autosave-toggle"
@@ -190,18 +169,21 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
                 onChange={(e) => {
                   void handleToggleAutosave(e.target.checked);
                 }}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+                className="h-4 w-4 rounded border-[var(--border-subtle)] bg-[var(--bg-workspace)]"
               />
               <span className="font-medium">{t('settings.autosaveToggleLabel')}</span>
             </label>
-            <p className="text-xs text-slate-400">{t('settings.autosaveToggleHint')}</p>
+            <p className="text-xs text-[var(--text-secondary)]">{t('settings.autosaveToggleHint')}</p>
           </div>
         </PanelCard>
 
         <PanelCard title={t('settings.partnerLimitTitle')}>
           <div className="flex flex-wrap items-end gap-3">
             <div>
-              <label htmlFor="settings-partner-limit" className="block text-xs text-slate-300">
+              <label
+                htmlFor="settings-partner-limit"
+                className="block text-xs text-[var(--text-secondary)]"
+              >
                 {t('settings.partnerLimitLabel')}
               </label>
               <input
@@ -214,7 +196,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
                 onChange={(e) => {
                   setPartnerCap(Math.max(0, Math.min(5, Number(e.target.value) || 0)));
                 }}
-                className="mt-1 w-28 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100"
+                className="mt-1 w-28 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-1.5 text-sm text-[var(--text-primary)] tabular-nums"
               />
             </div>
             <button
@@ -224,12 +206,15 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
               onClick={() => {
                 void handleSavePartnerCap();
               }}
-              className="rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              className="at-accent-btn rounded-lg px-3 py-2 text-xs font-semibold transition disabled:opacity-50"
             >
               {t('settings.partnerLimitSave')}
             </button>
           </div>
-          <p className="mt-2 text-xs text-slate-400" data-testid="settings-partner-cap-hint">
+          <p
+            className="mt-2 text-xs text-[var(--text-secondary)]"
+            data-testid="settings-partner-cap-hint"
+          >
             {t('settings.partnerLimitEffectiveHint', {
               configured: world.settings.maxPartnersPerAirline,
               effective: world.settings.effectivePartnerCap,
@@ -250,14 +235,14 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
                 onClick={() => {
                   void handleExport();
                 }}
-                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                className="rounded-lg bg-[#65B88A] px-4 py-2 text-xs font-semibold text-[#141414] hover:opacity-90 disabled:opacity-50"
               >
                 {t('settings.exportAction')}
               </button>
 
               <label
                 htmlFor="settings-import-file"
-                className="inline-flex cursor-pointer items-center rounded-lg border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"
+                className="inline-flex cursor-pointer items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
               >
                 {t('settings.importAction')}
               </label>
@@ -275,7 +260,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
             {notice && (
               <p
                 data-testid="settings-notice"
-                className="rounded border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200"
+                className="rounded border border-[#65B88A]/55 bg-[#65B88A]/15 px-3 py-2 text-xs text-[#A7DFBF]"
               >
                 {notice}
               </p>
@@ -285,14 +270,14 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
 
         <PanelCard title={t('settings.worldMetaTitle')}>
           <dl className="grid grid-cols-2 gap-2 text-xs">
-            <dt className="text-slate-400">{t('settings.seed')}</dt>
-            <dd className="font-mono text-slate-200">{world.seed}</dd>
-            <dt className="text-slate-400">{t('settings.rulesVersion')}</dt>
-            <dd className="break-all font-mono text-slate-200">{world.rulesVersion}</dd>
-            <dt className="text-slate-400">{t('settings.catalogVersion')}</dt>
-            <dd className="font-mono text-slate-200">{world.catalogVersion}</dd>
-            <dt className="text-slate-400">{t('settings.eventCursor')}</dt>
-            <dd className="font-mono text-slate-200">{world.eventCursor}</dd>
+            <dt className="text-[var(--text-secondary)]">{t('settings.seed')}</dt>
+            <dd className="font-mono text-[var(--text-primary)]">{world.seed}</dd>
+            <dt className="text-[var(--text-secondary)]">{t('settings.rulesVersion')}</dt>
+            <dd className="break-all font-mono text-[var(--text-primary)]">{world.rulesVersion}</dd>
+            <dt className="text-[var(--text-secondary)]">{t('settings.catalogVersion')}</dt>
+            <dd className="font-mono text-[var(--text-primary)]">{world.catalogVersion}</dd>
+            <dt className="text-[var(--text-secondary)]">{t('settings.eventCursor')}</dt>
+            <dd className="font-mono text-[var(--text-primary)]">{world.eventCursor}</dd>
           </dl>
         </PanelCard>
       </div>

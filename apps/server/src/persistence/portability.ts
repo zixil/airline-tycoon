@@ -1,21 +1,28 @@
 import { z } from 'zod';
 import {
   CatalogIdSchema,
+  CommandBatchSchema,
+  CompletedWeekReplaySnapshotSchema,
+  MINUTES_PER_WEEK,
   WorldIdSchema,
   asSimMinute,
   type CatalogId,
+  type CommandBatch,
+  type CompletedWeekReplaySnapshot,
   type ErrorCode,
   type WorldId,
 } from '@airline-tycoon/shared';
 import {
   PersistenceConflictError,
   type PersistedCommandRecord,
+  type RestorePendingPlanInput,
   type WorldRecord,
   type WorldRepository,
 } from '@airline-tycoon/database';
 import {
   RULES_VERSION,
   STATE_SCHEMA_VERSION,
+  applyCommandBatch,
   canonicalJsonStringify,
   computeWorldStateHash,
   createCatalogIndex,
@@ -25,6 +32,7 @@ import {
   serializeCanonicalWorldState,
   serializeWorldStateToJson,
   sha256Bytes,
+  stripHiddenRivalPendingRevisions,
   validateWorldStateInvariants,
   type CatalogIndex,
   type WorldInvariantCategory,
@@ -66,10 +74,25 @@ const ExportedCommandHistoryEntrySchema = z.object({
   appliedVersion: z.number().int().min(0).nullable(),
 });
 
+const ExportedPendingPlanBatchSchema = z.object({
+  batch: CommandBatchSchema,
+  queueOrder: z.number().int().min(0),
+  planRevision: z.number().int().min(1),
+  idempotencyKey: z.string().min(1).max(128).nullable().optional(),
+  label: z.string().min(1).max(160).nullable().optional(),
+});
+
+const ExportedWeeklyReportEntrySchema = z.object({
+  week: z.number().int().min(0),
+  airlineId: z.string().min(1).max(128),
+  metricsJson: z.record(z.string(), z.unknown()),
+});
+
 export const WorldSaveBundleSchema = z.object({
   format: z.literal(SAVE_BUNDLE_FORMAT),
   bundleVersion: z.literal(SAVE_BUNDLE_VERSION),
   exportedVersion: z.number().int().min(0),
+  planQueueRevision: z.number().int().min(0).optional(),
   schemaVersion: z.number().int().min(1),
   rulesVersion: z.string().min(1).max(160),
   catalogId: CatalogIdSchema,
@@ -85,6 +108,9 @@ export const WorldSaveBundleSchema = z.object({
   stateHash: z.string().regex(/^[a-f0-9]{64}$/),
   state: z.record(z.string(), z.unknown()),
   commandHistory: z.array(ExportedCommandHistoryEntrySchema).optional(),
+  pendingCommandBatches: z.array(ExportedPendingPlanBatchSchema).optional(),
+  weeklyReports: z.array(ExportedWeeklyReportEntrySchema).optional(),
+  lastWeekReplay: CompletedWeekReplaySnapshotSchema.nullable().optional(),
 });
 
 export type WorldSaveBundle = z.infer<typeof WorldSaveBundleSchema>;
@@ -170,10 +196,40 @@ export async function exportWorld(params: {
     }));
   }
 
+  const pendingPlans = await repo.listPendingPlans(worldId, recovered.world.currentVersion);
+  const exportedPendingBatches: z.infer<typeof ExportedPendingPlanBatchSchema>[] = pendingPlans.map(
+    (plan) => ({
+      batch: plan.batch,
+      queueOrder: plan.queueOrder,
+      planRevision: plan.planRevision,
+      idempotencyKey: plan.idempotencyKey,
+      label: plan.label,
+    }),
+  );
+
+  const persistedWeeklyReports = await repo.listWeeklyReports(worldId);
+  const exportedWeeklyReports: z.infer<typeof ExportedWeeklyReportEntrySchema>[] =
+    persistedWeeklyReports.map((r) => ({
+      week: r.week,
+      airlineId: r.airlineId,
+      metricsJson:
+        typeof r.metricsJson === 'object' && r.metricsJson !== null && !Array.isArray(r.metricsJson)
+          ? (r.metricsJson as Record<string, unknown>)
+          : {},
+    }));
+
+  const replayRow = await repo.getLastWeekReplay(worldId);
+  const parsedLastWeekReplay = replayRow
+    ? CompletedWeekReplaySnapshotSchema.safeParse(replayRow.payloadJson)
+    : null;
+  const exportedLastWeekReplay: CompletedWeekReplaySnapshot | null =
+    parsedLastWeekReplay && parsedLastWeekReplay.success ? parsedLastWeekReplay.data : null;
+
   const bundle: WorldSaveBundle = {
     format: SAVE_BUNDLE_FORMAT,
     bundleVersion: SAVE_BUNDLE_VERSION,
     exportedVersion: recovered.world.currentVersion,
+    planQueueRevision: recovered.world.planQueueRevision,
     schemaVersion: recovered.state.schemaVersion,
     rulesVersion: recovered.state.rulesVersion,
     catalogId: recovered.state.catalogId,
@@ -189,6 +245,11 @@ export async function exportWorld(params: {
     stateHash,
     state: stateJson,
     ...(commandHistory !== undefined ? { commandHistory } : {}),
+    ...(exportedPendingBatches.length > 0
+      ? { pendingCommandBatches: exportedPendingBatches }
+      : {}),
+    ...(exportedWeeklyReports.length > 0 ? { weeklyReports: exportedWeeklyReports } : {}),
+    ...(exportedLastWeekReplay !== null ? { lastWeekReplay: exportedLastWeekReplay } : {}),
   };
 
   return {
@@ -436,6 +497,86 @@ export async function importWorld(params: {
     status: 'READY',
     eventQueue: remappedEventQueue,
   };
+
+  // Remap worldId and sequentially re-validate any mid-turn unclaimed PENDING plans BEFORE writing to persistence.
+  const remappedPendingPlans: RestorePendingPlanInput[] = [];
+  if (bundle.pendingCommandBatches && bundle.pendingCommandBatches.length > 0) {
+    const sortedPending = [...bundle.pendingCommandBatches].sort((a, b) =>
+      a.queueOrder !== b.queueOrder
+        ? a.queueOrder - b.queueOrder
+        : a.batch.id.localeCompare(b.batch.id),
+    );
+    const humanAirline = Object.values(finalState.airlines).find((a) => a.isHuman);
+    if (!humanAirline) {
+      throw new SaveImportValidationError(
+        'INVALID_INPUT',
+        'BUNDLE_SCHEMA',
+        'Cannot import pendingCommandBatches into a world without a human player airline',
+      );
+    }
+
+    const nextBoundaryMinute = asSimMinute(
+      Math.ceil(Number(finalState.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
+    );
+    let workingState = stripHiddenRivalPendingRevisions(finalState, humanAirline.id);
+
+    for (const pending of sortedPending) {
+      for (const env of pending.batch.commands) {
+        if (env.airlineId !== humanAirline.id) {
+          throw new SaveImportValidationError(
+            'INVALID_INPUT',
+            'BUNDLE_SCHEMA',
+            `Imported pending batch "${pending.batch.id}" contains non-player command "${env.id}"`,
+          );
+        }
+        if (env.expectedVersion !== finalState.currentVersion) {
+          throw new SaveImportValidationError(
+            'INVALID_INPUT',
+            'BUNDLE_SCHEMA',
+            `Imported pending batch "${pending.batch.id}" expectedVersion ${String(env.expectedVersion)} disagrees with exportedVersion ${String(finalState.currentVersion)}`,
+          );
+        }
+      }
+
+      const remappedBatch: CommandBatch = {
+        id: pending.batch.id,
+        commands: pending.batch.commands.map((env) => ({
+          ...env,
+          worldId: targetWorldId,
+          expectedVersion: finalState.currentVersion,
+        })),
+      };
+
+      const check = applyCommandBatch({
+        state: workingState,
+        batch: remappedBatch,
+        catalog,
+        nextBoundaryMinute,
+        materializeOccurrences: true,
+      });
+      if (!check.ok) {
+        throw new SaveImportValidationError(
+          'INVALID_INPUT',
+          'BUNDLE_SCHEMA',
+          `Imported pending batch "${pending.batch.id}" failed domain validation (${check.error.code}): ${check.error.message}`,
+        );
+      }
+      workingState = check.state;
+      remappedPendingPlans.push({
+        batch: remappedBatch,
+        queueOrder: pending.queueOrder,
+        planRevision: pending.planRevision,
+        idempotencyKey: pending.idempotencyKey ?? null,
+        label: pending.label ?? null,
+      });
+    }
+  }
+
+  const finalPlanQueueRevision =
+    bundle.planQueueRevision !== undefined
+      ? Math.max(bundle.planQueueRevision, remappedPendingPlans.length)
+      : remappedPendingPlans.length;
+
   const finalCanonicalJson = serializeCanonicalWorldState(finalState);
   const canonicalStateBytes = PORTABILITY_UTF8_ENCODER.encode(finalCanonicalJson);
   const finalStateHash = sha256Bytes(canonicalStateBytes);
@@ -454,14 +595,37 @@ export async function importWorld(params: {
     initialStateJson: finalStateJson,
     initialStateHash: finalStateHash,
     initialVersion: finalState.currentVersion,
+    initialPlanQueueRevision: finalPlanQueueRevision,
     simMinute: asSimMinute(Number(finalState.clock.simMinute)),
     eventCursor: finalCursor,
+    ...(remappedPendingPlans.length > 0 ? { initialPendingPlans: remappedPendingPlans } : {}),
+    ...(bundle.weeklyReports && bundle.weeklyReports.length > 0
+      ? { initialWeeklyReports: bundle.weeklyReports }
+      : {}),
+    ...(bundle.lastWeekReplay
+      ? {
+          initialLastWeekReplay: {
+            weekIndex: bundle.lastWeekReplay.weekIndex,
+            stateVersion: finalState.currentVersion,
+            payloadJson: bundle.lastWeekReplay,
+          },
+        }
+      : {}),
   });
 
   if (params.shadowVault) {
     await params.shadowVault.writeWorldSnapshot({
       worldId: worldRecord.id,
       version: worldRecord.currentVersion,
+      planQueueRevision: finalPlanQueueRevision,
+      pendingPlans: remappedPendingPlans.map((p) => ({
+        batch: p.batch,
+        queueOrder: p.queueOrder,
+        planRevision: p.planRevision,
+        idempotencyKey: p.idempotencyKey ?? null,
+        label: p.label ?? null,
+      })),
+      lastWeekReplay: bundle.lastWeekReplay ?? null,
       stateHash: finalStateHash,
       canonicalStateBytes,
     });

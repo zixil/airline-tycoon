@@ -2,7 +2,11 @@ import type { FastifyInstance } from 'fastify';
 import {
   AdvanceWorldRequestSchema,
   AdvanceWorldResponseSchema,
-  CommandBatchSchema,
+  AmendCommandBatchRequestSchema,
+  AmendCommandBatchResponseSchema,
+  BatchIdSchema,
+  CancelCommandBatchRequestSchema,
+  CancelCommandBatchResponseSchema,
   CreateWorldRequestSchema,
   CreateWorldSaveRequestSchema,
   CreateWorldSaveResponseSchema,
@@ -21,8 +25,10 @@ import {
   ListRoutesResponseSchema,
   ListSavesResponseSchema,
   ListWorldsResponseSchema,
+  PlanProjectionResponseSchema,
   ReportsQuerySchema,
   SaveIdSchema,
+  SubmitCommandBatchRequestSchema,
   SubmitCommandBatchResponseSchema,
   UpdateWorldSettingsRequestSchema,
   UpdateWorldSettingsResponseSchema,
@@ -97,12 +103,25 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     return reply.status(200).send(GetFleetResponseSchema.parse(result));
   });
 
+  // GET /api/v1/worlds/:id/plan-projection
+  app.get('/api/v1/worlds/:id/plan-projection', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const projection = await worldService.getPlanProjection(worldId);
+    return reply.status(200).send(PlanProjectionResponseSchema.parse(projection));
+  });
+
   // POST /api/v1/worlds/:id/forecast
   app.post('/api/v1/worlds/:id/forecast', async (request, reply) => {
     const { id } = request.params as { id: string };
     const worldId = WorldIdSchema.parse(id);
     const body = ForecastRequestSchema.parse(request.body);
-    const result = await worldService.forecastBatch(worldId, body.batch);
+    const result = await worldService.forecastBatch(worldId, body.batch, {
+      ...(body.replaceBatchId !== undefined ? { replaceBatchId: body.replaceBatchId } : {}),
+      ...(body.expectedQueueRevision !== undefined
+        ? { expectedQueueRevision: body.expectedQueueRevision }
+        : {}),
+    });
     return reply.status(200).send(ForecastResponseSchema.parse(result));
   });
 
@@ -110,9 +129,29 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
   app.post('/api/v1/worlds/:id/commands', async (request, reply) => {
     const { id } = request.params as { id: string };
     const worldId = WorldIdSchema.parse(id);
-    const batch = CommandBatchSchema.parse(request.body);
-    const receipt = await worldService.submitCommandBatch(worldId, batch);
+    const body = SubmitCommandBatchRequestSchema.parse(request.body);
+    const receipt = await worldService.submitCommandBatch(worldId, body);
     return reply.status(202).send(SubmitCommandBatchResponseSchema.parse(receipt));
+  });
+
+  // PUT /api/v1/worlds/:id/commands/:batchId
+  app.put('/api/v1/worlds/:id/commands/:batchId', async (request, reply) => {
+    const { id, batchId } = request.params as { id: string; batchId: string };
+    const worldId = WorldIdSchema.parse(id);
+    const parsedBatchId = BatchIdSchema.parse(batchId);
+    const body = AmendCommandBatchRequestSchema.parse(request.body);
+    const receipt = await worldService.amendCommandBatch(worldId, parsedBatchId, body);
+    return reply.status(200).send(AmendCommandBatchResponseSchema.parse(receipt));
+  });
+
+  // DELETE /api/v1/worlds/:id/commands/:batchId
+  app.delete('/api/v1/worlds/:id/commands/:batchId', async (request, reply) => {
+    const { id, batchId } = request.params as { id: string; batchId: string };
+    const worldId = WorldIdSchema.parse(id);
+    const parsedBatchId = BatchIdSchema.parse(batchId);
+    const body = CancelCommandBatchRequestSchema.parse(request.body);
+    const receipt = await worldService.cancelCommandBatch(worldId, parsedBatchId, body);
+    return reply.status(200).send(CancelCommandBatchResponseSchema.parse(receipt));
   });
 
   // POST /api/v1/worlds/:id/advance

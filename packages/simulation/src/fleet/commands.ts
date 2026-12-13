@@ -2030,6 +2030,7 @@ export interface BatchExecutionSuccess {
   readonly resolvedCommands: readonly CommandEnvelope[];
   readonly stagedEvents: readonly QueuedSimulationEvent[];
   readonly retirementEvents: readonly AircraftRetirementEvent[];
+  readonly resolvedAircraftRefs: Readonly<Record<string, AircraftId>>;
 }
 
 export interface BatchExecutionFailure {
@@ -2590,6 +2591,14 @@ export function applyCommandBatch(params: {
     });
   }
 
+  const resolvedAircraftRefs: Record<string, AircraftId> = {};
+  for (const ref of [...batchRefs.keys()].sort(compareCodepoint)) {
+    const resolvedId = batchRefs.get(ref);
+    if (resolvedId !== undefined) {
+      resolvedAircraftRefs[ref] = resolvedId;
+    }
+  }
+
   return {
     ok: true,
     state: workingState,
@@ -2597,5 +2606,6 @@ export function applyCommandBatch(params: {
     resolvedCommands,
     stagedEvents,
     retirementEvents,
+    resolvedAircraftRefs,
   };
 }

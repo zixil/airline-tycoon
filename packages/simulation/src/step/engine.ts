@@ -3,11 +3,15 @@ import {
   asEventId,
   asSimMinute,
   compareCodepoint,
+  divRoundHalfAwayFromZero,
   type AircraftId,
   type AirlineId,
+  type AirportId,
   type BatchId,
   type CommandBatch,
   type CommandId,
+  type CompletedWeekReplayFlight,
+  type CompletedWeekReplaySnapshot,
   type EventId,
   type OccurrenceId,
   type ServiceId,
@@ -80,8 +84,27 @@ export interface CommandBatchStepOutcome {
   readonly commandIds: readonly CommandId[];
   readonly simMinute: SimMinute;
   readonly ok: boolean;
+  readonly resolvedAircraftRefs?: Readonly<Record<string, AircraftId>>;
   readonly error?: DomainValidationError;
   readonly failedCommandId?: CommandId;
+}
+
+export interface ServiceWeeklyTrafficSummary {
+  readonly serviceId: ServiceId;
+  readonly airlineId: AirlineId;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly departures: number;
+  readonly offeredSeats: bigint;
+  readonly boardedPassengers: bigint;
+  readonly loadFactorBps: number | null;
+  readonly legRevenueCents: bigint;
+  readonly legOperatingCostCents: bigint;
+}
+
+export interface WeekServiceTrafficReport {
+  readonly weekIndex: number;
+  readonly byAirline: Readonly<Record<string, readonly ServiceWeeklyTrafficSummary[]>>;
 }
 
 export interface ExecutedEventRecord {
@@ -132,6 +155,18 @@ export interface AdvanceToParams {
   readonly useItineraryPoolCache?: boolean;
   /** Optional minimum baseline weekly OD demand threshold (`0` = lossless default). */
   readonly minOdWeeklyDemandThreshold?: number;
+  /**
+   * Optional non-canonical extraction of per-service weekly settled traffic summaries at
+   * `accounting_close` (priority 30, immediately before pruning). Defaults to `false` so
+   * headless benchmarks pay zero extra overhead.
+   */
+  readonly captureServiceTraffic?: boolean;
+  /**
+   * Optional non-canonical extraction of the single latest completed week's replay snapshot
+   * at `accounting_close` (priority 30, immediately before pruning). Defaults to `false` so
+   * headless benchmarks pay zero extra overhead.
+   */
+  readonly captureLastWeekReplay?: boolean;
   /** Optional wall-clock-free dependency-inverted stage profiler outside canonical `WorldState`. */
   readonly profiler?: SimulationProfiler;
 }
@@ -140,6 +175,8 @@ export interface AdvanceToResult {
   readonly state: WorldState;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
   readonly weekReports: readonly WeekReport[];
+  readonly weeklyServiceTraffic?: readonly WeekServiceTrafficReport[];
+  readonly lastCompletedWeekReplay?: CompletedWeekReplaySnapshot | null;
   readonly batchOutcomes: readonly CommandBatchStepOutcome[];
   readonly bookingSummaries: readonly EpochBookingSummary[];
   readonly executedEvents: readonly ExecutedEventRecord[];
@@ -163,6 +200,8 @@ export interface AdvanceWeekParams {
   readonly parallelExecutor?: ParallelEpochExecutor;
   readonly useItineraryPoolCache?: boolean;
   readonly minOdWeeklyDemandThreshold?: number;
+  readonly captureServiceTraffic?: boolean;
+  readonly captureLastWeekReplay?: boolean;
   readonly profiler?: SimulationProfiler;
 }
 
@@ -1027,6 +1066,203 @@ export function pruneSettledCompletedBookingsAndOccurrences(
   };
 }
 
+function extractWeekServiceTrafficReport(params: {
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+  readonly economicConfig: SimulationEconomicConfig;
+  readonly weekIndex: number;
+  readonly settledSet: ReadonlySet<string>;
+}): WeekServiceTrafficReport {
+  const { state, catalog, economicConfig, weekIndex, settledSet } = params;
+  const settledRevenueByOccId = new Map<string, bigint>();
+
+  for (const bookingId of Object.keys(state.bookings).sort(compareCodepoint)) {
+    const manifest = state.bookings[bookingId];
+    if (!manifest) continue;
+    for (let legIdx = 0; legIdx < manifest.itinerary.legOccurrenceIds.length; legIdx += 1) {
+      const occId = manifest.itinerary.legOccurrenceIds[legIdx];
+      if (!occId || !manifest.settledLegOccurrenceIds.includes(occId)) {
+        continue;
+      }
+      const share = manifest.legRevenueCents[legIdx] ?? 0n;
+      settledRevenueByOccId.set(occId, (settledRevenueByOccId.get(occId) ?? 0n) + share);
+    }
+  }
+
+  interface MutableServiceAgg {
+    readonly serviceId: ServiceId;
+    readonly airlineId: AirlineId;
+    readonly originId: AirportId;
+    readonly destinationId: AirportId;
+    departures: number;
+    offeredSeats: bigint;
+    boardedPassengers: bigint;
+    legRevenueCents: bigint;
+    legOperatingCostCents: bigint;
+  }
+
+  const byAirlineService = new Map<string, Map<string, MutableServiceAgg>>();
+
+  for (const occId of Object.keys(state.occurrences).sort(compareCodepoint)) {
+    const occ = state.occurrences[occId];
+    if (!occ || !settledSet.has(`leg-settle:${occ.id}`)) {
+      continue;
+    }
+    const occWeekIndex = resolveAccountingWeekIndex(
+      occ.arrivalMinute,
+      EVENT_PRIORITY.ARRIVALS_AND_GROUND_OCCUPANCY,
+    );
+    if (occWeekIndex !== weekIndex) {
+      continue;
+    }
+
+    const aircraft = state.fleet[occ.aircraftId];
+    const aircraftType = aircraft ? catalog.aircraftTypes.get(aircraft.typeId) : undefined;
+    const origin = catalog.airports.get(occ.originId);
+    const destination = catalog.airports.get(occ.destinationId);
+    if (!aircraft || !aircraftType || !origin || !destination) {
+      continue;
+    }
+
+    const distanceMeters = catalog.getPairDistanceMeters(occ.originId, occ.destinationId);
+    const blockMinutes = occ.arrivalMinute - occ.departureMinute;
+    const costBreakdown = computeLegOperatingCost({
+      aircraftType,
+      origin,
+      destination,
+      distanceMeters,
+      blockMinutes,
+      boardedPassengers: occ.reservedSeats,
+      cabinConfig: aircraft.cabinConfig,
+      fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
+      passengerServiceCents: economicConfig.passengerServiceCents,
+    });
+
+    let airlineMap = byAirlineService.get(occ.operatingAirlineId);
+    if (!airlineMap) {
+      airlineMap = new Map<string, MutableServiceAgg>();
+      byAirlineService.set(occ.operatingAirlineId, airlineMap);
+    }
+    let agg = airlineMap.get(occ.serviceId);
+    if (!agg) {
+      agg = {
+        serviceId: occ.serviceId,
+        airlineId: occ.operatingAirlineId,
+        originId: occ.originId,
+        destinationId: occ.destinationId,
+        departures: 0,
+        offeredSeats: 0n,
+        boardedPassengers: 0n,
+        legRevenueCents: 0n,
+        legOperatingCostCents: 0n,
+      };
+      airlineMap.set(occ.serviceId, agg);
+    }
+
+    agg.departures += 1;
+    agg.offeredSeats += BigInt(occ.capacity);
+    agg.boardedPassengers += BigInt(occ.reservedSeats);
+    agg.legRevenueCents += settledRevenueByOccId.get(occ.id) ?? 0n;
+    agg.legOperatingCostCents += costBreakdown.totalOperatingCostCents;
+  }
+
+  const byAirline: Record<string, readonly ServiceWeeklyTrafficSummary[]> = {};
+  for (const airlineId of Object.keys(state.airlines).sort(compareCodepoint)) {
+    const airlineMap = byAirlineService.get(airlineId);
+    if (!airlineMap || airlineMap.size === 0) {
+      byAirline[airlineId] = [];
+      continue;
+    }
+    const items: ServiceWeeklyTrafficSummary[] = [];
+    for (const svcId of [...airlineMap.keys()].sort(compareCodepoint)) {
+      const agg = airlineMap.get(svcId);
+      if (!agg) continue;
+      const loadFactorBps =
+        agg.offeredSeats === 0n
+          ? null
+          : Number(divRoundHalfAwayFromZero(agg.boardedPassengers * 10_000n, agg.offeredSeats));
+      items.push({
+        serviceId: agg.serviceId,
+        airlineId: agg.airlineId,
+        originId: agg.originId,
+        destinationId: agg.destinationId,
+        departures: agg.departures,
+        offeredSeats: agg.offeredSeats,
+        boardedPassengers: agg.boardedPassengers,
+        loadFactorBps,
+        legRevenueCents: agg.legRevenueCents,
+        legOperatingCostCents: agg.legOperatingCostCents,
+      });
+    }
+    byAirline[airlineId] = items;
+  }
+
+  return {
+    weekIndex,
+    byAirline,
+  };
+}
+
+function extractCompletedWeekReplaySnapshot(params: {
+  readonly state: WorldState;
+  readonly weekIndex: number;
+  readonly weekStartMinute: SimMinute;
+  readonly weekEndMinute: SimMinute;
+  readonly settledSet: ReadonlySet<string>;
+}): CompletedWeekReplaySnapshot {
+  const { state, weekIndex, weekStartMinute, weekEndMinute, settledSet } = params;
+  const startMin = Number(weekStartMinute);
+  const endMin = Number(weekEndMinute);
+  const flights: CompletedWeekReplayFlight[] = [];
+
+  const matchingOccurrences = Object.values(state.occurrences)
+    .filter((occ) => {
+      if (occ.departureMinute >= endMin || occ.arrivalMinute <= startMin) {
+        return false;
+      }
+      if (settledSet.has(`leg-settle:${occ.id}`)) {
+        return true;
+      }
+      const ac = state.fleet[occ.aircraftId];
+      return ac?.inFlightOccurrenceId === occ.id;
+    })
+    .sort((a, b) =>
+      a.departureMinute !== b.departureMinute
+        ? a.departureMinute - b.departureMinute
+        : compareCodepoint(a.id, b.id),
+    );
+
+  for (const occ of matchingOccurrences) {
+    const aircraft = state.fleet[occ.aircraftId];
+    if (!aircraft) continue;
+    const loadFactorBps =
+      occ.capacity <= 0
+        ? null
+        : Number(divRoundHalfAwayFromZero(BigInt(occ.reservedSeats) * 10_000n, BigInt(occ.capacity)));
+    flights.push({
+      occurrenceId: occ.id,
+      serviceId: occ.serviceId,
+      operatingAirlineId: occ.operatingAirlineId,
+      originId: occ.originId,
+      destinationId: occ.destinationId,
+      departureMinute: Number(occ.departureMinute),
+      arrivalMinute: Number(occ.arrivalMinute),
+      aircraftTypeId: aircraft.typeId,
+      aircraftId: occ.aircraftId,
+      capacity: occ.capacity,
+      boardedPassengers: occ.reservedSeats,
+      loadFactorBps,
+    });
+  }
+
+  return {
+    weekIndex,
+    weekStartMinute: startMin,
+    weekEndMinute: endMin,
+    flights,
+  };
+}
+
 function handleAccountingCloseEvent(params: {
   readonly state: WorldState;
   readonly event: QueuedSimulationEvent;
@@ -1034,6 +1270,8 @@ function handleAccountingCloseEvent(params: {
   readonly economicConfig: SimulationEconomicConfig;
   readonly aiPlanningHook?: AiPlanningHook;
   readonly pruneCompletedBookings?: boolean;
+  readonly captureServiceTraffic?: boolean;
+  readonly captureLastWeekReplay?: boolean;
   readonly profiler?: SimulationProfiler;
   readonly pushEvent: (
     kind: QueuedEventKind,
@@ -1046,6 +1284,8 @@ function handleAccountingCloseEvent(params: {
   readonly state: WorldState;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
   readonly weekReport: WeekReport;
+  readonly serviceTrafficReport?: WeekServiceTrafficReport;
+  readonly completedWeekReplay?: CompletedWeekReplaySnapshot;
   readonly pruned: boolean;
 } {
   const {
@@ -1055,6 +1295,8 @@ function handleAccountingCloseEvent(params: {
     economicConfig,
     aiPlanningHook,
     pruneCompletedBookings,
+    captureServiceTraffic,
+    captureLastWeekReplay,
     profiler,
     pushEvent,
   } = params;
@@ -1201,6 +1443,26 @@ function handleAccountingCloseEvent(params: {
     overheadByAirlineCents,
     depreciationByAirlineCents,
   });
+
+  const serviceTrafficReport = captureServiceTraffic
+    ? extractWeekServiceTrafficReport({
+        state: closedState,
+        catalog,
+        economicConfig,
+        weekIndex: closingWeekIndex,
+        settledSet,
+      })
+    : undefined;
+
+  const completedWeekReplay = captureLastWeekReplay
+    ? extractCompletedWeekReplaySnapshot({
+        state: closedState,
+        weekIndex: closingWeekIndex,
+        weekStartMinute,
+        weekEndMinute,
+        settledSet,
+      })
+    : undefined;
   stopCloseTimer?.();
 
   let pruned = false;
@@ -1278,6 +1540,8 @@ function handleAccountingCloseEvent(params: {
     state: closedState,
     ledgerEntries,
     weekReport,
+    ...(serviceTrafficReport ? { serviceTrafficReport } : {}),
+    ...(completedWeekReplay ? { completedWeekReplay } : {}),
     pruned,
   };
 }
@@ -1301,6 +1565,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     parallelExecutor,
     useItineraryPoolCache,
     minOdWeeklyDemandThreshold,
+    captureServiceTraffic,
+    captureLastWeekReplay,
     profiler,
   } = params;
   const targetPhase = params.targetPhase ?? EVENT_PRIORITY.DEPARTURES;
@@ -1398,6 +1664,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
 
   const ledgerEntries: SimulationLedgerEntry[] = [];
   const weekReports: WeekReport[] = [];
+  const weeklyServiceTraffic: WeekServiceTrafficReport[] = [];
+  let lastCompletedWeekReplay: CompletedWeekReplaySnapshot | null = null;
   const batchOutcomes: CommandBatchStepOutcome[] = [];
   const bookingSummaries: EpochBookingSummary[] = [];
   const executedEvents: ExecutedEventRecord[] = [];
@@ -1613,6 +1881,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           economicConfig,
           ...(aiPlanningHook ? { aiPlanningHook } : {}),
           ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
+          ...(captureServiceTraffic !== undefined ? { captureServiceTraffic } : {}),
+          ...(captureLastWeekReplay !== undefined ? { captureLastWeekReplay } : {}),
           ...(profiler ? { profiler } : {}),
           pushEvent,
         });
@@ -1633,6 +1903,12 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         }
         ledgerEntries.push(...res.ledgerEntries);
         weekReports.push(res.weekReport);
+        if (res.serviceTrafficReport) {
+          weeklyServiceTraffic.push(res.serviceTrafficReport);
+        }
+        if (res.completedWeekReplay) {
+          lastCompletedWeekReplay = res.completedWeekReplay;
+        }
         if (workingState.pausedForBankruptcy) {
           stoppedByBankruptcy = true;
         }
@@ -1748,6 +2024,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
             commandIds: batchCommandIds,
             simMinute: ev.simMinute,
             ok: true,
+            resolvedAircraftRefs: batchRes.resolvedAircraftRefs,
           });
         }
         stopBatchTimer?.();
@@ -1859,6 +2136,8 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     state: finalState,
     ledgerEntries,
     weekReports,
+    ...(captureServiceTraffic ? { weeklyServiceTraffic } : {}),
+    ...(captureLastWeekReplay ? { lastCompletedWeekReplay } : {}),
     batchOutcomes,
     bookingSummaries,
     executedEvents,
@@ -1888,6 +2167,8 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     parallelExecutor,
     useItineraryPoolCache,
     minOdWeeklyDemandThreshold,
+    captureServiceTraffic,
+    captureLastWeekReplay,
     profiler,
   } = params;
 
@@ -1917,6 +2198,8 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
     ...(parallelExecutor ? { parallelExecutor } : {}),
     ...(useItineraryPoolCache !== undefined ? { useItineraryPoolCache } : {}),
     ...(minOdWeeklyDemandThreshold !== undefined ? { minOdWeeklyDemandThreshold } : {}),
+    ...(captureServiceTraffic !== undefined ? { captureServiceTraffic } : {}),
+    ...(captureLastWeekReplay !== undefined ? { captureLastWeekReplay } : {}),
     ...(profiler ? { profiler } : {}),
   });
 

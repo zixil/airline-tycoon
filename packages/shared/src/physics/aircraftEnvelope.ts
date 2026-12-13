@@ -304,6 +304,23 @@ export function areCabinConfigsEqual(
 }
 
 /**
+ * Plan-compiler guard (ADR 0012): returns `true` iff `ReconfigureAircraftCabin` should be emitted
+ * in a `CommandBatch` — i.e., `targetCabinConfig` is present, `hasRealAircraftPhysics(aircraftType)`
+ * holds, and `targetCabinConfig` differs canonically from the effective current/default cabin layout.
+ */
+export function shouldEmitCabinReconfiguration(
+  aircraftType: AircraftTypeFixture,
+  targetCabinConfig: AircraftCabinConfig | undefined,
+  currentCabinConfig?: AircraftCabinConfig,
+): boolean {
+  if (!targetCabinConfig || !hasRealAircraftPhysics(aircraftType)) {
+    return false;
+  }
+  const baseline = resolveAircraftCabinConfig(aircraftType, currentCabinConfig);
+  return !areCabinConfigsEqual(aircraftType, baseline, targetCabinConfig);
+}
+
+/**
  * Computes deterministic cabin refit cost in integer cents:
  * - Per-class seat install cost on `max(0, nextSeats - prevSeats)`
  * - Removal labor (`100_000n` cents = $1,000) on `max(0, prevSeats - nextSeats)`

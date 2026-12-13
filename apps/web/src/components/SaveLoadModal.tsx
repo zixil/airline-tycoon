@@ -1,8 +1,9 @@
 import type { SaveId, WorldSaveSlot, WorldSummaryResponse } from '@airline-tycoon/shared';
-import { useState, type SyntheticEvent } from 'react';
+import { useMemo, useState, type SyntheticEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  useAirportsQuery,
   useCreateWorldSaveMutation,
   useDeleteWorldSaveMutation,
   useLoadWorldSaveMutation,
@@ -48,9 +49,18 @@ export function SaveLoadModal({
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
 
   const savesQuery = useWorldSavesQuery(world.worldId);
+  const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const createSaveMutation = useCreateWorldSaveMutation(world.worldId);
   const loadSaveMutation = useLoadWorldSaveMutation();
   const deleteSaveMutation = useDeleteWorldSaveMutation(world.worldId);
+
+  const iataByAirportId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ap of airportsQuery.data?.airports ?? []) {
+      map.set(ap.id, ap.iataCode);
+    }
+    return map;
+  }, [airportsQuery.data?.airports]);
 
   const isMutating =
     createSaveMutation.isPending || loadSaveMutation.isPending || deleteSaveMutation.isPending;
@@ -147,18 +157,18 @@ export function SaveLoadModal({
       aria-modal="true"
       aria-labelledby="save-load-modal-title"
       data-testid="save-load-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
     >
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <h2 id="save-load-modal-title" className="text-base font-bold text-slate-100">
+      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <h2 id="save-load-modal-title" className="text-base font-bold text-[var(--text-primary)]">
             {t('saves.modalTitle')}
           </h2>
           <button
             type="button"
             data-testid="save-load-close-btn"
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
           >
             {t('saves.closeAction')}
           </button>
@@ -168,7 +178,7 @@ export function SaveLoadModal({
           {isWorldBusy && (
             <p
               data-testid="save-load-busy-hint"
-              className="rounded-lg border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"
+              className="rounded-lg border border-[#D6AD60]/55 bg-[#D6AD60]/15 px-3 py-2 text-xs text-[#EDD49F]"
             >
               {t('saves.worldBusyHint')}
             </p>
@@ -177,7 +187,7 @@ export function SaveLoadModal({
           {notice && (
             <p
               data-testid="save-load-notice"
-              className="rounded-lg border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200"
+              className="rounded-lg border border-[#65B88A]/55 bg-[#65B88A]/15 px-3 py-2 text-xs text-[#A7DFBF]"
             >
               {notice}
             </p>
@@ -187,9 +197,9 @@ export function SaveLoadModal({
             onSubmit={(e) => {
               void handleCreateManualSave(e);
             }}
-            className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3.5"
+            className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
           >
-            <div className="text-xs font-semibold uppercase tracking-wide text-slate-300">
+            <div className="text-xs font-semibold text-[var(--text-primary)]">
               {t('saves.createSectionTitle')}
             </div>
             <div className="flex flex-wrap gap-2">
@@ -207,13 +217,13 @@ export function SaveLoadModal({
                   setSaveName(e.target.value);
                 }}
                 disabled={isWorldBusy || isMutating}
-                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] focus:outline-none disabled:opacity-50"
               />
               <button
                 type="submit"
                 data-testid="save-slot-create-btn"
                 disabled={isWorldBusy || isMutating}
-                className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className="at-accent-btn rounded-lg px-4 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {createSaveMutation.isPending ? t('saves.saving') : t('saves.saveAction')}
               </button>
@@ -224,7 +234,7 @@ export function SaveLoadModal({
             <div
               role="alert"
               data-testid="save-load-confirm-box"
-              className="space-y-2 rounded-lg border border-amber-600/70 bg-amber-950/50 p-3 text-xs text-amber-100"
+              className="space-y-2 rounded-lg border border-[#D6AD60]/60 bg-[#D6AD60]/15 p-3 text-xs text-[#F3DFB3]"
             >
               <p>
                 {pendingAction.kind === 'overwrite'
@@ -240,7 +250,7 @@ export function SaveLoadModal({
                   onClick={() => {
                     setPendingAction(null);
                   }}
-                  className="rounded border border-slate-600 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
                 >
                   {t('saves.cancelAction')}
                 </button>
@@ -257,7 +267,7 @@ export function SaveLoadModal({
                       void executeDelete(pendingAction.slot.saveId, pendingAction.slot.name);
                     }
                   }}
-                  className="rounded bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                  className="at-accent-btn rounded px-3 py-1 text-xs font-semibold disabled:opacity-50"
                 >
                   {t('saves.confirmAction')}
                 </button>
@@ -266,89 +276,109 @@ export function SaveLoadModal({
           )}
 
           {savesQuery.isLoading ? (
-            <p className="text-sm text-slate-400">{t('states.loading')}</p>
+            <p className="text-sm text-[var(--text-secondary)]">{t('states.loading')}</p>
           ) : saves.length === 0 ? (
-            <p className="text-sm text-slate-400" data-testid="save-load-empty">
+            <p className="text-sm text-[var(--text-secondary)]" data-testid="save-load-empty">
               {t('saves.noSaves')}
             </p>
           ) : (
             <ul className="space-y-2" data-testid="save-load-list">
-              {saves.map((slot) => (
-                <li
-                  key={slot.saveId}
-                  data-testid={`save-slot-row-${slot.saveId}`}
-                  data-slot-kind={slot.slotKind}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusBadge
-                        tone={slot.slotKind === 'manual' ? 'info' : 'neutral'}
-                        label={t(`saves.slotKind.${slot.slotKind}`)}
-                      />
-                      <span className="font-semibold text-slate-100">{slot.name}</span>
+              {saves.map((slot) => {
+                const baseIatas = (slot.operatingBaseIds ?? []).map(
+                  (id) => iataByAirportId.get(id) ?? id,
+                );
+                return (
+                  <li
+                    key={slot.saveId}
+                    data-testid={`save-slot-row-${slot.saveId}`}
+                    data-slot-kind={slot.slotKind}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge
+                          tone={slot.slotKind === 'manual' ? 'info' : 'neutral'}
+                          label={t(`saves.slotKind.${slot.slotKind}`)}
+                        />
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {slot.name}
+                        </span>
+                        {(slot.pendingPlanCount ?? 0) > 0 && (
+                          <StatusBadge
+                            tone="warning"
+                            label={t('saves.pendingPlansBadge', {
+                              count: slot.pendingPlanCount ?? 0,
+                            })}
+                          />
+                        )}
+                      </div>
+                      <div className="text-xs text-[var(--text-primary)] tabular-nums">
+                        {t('saves.metaLine', {
+                          airline: slot.airlineName,
+                          week: formatWeekNumber(slot.simMinute),
+                          cash: formatDecimalCentsString(slot.cashCents, locale),
+                          fleet: slot.fleetCount,
+                          routes: slot.routeCount,
+                        })}
+                        {baseIatas.length > 0 && (
+                          <span className="ml-2 text-[var(--text-secondary)]">
+                            · {t('saves.basesInline', { bases: baseIatas.join(', ') })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                        {t('saves.updatedAtLabel', {
+                          timestamp: formatSaveTimestamp(slot.updatedAt, locale),
+                        })}
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-300">
-                      {t('saves.metaLine', {
-                        airline: slot.airlineName,
-                        week: formatWeekNumber(slot.simMinute),
-                        cash: formatDecimalCentsString(slot.cashCents, locale),
-                        fleet: slot.fleetCount,
-                        routes: slot.routeCount,
-                      })}
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      {t('saves.updatedAtLabel', {
-                        timestamp: formatSaveTimestamp(slot.updatedAt, locale),
-                      })}
-                    </div>
-                  </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      data-testid={`save-slot-load-${slot.saveId}`}
-                      disabled={isWorldBusy || isMutating}
-                      onClick={() => {
-                        if (hasUnsavedProgress) {
-                          setPendingAction({ kind: 'load', slot });
-                        } else {
-                          void executeLoad(slot);
-                        }
-                      }}
-                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {loadSaveMutation.isPending ? t('saves.loading') : t('saves.loadAction')}
-                    </button>
-
-                    {slot.slotKind === 'manual' && slot.worldId === world.worldId && (
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        data-testid={`save-slot-overwrite-${slot.saveId}`}
+                        data-testid={`save-slot-load-${slot.saveId}`}
                         disabled={isWorldBusy || isMutating}
                         onClick={() => {
-                          setPendingAction({ kind: 'overwrite', slot });
+                          if (hasUnsavedProgress) {
+                            setPendingAction({ kind: 'load', slot });
+                          } else {
+                            void executeLoad(slot);
+                          }
                         }}
-                        className="rounded-lg border border-sky-600/70 bg-sky-950/60 px-2.5 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-900/70 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="rounded-lg bg-[#65B88A] px-3 py-1.5 text-xs font-semibold text-[#141414] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {t('saves.overwriteAction')}
+                        {loadSaveMutation.isPending ? t('saves.loading') : t('saves.loadAction')}
                       </button>
-                    )}
 
-                    <button
-                      type="button"
-                      data-testid={`save-slot-delete-${slot.saveId}`}
-                      disabled={isMutating}
-                      onClick={() => {
-                        setPendingAction({ kind: 'delete', slot });
-                      }}
-                      className="rounded-lg border border-rose-700/70 bg-rose-950/60 px-2.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-900/70 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t('saves.deleteAction')}
-                    </button>
-                  </div>
-                </li>
-              ))}
+                      {slot.slotKind === 'manual' && slot.worldId === world.worldId && (
+                        <button
+                          type="button"
+                          data-testid={`save-slot-overwrite-${slot.saveId}`}
+                          disabled={isWorldBusy || isMutating}
+                          onClick={() => {
+                            setPendingAction({ kind: 'overwrite', slot });
+                          }}
+                          className="at-accent-outline rounded-lg border px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {t('saves.overwriteAction')}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        data-testid={`save-slot-delete-${slot.saveId}`}
+                        disabled={isMutating}
+                        onClick={() => {
+                          setPendingAction({ kind: 'delete', slot });
+                        }}
+                        className="rounded-lg border border-[#DF7474]/55 bg-[#DF7474]/15 px-2.5 py-1.5 text-xs font-semibold text-[#F4B6B6] hover:bg-[#DF7474]/25 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {t('saves.deleteAction')}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

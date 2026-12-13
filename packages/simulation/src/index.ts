@@ -27,6 +27,7 @@ export {
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
   resolveEffectiveLegSeatCapacity,
+  shouldEmitCabinReconfiguration,
   type AirportRunwayElevationSpec,
   type AllowedFlightEnvelopeResult,
   type BlockFuelBurnResult,

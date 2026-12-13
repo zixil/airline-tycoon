@@ -63,7 +63,9 @@
       "autosave": "AUTOSAVE"
     },
     "metaLine": "{{airline}} · Week {{week}} · {{cash}} · {{fleet}} aircraft · {{routes}} routes",
-    "updatedAtLabel": "Saved {{timestamp}}"
+    "updatedAtLabel": "Saved {{timestamp}}",
+    "pendingPlansBadge": "{{count}} queued plan(s)",
+    "basesInline": "Bases: {{bases}}"
   },
   "exitGame": {
     "buttonLabel": "Exit Game",
@@ -84,7 +86,62 @@
     "exitedSavedTitle": "Game Saved & Exited",
     "exitedSavedBody": "Your campaign progress is safely stored. You may now close this window.",
     "exitedUnsavedTitle": "Game Exited",
-    "exitedUnsavedBody": "Airline Tycoon has closed cleanly. You may now close this window."
+    "exitedUnsavedBody": "Airline Tycoon has closed cleanly. You may now close this window.",
+    "leaveToMenuTitle": "Return to Main Menu",
+    "leaveToMenuWarning": "Return to the Main Menu? Unsubmitted editor drafts will be cleared unless applied first.",
+    "durableTurnsNote": "Completed weeks and accepted queued plans remain saved in your active campaign timeline.",
+    "queuedPlansPreservedItem": "{{count}} queued plan(s) are saved in the campaign queue for next week (and included in manual saves & exports).",
+    "leaveWithoutNamedSaveAction": "Return Without Named Save",
+    "saveAndLeaveAction": "Save & Return to Menu"
+  },
+  "mainMenu": {
+    "navAriaLabel": "Main menu actions",
+    "welcomeTitle": "Command Your Global Airline",
+    "welcomeSubtitle": "Plan fleet acquisitions, hub bases, and weekly schedules against fair AI competitors.",
+    "resumeAction": "Resume Campaign",
+    "loadGameAction": "Load Game",
+    "newGameAction": "New Game",
+    "settingsAction": "Settings",
+    "exitToDesktopAction": "Exit to Desktop",
+    "backToMenuAction": "Back to Main Menu",
+    "resumePreviewTitle": "Latest Campaign",
+    "basesLabel": "Operating Bases",
+    "queuedPlansLabel": "Queued Plans",
+    "emptyCampaignTitle": "Ready for Takeoff",
+    "emptyCampaignBody": "Start a new single-player campaign or import a validated JSON save bundle.",
+    "importHint": "Restore a portable campaign bundle (including mid-turn queued plans) as a new local world."
+  },
+  "inGameMenu": {
+    "buttonLabel": "Menu",
+    "title": "Campaign Menu",
+    "resumeAction": "Resume Game",
+    "saveAction": "Save Game",
+    "loadAction": "Load Game",
+    "settingsAction": "Settings",
+    "exportImportAction": "Export / Import Save",
+    "exitToMainMenuAction": "Exit to Main Menu",
+    "exitToDesktopAction": "Exit to Desktop"
+  },
+  "appearance": {
+    "sectionTitle": "Display, Theme & Accent",
+    "densityLabel": "Interface Density",
+    "densities": {
+      "comfortable": "Comfortable",
+      "compact": "Compact"
+    },
+    "accentLabel": "Accent Color",
+    "themeGraphiteBadge": "Graphite Dark",
+    "accents": {
+      "champagne": "Champagne",
+      "crimson": "Crimson",
+      "jade": "Jade",
+      "orchid": "Orchid",
+      "tangerine": "Tangerine",
+      "silver": "Silver",
+      "sky": "Sky"
+    },
+    "customAccentLabel": "Airline Custom Color",
+    "resetAction": "Reset Defaults"
   },
   "states": {
     "loading": "Loading data…",

@@ -26,7 +26,11 @@ import {
   type ShadowVault,
 } from './persistence/index.js';
 import { registerWorldRoutes } from './routes/worlds.js';
-import { ApiHttpError, WorldService } from './services/worldService.js';
+import {
+  ApiHttpError,
+  WorldService,
+  type MarketIntelAccessPolicy,
+} from './services/worldService.js';
 import { resolveStaticWebDistDir, tryServeStaticWebRequest } from './staticWeb.js';
 import type { FencedWorldAdvanceCoordinator } from './workers/index.js';
 import { emitPerfLog, isPerfLoggingEnabled, roundMs } from './telemetry/perf.js';
@@ -48,6 +52,10 @@ export interface ServerAppOptions {
   readonly exitBusyWaitMs?: number;
   readonly staticWebDistDir?: string | null;
   readonly serveStaticWeb?: boolean;
+  readonly marketIntelPolicy?: (
+    world: Parameters<NonNullable<ConstructorParameters<typeof WorldService>[0]['marketIntelPolicy']>>[0],
+    actorAirlineId: Parameters<NonNullable<ConstructorParameters<typeof WorldService>[0]['marketIntelPolicy']>>[1],
+  ) => MarketIntelAccessPolicy;
 }
 
 const APP_WORLD_SERVICES = new WeakMap<FastifyInstance, WorldService>();
@@ -71,6 +79,9 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
     ...(options.coordinator !== undefined ? { coordinator: options.coordinator } : {}),
     ...(options.shadowVault !== undefined ? { shadowVault: options.shadowVault } : {}),
     ...(options.recoveryNotice !== undefined ? { recoveryNotice: options.recoveryNotice } : {}),
+    ...(options.marketIntelPolicy !== undefined
+      ? { marketIntelPolicy: options.marketIntelPolicy }
+      : {}),
   });
   APP_WORLD_SERVICES.set(app, worldService);
 

@@ -1,17 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   AdvanceWorldRequest,
+  AmendCommandBatchRequest,
+  BatchId,
+  CancelCommandBatchRequest,
   CommandBatch,
   CreateWorldRequest,
   CreateWorldSaveRequest,
   JobId,
   SaveId,
+  SubmitCommandBatchRequest,
   UpdateWorldSettingsRequest,
   WorldId,
   WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import {
   advanceWorld,
+  amendCommandBatch,
+  cancelCommandBatch,
   createWorld,
   createWorldSave,
   deleteWorldSave,
@@ -19,6 +25,7 @@ import {
   forecastBatch,
   getFleet,
   getJob,
+  getPlanProjection,
   getReports,
   getSystemRuntime,
   getWorldSummary,
@@ -44,6 +51,8 @@ export const queryKeys = {
   routes: (worldId: WorldId, version: number, scope: 'public' | 'own') =>
     ['world', worldId, version, 'routes', scope] as const,
   fleet: (worldId: WorldId, version: number) => ['world', worldId, version, 'fleet'] as const,
+  planProjection: (worldId: WorldId, version: number, queueRevision: number) =>
+    ['world', worldId, version, 'planProjection', queueRevision] as const,
   reports: (worldId: WorldId, version: number) => ['world', worldId, version, 'reports'] as const,
   job: (worldId: WorldId, jobId: JobId) => ['world', worldId, 'job', jobId] as const,
 };
@@ -173,6 +182,24 @@ export function useFleetQuery(worldId: WorldId | null, version: number | undefin
   });
 }
 
+export function usePlanProjectionQuery(
+  worldId: WorldId | null,
+  version: number | undefined,
+  queueRevision = 0,
+) {
+  const safeVersion = version ?? 0;
+  return useQuery({
+    queryKey: worldId
+      ? queryKeys.planProjection(worldId, safeVersion, queueRevision)
+      : ['world', 'none', 0, 'planProjection', 0],
+    queryFn: () => {
+      if (!worldId) throw new Error('No world selected');
+      return getPlanProjection(worldId);
+    },
+    enabled: worldId !== null && version !== undefined,
+  });
+}
+
 export function useReportsQuery(worldId: WorldId | null, version: number | undefined) {
   const safeVersion = version ?? 0;
   return useQuery({
@@ -228,13 +255,52 @@ export function useImportWorldMutation() {
 export function useSubmitCommandBatchMutation(worldId: WorldId | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (batch: CommandBatch) => {
+    mutationFn: (payload: CommandBatch | SubmitCommandBatchRequest) => {
       if (!worldId) throw new Error('No world selected');
-      return submitCommandBatch(worldId, batch);
+      return submitCommandBatch(worldId, payload);
     },
     onSuccess: () => {
       if (worldId) {
         void qc.invalidateQueries({ queryKey: ['world', worldId] });
+        void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+      }
+    },
+  });
+}
+
+export function useAmendCommandBatchMutation(worldId: WorldId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      readonly batchId: BatchId;
+      readonly payload: AmendCommandBatchRequest;
+    }) => {
+      if (!worldId) throw new Error('No world selected');
+      return amendCommandBatch(worldId, input.batchId, input.payload);
+    },
+    onSuccess: () => {
+      if (worldId) {
+        void qc.invalidateQueries({ queryKey: ['world', worldId] });
+        void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+      }
+    },
+  });
+}
+
+export function useCancelCommandBatchMutation(worldId: WorldId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      readonly batchId: BatchId;
+      readonly payload: CancelCommandBatchRequest;
+    }) => {
+      if (!worldId) throw new Error('No world selected');
+      return cancelCommandBatch(worldId, input.batchId, input.payload);
+    },
+    onSuccess: () => {
+      if (worldId) {
+        void qc.invalidateQueries({ queryKey: ['world', worldId] });
+        void qc.invalidateQueries({ queryKey: queryKeys.worlds });
       }
     },
   });

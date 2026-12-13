@@ -127,6 +127,7 @@ export const worlds = pgTable(
     eventCursor: text('event_cursor').notNull().default('0:0:0'),
     status: text('status').notNull().default('READY'),
     claimToken: text('claim_token'),
+    planQueueRevision: integer('plan_queue_revision').notNull().default(0),
     autosaveEnabled: boolean('autosave_enabled').notNull().default(true),
     lastManualSaveVersion: integer('last_manual_save_version'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -136,6 +137,7 @@ export const worlds = pgTable(
     check('worlds_status_chk', sql`${table.status} IN ('READY', 'RUNNING', 'FAILED')`),
     check('worlds_version_chk', sql`${table.currentVersion} >= 0`),
     check('worlds_sim_minute_chk', sql`${table.simMinute} >= 0`),
+    check('worlds_plan_queue_revision_chk', sql`${table.planQueueRevision} >= 0`),
     check(
       'worlds_last_manual_save_version_chk',
       sql`${table.lastManualSaveVersion} IS NULL OR ${table.lastManualSaveVersion} >= 0`,
@@ -167,6 +169,10 @@ export const commandBatches = pgTable(
     batchId: text('batch_id').notNull(),
     airlineId: text('airline_id').notNull(),
     expectedVersion: integer('expected_version').notNull(),
+    queueOrder: integer('queue_order').notNull().default(0),
+    planRevision: integer('plan_revision').notNull().default(1),
+    idempotencyKey: text('idempotency_key'),
+    label: text('label'),
     status: text('status').notNull(),
     appliedVersion: integer('applied_version'),
     outcomeJson: jsonb('outcome_json'),
@@ -176,7 +182,18 @@ export const commandBatches = pgTable(
   (table) => [
     primaryKey({ columns: [table.worldId, table.batchId] }),
     index('command_batches_world_status_idx').on(table.worldId, table.status),
+    index('command_batches_world_status_order_idx').on(
+      table.worldId,
+      table.status,
+      table.queueOrder,
+      table.batchId,
+    ),
+    uniqueIndex('command_batches_world_idempotency_uidx')
+      .on(table.worldId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
     check('command_batches_status_chk', sql`${table.status} IN ('PENDING', 'APPLIED', 'REJECTED')`),
+    check('command_batches_queue_order_chk', sql`${table.queueOrder} >= 0`),
+    check('command_batches_plan_revision_chk', sql`${table.planRevision} >= 1`),
   ],
 );
 
@@ -308,11 +325,13 @@ export const worldSaves = pgTable(
     slotKind: text('slot_kind').notNull(),
     name: text('name').notNull(),
     airlineName: text('airline_name').notNull(),
+    operatingBaseIds: jsonb('operating_base_ids'),
     simMinute: integer('sim_minute').notNull(),
     weekNumber: integer('week_number').notNull(),
     cashCents: bigint('cash_cents', { mode: 'bigint' }).notNull(),
     fleetCount: integer('fleet_count').notNull(),
     routeCount: integer('route_count').notNull(),
+    pendingPlanCount: integer('pending_plan_count').notNull().default(0),
     stateVersion: integer('state_version').notNull(),
     stateHash: text('state_hash').notNull(),
     compressedByteLength: integer('compressed_byte_length').notNull(),
@@ -327,7 +346,25 @@ export const worldSaves = pgTable(
     check('world_saves_week_number_chk', sql`${table.weekNumber} >= 0`),
     check('world_saves_fleet_count_chk', sql`${table.fleetCount} >= 0`),
     check('world_saves_route_count_chk', sql`${table.routeCount} >= 0`),
+    check('world_saves_pending_plan_count_chk', sql`${table.pendingPlanCount} >= 0`),
     check('world_saves_state_version_chk', sql`${table.stateVersion} >= 0`),
     check('world_saves_compressed_bytes_chk', sql`${table.compressedByteLength} >= 0`),
+  ],
+);
+
+export const worldLastWeekReplays = pgTable(
+  'world_last_week_replays',
+  {
+    worldId: text('world_id')
+      .primaryKey()
+      .references(() => worlds.id, { onDelete: 'cascade' }),
+    weekIndex: integer('week_index').notNull(),
+    stateVersion: integer('state_version').notNull(),
+    payloadJson: jsonb('payload_json').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    check('world_last_week_replays_week_chk', sql`${table.weekIndex} >= 0`),
+    check('world_last_week_replays_version_chk', sql`${table.stateVersion} >= 0`),
   ],
 );

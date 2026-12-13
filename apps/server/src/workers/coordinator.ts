@@ -901,6 +901,14 @@ export class FencedWorldAdvanceCoordinator {
             })),
             weeklyReports: computed.weeklyReports,
             batchOutcomes: computed.batchOutcomes,
+            ...(computed.lastCompletedWeekReplay
+              ? {
+                  lastWeekReplay: {
+                    weekIndex: computed.lastCompletedWeekReplay.weekIndex,
+                    payloadJson: computed.lastCompletedWeekReplay,
+                  },
+                }
+              : {}),
           });
         } catch (commitErr) {
           // CommitRejected path: discard candidate state in worker immediately!

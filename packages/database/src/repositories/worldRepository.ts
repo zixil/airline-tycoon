@@ -32,11 +32,17 @@ import {
 import {
   PersistenceConflictError,
   PersistenceNotFoundError,
+  type AmendPendingCommandBatchInput,
+  type AmendPendingCommandBatchResult,
+  type CancelPendingCommandBatchesInput,
+  type CancelPendingCommandBatchesResult,
   type CheckpointRecord,
   type ClaimWorldInput,
   type CommitChunkInput,
   type CreateAdvanceJobInput,
   type CreateWorldInput,
+  type EnqueueCommandBatchOptions,
+  type EnqueuedCommandBatchResult,
   type FailAdvanceJobInput,
   type InterruptedRecoverySweepResult,
   type InterruptedWorldSweepItem,
@@ -46,12 +52,15 @@ import {
   type PersistedCommandRecord,
   type PersistedEventRecord,
   type PersistedJobRecord,
+  type PersistedLastWeekReplayRecord,
   type PersistedLedgerEntryRecord,
+  type PersistedPendingPlanRecord,
   type PersistedWeeklyReportRecord,
   type PersistedWorldSaveRecord,
   type ReclaimExpiredJobInput,
   type RenewAdvanceJobLeaseInput,
   type ReplayLog,
+  type RestorePendingPlanInput,
   type RestoreWorldFromSaveInput,
   type RollbackWorldToSnapshotInput,
   type UpsertWorldSaveInput,
@@ -72,27 +81,36 @@ function mapWorldRow(row: typeof schema.worlds.$inferSelect): WorldRecord {
     catalogId: row.catalogId as CatalogId,
     catalogVersion: row.catalogVersion,
     currentVersion: row.currentVersion,
+    planQueueRevision: row.planQueueRevision,
     simMinute: asSimMinute(row.simMinute),
     eventCursor: row.eventCursor,
     status: row.status as WorldStatus,
     claimToken: row.claimToken,
     autosaveEnabled: row.autosaveEnabled,
     lastManualSaveVersion: row.lastManualSaveVersion,
+    updatedAt: row.updatedAt,
   };
 }
 
 function mapWorldSaveRow(row: typeof schema.worldSaves.$inferSelect): PersistedWorldSaveRecord {
+  const rawBases = Array.isArray(row.operatingBaseIds)
+    ? row.operatingBaseIds
+        .filter((item): item is string => typeof item === 'string' && item.length > 0)
+        .map((id) => asAirportId(id))
+    : undefined;
   return {
     saveId: asSaveId(row.saveId),
     worldId: asWorldId(row.worldId),
     slotKind: row.slotKind as SaveSlotKind,
     name: row.name,
     airlineName: row.airlineName,
+    ...(rawBases !== undefined ? { operatingBaseIds: rawBases } : {}),
     simMinute: asSimMinute(row.simMinute),
     weekNumber: row.weekNumber,
     cashCents: row.cashCents,
     fleetCount: row.fleetCount,
     routeCount: row.routeCount,
+    pendingPlanCount: row.pendingPlanCount,
     stateVersion: row.stateVersion,
     stateHash: row.stateHash,
     compressedByteLength: row.compressedByteLength,
@@ -107,10 +125,191 @@ function mapBatchRow(row: typeof schema.commandBatches.$inferSelect): PersistedB
     batchId: asBatchId(row.batchId),
     airlineId: row.airlineId,
     expectedVersion: row.expectedVersion,
+    queueOrder: row.queueOrder,
+    planRevision: row.planRevision,
+    idempotencyKey: row.idempotencyKey ?? null,
+    label: row.label ?? null,
     status: row.status as BatchStatus,
     appliedVersion: row.appliedVersion,
     outcomeJson: row.outcomeJson,
   };
+}
+
+function mapLastWeekReplayRow(
+  row: typeof schema.worldLastWeekReplays.$inferSelect,
+): PersistedLastWeekReplayRecord {
+  return {
+    worldId: asWorldId(row.worldId),
+    weekIndex: row.weekIndex,
+    stateVersion: row.stateVersion,
+    payloadJson: row.payloadJson,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function assertAtomicBatchEnvelope(
+  batch: CommandBatch,
+  expectedWorldId?: WorldId,
+): {
+  readonly worldId: WorldId;
+  readonly airlineId: string;
+  readonly expectedVersion: number;
+} {
+  const first = batch.commands[0];
+  if (!first) {
+    throw new PersistenceConflictError(
+      'INVARIANT_VIOLATION',
+      'CommandBatch must contain at least one command',
+    );
+  }
+  const worldId = first.worldId;
+  const airlineId = first.airlineId;
+  const expectedVersion = first.expectedVersion;
+
+  if (expectedWorldId !== undefined && worldId !== expectedWorldId) {
+    throw new PersistenceConflictError(
+      'INVARIANT_VIOLATION',
+      `CommandBatch "${batch.id}" targets world "${worldId}", expected "${expectedWorldId}"`,
+    );
+  }
+
+  for (const cmd of batch.commands) {
+    if (
+      cmd.worldId !== worldId ||
+      cmd.airlineId !== airlineId ||
+      cmd.expectedVersion !== expectedVersion
+    ) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        'All commands in an atomic batch must share worldId, airlineId, and expectedVersion',
+      );
+    }
+  }
+  return { worldId, airlineId, expectedVersion };
+}
+
+async function readPendingPlansInDb(
+  dbOrTx: Pick<SharedPgDb, 'select'>,
+  worldId: WorldId,
+  expectedVersion?: number,
+): Promise<PersistedPendingPlanRecord[]> {
+  const batchRows = await dbOrTx
+    .select()
+    .from(schema.commandBatches)
+    .where(
+      expectedVersion !== undefined
+        ? and(
+            eq(schema.commandBatches.worldId, worldId),
+            eq(schema.commandBatches.status, 'PENDING'),
+            eq(schema.commandBatches.expectedVersion, expectedVersion),
+          )
+        : and(
+            eq(schema.commandBatches.worldId, worldId),
+            eq(schema.commandBatches.status, 'PENDING'),
+          ),
+    )
+    .orderBy(asc(schema.commandBatches.queueOrder), asc(schema.commandBatches.batchId));
+
+  if (batchRows.length === 0) {
+    return [];
+  }
+
+  const cmdRows = await dbOrTx
+    .select()
+    .from(schema.commands)
+    .where(and(eq(schema.commands.worldId, worldId), eq(schema.commands.status, 'PENDING')))
+    .orderBy(asc(schema.commands.sequence));
+
+  const commandsByBatch = new Map<string, CommandEnvelope[]>();
+  for (const cmdRow of cmdRows) {
+    const list = commandsByBatch.get(cmdRow.batchId) ?? [];
+    list.push({
+      id: asCommandId(cmdRow.commandId),
+      worldId: asWorldId(cmdRow.worldId),
+      airlineId: asAirlineId(cmdRow.airlineId),
+      expectedVersion: cmdRow.expectedVersion,
+      command: CommandSchema.parse(cmdRow.payload),
+    });
+    commandsByBatch.set(cmdRow.batchId, list);
+  }
+
+  const plans: PersistedPendingPlanRecord[] = [];
+  for (const bRow of batchRows) {
+    const cmds = commandsByBatch.get(bRow.batchId) ?? [];
+    if (cmds.length > 0) {
+      plans.push({
+        worldId: asWorldId(bRow.worldId),
+        batchId: asBatchId(bRow.batchId),
+        airlineId: bRow.airlineId,
+        expectedVersion: bRow.expectedVersion,
+        queueOrder: bRow.queueOrder,
+        planRevision: bRow.planRevision,
+        idempotencyKey: bRow.idempotencyKey ?? null,
+        label: bRow.label ?? null,
+        batch: {
+          id: asBatchId(bRow.batchId),
+          commands: cmds,
+        },
+      });
+    }
+  }
+  return plans;
+}
+
+async function insertRestoredPendingPlansInTx(
+  tx: Pick<SharedPgDb, 'insert' | 'select'>,
+  worldId: WorldId,
+  pendingPlans: readonly RestorePendingPlanInput[],
+): Promise<void> {
+  if (pendingPlans.length === 0) {
+    return;
+  }
+  const [maxSeqRow] = await tx
+    .select({
+      maxSeq: sql<number>`COALESCE(MAX(${schema.commands.sequence}), 0)::int`,
+    })
+    .from(schema.commands)
+    .where(eq(schema.commands.worldId, worldId));
+  let nextSequence = (maxSeqRow?.maxSeq ?? 0) + 1;
+
+  const sorted = [...pendingPlans].sort((a, b) =>
+    a.queueOrder !== b.queueOrder
+      ? a.queueOrder - b.queueOrder
+      : a.batch.id.localeCompare(b.batch.id),
+  );
+
+  for (const plan of sorted) {
+    const meta = assertAtomicBatchEnvelope(plan.batch, worldId);
+    await tx.insert(schema.commandBatches).values({
+      worldId,
+      batchId: plan.batch.id,
+      airlineId: meta.airlineId,
+      expectedVersion: meta.expectedVersion,
+      queueOrder: plan.queueOrder,
+      planRevision: plan.planRevision,
+      idempotencyKey: plan.idempotencyKey ?? null,
+      label: plan.label ?? null,
+      status: 'PENDING',
+      appliedVersion: null,
+      outcomeJson: null,
+    });
+
+    for (const cmd of plan.batch.commands) {
+      await tx.insert(schema.commands).values({
+        worldId,
+        commandId: cmd.id,
+        sequence: nextSequence,
+        airlineId: cmd.airlineId,
+        expectedVersion: cmd.expectedVersion,
+        batchId: plan.batch.id,
+        payload: cmd.command,
+        status: 'PENDING',
+        appliedVersion: null,
+        errorJson: null,
+      });
+      nextSequence += 1;
+    }
+  }
 }
 
 function mapCommandRow(row: typeof schema.commands.$inferSelect): PersistedCommandRecord {
@@ -602,6 +801,8 @@ export class DrizzleWorldRepository implements WorldRepository {
       validateBalancedLedgerInputs(input.initialLedgerEntries);
     }
     const initialVersion = input.initialVersion ?? 0;
+    const initialPlanQueueRevision =
+      input.initialPlanQueueRevision ?? (input.initialPendingPlans?.length ?? 0);
     const simMinute = input.simMinute ?? asSimMinute(0);
     const eventCursor = input.eventCursor ?? '0:0:0';
 
@@ -620,6 +821,7 @@ export class DrizzleWorldRepository implements WorldRepository {
               catalogId: input.catalogId,
               catalogVersion: input.catalogVersion,
               currentVersion: initialVersion,
+              planQueueRevision: initialPlanQueueRevision,
               simMinute: Number(simMinute),
               eventCursor,
               status: 'READY',
@@ -662,6 +864,40 @@ export class DrizzleWorldRepository implements WorldRepository {
                 })),
               );
             }
+          }
+
+          if (input.initialWeeklyReports && input.initialWeeklyReports.length > 0) {
+            for (const report of input.initialWeeklyReports) {
+              await tx
+                .insert(schema.weeklyReports)
+                .values({
+                  worldId: input.id,
+                  week: report.week,
+                  airlineId: report.airlineId,
+                  metricsJson: report.metricsJson,
+                })
+                .onConflictDoUpdate({
+                  target: [
+                    schema.weeklyReports.worldId,
+                    schema.weeklyReports.week,
+                    schema.weeklyReports.airlineId,
+                  ],
+                  set: { metricsJson: report.metricsJson },
+                });
+            }
+          }
+
+          if (input.initialPendingPlans && input.initialPendingPlans.length > 0) {
+            await insertRestoredPendingPlansInTx(tx, input.id, input.initialPendingPlans);
+          }
+
+          if (input.initialLastWeekReplay) {
+            await tx.insert(schema.worldLastWeekReplays).values({
+              worldId: input.id,
+              weekIndex: input.initialLastWeekReplay.weekIndex,
+              stateVersion: input.initialLastWeekReplay.stateVersion,
+              payloadJson: input.initialLastWeekReplay.payloadJson,
+            });
           }
 
           return mapWorldRow(inserted);
@@ -730,7 +966,11 @@ export class DrizzleWorldRepository implements WorldRepository {
         .select()
         .from(schema.commandBatches)
         .where(eq(schema.commandBatches.worldId, worldId))
-        .orderBy(asc(schema.commandBatches.createdAt), asc(schema.commandBatches.batchId));
+        .orderBy(
+          asc(schema.commandBatches.expectedVersion),
+          asc(schema.commandBatches.queueOrder),
+          asc(schema.commandBatches.batchId),
+        );
 
       const cmdRows = await this.db
         .select()
@@ -796,93 +1036,620 @@ export class DrizzleWorldRepository implements WorldRepository {
     });
   }
 
-  public async enqueueCommandBatch(batch: CommandBatch): Promise<PersistedBatchRecord> {
-    const first = batch.commands[0];
-    if (!first) {
-      throw new PersistenceConflictError('INVARIANT_VIOLATION', 'CommandBatch must contain at least one command');
-    }
+  public async enqueueCommandBatch(
+    batch: CommandBatch,
+    options?: EnqueueCommandBatchOptions,
+  ): Promise<EnqueuedCommandBatchResult> {
+    const { worldId, airlineId, expectedVersion } = assertAtomicBatchEnvelope(batch);
 
-    const worldId = first.worldId;
-    const airlineId = first.airlineId;
-    const expectedVersion = first.expectedVersion;
+    return this.serialize(async () => {
+      try {
+        const result = await this.db.transaction(async (tx) => {
+          const [lockedWorld] = await tx
+            .select()
+            .from(schema.worlds)
+            .where(eq(schema.worlds.id, worldId))
+            .for('update');
+          if (!lockedWorld) {
+            throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+          }
 
-    for (const cmd of batch.commands) {
-      if (cmd.worldId !== worldId || cmd.airlineId !== airlineId || cmd.expectedVersion !== expectedVersion) {
-        throw new PersistenceConflictError(
-          'INVARIANT_VIOLATION',
-          'All commands in an atomic batch must share worldId, airlineId, and expectedVersion',
-        );
+          const [existingBatch] = await tx
+            .select()
+            .from(schema.commandBatches)
+            .where(
+              options?.idempotencyKey
+                ? and(
+                    eq(schema.commandBatches.worldId, worldId),
+                    or(
+                      eq(schema.commandBatches.batchId, batch.id),
+                      eq(schema.commandBatches.idempotencyKey, options.idempotencyKey),
+                    ),
+                  )
+                : and(
+                    eq(schema.commandBatches.worldId, worldId),
+                    eq(schema.commandBatches.batchId, batch.id),
+                  ),
+            );
+
+          if (existingBatch) {
+            return {
+              ...mapBatchRow(existingBatch),
+              deduplicated: true,
+              planQueueRevision: lockedWorld.planQueueRevision,
+            };
+          }
+
+          if (lockedWorld.status !== 'READY') {
+            throw new PersistenceConflictError(
+              'WORLD_BUSY',
+              `World "${worldId}" cannot accept command batches while in status "${lockedWorld.status}"`,
+            );
+          }
+
+          if (lockedWorld.currentVersion !== expectedVersion) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `CommandBatch "${batch.id}" expected world version ${String(expectedVersion)}, current is ${String(lockedWorld.currentVersion)}`,
+            );
+          }
+
+          if (
+            options?.expectedQueueRevision !== undefined &&
+            lockedWorld.planQueueRevision !== options.expectedQueueRevision
+          ) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `CommandBatch "${batch.id}" expected planQueueRevision ${String(options.expectedQueueRevision)}, current is ${String(lockedWorld.planQueueRevision)}`,
+            );
+          }
+
+          if (options?.validateBeforeWrite) {
+            const existingPendingPlans = await readPendingPlansInDb(tx, worldId, expectedVersion);
+            await options.validateBeforeWrite({
+              world: mapWorldRow(lockedWorld),
+              existingPendingPlans,
+            });
+          }
+
+          const [maxOrderRow] = await tx
+            .select({
+              nextOrder: sql<number>`COALESCE(MAX(${schema.commandBatches.queueOrder}) + 1, 0)::int`,
+            })
+            .from(schema.commandBatches)
+            .where(
+              and(
+                eq(schema.commandBatches.worldId, worldId),
+                eq(schema.commandBatches.status, 'PENDING'),
+              ),
+            );
+          const nextQueueOrder = maxOrderRow?.nextOrder ?? 0;
+
+          const [maxSeqRow] = await tx
+            .select({
+              maxSeq: sql<number>`COALESCE(MAX(${schema.commands.sequence}), 0)::int`,
+            })
+            .from(schema.commands)
+            .where(eq(schema.commands.worldId, worldId));
+          let nextSequence = (maxSeqRow?.maxSeq ?? 0) + 1;
+
+          const now = new Date();
+          const [insertedBatch] = await tx
+            .insert(schema.commandBatches)
+            .values({
+              worldId,
+              batchId: batch.id,
+              airlineId,
+              expectedVersion,
+              queueOrder: nextQueueOrder,
+              planRevision: 1,
+              idempotencyKey: options?.idempotencyKey ?? null,
+              label: options?.label ?? null,
+              status: 'PENDING',
+              appliedVersion: null,
+              outcomeJson: null,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .returning();
+
+          if (!insertedBatch) {
+            throw new Error('Failed to insert command batch');
+          }
+
+          for (const cmd of batch.commands) {
+            await tx.insert(schema.commands).values({
+              worldId,
+              commandId: cmd.id,
+              sequence: nextSequence,
+              airlineId: cmd.airlineId,
+              expectedVersion: cmd.expectedVersion,
+              batchId: batch.id,
+              payload: cmd.command,
+              status: 'PENDING',
+              appliedVersion: null,
+              errorJson: null,
+            });
+            nextSequence += 1;
+          }
+
+          const nextQueueRevision = lockedWorld.planQueueRevision + 1;
+          await tx
+            .update(schema.worlds)
+            .set({
+              planQueueRevision: nextQueueRevision,
+              updatedAt: now,
+            })
+            .where(eq(schema.worlds.id, worldId));
+
+          return {
+            ...mapBatchRow(insertedBatch),
+            deduplicated: false,
+            planQueueRevision: nextQueueRevision,
+          };
+        });
+
+        if (!result.deduplicated) {
+          await this.onDurableCommit?.();
+        }
+        return result;
+      } catch (error) {
+        if (getPgErrorCode(error) === '23505') {
+          throw new PersistenceConflictError(
+            'DUPLICATE_ID',
+            `Duplicate command or batch identifier in batch "${batch.id}"`,
+          );
+        }
+        throw error;
       }
+    });
+  }
+
+  public async amendPendingCommandBatch(
+    input: AmendPendingCommandBatchInput,
+  ): Promise<AmendPendingCommandBatchResult> {
+    const { airlineId, expectedVersion } = assertAtomicBatchEnvelope(input.batch, input.worldId);
+    if (input.batch.id !== input.batchId) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `Replacement batch.id "${input.batch.id}" must match target batchId "${input.batchId}"`,
+      );
     }
 
     return this.serialize(async () => {
-      return this.db.transaction(async (tx) => {
-        const [existingBatch] = await tx
-          .select()
-          .from(schema.commandBatches)
-          .where(
-            and(
-              eq(schema.commandBatches.worldId, worldId),
-              eq(schema.commandBatches.batchId, batch.id),
-            ),
+      try {
+        const result = await this.db.transaction(async (tx) => {
+          const [lockedWorld] = await tx
+            .select()
+            .from(schema.worlds)
+            .where(eq(schema.worlds.id, input.worldId))
+            .for('update');
+          if (!lockedWorld) {
+            throw new PersistenceNotFoundError(`World "${input.worldId}" not found`);
+          }
+          if (lockedWorld.status !== 'READY') {
+            throw new PersistenceConflictError(
+              'WORLD_BUSY',
+              `World "${input.worldId}" cannot amend plans while in status "${lockedWorld.status}"`,
+            );
+          }
+          if (
+            lockedWorld.currentVersion !== input.expectedWorldVersion ||
+            expectedVersion !== input.expectedWorldVersion
+          ) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Amend expected world version ${String(input.expectedWorldVersion)}, current is ${String(lockedWorld.currentVersion)}`,
+            );
+          }
+          if (lockedWorld.planQueueRevision !== input.expectedQueueRevision) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Amend expected planQueueRevision ${String(input.expectedQueueRevision)}, current is ${String(lockedWorld.planQueueRevision)}`,
+            );
+          }
+
+          const [targetRow] = await tx
+            .select()
+            .from(schema.commandBatches)
+            .where(
+              and(
+                eq(schema.commandBatches.worldId, input.worldId),
+                eq(schema.commandBatches.batchId, input.batchId),
+              ),
+            )
+            .for('update');
+
+          if (!targetRow) {
+            throw new PersistenceNotFoundError(
+              `Pending plan "${input.batchId}" not found on world "${input.worldId}"`,
+            );
+          }
+          if (targetRow.status !== 'PENDING') {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Plan "${input.batchId}" is already "${targetRow.status}" and can no longer be amended`,
+            );
+          }
+          if (targetRow.airlineId !== airlineId) {
+            throw new PersistenceConflictError(
+              'INVARIANT_VIOLATION',
+              `Plan "${input.batchId}" belongs to "${targetRow.airlineId}", cannot amend as "${airlineId}"`,
+            );
+          }
+
+          if (
+            input.idempotencyKey !== undefined &&
+            targetRow.idempotencyKey === input.idempotencyKey
+          ) {
+            return {
+              batch: mapBatchRow(targetRow),
+              planQueueRevision: lockedWorld.planQueueRevision,
+              deduplicated: true,
+            };
+          }
+
+          if (targetRow.planRevision !== input.expectedPlanRevision) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Plan "${input.batchId}" expected planRevision ${String(input.expectedPlanRevision)}, current is ${String(targetRow.planRevision)}`,
+            );
+          }
+
+          const existingPendingPlans = await readPendingPlansInDb(
+            tx,
+            input.worldId,
+            lockedWorld.currentVersion,
           );
+          const targetPlan = existingPendingPlans.find((p) => p.batchId === input.batchId);
+          if (!targetPlan) {
+            throw new PersistenceNotFoundError(
+              `Pending plan "${input.batchId}" not found in active queue`,
+            );
+          }
 
-        if (existingBatch) {
-          return mapBatchRow(existingBatch);
+          if (input.validateBeforeWrite) {
+            await input.validateBeforeWrite({
+              world: mapWorldRow(lockedWorld),
+              existingPendingPlans,
+              targetPlan,
+            });
+          }
+
+          await tx
+            .delete(schema.commands)
+            .where(
+              and(
+                eq(schema.commands.worldId, input.worldId),
+                eq(schema.commands.batchId, input.batchId),
+              ),
+            );
+
+          const [maxSeqRow] = await tx
+            .select({
+              maxSeq: sql<number>`COALESCE(MAX(${schema.commands.sequence}), 0)::int`,
+            })
+            .from(schema.commands)
+            .where(eq(schema.commands.worldId, input.worldId));
+          let nextSequence = (maxSeqRow?.maxSeq ?? 0) + 1;
+
+          for (const cmd of input.batch.commands) {
+            await tx.insert(schema.commands).values({
+              worldId: input.worldId,
+              commandId: cmd.id,
+              sequence: nextSequence,
+              airlineId: cmd.airlineId,
+              expectedVersion: cmd.expectedVersion,
+              batchId: input.batchId,
+              payload: cmd.command,
+              status: 'PENDING',
+              appliedVersion: null,
+              errorJson: null,
+            });
+            nextSequence += 1;
+          }
+
+          const now = new Date();
+          const nextPlanRevision = targetRow.planRevision + 1;
+          const [updatedBatch] = await tx
+            .update(schema.commandBatches)
+            .set({
+              expectedVersion: input.expectedWorldVersion,
+              planRevision: nextPlanRevision,
+              ...(input.idempotencyKey !== undefined
+                ? { idempotencyKey: input.idempotencyKey }
+                : {}),
+              ...(input.label !== undefined ? { label: input.label } : {}),
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(schema.commandBatches.worldId, input.worldId),
+                eq(schema.commandBatches.batchId, input.batchId),
+              ),
+            )
+            .returning();
+
+          if (!updatedBatch) {
+            throw new Error(`Failed to update command_batches row "${input.batchId}"`);
+          }
+
+          const nextQueueRevision = lockedWorld.planQueueRevision + 1;
+          await tx
+            .update(schema.worlds)
+            .set({
+              planQueueRevision: nextQueueRevision,
+              updatedAt: now,
+            })
+            .where(eq(schema.worlds.id, input.worldId));
+
+          return {
+            batch: mapBatchRow(updatedBatch),
+            planQueueRevision: nextQueueRevision,
+            deduplicated: false,
+          };
+        });
+
+        if (!result.deduplicated) {
+          await this.onDurableCommit?.();
         }
-
-        const [lockedWorld] = await tx
-          .select({ id: schema.worlds.id })
-          .from(schema.worlds)
-          .where(eq(schema.worlds.id, worldId))
-          .for('update');
-        if (!lockedWorld) {
-          throw new PersistenceNotFoundError(`World "${worldId}" not found`);
+        return result;
+      } catch (error) {
+        if (getPgErrorCode(error) === '23505') {
+          throw new PersistenceConflictError(
+            'DUPLICATE_ID',
+            `Duplicate command or idempotency identifier while amending plan "${input.batchId}"`,
+          );
         }
+        throw error;
+      }
+    });
+  }
 
-        const [maxSeqRow] = await tx
-          .select({
-            maxSeq: sql<number>`COALESCE(MAX(${schema.commands.sequence}), 0)::int`,
-          })
-          .from(schema.commands)
-          .where(eq(schema.commands.worldId, worldId));
-        let nextSequence = (maxSeqRow?.maxSeq ?? 0) + 1;
+  public async cancelPendingCommandBatches(
+    input: CancelPendingCommandBatchesInput,
+  ): Promise<CancelPendingCommandBatchesResult> {
+    return this.serialize(async () => {
+      try {
+        const result = await this.db.transaction(async (tx) => {
+          const [lockedWorld] = await tx
+            .select()
+            .from(schema.worlds)
+            .where(eq(schema.worlds.id, input.worldId))
+            .for('update');
+          if (!lockedWorld) {
+            throw new PersistenceNotFoundError(`World "${input.worldId}" not found`);
+          }
+          if (lockedWorld.status !== 'READY') {
+            throw new PersistenceConflictError(
+              'WORLD_BUSY',
+              `World "${input.worldId}" cannot cancel plans while in status "${lockedWorld.status}"`,
+            );
+          }
+          if (lockedWorld.currentVersion !== input.expectedWorldVersion) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Cancel expected world version ${String(input.expectedWorldVersion)}, current is ${String(lockedWorld.currentVersion)}`,
+            );
+          }
+          if (lockedWorld.planQueueRevision !== input.expectedQueueRevision) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Cancel expected planQueueRevision ${String(input.expectedQueueRevision)}, current is ${String(lockedWorld.planQueueRevision)}`,
+            );
+          }
 
-        const [insertedBatch] = await tx
-          .insert(schema.commandBatches)
-          .values({
-            worldId,
-            batchId: batch.id,
-            airlineId,
-            expectedVersion,
-            status: 'PENDING',
-            appliedVersion: null,
-            outcomeJson: null,
-          })
-          .returning();
+          const [targetRow] = await tx
+            .select()
+            .from(schema.commandBatches)
+            .where(
+              and(
+                eq(schema.commandBatches.worldId, input.worldId),
+                eq(schema.commandBatches.batchId, input.targetBatchId),
+              ),
+            )
+            .for('update');
 
-        if (!insertedBatch) {
-          throw new Error('Failed to insert command batch');
+          if (!targetRow) {
+            throw new PersistenceNotFoundError(
+              `Plan "${input.targetBatchId}" not found on world "${input.worldId}"`,
+            );
+          }
+          if (targetRow.status !== 'PENDING') {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Plan "${input.targetBatchId}" is already "${targetRow.status}" and can no longer be cancelled`,
+            );
+          }
+          if (targetRow.planRevision !== input.expectedPlanRevision) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Plan "${input.targetBatchId}" expected planRevision ${String(input.expectedPlanRevision)}, current is ${String(targetRow.planRevision)}`,
+            );
+          }
+
+          const existingPendingPlans = await readPendingPlansInDb(
+            tx,
+            input.worldId,
+            lockedWorld.currentVersion,
+          );
+          const pendingMap = new Map<string, PersistedPendingPlanRecord>();
+          for (const p of existingPendingPlans) {
+            pendingMap.set(p.batchId, p);
+          }
+
+          const cancelSet = new Set<BatchId>([input.targetBatchId]);
+          for (const extraId of input.alsoCancelBatchIds ?? []) {
+            if (!pendingMap.has(extraId)) {
+              throw new PersistenceConflictError(
+                'STALE_VERSION',
+                `Companion cancel batch "${extraId}" is not currently PENDING`,
+              );
+            }
+            cancelSet.add(extraId);
+          }
+
+          const amendMap = new Map<
+            BatchId,
+            NonNullable<CancelPendingCommandBatchesInput['amendBatches']>[number]
+          >();
+          for (const amend of input.amendBatches ?? []) {
+            if (cancelSet.has(amend.batchId)) {
+              throw new PersistenceConflictError(
+                'INVARIANT_VIOLATION',
+                `Batch "${amend.batchId}" cannot appear in both cancel and amendBatches`,
+              );
+            }
+            const existing = pendingMap.get(amend.batchId);
+            if (!existing) {
+              throw new PersistenceConflictError(
+                'STALE_VERSION',
+                `Companion amend batch "${amend.batchId}" is not currently PENDING`,
+              );
+            }
+            if (existing.planRevision !== amend.expectedPlanRevision) {
+              throw new PersistenceConflictError(
+                'STALE_VERSION',
+                `Companion amend batch "${amend.batchId}" expected planRevision ${String(amend.expectedPlanRevision)}, current is ${String(existing.planRevision)}`,
+              );
+            }
+            const envMeta = assertAtomicBatchEnvelope(amend.batch, input.worldId);
+            if (
+              amend.batch.id !== amend.batchId ||
+              envMeta.expectedVersion !== input.expectedWorldVersion ||
+              envMeta.airlineId !== existing.airlineId
+            ) {
+              throw new PersistenceConflictError(
+                'INVARIANT_VIOLATION',
+                `Companion amend batch "${amend.batchId}" envelope disagrees with target batch/version/airline`,
+              );
+            }
+            amendMap.set(amend.batchId, amend);
+          }
+
+          const remainingPlans: PersistedPendingPlanRecord[] = [];
+          for (const plan of existingPendingPlans) {
+            if (cancelSet.has(plan.batchId)) {
+              continue;
+            }
+            const amend = amendMap.get(plan.batchId);
+            if (amend) {
+              remainingPlans.push({
+                ...plan,
+                planRevision: plan.planRevision + 1,
+                label: amend.label !== undefined ? amend.label : plan.label,
+                batch: amend.batch,
+              });
+            } else {
+              remainingPlans.push(plan);
+            }
+          }
+
+          if (input.validateBeforeWrite) {
+            await input.validateBeforeWrite({
+              world: mapWorldRow(lockedWorld),
+              existingPendingPlans,
+              remainingPlans,
+            });
+          }
+
+          const cancelledBatchIds = existingPendingPlans
+            .filter((p) => cancelSet.has(p.batchId))
+            .map((p) => p.batchId);
+
+          await tx
+            .delete(schema.commandBatches)
+            .where(
+              and(
+                eq(schema.commandBatches.worldId, input.worldId),
+                inArray(schema.commandBatches.batchId, cancelledBatchIds),
+              ),
+            );
+
+          const amendedBatchIds: BatchId[] = [];
+          const now = new Date();
+          if (amendMap.size > 0) {
+            const [maxSeqRow] = await tx
+              .select({
+                maxSeq: sql<number>`COALESCE(MAX(${schema.commands.sequence}), 0)::int`,
+              })
+              .from(schema.commands)
+              .where(eq(schema.commands.worldId, input.worldId));
+            let nextSequence = (maxSeqRow?.maxSeq ?? 0) + 1;
+
+            for (const plan of existingPendingPlans) {
+              const amend = amendMap.get(plan.batchId);
+              if (!amend) continue;
+              amendedBatchIds.push(plan.batchId);
+
+              await tx
+                .delete(schema.commands)
+                .where(
+                  and(
+                    eq(schema.commands.worldId, input.worldId),
+                    eq(schema.commands.batchId, plan.batchId),
+                  ),
+                );
+
+              for (const cmd of amend.batch.commands) {
+                await tx.insert(schema.commands).values({
+                  worldId: input.worldId,
+                  commandId: cmd.id,
+                  sequence: nextSequence,
+                  airlineId: cmd.airlineId,
+                  expectedVersion: cmd.expectedVersion,
+                  batchId: plan.batchId,
+                  payload: cmd.command,
+                  status: 'PENDING',
+                  appliedVersion: null,
+                  errorJson: null,
+                });
+                nextSequence += 1;
+              }
+
+              await tx
+                .update(schema.commandBatches)
+                .set({
+                  planRevision: plan.planRevision + 1,
+                  ...(amend.label !== undefined ? { label: amend.label } : {}),
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(schema.commandBatches.worldId, input.worldId),
+                    eq(schema.commandBatches.batchId, plan.batchId),
+                  ),
+                );
+            }
+          }
+
+          const nextQueueRevision = lockedWorld.planQueueRevision + 1;
+          await tx
+            .update(schema.worlds)
+            .set({
+              planQueueRevision: nextQueueRevision,
+              updatedAt: now,
+            })
+            .where(eq(schema.worlds.id, input.worldId));
+
+          return {
+            planQueueRevision: nextQueueRevision,
+            cancelledBatchIds,
+            amendedBatchIds,
+          };
+        });
+
+        await this.onDurableCommit?.();
+        return result;
+      } catch (error) {
+        if (getPgErrorCode(error) === '23505') {
+          throw new PersistenceConflictError(
+            'DUPLICATE_ID',
+            `Duplicate command identifier during plan cancellation/amendment on world "${input.worldId}"`,
+          );
         }
-
-        for (const cmd of batch.commands) {
-          await tx.insert(schema.commands).values({
-            worldId,
-            commandId: cmd.id,
-            sequence: nextSequence,
-            airlineId: cmd.airlineId,
-            expectedVersion: cmd.expectedVersion,
-            batchId: batch.id,
-            payload: cmd.command,
-            status: 'PENDING',
-            appliedVersion: null,
-            errorJson: null,
-          });
-          nextSequence += 1;
-        }
-
-        return mapBatchRow(insertedBatch);
-      });
+        throw error;
+      }
     });
   }
 
@@ -902,68 +1669,73 @@ export class DrizzleWorldRepository implements WorldRepository {
         .select()
         .from(schema.commandBatches)
         .where(eq(schema.commandBatches.worldId, worldId))
-        .orderBy(desc(schema.commandBatches.createdAt), asc(schema.commandBatches.batchId))
+        .orderBy(
+          desc(schema.commandBatches.expectedVersion),
+          desc(schema.commandBatches.queueOrder),
+          asc(schema.commandBatches.batchId),
+        )
         .limit(limit);
       return rows.map(mapBatchRow);
     });
+  }
+
+  public async listPendingPlans(
+    worldId: WorldId,
+    expectedVersion?: number,
+  ): Promise<PersistedPendingPlanRecord[]> {
+    return this.serialize(async () => readPendingPlansInDb(this.db, worldId, expectedVersion));
   }
 
   public async listPendingCommandBatches(
     worldId: WorldId,
     expectedVersion?: number,
   ): Promise<CommandBatch[]> {
+    const plans = await this.listPendingPlans(worldId, expectedVersion);
+    return plans.map((p) => p.batch);
+  }
+
+  public async getLastWeekReplay(worldId: WorldId): Promise<PersistedLastWeekReplayRecord | null> {
     return this.serialize(async () => {
-      const batchRows = await this.db
+      const [row] = await this.db
         .select()
-        .from(schema.commandBatches)
-        .where(
-          expectedVersion !== undefined
-            ? and(
-                eq(schema.commandBatches.worldId, worldId),
-                eq(schema.commandBatches.status, 'PENDING'),
-                eq(schema.commandBatches.expectedVersion, expectedVersion),
-              )
-            : and(
-                eq(schema.commandBatches.worldId, worldId),
-                eq(schema.commandBatches.status, 'PENDING'),
-              ),
-        )
-        .orderBy(asc(schema.commandBatches.createdAt), asc(schema.commandBatches.batchId));
+        .from(schema.worldLastWeekReplays)
+        .where(eq(schema.worldLastWeekReplays.worldId, worldId));
+      return row ? mapLastWeekReplayRow(row) : null;
+    });
+  }
 
-      if (batchRows.length === 0) {
-        return [];
+  public async upsertLastWeekReplay(input: {
+    readonly worldId: WorldId;
+    readonly weekIndex: number;
+    readonly stateVersion: number;
+    readonly payloadJson: unknown;
+  }): Promise<PersistedLastWeekReplayRecord> {
+    return this.serialize(async () => {
+      const now = new Date();
+      const [row] = await this.db
+        .insert(schema.worldLastWeekReplays)
+        .values({
+          worldId: input.worldId,
+          weekIndex: input.weekIndex,
+          stateVersion: input.stateVersion,
+          payloadJson: input.payloadJson,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: schema.worldLastWeekReplays.worldId,
+          set: {
+            weekIndex: input.weekIndex,
+            stateVersion: input.stateVersion,
+            payloadJson: input.payloadJson,
+            updatedAt: now,
+          },
+        })
+        .returning();
+      if (!row) {
+        throw new Error(`Failed to upsert world_last_week_replays for "${input.worldId}"`);
       }
-
-      const cmdRows = await this.db
-        .select()
-        .from(schema.commands)
-        .where(and(eq(schema.commands.worldId, worldId), eq(schema.commands.status, 'PENDING')))
-        .orderBy(asc(schema.commands.sequence));
-
-      const commandsByBatch = new Map<string, CommandEnvelope[]>();
-      for (const cmdRow of cmdRows) {
-        const list = commandsByBatch.get(cmdRow.batchId) ?? [];
-        list.push({
-          id: asCommandId(cmdRow.commandId),
-          worldId: asWorldId(cmdRow.worldId),
-          airlineId: asAirlineId(cmdRow.airlineId),
-          expectedVersion: cmdRow.expectedVersion,
-          command: CommandSchema.parse(cmdRow.payload),
-        });
-        commandsByBatch.set(cmdRow.batchId, list);
-      }
-
-      const batches: CommandBatch[] = [];
-      for (const bRow of batchRows) {
-        const cmds = commandsByBatch.get(bRow.batchId) ?? [];
-        if (cmds.length > 0) {
-          batches.push({
-            id: asBatchId(bRow.batchId),
-            commands: cmds,
-          });
-        }
-      }
-      return batches;
+      await this.onDurableCommit?.();
+      return mapLastWeekReplayRow(row);
     });
   }
 
@@ -1367,6 +2139,7 @@ export class DrizzleWorldRepository implements WorldRepository {
           .update(schema.worlds)
           .set({
             currentVersion: input.newVersion,
+            ...(!keepClaimed ? { planQueueRevision: 0 } : {}),
             simMinute: input.simMinute,
             eventCursor: input.eventCursor,
             status: nextWorldStatus,
@@ -1490,6 +2263,27 @@ export class DrizzleWorldRepository implements WorldRepository {
                 );
             }
           }
+        }
+
+        if (input.lastWeekReplay) {
+          await tx
+            .insert(schema.worldLastWeekReplays)
+            .values({
+              worldId: input.worldId,
+              weekIndex: input.lastWeekReplay.weekIndex,
+              stateVersion: input.newVersion,
+              payloadJson: input.lastWeekReplay.payloadJson,
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: schema.worldLastWeekReplays.worldId,
+              set: {
+                weekIndex: input.lastWeekReplay.weekIndex,
+                stateVersion: input.newVersion,
+                payloadJson: input.lastWeekReplay.payloadJson,
+                updatedAt: new Date(),
+              },
+            });
         }
 
         if (input.jobId && input.jobStatus) {
@@ -1694,11 +2488,13 @@ export class DrizzleWorldRepository implements WorldRepository {
             slotKind: input.slotKind,
             name: input.name,
             airlineName: input.airlineName,
+            operatingBaseIds: input.operatingBaseIds ? [...input.operatingBaseIds] : null,
             simMinute: Number(input.simMinute),
             weekNumber: input.weekNumber,
             cashCents: input.cashCents,
             fleetCount: input.fleetCount,
             routeCount: input.routeCount,
+            pendingPlanCount: input.pendingPlanCount ?? 0,
             stateVersion: input.stateVersion,
             stateHash: input.stateHash,
             compressedByteLength: input.compressedByteLength,
@@ -1710,11 +2506,13 @@ export class DrizzleWorldRepository implements WorldRepository {
             set: {
               name: input.name,
               airlineName: input.airlineName,
+              operatingBaseIds: input.operatingBaseIds ? [...input.operatingBaseIds] : null,
               simMinute: Number(input.simMinute),
               weekNumber: input.weekNumber,
               cashCents: input.cashCents,
               fleetCount: input.fleetCount,
               routeCount: input.routeCount,
+              pendingPlanCount: input.pendingPlanCount ?? 0,
               stateVersion: input.stateVersion,
               stateHash: input.stateHash,
               compressedByteLength: input.compressedByteLength,
@@ -1932,6 +2730,8 @@ export class DrizzleWorldRepository implements WorldRepository {
         }
 
         const now = new Date();
+        const restoredPlanQueueRevision =
+          input.planQueueRevision ?? (input.pendingPlans?.length ?? 0);
         const [upsertedWorld] = await tx
           .insert(schema.worlds)
           .values({
@@ -1943,6 +2743,7 @@ export class DrizzleWorldRepository implements WorldRepository {
             catalogId: input.catalogId,
             catalogVersion: input.catalogVersion,
             currentVersion: input.stateVersion,
+            planQueueRevision: restoredPlanQueueRevision,
             simMinute: Number(input.simMinute),
             eventCursor: input.eventCursor,
             status: 'READY',
@@ -1961,6 +2762,7 @@ export class DrizzleWorldRepository implements WorldRepository {
               catalogId: input.catalogId,
               catalogVersion: input.catalogVersion,
               currentVersion: input.stateVersion,
+              planQueueRevision: restoredPlanQueueRevision,
               simMinute: Number(input.simMinute),
               eventCursor: input.eventCursor,
               status: 'READY',
@@ -1983,6 +2785,9 @@ export class DrizzleWorldRepository implements WorldRepository {
         await tx.delete(schema.events).where(eq(schema.events.worldId, input.worldId));
         await tx.delete(schema.ledgerEntries).where(eq(schema.ledgerEntries.worldId, input.worldId));
         await tx.delete(schema.weeklyReports).where(eq(schema.weeklyReports.worldId, input.worldId));
+        await tx
+          .delete(schema.worldLastWeekReplays)
+          .where(eq(schema.worldLastWeekReplays.worldId, input.worldId));
         await tx.delete(schema.commands).where(eq(schema.commands.worldId, input.worldId));
         await tx.delete(schema.commandBatches).where(eq(schema.commandBatches.worldId, input.worldId));
         await tx.delete(schema.jobs).where(eq(schema.jobs.worldId, input.worldId));
@@ -2014,6 +2819,20 @@ export class DrizzleWorldRepository implements WorldRepository {
                 set: { metricsJson: report.metricsJson },
               });
           }
+        }
+
+        if (input.pendingPlans && input.pendingPlans.length > 0) {
+          await insertRestoredPendingPlansInTx(tx, input.worldId, input.pendingPlans);
+        }
+
+        if (input.lastWeekReplay) {
+          await tx.insert(schema.worldLastWeekReplays).values({
+            worldId: input.worldId,
+            weekIndex: input.lastWeekReplay.weekIndex,
+            stateVersion: input.lastWeekReplay.stateVersion,
+            payloadJson: input.lastWeekReplay.payloadJson,
+            updatedAt: now,
+          });
         }
 
         return mapWorldRow(upsertedWorld);

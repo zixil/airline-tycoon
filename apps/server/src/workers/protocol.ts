@@ -1,10 +1,12 @@
 import type {
+  AirportId,
   BatchId,
   BatchStatus,
   CatalogBundle,
   CommandBatch,
   CommandId,
   CommandStatus,
+  CompletedWeekReplaySnapshot,
   SimMinute,
   WorldId,
 } from '@airline-tycoon/shared';
@@ -75,6 +77,7 @@ export interface ComputedBatchOutcomeDelta {
 
 export interface PlayerSaveSummary {
   readonly airlineName: string;
+  readonly operatingBaseIds?: readonly AirportId[];
   readonly cashCents: string;
   readonly fleetCount: number;
   readonly routeCount: number;
@@ -218,6 +221,7 @@ export type WorkerToHostMessage =
       readonly events: readonly ComputedEventDelta[];
       readonly ledgerEntries: readonly SerializedLedgerEntry[];
       readonly weeklyReports: readonly ComputedWeeklyReportDelta[];
+      readonly lastCompletedWeekReplay?: CompletedWeekReplaySnapshot | null;
       readonly batchOutcomes: readonly ComputedBatchOutcomeDelta[];
       readonly chunkPerf?: WorkerChunkPerf;
     }

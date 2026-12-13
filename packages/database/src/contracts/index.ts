@@ -1,6 +1,7 @@
 import type {
   AircraftTypeFixture,
   AirportFixture,
+  AirportId,
   BatchId,
   BatchStatus,
   CatalogBundle,
@@ -67,12 +68,14 @@ export interface WorldRecord {
   readonly catalogId: CatalogId;
   readonly catalogVersion: string;
   readonly currentVersion: number;
+  readonly planQueueRevision: number;
   readonly simMinute: SimMinute;
   readonly eventCursor: string;
   readonly status: WorldStatus;
   readonly claimToken: string | null;
   readonly autosaveEnabled: boolean;
   readonly lastManualSaveVersion: number | null;
+  readonly updatedAt?: Date;
 }
 
 export interface CheckpointRecord {
@@ -101,9 +104,41 @@ export interface PersistedBatchRecord {
   readonly batchId: BatchId;
   readonly airlineId: string;
   readonly expectedVersion: number;
+  readonly queueOrder: number;
+  readonly planRevision: number;
+  readonly idempotencyKey: string | null;
+  readonly label: string | null;
   readonly status: BatchStatus;
   readonly appliedVersion: number | null;
   readonly outcomeJson: unknown;
+}
+
+export interface PersistedPendingPlanRecord {
+  readonly worldId: WorldId;
+  readonly batchId: BatchId;
+  readonly airlineId: string;
+  readonly expectedVersion: number;
+  readonly queueOrder: number;
+  readonly planRevision: number;
+  readonly idempotencyKey: string | null;
+  readonly label: string | null;
+  readonly batch: CommandBatch;
+}
+
+export interface RestorePendingPlanInput {
+  readonly batch: CommandBatch;
+  readonly queueOrder: number;
+  readonly planRevision: number;
+  readonly idempotencyKey?: string | null;
+  readonly label?: string | null;
+}
+
+export interface PersistedLastWeekReplayRecord {
+  readonly worldId: WorldId;
+  readonly weekIndex: number;
+  readonly stateVersion: number;
+  readonly payloadJson: unknown;
+  readonly updatedAt: Date;
 }
 
 export interface ReplayLog {
@@ -185,11 +220,19 @@ export interface CreateWorldInput {
   readonly initialStateJson: unknown;
   readonly initialStateHash: string;
   readonly initialVersion?: number;
+  readonly initialPlanQueueRevision?: number;
   readonly simMinute?: SimMinute;
   readonly eventCursor?: string;
   readonly autosaveEnabled?: boolean;
   readonly lastManualSaveVersion?: number | null;
   readonly initialLedgerEntries?: readonly LedgerEntryInput[];
+  readonly initialPendingPlans?: readonly RestorePendingPlanInput[];
+  readonly initialWeeklyReports?: readonly WeeklyReportInput[];
+  readonly initialLastWeekReplay?: {
+    readonly weekIndex: number;
+    readonly stateVersion: number;
+    readonly payloadJson: unknown;
+  } | null;
 }
 
 export interface ClaimWorldInput {
@@ -236,6 +279,10 @@ export interface CommitChunkInput {
   readonly ledgerEntries?: readonly LedgerEntryInput[];
   readonly weeklyReports?: readonly WeeklyReportInput[];
   readonly batchOutcomes?: readonly BatchOutcomeInput[];
+  readonly lastWeekReplay?: {
+    readonly weekIndex: number;
+    readonly payloadJson: unknown;
+  } | null;
 }
 
 export interface ReclaimExpiredJobInput {
@@ -294,11 +341,13 @@ export interface PersistedWorldSaveRecord {
   readonly slotKind: SaveSlotKind;
   readonly name: string;
   readonly airlineName: string;
+  readonly operatingBaseIds?: readonly AirportId[];
   readonly simMinute: SimMinute;
   readonly weekNumber: number;
   readonly cashCents: bigint;
   readonly fleetCount: number;
   readonly routeCount: number;
+  readonly pendingPlanCount: number;
   readonly stateVersion: number;
   readonly stateHash: string;
   readonly compressedByteLength: number;
@@ -312,11 +361,13 @@ export interface UpsertWorldSaveInput {
   readonly slotKind: SaveSlotKind;
   readonly name: string;
   readonly airlineName: string;
+  readonly operatingBaseIds?: readonly AirportId[];
   readonly simMinute: SimMinute;
   readonly weekNumber: number;
   readonly cashCents: bigint;
   readonly fleetCount: number;
   readonly routeCount: number;
+  readonly pendingPlanCount?: number;
   readonly stateVersion: number;
   readonly stateHash: string;
   readonly compressedByteLength: number;
@@ -335,6 +386,7 @@ export interface RestoreWorldFromSaveInput {
   readonly catalogVersion: string;
   readonly schemaVersion: number;
   readonly stateVersion: number;
+  readonly planQueueRevision?: number;
   readonly simMinute: SimMinute;
   readonly eventCursor: string;
   readonly stateJson: unknown;
@@ -342,6 +394,75 @@ export interface RestoreWorldFromSaveInput {
   readonly lastManualSaveVersion: number | null;
   readonly autosaveEnabled?: boolean;
   readonly weeklyReports?: readonly WeeklyReportInput[];
+  readonly pendingPlans?: readonly RestorePendingPlanInput[];
+  readonly lastWeekReplay?: {
+    readonly weekIndex: number;
+    readonly stateVersion: number;
+    readonly payloadJson: unknown;
+  } | null;
+}
+
+export interface EnqueueCommandBatchOptions {
+  readonly expectedQueueRevision?: number;
+  readonly idempotencyKey?: string;
+  readonly label?: string | null;
+  readonly validateBeforeWrite?: (ctx: {
+    readonly world: WorldRecord;
+    readonly existingPendingPlans: readonly PersistedPendingPlanRecord[];
+  }) => Promise<void> | void;
+}
+
+export interface EnqueuedCommandBatchResult extends PersistedBatchRecord {
+  readonly deduplicated: boolean;
+  readonly planQueueRevision: number;
+}
+
+export interface AmendPendingCommandBatchInput {
+  readonly worldId: WorldId;
+  readonly batchId: BatchId;
+  readonly expectedWorldVersion: number;
+  readonly expectedQueueRevision: number;
+  readonly expectedPlanRevision: number;
+  readonly batch: CommandBatch;
+  readonly idempotencyKey?: string;
+  readonly label?: string | null;
+  readonly validateBeforeWrite?: (ctx: {
+    readonly world: WorldRecord;
+    readonly existingPendingPlans: readonly PersistedPendingPlanRecord[];
+    readonly targetPlan: PersistedPendingPlanRecord;
+  }) => Promise<void> | void;
+}
+
+export interface AmendPendingCommandBatchResult {
+  readonly batch: PersistedBatchRecord;
+  readonly planQueueRevision: number;
+  readonly deduplicated: boolean;
+}
+
+export interface CancelPendingCommandBatchesInput {
+  readonly worldId: WorldId;
+  readonly targetBatchId: BatchId;
+  readonly expectedWorldVersion: number;
+  readonly expectedQueueRevision: number;
+  readonly expectedPlanRevision: number;
+  readonly alsoCancelBatchIds?: readonly BatchId[];
+  readonly amendBatches?: readonly {
+    readonly batchId: BatchId;
+    readonly expectedPlanRevision: number;
+    readonly batch: CommandBatch;
+    readonly label?: string | null;
+  }[];
+  readonly validateBeforeWrite?: (ctx: {
+    readonly world: WorldRecord;
+    readonly existingPendingPlans: readonly PersistedPendingPlanRecord[];
+    readonly remainingPlans: readonly PersistedPendingPlanRecord[];
+  }) => Promise<void> | void;
+}
+
+export interface CancelPendingCommandBatchesResult {
+  readonly planQueueRevision: number;
+  readonly cancelledBatchIds: readonly BatchId[];
+  readonly amendedBatchIds: readonly BatchId[];
 }
 
 export interface WorldRepository {
@@ -355,10 +476,30 @@ export interface WorldRepository {
   loadCheckpoint(worldId: WorldId): Promise<CheckpointRecord>;
   loadReplayLog(worldId: WorldId, fromVersionExclusive: number): Promise<ReplayLog>;
   materializeSnapshot(input: MaterializeSnapshotInput): Promise<void>;
-  enqueueCommandBatch(batch: CommandBatch): Promise<PersistedBatchRecord>;
+  enqueueCommandBatch(
+    batch: CommandBatch,
+    options?: EnqueueCommandBatchOptions,
+  ): Promise<EnqueuedCommandBatchResult>;
+  amendPendingCommandBatch(
+    input: AmendPendingCommandBatchInput,
+  ): Promise<AmendPendingCommandBatchResult>;
+  cancelPendingCommandBatches(
+    input: CancelPendingCommandBatchesInput,
+  ): Promise<CancelPendingCommandBatchesResult>;
   getCommandBatch(worldId: WorldId, batchId: BatchId): Promise<PersistedBatchRecord | null>;
   listCommandBatches(worldId: WorldId, limit?: number): Promise<PersistedBatchRecord[]>;
   listPendingCommandBatches(worldId: WorldId, expectedVersion?: number): Promise<CommandBatch[]>;
+  listPendingPlans(
+    worldId: WorldId,
+    expectedVersion?: number,
+  ): Promise<PersistedPendingPlanRecord[]>;
+  getLastWeekReplay(worldId: WorldId): Promise<PersistedLastWeekReplayRecord | null>;
+  upsertLastWeekReplay(input: {
+    readonly worldId: WorldId;
+    readonly weekIndex: number;
+    readonly stateVersion: number;
+    readonly payloadJson: unknown;
+  }): Promise<PersistedLastWeekReplayRecord>;
   listLedgerEntries(worldId: WorldId, airlineId?: string): Promise<PersistedLedgerEntryRecord[]>;
   listWeeklyReports(worldId: WorldId, airlineId?: string): Promise<PersistedWeeklyReportRecord[]>;
   createAdvanceJob(input: CreateAdvanceJobInput): Promise<{ job: PersistedJobRecord; deduplicated: boolean }>;

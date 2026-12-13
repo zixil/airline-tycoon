@@ -1,6 +1,8 @@
 import {
   AdvanceWorldResponseSchema,
+  AmendCommandBatchResponseSchema,
   ApiErrorEnvelopeSchema,
+  CancelCommandBatchResponseSchema,
   CreateWorldSaveResponseSchema,
   DefaultCatalogResponseSchema,
   DeleteWorldSaveResponseSchema,
@@ -12,6 +14,7 @@ import {
   ListRoutesResponseSchema,
   ListSavesResponseSchema,
   ListWorldsResponseSchema,
+  PlanProjectionResponseSchema,
   SubmitCommandBatchResponseSchema,
   SystemExitResponseSchema,
   SystemRuntimeResponseSchema,
@@ -19,7 +22,12 @@ import {
   WorldSummaryResponseSchema,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
+  type AmendCommandBatchRequest,
+  type AmendCommandBatchResponse,
   type ApiErrorEnvelope,
+  type BatchId,
+  type CancelCommandBatchRequest,
+  type CancelCommandBatchResponse,
   type CommandBatch,
   type CreateWorldRequest,
   type CreateWorldSaveRequest,
@@ -36,7 +44,9 @@ import {
   type ListRoutesResponse,
   type ListSavesResponse,
   type ListWorldsResponse,
+  type PlanProjectionResponse,
   type SaveId,
+  type SubmitCommandBatchRequest,
   type SubmitCommandBatchResponse,
   type SystemExitResponse,
   type SystemRuntimeResponse,
@@ -182,24 +192,71 @@ export async function getFleet(worldId: WorldId): Promise<GetFleetResponse> {
   return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/fleet`, GetFleetResponseSchema);
 }
 
+export async function getPlanProjection(worldId: WorldId): Promise<PlanProjectionResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/plan-projection`,
+    PlanProjectionResponseSchema,
+  );
+}
+
 export async function forecastBatch(
   worldId: WorldId,
   batch: CommandBatch,
+  options?: {
+    readonly replaceBatchId?: BatchId;
+    readonly expectedQueueRevision?: number;
+  },
 ): Promise<ForecastResponse> {
   return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/forecast`, ForecastResponseSchema, {
     method: 'POST',
-    body: JSON.stringify({ batch }),
+    body: JSON.stringify({
+      batch,
+      ...(options?.replaceBatchId !== undefined ? { replaceBatchId: options.replaceBatchId } : {}),
+      ...(options?.expectedQueueRevision !== undefined
+        ? { expectedQueueRevision: options.expectedQueueRevision }
+        : {}),
+    }),
   });
 }
 
 export async function submitCommandBatch(
   worldId: WorldId,
-  batch: CommandBatch,
+  payload: CommandBatch | SubmitCommandBatchRequest,
 ): Promise<SubmitCommandBatchResponse> {
   return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/commands`, SubmitCommandBatchResponseSchema, {
     method: 'POST',
-    body: JSON.stringify(batch),
+    body: JSON.stringify(payload),
   });
+}
+
+export async function amendCommandBatch(
+  worldId: WorldId,
+  batchId: BatchId,
+  payload: AmendCommandBatchRequest,
+): Promise<AmendCommandBatchResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/commands/${encodeURIComponent(batchId)}`,
+    AmendCommandBatchResponseSchema,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function cancelCommandBatch(
+  worldId: WorldId,
+  batchId: BatchId,
+  payload: CancelCommandBatchRequest,
+): Promise<CancelCommandBatchResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/commands/${encodeURIComponent(batchId)}`,
+    CancelCommandBatchResponseSchema,
+    {
+      method: 'DELETE',
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export async function advanceWorld(

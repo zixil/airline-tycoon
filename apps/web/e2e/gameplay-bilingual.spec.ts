@@ -207,6 +207,16 @@ async function attachOfflineGuard(page: Page): Promise<string[]> {
   return blockedExternal;
 }
 
+async function openNewGameSetupFromMainMenu(page: Page): Promise<void> {
+  await expect(page.getByTestId('main-menu-screen')).toBeVisible();
+  await page.getByTestId('main-menu-new-game-btn').click();
+  await expect(page.getByTestId('setup-screen')).toBeVisible();
+  await page.waitForFunction(() => {
+    const sel = document.querySelector('[data-testid="setup-home-airport"]');
+    return sel !== null && sel.querySelectorAll('option').length >= 10;
+  });
+}
+
 test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', () => {
   test('core gameplay flow: create world -> buy aircraft -> schedule Gantt + forecast -> advance week -> inspect reports -> export & import save', async ({
     page,
@@ -227,13 +237,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
     try {
       await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
-      await expect(page.getByTestId('setup-screen')).toBeVisible();
-
-      // Verify catalog airports loaded dynamically from GET /api/v1/catalog/default
-      await page.waitForFunction(() => {
-        const sel = document.querySelector('[data-testid="setup-home-airport"]');
-        return sel !== null && sel.querySelectorAll('option').length >= 10;
-      });
+      await openNewGameSetupFromMainMenu(page);
 
       await page.getByTestId('setup-airline-name').fill('Cascade Air Lines');
       await page.getByTestId('setup-world-name').fill('Vertical Slice Sandbox');
@@ -390,17 +394,12 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
     try {
       await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
-      await expect(page.getByTestId('setup-screen')).toBeVisible();
+      await openNewGameSetupFromMainMenu(page);
 
       // Switch live to Simplified Chinese (zh-CN) and verify document.documentElement.lang
       await page.locator('#language-select').selectOption('zh-CN');
       await expect(page.getByRole('heading', { name: '航空大亨' })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.lang)).toBe('zh-CN');
-
-      await page.waitForFunction(() => {
-        const sel = document.querySelector('[data-testid="setup-home-airport"]');
-        return sel !== null && sel.querySelectorAll('option').length >= 10;
-      });
 
       // Simulate real Chinese IME compositionstart -> compositionupdate -> compositionend on airline name input
       const airlineInput = page.getByTestId('setup-airline-name');
@@ -496,12 +495,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
     try {
       await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
-      await expect(page.getByTestId('setup-screen')).toBeVisible();
-
-      await page.waitForFunction(() => {
-        const sel = document.querySelector('[data-testid="setup-home-airport"]');
-        return sel !== null && sel.querySelectorAll('option').length >= 10;
-      });
+      await openNewGameSetupFromMainMenu(page);
 
       await page.getByTestId('setup-airline-name').fill('TriCity Express');
       await page.getByTestId('setup-world-name').fill('Multi-Stop Through Sandbox');
@@ -638,12 +632,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       });
 
       await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
-      await expect(page.getByTestId('setup-screen')).toBeVisible();
-
-      await page.waitForFunction(() => {
-        const sel = document.querySelector('[data-testid="setup-home-airport"]');
-        return sel !== null && sel.querySelectorAll('option').length >= 10;
-      });
+      await openNewGameSetupFromMainMenu(page);
 
       // Create world with default partner cap 3
       await page.getByTestId('setup-world-name').fill('M4B Bilateral World');
@@ -735,13 +724,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       // Navigate directly to Fastify's single-port static web host (no Vite/proxy middleman)
       const directOrigin = `http://127.0.0.1:${String(harness.apiPort)}`;
       await page.goto(directOrigin, { waitUntil: 'domcontentloaded' });
-      await expect(page.getByTestId('setup-screen')).toBeVisible();
-      await expect(page.getByTestId('setup-saves-panel')).toBeVisible();
-
-      await page.waitForFunction(() => {
-        const sel = document.querySelector('[data-testid="setup-home-airport"]');
-        return sel !== null && sel.querySelectorAll('option').length >= 10;
-      });
+      await expect(page.getByTestId('main-menu-screen')).toBeVisible();
+      await expect(page.getByTestId('main-menu-resume-btn')).toHaveCount(0);
+      await expect(page.getByTestId('main-menu-load-btn')).toHaveCount(0);
+      await openNewGameSetupFromMainMenu(page);
 
       // Create a campaign
       await page.getByTestId('setup-world-name').fill('Pass 3 Save Campaign');
@@ -801,8 +787,19 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         'Advance at least one week to generate weekly financial statements and KPIs.',
       );
 
-      // 4. Verify SetupScreen Load Saved Game panel & cold-load navigation into Overview
-      await page.getByTestId('nav-setup').click();
+      // 4. Verify leaving gameplay via In-Game Menu -> Main Menu Load Saved Game panel & cold-load navigation into Overview
+      await expect(page.getByTestId('nav-setup')).toHaveCount(0);
+      await page.getByTestId('header-ingame-menu-btn').click();
+      await expect(page.getByTestId('ingame-menu-dialog')).toBeVisible();
+      await page.getByTestId('ingame-menu-exit-main-btn').click();
+      if ((await page.getByTestId('exit-game-dialog').count()) > 0) {
+        await page.getByTestId('exit-without-saving-btn').click();
+      }
+      await expect(page.getByTestId('main-menu-screen')).toBeVisible();
+      await expect(page.getByTestId('main-menu-resume-btn')).toBeVisible();
+      await expect(page.getByTestId('main-menu-load-btn')).toBeVisible();
+      await page.getByTestId('main-menu-load-btn').click();
+      await expect(page.getByTestId('setup-saves-panel')).toBeVisible();
       await expect(page.getByTestId('setup-saves-list')).toBeVisible();
       await expect(page.getByTestId('setup-saves-list')).toContainText('Week 1 Baseline');
       await page
@@ -927,10 +924,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
     try {
       await page.goto(harness.baseUrl, { waitUntil: 'networkidle' });
-      await page.waitForFunction(() => {
-        const sel = document.querySelector('[data-testid="setup-home-airport"]');
-        return sel !== null && sel.querySelectorAll('option').length >= 10;
-      });
+      await openNewGameSetupFromMainMenu(page);
 
       // 1. Create world at APT_WST
       await page.getByTestId('setup-world-name').fill('Multi-Base E2E Campaign');
@@ -1147,6 +1141,131 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         'Operating Bases (1)',
       );
       await expect(page.getByTestId(`overview-base-badge-${rivalHubIata}`)).toHaveCount(0);
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('UI_DESIGN v0.2.2 P0-1: Graphite Dark tokens, independent accent/density/locale preferences, Main Menu lifecycle & mid-turn queued plan save/leave/resume', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByTestId('main-menu-screen')).toBeVisible();
+
+      // 1. Cold launch with zero saves: Resume & Load Game hidden; New Game, Settings & local Exit to Desktop visible
+      await expect(page.getByTestId('main-menu-resume-btn')).toHaveCount(0);
+      await expect(page.getByTestId('main-menu-load-btn')).toHaveCount(0);
+      await expect(page.getByTestId('main-menu-new-game-btn')).toBeVisible();
+      await expect(page.getByTestId('main-menu-settings-btn')).toBeVisible();
+      await expect(page.getByTestId('main-menu-exit-desktop-btn')).toBeVisible();
+
+      // 2. Verify Graphite Dark neutral background (#141414 = rgb(20, 20, 20), zero navy/purple tint) & Champagne default accent
+      const initialTokens = await page.evaluate(() => {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const menuEl = document.querySelector('[data-testid="main-menu-screen"]');
+        return {
+          theme: document.documentElement.dataset.theme,
+          density: document.documentElement.dataset.density,
+          accent: rootStyle.getPropertyValue('--accent').trim().toUpperCase(),
+          bgRgb: menuEl ? getComputedStyle(menuEl).backgroundColor : '',
+        };
+      });
+      expect(initialTokens.theme).toBe('graphite-dark');
+      expect(initialTokens.density).toBe('comfortable');
+      expect(initialTokens.accent).toBe('#C9A66B');
+      expect(initialTokens.bgRgb).toBe('rgb(20, 20, 20)');
+
+      // 3. Main Menu Settings: change accent to Jade & density to Compact before world creation
+      await page.getByTestId('main-menu-settings-btn').click();
+      await expect(page.getByTestId('main-menu-settings-view')).toBeVisible();
+      await page.getByTestId('appearance-accent-jade').click();
+      await page.getByTestId('appearance-density-compact').click();
+      const afterMenuPrefs = await page.evaluate(() => ({
+        density: document.documentElement.dataset.density,
+        accent: getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().toUpperCase(),
+      }));
+      expect(afterMenuPrefs.density).toBe('compact');
+      expect(afterMenuPrefs.accent).toBe('#60B6A0');
+      await page.getByTestId('settings-back-to-menu-btn').click();
+
+      // 4. Create campaign and verify active gameplay shell omits New Game (`nav-setup`)
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-airline-name').fill('Graphite Carrier');
+      await page.getByTestId('setup-world-name').fill('P0-1 Campaign');
+      await page.getByTestId('setup-seed').fill('e2e-p01-graphite-01');
+      await page.getByTestId('setup-airport-search').fill('WST');
+      await page.getByTestId('setup-home-airport').selectOption('APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 25_000 });
+      await expect(page.getByTestId('nav-setup')).toHaveCount(0);
+
+      // 5. Queue a mid-turn plan (BuyAircraft) and verify header badge + /plan-projection API
+      await page.getByTestId('nav-fleet').click();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+      await expect(page.getByTestId('header-queued-plans')).toContainText('1 queued plan(s)');
+
+      // 6. Populate an unsaved Route Editor draft, then switch accent/density/locale and confirm world & draft survive untouched
+      await page.getByTestId('nav-routes').click();
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await page.getByTestId('route-out-id').fill('SVC_P01_KEEP');
+      await page.locator('#language-select').selectOption('zh-CN');
+      await expect(page.getByTestId('header-queued-plans')).toContainText('1 项待执行计划');
+      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_P01_KEEP');
+      await page.locator('#language-select').selectOption('en');
+      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_P01_KEEP');
+
+      // 7. In-Game Menu -> Exit to Main Menu -> verify truthful durable-turn & preserved-queued-plans copy -> Save & Return to Menu
+      await page.getByTestId('header-ingame-menu-btn').click();
+      await expect(page.getByTestId('ingame-menu-dialog')).toBeVisible();
+      await page.getByTestId('ingame-menu-exit-main-btn').click();
+      await expect(page.getByTestId('exit-game-dialog')).toBeVisible();
+      await expect(page.getByTestId('exit-game-durable-note')).toBeVisible();
+      await expect(page.getByTestId('exit-game-unsaved-callout')).toContainText('1 queued plan(s)');
+      const leaveCopy = ((await page.getByTestId('exit-game-dialog').textContent()) ?? '').toLowerCase();
+      expect(leaveCopy.includes('server')).toBe(false);
+
+      await page.getByTestId('exit-save-and-exit-btn').click();
+      await expect(page.getByTestId('main-menu-screen')).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId('main-menu-resume-btn')).toBeVisible();
+      await expect(page.getByTestId('main-menu-load-btn')).toBeVisible();
+      await expect(page.getByTestId('main-menu-resume-card')).toContainText('Graphite Carrier');
+      await expect(page.getByTestId('main-menu-resume-card')).toContainText('WST');
+
+      // Verify Load Game view displays base IATA and pending plan badge on the manual save slot, then load it!
+      await page.getByTestId('main-menu-load-btn').click();
+      await expect(page.getByTestId('setup-saves-list')).toContainText('1 queued plan(s)');
+      await expect(page.getByTestId('setup-saves-list')).toContainText('WST');
+      await page
+        .locator('[data-testid^="setup-save-row-"][data-slot-kind="manual"]')
+        .first()
+        .locator('[data-testid^="setup-load-save-"]')
+        .click();
+
+      // 8. Confirm loaded campaign still has the mid-turn queued plan intact and executes it on Advance 1 Week!
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId('header-queued-plans')).toContainText('1 queued plan(s)');
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 0');
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);

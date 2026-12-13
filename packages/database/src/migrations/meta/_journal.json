@@ -22,6 +22,13 @@
       "when": 1797045664365,
       "tag": "0002_spicy_anita_blake",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797146322539,
+      "tag": "0003_bumpy_beast",
+      "breakpoints": true
     }
   ]
 }

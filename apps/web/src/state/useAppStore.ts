@@ -8,38 +8,87 @@ import type {
 } from '@airline-tycoon/shared';
 import { create } from 'zustand';
 import type { MapLabelMode, MapProjectionMode } from '../map/types.js';
+import {
+  ACCENT_PRESETS,
+  DEFAULT_ACCENT_PRESET,
+  DEFAULT_CUSTOM_ACCENT_HEX,
+  DEFAULT_DENSITY_MODE,
+  DEFAULT_THEME_ID,
+  normalizeHexColor,
+  type AccentPresetId,
+  type UiDensityMode,
+  type UiThemeId,
+} from '../theme/tokens.js';
 
 const MAP_LABEL_MODE_STORAGE_KEY = 'airline-tycoon.mapLabelMode';
+const THEME_STORAGE_KEY = 'airline-tycoon.theme';
+const ACCENT_PRESET_STORAGE_KEY = 'airline-tycoon.accentPreset';
+const CUSTOM_ACCENT_STORAGE_KEY = 'airline-tycoon.customAccentHex';
+const DENSITY_STORAGE_KEY = 'airline-tycoon.density';
 
 function isValidMapLabelMode(value: unknown): value is MapLabelMode {
   return value === 'city' || value === 'iata' || value === 'icao' || value === 'none';
 }
 
-function readPersistedMapLabelMode(): MapLabelMode {
+function isValidAccentPreset(value: unknown): value is AccentPresetId {
+  return (
+    value === 'custom' ||
+    ACCENT_PRESETS.some((preset) => preset.id === value)
+  );
+}
+
+function isValidDensityMode(value: unknown): value is UiDensityMode {
+  return value === 'comfortable' || value === 'compact';
+}
+
+function safeReadStorage(key: string): string | null {
   if (typeof window === 'undefined') {
-    return 'city';
+    return null;
   }
   try {
-    const raw = window.localStorage.getItem(MAP_LABEL_MODE_STORAGE_KEY);
-    return isValidMapLabelMode(raw) ? raw : 'city';
+    return window.localStorage.getItem(key);
   } catch {
-    return 'city';
+    return null;
   }
 }
 
-function writePersistedMapLabelMode(mode: MapLabelMode): void {
+function safeWriteStorage(key: string, value: string): void {
   if (typeof window === 'undefined') {
     return;
   }
   try {
-    window.localStorage.setItem(MAP_LABEL_MODE_STORAGE_KEY, mode);
+    window.localStorage.setItem(key, value);
   } catch {
     // Ignore storage quota or private-mode restrictions
   }
 }
 
+function readPersistedMapLabelMode(): MapLabelMode {
+  const raw = safeReadStorage(MAP_LABEL_MODE_STORAGE_KEY);
+  return isValidMapLabelMode(raw) ? raw : 'city';
+}
+
+function readPersistedTheme(): UiThemeId {
+  const raw = safeReadStorage(THEME_STORAGE_KEY);
+  return raw === 'graphite-dark' ? raw : DEFAULT_THEME_ID;
+}
+
+function readPersistedAccentPreset(): AccentPresetId {
+  const raw = safeReadStorage(ACCENT_PRESET_STORAGE_KEY);
+  return isValidAccentPreset(raw) ? raw : DEFAULT_ACCENT_PRESET;
+}
+
+function readPersistedCustomAccentHex(): string {
+  const raw = safeReadStorage(CUSTOM_ACCENT_STORAGE_KEY);
+  return raw ? normalizeHexColor(raw) : DEFAULT_CUSTOM_ACCENT_HEX;
+}
+
+function readPersistedDensity(): UiDensityMode {
+  const raw = safeReadStorage(DENSITY_STORAGE_KEY);
+  return isValidDensityMode(raw) ? raw : DEFAULT_DENSITY_MODE;
+}
+
 export type AppScreenId =
-  | 'setup'
   | 'overview'
   | 'map'
   | 'airports'
@@ -48,6 +97,8 @@ export type AppScreenId =
   | 'reports'
   | 'rivals'
   | 'settings';
+
+export type MainMenuSubView = 'home' | 'new_game' | 'load_game' | 'settings';
 
 export type MapRouteFilter = 'all' | 'own' | 'rivals';
 
@@ -111,6 +162,7 @@ export interface RouteEditorDraftState {
 }
 
 export interface AppUiState {
+  readonly mainMenuView: MainMenuSubView;
   readonly activeScreen: AppScreenId;
   readonly activeWorldId: WorldId | null;
   readonly selectedAirportId: AirportId | null;
@@ -118,6 +170,10 @@ export interface AppUiState {
   readonly mapProjection: MapProjectionMode;
   readonly mapLabelMode: MapLabelMode;
   readonly mapRouteFilter: MapRouteFilter;
+  readonly theme: UiThemeId;
+  readonly accentPreset: AccentPresetId;
+  readonly customAccentHex: string;
+  readonly density: UiDensityMode;
   readonly activeJobId: JobId | null;
   readonly lastError: ApiErrorEnvelope['error'] | null;
   readonly staleNoticeVersion: number | null;
@@ -125,13 +181,20 @@ export interface AppUiState {
   readonly routeEditorDraft: RouteEditorDraftState;
   readonly routeEditorDirty: boolean;
 
+  setMainMenuView: (view: MainMenuSubView) => void;
   setActiveScreen: (screen: AppScreenId) => void;
   setActiveWorldId: (worldId: WorldId | null) => void;
+  leaveWorldToMainMenu: () => void;
   setSelectedAirportId: (airportId: AirportId | null) => void;
   setSelectedAircraftId: (aircraftId: AircraftId | null) => void;
   setMapProjection: (projection: MapProjectionMode) => void;
   setMapLabelMode: (mode: MapLabelMode) => void;
   setMapRouteFilter: (filter: MapRouteFilter) => void;
+  setTheme: (theme: UiThemeId) => void;
+  setAccentPreset: (preset: AccentPresetId) => void;
+  setCustomAccentHex: (hex: string) => void;
+  setDensity: (density: UiDensityMode) => void;
+  resetAppearancePreferences: () => void;
   setActiveJobId: (jobId: JobId | null) => void;
   setLastError: (error: ApiErrorEnvelope['error'] | null) => void;
   setStaleNoticeVersion: (version: number | null) => void;
@@ -159,7 +222,7 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   bundleEstablishBase: false,
   structureMode: 'chain',
   loopPattern: 'out_and_back',
-  stopAirportIds: ['APT_WST', 'APT_PAC'],
+  stopAirportIds: [],
   customLegs: [],
   serviceOverrides: {},
   throughOverrides: {},
@@ -173,13 +236,18 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
 };
 
 export const useAppStore = create<AppUiState>((set) => ({
-  activeScreen: 'setup',
+  mainMenuView: 'home',
+  activeScreen: 'overview',
   activeWorldId: null,
   selectedAirportId: null,
   selectedAircraftId: null,
   mapProjection: 'globe',
   mapLabelMode: readPersistedMapLabelMode(),
   mapRouteFilter: 'all',
+  theme: readPersistedTheme(),
+  accentPreset: readPersistedAccentPreset(),
+  customAccentHex: readPersistedCustomAccentHex(),
+  density: readPersistedDensity(),
   activeJobId: null,
   lastError: null,
   staleNoticeVersion: null,
@@ -187,12 +255,27 @@ export const useAppStore = create<AppUiState>((set) => ({
   routeEditorDraft: DEFAULT_ROUTE_DRAFT,
   routeEditorDirty: false,
 
+  setMainMenuView: (mainMenuView) => {
+    set({ mainMenuView });
+  },
   setActiveScreen: (activeScreen) => {
     set({ activeScreen });
   },
   setActiveWorldId: (activeWorldId) => {
     set({
       activeWorldId,
+      ...(activeWorldId === null ? { mainMenuView: 'home' as const } : {}),
+      activeJobId: null,
+      lastError: null,
+      staleNoticeVersion: null,
+      routeEditorDirty: false,
+    });
+  },
+  leaveWorldToMainMenu: () => {
+    set({
+      activeWorldId: null,
+      mainMenuView: 'home',
+      activeScreen: 'overview',
       activeJobId: null,
       lastError: null,
       staleNoticeVersion: null,
@@ -209,11 +292,41 @@ export const useAppStore = create<AppUiState>((set) => ({
     set({ mapProjection });
   },
   setMapLabelMode: (mapLabelMode) => {
-    writePersistedMapLabelMode(mapLabelMode);
+    safeWriteStorage(MAP_LABEL_MODE_STORAGE_KEY, mapLabelMode);
     set({ mapLabelMode });
   },
   setMapRouteFilter: (mapRouteFilter) => {
     set({ mapRouteFilter });
+  },
+  setTheme: (theme) => {
+    safeWriteStorage(THEME_STORAGE_KEY, theme);
+    set({ theme });
+  },
+  setAccentPreset: (accentPreset) => {
+    safeWriteStorage(ACCENT_PRESET_STORAGE_KEY, accentPreset);
+    set({ accentPreset });
+  },
+  setCustomAccentHex: (rawHex) => {
+    const customAccentHex = normalizeHexColor(rawHex);
+    safeWriteStorage(CUSTOM_ACCENT_STORAGE_KEY, customAccentHex);
+    safeWriteStorage(ACCENT_PRESET_STORAGE_KEY, 'custom');
+    set({ customAccentHex, accentPreset: 'custom' });
+  },
+  setDensity: (density) => {
+    safeWriteStorage(DENSITY_STORAGE_KEY, density);
+    set({ density });
+  },
+  resetAppearancePreferences: () => {
+    safeWriteStorage(THEME_STORAGE_KEY, DEFAULT_THEME_ID);
+    safeWriteStorage(ACCENT_PRESET_STORAGE_KEY, DEFAULT_ACCENT_PRESET);
+    safeWriteStorage(CUSTOM_ACCENT_STORAGE_KEY, DEFAULT_CUSTOM_ACCENT_HEX);
+    safeWriteStorage(DENSITY_STORAGE_KEY, DEFAULT_DENSITY_MODE);
+    set({
+      theme: DEFAULT_THEME_ID,
+      accentPreset: DEFAULT_ACCENT_PRESET,
+      customAccentHex: DEFAULT_CUSTOM_ACCENT_HEX,
+      density: DEFAULT_DENSITY_MODE,
+    });
   },
   setActiveJobId: (activeJobId) => {
     set({ activeJobId });
@@ -237,42 +350,32 @@ export const useAppStore = create<AppUiState>((set) => ({
     set({ routeEditorDirty: false });
   },
   resetForNewWorld: (worldId, homeAirportId) => {
-    set((state) => {
-      const nextStops = [...state.routeEditorDraft.stopAirportIds];
-      if (nextStops.length < 2) {
-        nextStops.splice(0, nextStops.length, homeAirportId, homeAirportId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC');
-      } else {
-        nextStops[0] = homeAirportId;
-        if (nextStops[1] === homeAirportId) {
-          nextStops[1] = homeAirportId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC';
-        }
-      }
-      return {
-        activeWorldId: worldId,
-        activeScreen: 'overview',
-        selectedAirportId: homeAirportId,
-        selectedAircraftId: null,
-        activeJobId: null,
-        lastError: null,
-        staleNoticeVersion: null,
-        routeEditorDirty: false,
-        routeEditorDraft: {
-          ...state.routeEditorDraft,
-          aircraftId: '',
-          bundleEstablishBase: false,
-          stopAirportIds: nextStops,
-          customLegs: [],
-          serviceOverrides: {},
-          throughOverrides: {},
-          effectiveFromMinute: '',
-        },
-      };
-    });
+    set((state) => ({
+      activeWorldId: worldId,
+      mainMenuView: 'home',
+      activeScreen: 'overview',
+      selectedAirportId: homeAirportId,
+      selectedAircraftId: null,
+      activeJobId: null,
+      lastError: null,
+      staleNoticeVersion: null,
+      routeEditorDirty: false,
+      routeEditorDraft: {
+        ...state.routeEditorDraft,
+        aircraftId: '',
+        bundleEstablishBase: false,
+        stopAirportIds: [homeAirportId],
+        customLegs: [],
+        serviceOverrides: {},
+        throughOverrides: {},
+        effectiveFromMinute: '',
+      },
+    }));
   },
   resetForLoadedWorld: (worldId, homeAirportId) => {
-    const secondaryAirport = homeAirportId === 'APT_PAC' ? 'APT_WST' : 'APT_PAC';
     set({
       activeWorldId: worldId,
+      mainMenuView: 'home',
       activeScreen: 'overview',
       selectedAirportId: homeAirportId,
       selectedAircraftId: null,
@@ -282,7 +385,7 @@ export const useAppStore = create<AppUiState>((set) => ({
       routeEditorDirty: false,
       routeEditorDraft: {
         ...DEFAULT_ROUTE_DRAFT,
-        stopAirportIds: [homeAirportId, secondaryAirport],
+        stopAirportIds: [homeAirportId],
       },
     });
   },

@@ -3,10 +3,16 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import {
+  CommandBatchSchema,
+  CompletedWeekReplaySnapshotSchema,
+  asAirportId,
   asSaveId,
   asSimMinute,
   asWorldId,
   compareCodepoint,
+  type AirportId,
+  type CommandBatch,
+  type CompletedWeekReplaySnapshot,
   type SaveId,
   type SaveSlotKind,
   type SimMinute,
@@ -39,10 +45,21 @@ const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const ENVELOPE_CLOSING_BRACE = UTF8_ENCODER.encode('}');
 
+export interface SaveEnvelopePendingPlan {
+  readonly batch: CommandBatch;
+  readonly queueOrder: number;
+  readonly planRevision: number;
+  readonly idempotencyKey: string | null;
+  readonly label: string | null;
+}
+
 export interface WriteWorldVaultSnapshotInput {
   readonly worldId: WorldId;
   readonly version: number;
   readonly stateHash: string;
+  readonly planQueueRevision?: number;
+  readonly pendingPlans?: readonly SaveEnvelopePendingPlan[];
+  readonly lastWeekReplay?: CompletedWeekReplaySnapshot | null;
   /**
    * Already-serialized canonical UTF-8 bytes of `WorldState` (produced during `stateHash` computation).
    * Compressed directly off the main thread without re-running `JSON.stringify` on `WorldState`.
@@ -55,6 +72,9 @@ export interface VerifiedWorldVaultSnapshot {
   readonly source: 'latest' | 'prev';
   readonly fellBackFromCorruptLatest: boolean;
   readonly version: number;
+  readonly planQueueRevision: number;
+  readonly pendingPlans: readonly SaveEnvelopePendingPlan[];
+  readonly lastWeekReplay: CompletedWeekReplaySnapshot | null;
   readonly stateHash: string;
   readonly stateJson: Record<string, unknown>;
   readonly state: WorldState;
@@ -78,17 +98,21 @@ export interface WriteWorldSaveEnvelopeInput {
   readonly slotKind: SaveSlotKind;
   readonly name: string;
   readonly airlineName: string;
+  readonly operatingBaseIds?: readonly AirportId[];
   readonly simMinute: SimMinute;
   readonly weekNumber: number;
   readonly cashCents: bigint;
   readonly fleetCount: number;
   readonly routeCount: number;
   readonly stateVersion: number;
+  readonly planQueueRevision?: number;
   readonly stateHash: string;
   readonly createdAtIso: string;
   readonly updatedAtIso: string;
   readonly canonicalStateBytes: Uint8Array;
   readonly weeklyReports?: readonly SaveEnvelopeWeeklyReport[];
+  readonly pendingPlans?: readonly SaveEnvelopePendingPlan[];
+  readonly lastWeekReplay?: CompletedWeekReplaySnapshot | null;
 }
 
 export interface VerifiedWorldSaveEnvelope {
@@ -97,12 +121,14 @@ export interface VerifiedWorldSaveEnvelope {
   readonly slotKind: SaveSlotKind;
   readonly name: string;
   readonly airlineName: string;
+  readonly operatingBaseIds?: readonly AirportId[];
   readonly simMinute: SimMinute;
   readonly weekNumber: number;
   readonly cashCents: bigint;
   readonly fleetCount: number;
   readonly routeCount: number;
   readonly stateVersion: number;
+  readonly planQueueRevision: number;
   readonly stateHash: string;
   readonly compressedByteLength: number;
   readonly createdAt: Date;
@@ -111,6 +137,8 @@ export interface VerifiedWorldSaveEnvelope {
   readonly state: WorldState;
   readonly canonicalStateBytes: Uint8Array;
   readonly weeklyReports: readonly SaveEnvelopeWeeklyReport[];
+  readonly pendingPlans: readonly SaveEnvelopePendingPlan[];
+  readonly lastWeekReplay: CompletedWeekReplaySnapshot | null;
 }
 
 export interface ShadowVault {
@@ -194,11 +222,35 @@ function buildWorldEnvelopePrefixBytes(input: {
   readonly worldId: WorldId;
   readonly version: number;
   readonly stateHash: string;
+  readonly planQueueRevision?: number;
+  readonly pendingPlans?: readonly SaveEnvelopePendingPlan[];
+  readonly lastWeekReplay?: CompletedWeekReplaySnapshot | null;
 }): Uint8Array {
   if (!SHA256_HEX_REGEX.test(input.stateHash)) {
     throw new RangeError(`Invalid SHA-256 stateHash "${input.stateHash}" for vault snapshot`);
   }
-  const prefix = `{"format":${JSON.stringify(SHADOW_VAULT_WORLD_FORMAT)},"vaultVersion":${String(SHADOW_VAULT_VERSION)},"worldId":${JSON.stringify(input.worldId)},"version":${String(input.version)},"stateHash":${JSON.stringify(input.stateHash)},"state":`;
+  const queueRevPart =
+    input.planQueueRevision !== undefined && input.planQueueRevision > 0
+      ? `,"planQueueRevision":${String(input.planQueueRevision)}`
+      : '';
+  const pendingPart =
+    input.pendingPlans && input.pendingPlans.length > 0
+      ? `,"pendingPlans":${JSON.stringify(input.pendingPlans)}`
+      : '';
+  const replayPart =
+    input.lastWeekReplay !== undefined && input.lastWeekReplay !== null
+      ? `,"lastWeekReplay":${JSON.stringify(input.lastWeekReplay)}`
+      : '';
+  const prefix =
+    `{"format":${JSON.stringify(SHADOW_VAULT_WORLD_FORMAT)}` +
+    `,"vaultVersion":${String(SHADOW_VAULT_VERSION)}` +
+    `,"worldId":${JSON.stringify(input.worldId)}` +
+    `,"version":${String(input.version)}` +
+    `,"stateHash":${JSON.stringify(input.stateHash)}` +
+    queueRevPart +
+    pendingPart +
+    replayPart +
+    `,"state":`;
   return UTF8_ENCODER.encode(prefix);
 }
 
@@ -206,9 +258,25 @@ function buildWorldSaveEnvelopePrefixBytes(input: WriteWorldSaveEnvelopeInput): 
   if (!SHA256_HEX_REGEX.test(input.stateHash)) {
     throw new RangeError(`Invalid SHA-256 stateHash "${input.stateHash}" for vault save`);
   }
+  const basesPart =
+    input.operatingBaseIds && input.operatingBaseIds.length > 0
+      ? `,"operatingBaseIds":${JSON.stringify(input.operatingBaseIds)}`
+      : '';
+  const queueRevPart =
+    input.planQueueRevision !== undefined && input.planQueueRevision > 0
+      ? `,"planQueueRevision":${String(input.planQueueRevision)}`
+      : '';
   const reportsPart =
     input.weeklyReports && input.weeklyReports.length > 0
       ? `,"weeklyReports":${JSON.stringify(input.weeklyReports)}`
+      : '';
+  const pendingPart =
+    input.pendingPlans && input.pendingPlans.length > 0
+      ? `,"pendingPlans":${JSON.stringify(input.pendingPlans)}`
+      : '';
+  const replayPart =
+    input.lastWeekReplay !== undefined && input.lastWeekReplay !== null
+      ? `,"lastWeekReplay":${JSON.stringify(input.lastWeekReplay)}`
       : '';
   const prefix =
     `{"format":${JSON.stringify(SHADOW_VAULT_SAVE_FORMAT)}` +
@@ -218,18 +286,71 @@ function buildWorldSaveEnvelopePrefixBytes(input: WriteWorldSaveEnvelopeInput): 
     `,"slotKind":${JSON.stringify(input.slotKind)}` +
     `,"name":${JSON.stringify(input.name)}` +
     `,"airlineName":${JSON.stringify(input.airlineName)}` +
+    basesPart +
     `,"simMinute":${String(Number(input.simMinute))}` +
     `,"weekNumber":${String(input.weekNumber)}` +
     `,"cashCents":${JSON.stringify(input.cashCents.toString(10))}` +
     `,"fleetCount":${String(input.fleetCount)}` +
     `,"routeCount":${String(input.routeCount)}` +
     `,"stateVersion":${String(input.stateVersion)}` +
+    queueRevPart +
     `,"stateHash":${JSON.stringify(input.stateHash)}` +
     `,"createdAtIso":${JSON.stringify(input.createdAtIso)}` +
     `,"updatedAtIso":${JSON.stringify(input.updatedAtIso)}` +
     reportsPart +
+    pendingPart +
+    replayPart +
     `,"state":`;
   return UTF8_ENCODER.encode(prefix);
+}
+
+function parseEnvelopePendingPlans(raw: unknown): readonly SaveEnvelopePendingPlan[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const plans: SaveEnvelopePendingPlan[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const parsedBatch = CommandBatchSchema.safeParse(rec.batch);
+    if (!parsedBatch.success) {
+      continue;
+    }
+    const queueOrder =
+      typeof rec.queueOrder === 'number' &&
+      Number.isSafeInteger(rec.queueOrder) &&
+      rec.queueOrder >= 0
+        ? rec.queueOrder
+        : plans.length;
+    const planRevision =
+      typeof rec.planRevision === 'number' &&
+      Number.isSafeInteger(rec.planRevision) &&
+      rec.planRevision >= 1
+        ? rec.planRevision
+        : 1;
+    plans.push({
+      batch: parsedBatch.data,
+      queueOrder,
+      planRevision,
+      idempotencyKey: typeof rec.idempotencyKey === 'string' ? rec.idempotencyKey : null,
+      label: typeof rec.label === 'string' ? rec.label : null,
+    });
+  }
+  return plans.sort((a, b) =>
+    a.queueOrder !== b.queueOrder
+      ? a.queueOrder - b.queueOrder
+      : compareCodepoint(a.batch.id, b.batch.id),
+  );
+}
+
+function parseEnvelopeLastWeekReplay(raw: unknown): CompletedWeekReplaySnapshot | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const parsed = CompletedWeekReplaySnapshotSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 function parseEnvelopeWeeklyReports(raw: unknown): readonly SaveEnvelopeWeeklyReport[] {
@@ -370,18 +491,33 @@ async function decodeAndVerifyWorldSaveGzipBytes(
     );
   }
 
+  const operatingBaseIds = Array.isArray(record.operatingBaseIds)
+    ? record.operatingBaseIds
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+        .map((id) => asAirportId(id))
+    : undefined;
+  const pendingPlans = parseEnvelopePendingPlans(record.pendingPlans);
+  const planQueueRevision =
+    typeof record.planQueueRevision === 'number' &&
+    Number.isSafeInteger(record.planQueueRevision) &&
+    record.planQueueRevision >= 0
+      ? record.planQueueRevision
+      : pendingPlans.length;
+
   return {
     saveId: asSaveId(record.saveId),
     worldId,
     slotKind: record.slotKind,
     name: record.name,
     airlineName: record.airlineName,
+    ...(operatingBaseIds !== undefined ? { operatingBaseIds } : {}),
     simMinute: asSimMinute(record.simMinute),
     weekNumber: record.weekNumber,
     cashCents: BigInt(record.cashCents),
     fleetCount: record.fleetCount,
     routeCount: record.routeCount,
     stateVersion: record.stateVersion,
+    planQueueRevision,
     stateHash: computedHash,
     compressedByteLength: compressedBytes.byteLength,
     createdAt,
@@ -390,6 +526,8 @@ async function decodeAndVerifyWorldSaveGzipBytes(
     state,
     canonicalStateBytes,
     weeklyReports: parseEnvelopeWeeklyReports(record.weeklyReports),
+    pendingPlans,
+    lastWeekReplay: parseEnvelopeLastWeekReplay(record.lastWeekReplay),
   };
 }
 
@@ -398,6 +536,9 @@ async function decodeAndVerifyWorldGzipBytes(
   compressedBytes: Uint8Array,
 ): Promise<{
   readonly version: number;
+  readonly planQueueRevision: number;
+  readonly pendingPlans: readonly SaveEnvelopePendingPlan[];
+  readonly lastWeekReplay: CompletedWeekReplaySnapshot | null;
   readonly stateHash: string;
   readonly stateJson: Record<string, unknown>;
   readonly state: WorldState;
@@ -458,8 +599,19 @@ async function decodeAndVerifyWorldGzipBytes(
     );
   }
 
+  const pendingPlans = parseEnvelopePendingPlans(record.pendingPlans);
+  const planQueueRevision =
+    typeof record.planQueueRevision === 'number' &&
+    Number.isSafeInteger(record.planQueueRevision) &&
+    record.planQueueRevision >= 0
+      ? record.planQueueRevision
+      : pendingPlans.length;
+
   return {
     version: state.currentVersion,
+    planQueueRevision,
+    pendingPlans,
+    lastWeekReplay: parseEnvelopeLastWeekReplay(record.lastWeekReplay),
     stateHash: computedHash,
     stateJson: stateObj,
     state,
@@ -629,6 +781,11 @@ export class DiskShadowVault implements ShadowVault {
       worldId: input.worldId,
       version: input.version,
       stateHash: input.stateHash,
+      ...(input.planQueueRevision !== undefined
+        ? { planQueueRevision: input.planQueueRevision }
+        : {}),
+      ...(input.pendingPlans !== undefined ? { pendingPlans: input.pendingPlans } : {}),
+      ...(input.lastWeekReplay !== undefined ? { lastWeekReplay: input.lastWeekReplay } : {}),
     });
 
     return this.enqueueKeyOp(`world:${input.worldId}`, async () => {
@@ -876,6 +1033,11 @@ export class InMemoryShadowVault implements ShadowVault {
       worldId: input.worldId,
       version: input.version,
       stateHash: input.stateHash,
+      ...(input.planQueueRevision !== undefined
+        ? { planQueueRevision: input.planQueueRevision }
+        : {}),
+      ...(input.pendingPlans !== undefined ? { pendingPlans: input.pendingPlans } : {}),
+      ...(input.lastWeekReplay !== undefined ? { lastWeekReplay: input.lastWeekReplay } : {}),
     });
     return this.trackOp(
       (async () => {
