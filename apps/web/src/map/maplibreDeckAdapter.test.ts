@@ -1,0 +1,446 @@
+// @vitest-environment jsdom
+import type { AirportId } from '@airline-tycoon/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MapAirportView, MapRendererProps, MapRouteView } from './types.js';
+
+interface MockMapInstance {
+  readonly listeners: Map<string, Set<(...args: unknown[]) => void>>;
+  readonly canvas: HTMLCanvasElement;
+  readonly sourceSetData: ReturnType<typeof vi.fn>;
+  readonly addControl: ReturnType<typeof vi.fn>;
+  readonly setProjection: ReturnType<typeof vi.fn>;
+  readonly setRenderWorldCopies: ReturnType<typeof vi.fn>;
+  readonly jumpTo: ReturnType<typeof vi.fn>;
+  readonly easeTo: ReturnType<typeof vi.fn>;
+  readonly stop: ReturnType<typeof vi.fn>;
+  readonly resize: ReturnType<typeof vi.fn>;
+  readonly setPaintProperty: ReturnType<typeof vi.fn>;
+  readonly triggerRepaint: ReturnType<typeof vi.fn>;
+  readonly queryRenderedFeatures: ReturnType<typeof vi.fn>;
+  readonly remove: ReturnType<typeof vi.fn>;
+  moving: boolean;
+  emit: (event: string, payload?: unknown) => void;
+}
+
+interface MockOverlayInstance {
+  readonly setProps: ReturnType<typeof vi.fn>;
+  readonly finalize: ReturnType<typeof vi.fn>;
+}
+
+const mockState: {
+  latestMap: MockMapInstance | null;
+  latestOverlay: MockOverlayInstance | null;
+} = {
+  latestMap: null,
+  latestOverlay: null,
+};
+
+vi.mock('maplibre-gl/dist/maplibre-gl-worker.mjs?url', () => ({
+  default: '/mock-maplibre-worker.mjs',
+}));
+
+vi.mock('maplibre-gl', () => {
+  class MockMap {
+    public readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    public readonly canvas = document.createElement('canvas');
+    public readonly sourceSetData = vi.fn();
+    public readonly addControl = vi.fn();
+    public readonly setProjection = vi.fn();
+    public readonly setRenderWorldCopies = vi.fn();
+    public readonly jumpTo = vi.fn();
+    public readonly easeTo = vi.fn(() => {
+      this.moving = true;
+    });
+    public readonly stop = vi.fn(() => {
+      this.moving = false;
+    });
+    public readonly resize = vi.fn();
+    public readonly setPaintProperty = vi.fn();
+    public readonly triggerRepaint = vi.fn();
+    public readonly queryRenderedFeatures = vi.fn(() => []);
+    public readonly remove = vi.fn();
+    public moving = false;
+
+    public constructor() {
+      mockState.latestMap = this;
+    }
+
+    public on(event: string, fn: (...args: unknown[]) => void): void {
+      const set = this.listeners.get(event) ?? new Set();
+      set.add(fn);
+      this.listeners.set(event, set);
+    }
+
+    public off(event: string, fn: (...args: unknown[]) => void): void {
+      this.listeners.get(event)?.delete(fn);
+    }
+
+    public emit(event: string, payload?: unknown): void {
+      for (const fn of this.listeners.get(event) ?? []) {
+        fn(payload);
+      }
+    }
+
+    public getCanvas(): HTMLCanvasElement {
+      return this.canvas;
+    }
+
+    public getCenter(): { lng: number; lat: number } {
+      return { lng: -95, lat: 35 };
+    }
+
+    public getZoom(): number {
+      return 3.5;
+    }
+
+    public getBearing(): number {
+      return 0;
+    }
+
+    public getPitch(): number {
+      return 0;
+    }
+
+    public isMoving(): boolean {
+      return this.moving;
+    }
+
+    public project([lon, lat]: [number, number]): { x: number; y: number } {
+      return { x: 400 + lon, y: 300 - lat };
+    }
+
+    public getLayer(): object {
+      return {};
+    }
+
+    public getSource(): { setData: ReturnType<typeof vi.fn> } {
+      return { setData: this.sourceSetData };
+    }
+  }
+
+  return {
+    Map: MockMap,
+    setWorkerUrl: vi.fn(),
+  };
+});
+
+vi.mock('@deck.gl/maplibre', () => {
+  class MockMapLibreOverlay {
+    public readonly setProps = vi.fn();
+    public readonly finalize = vi.fn();
+
+    public constructor() {
+      mockState.latestOverlay = this;
+    }
+  }
+
+  return {
+    MapLibreOverlay: MockMapLibreOverlay,
+  };
+});
+
+import { MapLibreDeckAdapter } from './maplibreDeckAdapter.js';
+
+const AIRPORTS_A: readonly MapAirportView[] = [
+  {
+    id: 'APT_WST' as AirportId,
+    iataCode: 'WST',
+    icaoCode: 'KWST',
+    name: 'Westgate International',
+    city: 'Westgate',
+    country: 'US',
+    region: 'NA',
+    lon: -118.4,
+    lat: 33.9,
+    isHub: true,
+    movementsPerHour: 90,
+    populationCatchment: 8_000_000,
+  },
+  {
+    id: 'APT_PAC' as AirportId,
+    iataCode: 'PAC',
+    icaoCode: 'KPAC',
+    name: 'Pacific Basin Metro',
+    city: 'Solaria',
+    country: 'US',
+    region: 'NA',
+    lon: -122.4,
+    lat: 37.6,
+    isHub: false,
+    movementsPerHour: 60,
+    populationCatchment: 5_000_000,
+  },
+];
+
+const ROUTES_A: readonly MapRouteView[] = [
+  {
+    id: 'SVC_WST_PAC',
+    originId: 'APT_WST' as AirportId,
+    destinationId: 'APT_PAC' as AirportId,
+    origin: { lon: -118.4, lat: 33.9 },
+    destination: { lon: -122.4, lat: 37.6 },
+    isPlayerOwned: true,
+    active: true,
+  },
+];
+
+function createBaseProps(overrides?: Partial<MapRendererProps>): MapRendererProps {
+  return {
+    airports: AIRPORTS_A,
+    routes: [],
+    flights: [],
+    simMinute: 0,
+    projection: 'mercator',
+    locale: 'en',
+    labelMode: 'iata',
+    baseAirportIds: new Set(['APT_WST']),
+    selectedAirportId: null,
+    accentColorHex: '#C9A66B',
+    singleWorldMercator: true,
+    suspended: false,
+    ...overrides,
+  };
+}
+
+function setContainerSize(el: HTMLElement, width: number, height: number): void {
+  Object.defineProperty(el, 'clientWidth', { configurable: true, value: width });
+  Object.defineProperty(el, 'clientHeight', { configurable: true, value: height });
+}
+
+describe('MapLibreDeckAdapter suspended lifecycle', () => {
+  const originalWebGL2 = globalThis.WebGL2RenderingContext;
+
+  beforeEach(() => {
+    mockState.latestMap = null;
+    mockState.latestOverlay = null;
+    Object.defineProperty(globalThis, 'WebGL2RenderingContext', {
+      configurable: true,
+      writable: true,
+      value: function MockWebGL2RenderingContext() {
+        // marker constructor
+      },
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(((contextId: string) => {
+      if (contextId === 'webgl2') {
+        return {
+          getContextAttributes: () => ({ antialias: true }),
+          getExtension: () => ({ loseContext: () => undefined }),
+          getParameter: () => 'Mock GPU',
+          RENDERER: 0x1f01,
+        } as unknown as WebGL2RenderingContext;
+      }
+      if (contextId === '2d') {
+        return {
+          clearRect: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          closePath: vi.fn(),
+          fill: vi.fn(),
+          fillStyle: '#ffffff',
+        } as unknown as CanvasRenderingContext2D;
+      }
+      return null;
+    }) as typeof HTMLCanvasElement.prototype.getContext);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,AA==');
+  });
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, 'WebGL2RenderingContext', {
+      configurable: true,
+      writable: true,
+      value: originalWebGL2,
+    });
+    vi.restoreAllMocks();
+  });
+
+  function requireMockInstances(): {
+    readonly map: MockMapInstance;
+    readonly overlay: MockOverlayInstance;
+  } {
+    if (!mockState.latestMap || !mockState.latestOverlay) {
+      throw new Error('Expected mock MapLibreMap and MapLibreOverlay instances to be created');
+    }
+    return { map: mockState.latestMap, overlay: mockState.latestOverlay };
+  }
+
+  function clearRenderSpies(map: MockMapInstance, overlay: MockOverlayInstance): void {
+    overlay.setProps.mockClear();
+    map.sourceSetData.mockClear();
+    map.setPaintProperty.mockClear();
+    map.setProjection.mockClear();
+    map.setRenderWorldCopies.mockClear();
+    map.jumpTo.mockClear();
+    map.easeTo.mockClear();
+    map.resize.mockClear();
+    map.triggerRepaint.mockClear();
+    map.stop.mockClear();
+  }
+
+  it('triggers zero repaints when entering suspended and resuming with no changes, and never deadlocks isMapIdle', () => {
+    const container = document.createElement('div');
+    setContainerSize(container, 1440, 900);
+    const adapter = new MapLibreDeckAdapter();
+    const props = createBaseProps();
+
+    adapter.mount(container, props);
+    const { map, overlay } = requireMockInstances();
+    map.emit('load');
+    map.emit('render');
+    map.emit('idle');
+    expect(adapter.getTelemetry().isMapIdle).toBe(true);
+
+    clearRenderSpies(map, overlay);
+
+    // Transition false -> true with no hover and no visual prop changes
+    adapter.update({ ...props, suspended: true });
+    expect(map.stop).toHaveBeenCalledTimes(1);
+    expect(overlay.setProps).toHaveBeenCalledTimes(0);
+    expect(map.sourceSetData).toHaveBeenCalledTimes(0);
+    expect(map.setPaintProperty).toHaveBeenCalledTimes(0);
+    expect(map.setProjection).toHaveBeenCalledTimes(0);
+    expect(map.jumpTo).toHaveBeenCalledTimes(0);
+    expect(map.triggerRepaint).toHaveBeenCalledTimes(0);
+    expect(adapter.getTelemetry().suspended).toBe(true);
+    expect(adapter.getTelemetry().isMapIdle).toBe(true);
+
+    // Resume true -> false with zero changes while covered -> 0 GPU uploads & 0 repaints
+    adapter.update({ ...props, suspended: false });
+    expect(overlay.setProps).toHaveBeenCalledTimes(0);
+    expect(map.sourceSetData).toHaveBeenCalledTimes(0);
+    expect(map.setPaintProperty).toHaveBeenCalledTimes(0);
+    expect(map.resize).toHaveBeenCalledTimes(0);
+    expect(map.triggerRepaint).toHaveBeenCalledTimes(0);
+    expect(adapter.getTelemetry().suspended).toBe(false);
+
+    adapter.destroy();
+  });
+
+  it('defers hover clear, route/airport/theme/projection updates, and imperative camera calls while suspended and flushes once on resume', () => {
+    const container = document.createElement('div');
+    setContainerSize(container, 1440, 900);
+    const adapter = new MapLibreDeckAdapter();
+    const initialProps = createBaseProps();
+
+    adapter.mount(container, initialProps);
+    const { map, overlay } = requireMockInstances();
+    map.emit('load');
+    map.emit('render');
+    map.emit('idle');
+
+    // Simulate active hover before entering suspended
+    map.queryRenderedFeatures.mockReturnValueOnce([
+      { properties: { id: 'APT_WST', dotMinZoom: 0 } },
+    ]);
+    map.emit('mousemove', { point: { x: 100, y: 100 } });
+    expect(map.canvas.style.cursor).toBe('pointer');
+
+    clearRenderSpies(map, overlay);
+
+    // Enter suspended -> clears hover cursor and stops camera, but triggers ZERO repaints
+    adapter.update({ ...initialProps, suspended: true });
+    expect(map.stop).toHaveBeenCalledTimes(1);
+    expect(map.canvas.style.cursor).toBe('');
+    expect(overlay.setProps).toHaveBeenCalledTimes(0);
+    expect(map.sourceSetData).toHaveBeenCalledTimes(0);
+    expect(map.setPaintProperty).toHaveBeenCalledTimes(0);
+    expect(map.triggerRepaint).toHaveBeenCalledTimes(0);
+
+    // Mutate routes, airports, accentColorHex, selectedAirportId, labelMode, projection while suspended
+    const updatedAirports = [...AIRPORTS_A];
+    const mutatedProps = createBaseProps({
+      airports: updatedAirports,
+      routes: ROUTES_A,
+      accentColorHex: '#60B6A0',
+      selectedAirportId: 'APT_PAC' as AirportId,
+      labelMode: 'city',
+      projection: 'globe',
+      suspended: true,
+    });
+    adapter.update(mutatedProps);
+
+    // Imperative calls while suspended must also perform 0 MapLibre/deck.gl mutations
+    adapter.setProjection('globe');
+    adapter.setCamera({ centerLon: -100, centerLat: 36, zoom: 4.5 });
+    adapter.zoomBy(1);
+    adapter.focusPoint(-118.4, 33.9, 6);
+
+    expect(overlay.setProps).toHaveBeenCalledTimes(0);
+    expect(map.sourceSetData).toHaveBeenCalledTimes(0);
+    expect(map.setPaintProperty).toHaveBeenCalledTimes(0);
+    expect(map.setProjection).toHaveBeenCalledTimes(0);
+    expect(map.jumpTo).toHaveBeenCalledTimes(0);
+    expect(map.easeTo).toHaveBeenCalledTimes(0);
+    expect(map.triggerRepaint).toHaveBeenCalledTimes(0);
+
+    // Resume -> flushes all stashed mutations in a single pass
+    adapter.update({ ...mutatedProps, suspended: false });
+    expect(overlay.setProps).toHaveBeenCalledTimes(1);
+    expect(map.sourceSetData).toHaveBeenCalledTimes(1);
+    expect(map.setPaintProperty).toHaveBeenCalled();
+    expect(map.setProjection).toHaveBeenCalledWith({ type: 'globe' });
+    expect(map.jumpTo).toHaveBeenCalledWith(
+      expect.objectContaining({ center: [-100, 36], zoom: 4.5 }),
+    );
+    expect(map.resize).toHaveBeenCalledTimes(0);
+
+    adapter.destroy();
+  });
+
+  it('tracks container resize while suspended without repainting and calls map.resize() once on resume', () => {
+    const container = document.createElement('div');
+    setContainerSize(container, 1440, 900);
+    const adapter = new MapLibreDeckAdapter();
+    const props = createBaseProps();
+
+    adapter.mount(container, props);
+    const { map, overlay } = requireMockInstances();
+    map.emit('load');
+    map.emit('render');
+    map.emit('idle');
+    clearRenderSpies(map, overlay);
+
+    adapter.update({ ...props, suspended: true });
+    setContainerSize(container, 1920, 1080);
+    map.emit('resize');
+    expect(map.resize).toHaveBeenCalledTimes(0);
+    expect(overlay.setProps).toHaveBeenCalledTimes(0);
+    expect(adapter.getTelemetry().isMapIdle).toBe(true);
+
+    adapter.update({ ...props, suspended: false });
+    expect(map.resize).toHaveBeenCalledTimes(1);
+    expect(overlay.setProps).toHaveBeenCalledTimes(1);
+
+    adapter.destroy();
+  });
+
+  it('allows an already-in-flight render/idle pair to drain cleanly after suspended becomes true without deadlocking isMapIdle', () => {
+    const container = document.createElement('div');
+    setContainerSize(container, 1440, 900);
+    const adapter = new MapLibreDeckAdapter();
+    const props = createBaseProps();
+
+    adapter.mount(container, props);
+    const { map } = requireMockInstances();
+    map.emit('load');
+    map.emit('render');
+    map.emit('idle');
+
+    // Queue a camera repaint immediately before covering the map
+    adapter.setCamera({ centerLon: -95.25, centerLat: 34.5, zoom: 4.25 });
+    expect(adapter.getTelemetry().isMapIdle).toBe(false);
+
+    // Cover map while that frame is still in flight
+    adapter.update({ ...props, suspended: true });
+    const framesBeforeDrain = adapter.getTelemetry().frameCount;
+    expect(adapter.getTelemetry().isMapIdle).toBe(false);
+
+    // In-flight frame finishes and fires render + idle
+    map.emit('render');
+    map.emit('idle');
+    expect(adapter.getTelemetry().frameCount).toBe(framesBeforeDrain + 1);
+    expect(adapter.getTelemetry().isMapIdle).toBe(true);
+
+    adapter.destroy();
+  });
+});

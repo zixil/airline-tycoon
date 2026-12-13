@@ -1459,21 +1459,96 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         });
       });
 
-      // Wait for map to settle to paused-idle before opening workspaces
+      const isSoftwareRasterizer = await page.evaluate(() => {
+        const renderer = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.webglRenderer ?? '';
+        return /swiftshader|llvmpipe|softpipe|software|basic render driver/i.test(renderer);
+      });
+
+      const waitForBrowserDoubleRaf = async (): Promise<void> => {
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              window.requestAnimationFrame(() => {
+                window.requestAnimationFrame(() => {
+                  resolve();
+                });
+              });
+            }),
+        );
+      };
+
+      const computeBoundedObsMs = (p95FrameMs: number): number =>
+        isSoftwareRasterizer
+          ? Math.min(1_500, Math.max(350, Math.ceil((p95FrameMs || 800) * 1.5)))
+          : 450;
+
+      // Wait for map to settle to genuine paused-idle (isMapIdle + double RAF + bounded stability window)
       const waitIdleFrames = async (): Promise<number> => {
-        for (let attempt = 0; attempt < 12; attempt += 1) {
+        const deadlineMs = Date.now() + (isSoftwareRasterizer ? 15_000 : 5_000);
+        while (Date.now() < deadlineMs) {
+          await page
+            .waitForFunction(
+              () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.isMapIdle === true,
+              undefined,
+              { timeout: Math.max(500, deadlineMs - Date.now()) },
+            )
+            .catch(() => undefined);
+          await waitForBrowserDoubleRaf();
           const a = await page.evaluate(
-            () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+            () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
           );
-          await page.waitForTimeout(300);
+          const stepMs = isSoftwareRasterizer
+            ? Math.min(1_200, Math.max(350, Math.ceil((a?.p95FrameMs ?? 800) * 1.25)))
+            : 250;
+          await page.waitForTimeout(stepMs);
+          await waitForBrowserDoubleRaf();
           const b = await page.evaluate(
-            () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+            () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
           );
-          if (a === b) return b;
+          if (a && b && b.isMapIdle && a.frameCount === b.frameCount) {
+            return b.frameCount;
+          }
         }
         return await page.evaluate(
           () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
         );
+      };
+
+      // Drain at most 1 already-in-flight WebGL frame queued before suspended=true, then assert 0 frames while covered
+      const drainAndAssertCoveredFlatFrames = async (preCoverFrames: number): Promise<number> => {
+        await page.waitForFunction(
+          () => {
+            const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
+            return Boolean(t && t.suspended && t.isMapIdle);
+          },
+          undefined,
+          { timeout: isSoftwareRasterizer ? 15_000 : 5_000 },
+        );
+        await waitForBrowserDoubleRaf();
+
+        const settledTelemetry = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
+        );
+        const settledCoveredFrames = settledTelemetry?.frameCount ?? 0;
+        expect(settledCoveredFrames - preCoverFrames).toBeLessThanOrEqual(1);
+        expect(settledCoveredFrames).toBeGreaterThanOrEqual(preCoverFrames);
+
+        const obsMs = computeBoundedObsMs(settledTelemetry?.p95FrameMs ?? 0);
+        await page.waitForTimeout(obsMs);
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              window.requestAnimationFrame(() => {
+                resolve();
+              });
+            }),
+        );
+
+        const framesAfterCoveredWindow = await page.evaluate(
+          () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+        );
+        expect(framesAfterCoveredWindow).toBe(settledCoveredFrames);
+        return settledCoveredFrames;
       };
 
       const cameraBeforeWorkspaces = await page.evaluate(
@@ -1516,21 +1591,18 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(coveredState.suspended).toBe(true);
       expect(coveredState.instanceId).toBe(shellMetrics.instanceId);
 
-      await page.waitForTimeout(450);
-      const framesWhileCoveredFleet = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-      );
-      expect(framesWhileCoveredFleet).toBe(coveredState.frameCount);
+      const settledCoveredFleetFrames = await drainAndAssertCoveredFlatFrames(framesBeforeWorkspaces);
 
-      // Return to map via Back to map
+      // Return to map via Back to map (zero visual changes while covered -> 0 extra frames)
       await backToMap(page);
+      await waitForBrowserDoubleRaf();
       const afterFleetReturn = await page.evaluate(() => ({
         telemetry: window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
         camera: window.__AIRLINE_TYCOON_MAP_DEBUG__?.getCamera?.() ?? null,
       }));
       expect(afterFleetReturn.telemetry?.instanceId).toBe(shellMetrics.instanceId);
       expect(afterFleetReturn.telemetry?.suspended).toBe(false);
-      expect(afterFleetReturn.telemetry?.frameCount).toBe(framesBeforeWorkspaces);
+      expect(afterFleetReturn.telemetry?.frameCount).toBe(settledCoveredFleetFrames);
       expect(afterFleetReturn.camera?.centerLon).toBeCloseTo(
         cameraBeforeWorkspaces?.centerLon ?? 0,
         2,
@@ -1542,6 +1614,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(afterFleetReturn.camera?.zoom).toBeCloseTo(cameraBeforeWorkspaces?.zoom ?? 0, 2);
 
       // Open Schedule -> verify Gantt is visible above the fold & flat covered frameCount -> return via Escape (with IME guard)
+      const preScheduleFrames = afterFleetReturn.telemetry?.frameCount ?? settledCoveredFleetFrames;
       await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('route-editor-screen')).toBeVisible();
       await expect(page.getByTestId('routes-portfolio-screen')).toHaveCount(0);
@@ -1560,24 +1633,21 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       });
       await expect(page.getByTestId('workspace-overlay')).toBeVisible();
 
-      const coveredScheduleStart = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-      );
-      await page.waitForTimeout(400);
-      const coveredScheduleEnd = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-      );
-      expect(coveredScheduleEnd).toBe(coveredScheduleStart);
+      const settledCoveredScheduleFrames = await drainAndAssertCoveredFlatFrames(preScheduleFrames);
 
       // Normal Escape returns cleanly to map with exact same instance & flat idle frameCount
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('workspace-overlay')).toHaveCount(0);
-      await page.waitForTimeout(450);
+      await waitForBrowserDoubleRaf();
+      const postEscapeObsMs = computeBoundedObsMs(
+        afterFleetReturn.telemetry?.p95FrameMs ?? 0,
+      );
+      await page.waitForTimeout(postEscapeObsMs);
       const afterScheduleReturn = await page.evaluate(
         () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry() ?? null,
       );
       expect(afterScheduleReturn?.instanceId).toBe(shellMetrics.instanceId);
-      expect(afterScheduleReturn?.frameCount).toBe(framesBeforeWorkspaces);
+      expect(afterScheduleReturn?.frameCount).toBe(settledCoveredScheduleFrames);
 
       // 4. Queue a plan (BuyAircraft in Aircraft Market), verify Planned Fleet in Fleet & Schedule selector, open Queued Plans modal, test inertness/focus/IME/cancel
       await page.getByTestId('nav-aircraft').click();

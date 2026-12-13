@@ -235,6 +235,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   private map: MapLibreMapType | null = null;
   private overlay: MapLibreOverlay | null = null;
+  private container: HTMLElement | null = null;
   private props: MapRendererProps | null = null;
   private airplaneAtlasUrl = '';
 
@@ -262,6 +263,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private instanceId = 0;
   private suspended = false;
   private dirtyWhileSuspended = false;
+  private appliedProjection: MapProjectionMode = 'mercator';
+  private pendingCamera: MapCameraView | null = null;
+  private suspendedContainerSize: { readonly width: number; readonly height: number } | null = null;
+  private resizedWhileSuspended = false;
   private readonly frameSamplesMs: number[] = [];
   private lastRenderTimestamp: number | null = null;
   private frameCount = 0;
@@ -285,8 +290,6 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private readonly handleMapLoad = (): void => {
     this.styleLoaded = true;
     this.workerLoaded = true;
-    this.isMapIdle = false;
-    this.pendingRepaint = true;
     if (this.map) {
       const gl = this.map.getCanvas().getContext('webgl2');
       if (gl) {
@@ -302,7 +305,19 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
               ? fallbackRenderer
               : null;
       }
+    }
+    if (this.suspended) {
+      this.dirtyWhileSuspended = true;
+      this.pendingRepaint = false;
+      this.isMapIdle = !(this.map?.isMoving() ?? false);
+      this.flushTelemetry();
+      return;
+    }
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
+    if (this.map) {
       this.map.setProjection({ type: this.projection });
+      this.appliedProjection = this.projection;
     }
     this.syncAirportGeoJsonSourceIfNeeded();
     this.syncCountryHighlightIfNeeded();
@@ -335,11 +350,24 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleMapIdle = (): void => {
-    this.isMapIdle = !this.pendingRepaint && !(this.map?.isMoving() ?? false);
+    this.pendingRepaint = false;
+    this.isMapIdle = !(this.map?.isMoving() ?? false);
   };
 
   private readonly handleMapResize = (): void => {
     if (!this.map) {
+      return;
+    }
+    if (this.suspended) {
+      if (
+        this.container &&
+        this.suspendedContainerSize &&
+        (this.container.clientWidth !== this.suspendedContainerSize.width ||
+          this.container.clientHeight !== this.suspendedContainerSize.height)
+      ) {
+        this.resizedWhileSuspended = true;
+        this.dirtyWhileSuspended = true;
+      }
       return;
     }
     this.isMapIdle = false;
@@ -347,7 +375,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleMapMoveStart = (): void => {
-    if (!this.map) {
+    if (!this.map || this.suspended) {
       return;
     }
     this.isMapIdle = false;
@@ -413,12 +441,19 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   public mount(container: HTMLElement, initialProps: MapRendererProps): void {
     this.destroyed = false;
+    this.container = container;
     this.instanceId = nextAdapterInstanceId;
     nextAdapterInstanceId += 1;
     this.props = initialProps;
     this.projection = initialProps.projection;
+    this.appliedProjection = initialProps.projection;
     this.suspended = initialProps.suspended ?? false;
     this.dirtyWhileSuspended = false;
+    this.pendingCamera = null;
+    this.resizedWhileSuspended = false;
+    this.suspendedContainerSize = this.suspended
+      ? { width: container.clientWidth, height: container.clientHeight }
+      : null;
     this.webgl2Supported = detectWebGL2Support();
     this.workerUrl = ensureMapLibreWorkerConfigured();
 
@@ -541,6 +576,15 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     // so paused-idle `frameCount` remains completely flat while covered.
     if (nextSuspended) {
       if (!prevSuspended) {
+        this.suspendedContainerSize = this.container
+          ? { width: this.container.clientWidth, height: this.container.clientHeight }
+          : null;
+        this.resizedWhileSuspended = false;
+        this.map.stop();
+        // Prevent isMapIdle deadlock if map.stop() halted an ease with no frame in flight.
+        if (!this.pendingRepaint && !this.map.isMoving()) {
+          this.isMapIdle = true;
+        }
         if (this.hoveredAirportId !== null) {
           this.hoveredAirportId = null;
           this.map.getCanvas().style.cursor = '';
@@ -553,12 +597,38 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       return;
     }
 
+    const sizeChangedWhileSuspended =
+      prevSuspended &&
+      (this.resizedWhileSuspended ||
+        (this.container !== null &&
+          this.suspendedContainerSize !== null &&
+          (this.container.clientWidth !== this.suspendedContainerSize.width ||
+            this.container.clientHeight !== this.suspendedContainerSize.height)));
+    if (prevSuspended) {
+      this.suspendedContainerSize = null;
+      this.resizedWhileSuspended = false;
+    }
+
+    const projectionChanged = this.appliedProjection !== nextProps.projection;
+    const hasPendingCamera = this.pendingCamera !== null;
+
     // Returning from covered workspace with zero changes while covered -> restore instantaneously
     // with zero redundant GPU uploads or WebGL redraws.
-    if (prevSuspended && !visualPropsChanged && !this.dirtyWhileSuspended) {
+    if (
+      prevSuspended &&
+      !visualPropsChanged &&
+      !this.dirtyWhileSuspended &&
+      !sizeChangedWhileSuspended &&
+      !projectionChanged &&
+      !hasPendingCamera
+    ) {
       return;
     }
     this.dirtyWhileSuspended = false;
+
+    if (sizeChangedWhileSuspended) {
+      this.map.resize();
+    }
 
     const nextAccentHex = buildAirportHubHaloStrokeColor(nextProps.accentColorHex);
     this.precomputeRoutesIfNeeded(nextProps.routes, nextProps.projection, nextAccentHex);
@@ -575,8 +645,19 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.syncAccentPaintIfNeeded(nextAccentHex);
     }
 
-    if (prevProjection !== nextProps.projection && this.styleLoaded) {
+    if (projectionChanged && this.styleLoaded) {
       this.applyProjectionPreservingFocus(nextProps.projection);
+    }
+
+    if (this.pendingCamera !== null) {
+      const cam = this.pendingCamera;
+      this.pendingCamera = null;
+      this.map.jumpTo({
+        center: [cam.centerLon, cam.centerLat],
+        zoom: cam.zoom,
+        bearing: cam.bearing ?? 0,
+        pitch: cam.pitch ?? 0,
+      });
     }
 
     if (this.styleLoaded) {
@@ -608,6 +689,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const allowWorldCopies = this.props?.singleWorldMercator ? mode === 'globe' : true;
     this.map.setRenderWorldCopies(allowWorldCopies);
     this.map.setProjection({ type: mode });
+    this.appliedProjection = mode;
     this.map.jumpTo({
       center: [center.lng, safeLat],
       zoom,
@@ -620,6 +702,12 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.projection = mode;
     if (this.props) {
       this.props = { ...this.props, projection: mode };
+    }
+    if (this.suspended) {
+      this.dirtyWhileSuspended = true;
+      return;
+    }
+    if (this.props) {
       this.precomputeRoutesIfNeeded(this.props.routes, mode, this.cachedAccentHex);
     }
     if (this.map && this.styleLoaded) {
@@ -670,6 +758,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   public setCamera(camera: MapCameraView): void {
     if (!this.map) return;
+    if (this.suspended) {
+      this.pendingCamera = camera;
+      this.dirtyWhileSuspended = true;
+      return;
+    }
     this.isMapIdle = false;
     this.pendingRepaint = true;
     this.map.jumpTo({
@@ -802,6 +895,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.map.remove();
       this.map = null;
     }
+    this.container = null;
+    this.pendingCamera = null;
+    this.suspendedContainerSize = null;
+    this.resizedWhileSuspended = false;
     this.styleLoaded = false;
   }
 
