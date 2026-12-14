@@ -15,9 +15,9 @@ jobs:
       matrix:
         include:
           - arch: x64
-            os: ubuntu-latest
+            os: ubuntu-26.04
           - arch: arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
 
     services:
       postgres:
@@ -71,7 +71,9 @@ jobs:
         run: pnpm build
 
       - name: Install Playwright Chromium for E2E verification
-        run: pnpm exec playwright install --with-deps chromium
+        run: |
+          { grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -0r sudo rm -f
+          pnpm exec playwright install --with-deps chromium
 
       - name: Run offline Playwright E2E suites (globe prototype + full-stack bilingual gameplay)
         run: pnpm run test:e2e
