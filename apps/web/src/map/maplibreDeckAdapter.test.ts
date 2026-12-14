@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
-import type { AirportId } from '@airline-tycoon/shared';
+import {
+  asAirlineId,
+  asAirportId,
+  buildGeographicPairKey,
+  type AirportId,
+} from '@airline-tycoon/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_MAP_LAYER_PREFERENCES, partitionMapRoutePairs } from './routePairs.js';
 import type { MapAirportView, MapRendererProps, MapRouteView } from './types.js';
 
 interface MockMapInstance {
@@ -25,6 +31,7 @@ interface MockMapInstance {
 interface MockOverlayInstance {
   readonly setProps: ReturnType<typeof vi.fn>;
   readonly finalize: ReturnType<typeof vi.fn>;
+  readonly pickMultipleObjects: ReturnType<typeof vi.fn>;
 }
 
 const mockState: {
@@ -128,6 +135,7 @@ vi.mock('@deck.gl/maplibre', () => {
   class MockMapLibreOverlay {
     public readonly setProps = vi.fn();
     public readonly finalize = vi.fn();
+    public readonly pickMultipleObjects = vi.fn(() => []);
 
     public constructor() {
       mockState.latestOverlay = this;
@@ -475,6 +483,123 @@ describe('MapLibreDeckAdapter suspended lifecycle', () => {
     // Clearing preview routes removes all temporary geometry
     adapter.update({ ...baseProps, routes: [] });
     expect(adapter.getTelemetry().routeSegmentCount).toBe(0);
+
+    adapter.destroy();
+  });
+
+  it('partitions undirected pairs with non-pickable ordinary rivals, stable route buffer cache across camera moves, and airport click priority over arcs', () => {
+    const container = document.createElement('div');
+    setContainerSize(container, 1440, 900);
+    const adapter = new MapLibreDeckAdapter();
+
+    const aptWst = asAirportId('APT_WST');
+    const aptPac = asAirportId('APT_PAC');
+    const airportById = new Map(AIRPORTS_A.map((ap) => [ap.id, ap] as const));
+
+    const partitioned = partitionMapRoutePairs({
+      routePairs: [
+        {
+          pairKey: buildGeographicPairKey(aptWst, aptPac),
+          airportAId: aptPac,
+          airportBId: aptWst,
+          hasOwnCommitted: false,
+          hasOwnQueued: true,
+          partnerAirlineIds: [],
+          rivalAirlineIds: [asAirlineId('AIRLINE_AI_1')],
+        },
+      ],
+      airportById,
+      preferences: DEFAULT_MAP_LAYER_PREFERENCES,
+      accentColorHex: '#C9A66B',
+    });
+
+    const onSelectAirport = vi.fn();
+    const onPickRoutePairs = vi.fn();
+    const baseProps = createBaseProps({
+      catalogId: 'cat-test',
+      partitionedRouteLayers: partitioned,
+      onSelectAirport,
+      onPickRoutePairs,
+    });
+
+    adapter.mount(container, baseProps);
+    const { map, overlay } = requireMockInstances();
+    map.emit('load');
+
+    const snap1 = adapter.getRouteLayerSnapshot();
+    expect(snap1.layerIds).toEqual(['route-pairs-own-queued']);
+    expect(snap1.pickableLayerIds).toEqual(['route-pairs-own-queued']);
+    expect(snap1.dashedPairKeys).toEqual([buildGeographicPairKey(aptWst, aptPac)]);
+    expect(snap1.routeBufferRebuildCount).toBe(1);
+
+    // Camera move and unrelated airport selection change must NOT rebuild route buffers
+    map.emit('move');
+    adapter.update({ ...baseProps, selectedAirportId: aptWst });
+    const snap2 = adapter.getRouteLayerSnapshot();
+    expect(snap2.routeBufferRebuildCount).toBe(1);
+    expect(snap2.geometryComputeCount).toBe(1);
+
+    // Clicking on a visible airport dot takes strict priority over route arcs
+    map.queryRenderedFeatures.mockReturnValueOnce([
+      { properties: { id: aptWst, dotMinZoom: 0, sortKey: 10 } },
+    ]);
+    overlay.pickMultipleObjects.mockReturnValueOnce([
+      {
+        object: {
+          pairKey: buildGeographicPairKey(aptWst, aptPac),
+          airportAId: aptPac,
+          airportBId: aptWst,
+          tier: 'own_queued',
+          baseRelationship: 'own_queued',
+        },
+      },
+    ]);
+    map.emit('click', { point: { x: 200, y: 200 }, originalEvent: { clientX: 200, clientY: 200 } });
+    expect(onSelectAirport).toHaveBeenCalledWith(aptWst);
+    expect(onPickRoutePairs).not.toHaveBeenCalled();
+
+    // Clicking on route arc (no airport hit) triggers onPickRoutePairs with deduplicated candidates
+    map.queryRenderedFeatures.mockReturnValueOnce([]);
+    overlay.pickMultipleObjects.mockReturnValueOnce([
+      {
+        object: {
+          pairKey: buildGeographicPairKey(aptWst, aptPac),
+          airportAId: aptPac,
+          airportBId: aptWst,
+          tier: 'own_queued',
+          baseRelationship: 'own_queued',
+        },
+      },
+    ]);
+    map.emit('click', { point: { x: 280, y: 265 }, originalEvent: { clientX: 280, clientY: 265 } });
+    expect(onPickRoutePairs).toHaveBeenCalledTimes(1);
+    const pickArg = onPickRoutePairs.mock.calls[0]?.[0] as {
+      readonly candidates: readonly { readonly pairKey: string }[];
+    };
+    expect(pickArg.candidates).toHaveLength(1);
+    expect(pickArg.candidates[0]?.pairKey).toBe(buildGeographicPairKey(aptWst, aptPac));
+
+    // When only ordinary rival routes exist, rival-ordinary layer is mounted with pickable: false
+    const rivalOnlyPartitioned = partitionMapRoutePairs({
+      routePairs: [
+        {
+          pairKey: buildGeographicPairKey(aptWst, aptPac),
+          airportAId: aptPac,
+          airportBId: aptWst,
+          hasOwnCommitted: false,
+          hasOwnQueued: false,
+          partnerAirlineIds: [],
+          rivalAirlineIds: [asAirlineId('AIRLINE_AI_1')],
+        },
+      ],
+      airportById,
+      preferences: DEFAULT_MAP_LAYER_PREFERENCES,
+      accentColorHex: '#C9A66B',
+    });
+    adapter.update({ ...baseProps, partitionedRouteLayers: rivalOnlyPartitioned });
+    const snap3 = adapter.getRouteLayerSnapshot();
+    expect(snap3.layerIds).toEqual(['route-pairs-rival-ordinary']);
+    expect(snap3.pickableLayerIds).toEqual([]);
 
     adapter.destroy();
   });

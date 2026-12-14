@@ -1,21 +1,26 @@
 import type { AirportId, PublicAirportView, WorldSummaryResponse } from '@airline-tycoon/shared';
-import { useCallback, useMemo, useRef } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useFleetQuery, useRoutesQuery } from '../api/index.js';
+import { useAirportsQuery, useFleetQuery, useRoutePairsQuery } from '../api/index.js';
+import { getAirportByIdMap } from '../components/airportSearch.js';
 import { MapControls } from '../components/MapControls.js';
 import { MapPickBar } from '../components/MapPickBar.js';
+import { NearbyPairChooser } from '../components/NearbyPairChooser.js';
 import { StatusBadge } from '../components/UiPrimitives.js';
 import { formatIntegerCount } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   WorldMapCanvas,
   derivePlayerBaseAirportIds,
-  parseMapHexToRgb,
+  partitionMapRoutePairs,
   resolveLocalizedAirportName,
   type MapAirportView,
   type MapCameraController,
   type MapFlightView,
+  type MapRoutePickResult,
   type MapRouteView,
+  type PartitionedRoutePair,
+  type PickedRoutePairCandidate,
 } from '../map/index.js';
 import { buildMapPickPreviewLegPairs } from '../state/mapPickController.js';
 import { useAppStore } from '../state/useAppStore.js';
@@ -34,9 +39,16 @@ export interface WorldMapScreenProps {
   readonly dimmed?: boolean;
 }
 
+interface ChooserState {
+  readonly candidates: readonly PickedRoutePairCandidate[];
+  readonly anchorX: number;
+  readonly anchorY: number;
+}
+
 const EMPTY_BASE_IDS: ReadonlySet<string> = new Set();
 const EMPTY_ROUTES: readonly MapRouteView[] = [];
 const EMPTY_FLIGHTS: readonly MapFlightView[] = [];
+const EMPTY_DRAFT_PREVIEW: readonly (readonly [AirportId, AirportId])[] = [];
 
 export function WorldMapScreen({
   world,
@@ -50,16 +62,26 @@ export function WorldMapScreen({
   const setMapProjection = useAppStore((s) => s.setMapProjection);
   const mapLabelMode = useAppStore((s) => s.mapLabelMode);
   const setMapLabelMode = useAppStore((s) => s.setMapLabelMode);
-  const mapRouteFilter = useAppStore((s) => s.mapRouteFilter);
-  const setMapRouteFilter = useAppStore((s) => s.setMapRouteFilter);
+  const mapLayerPrefs = useAppStore((s) => s.mapLayerPrefs);
+  const setMapLayerPrefs = useAppStore((s) => s.setMapLayerPrefs);
+  const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
+  const resetMapLayerPrefs = useAppStore((s) => s.resetMapLayerPrefs);
   const selectedAirportId = useAppStore((s) => s.selectedAirportId);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
+  const routePairModalTarget = useAppStore((s) => s.routePairModalTarget);
+  const hoveredRoutePairKey = useAppStore((s) => s.hoveredRoutePairKey);
+  const setHoveredRoutePairKey = useAppStore((s) => s.setHoveredRoutePairKey);
+  const openAirportModal = useAppStore((s) => s.openAirportModal);
+  const openRoutePairModal = useAppStore((s) => s.openRoutePairModal);
+  const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const accentPreset = useAppStore((s) => s.accentPreset);
   const customAccentHex = useAppStore((s) => s.customAccentHex);
   const mapPickSession = useAppStore((s) => s.mapPickSession);
   const pickAirportInMapSession = useAppStore((s) => s.pickAirportInMapSession);
   const focusAirportInMapSession = useAppStore((s) => s.focusAirportInMapSession);
+
+  const [chooserState, setChooserState] = useState<ChooserState | null>(null);
 
   const activeAccentHex = useMemo(
     () => resolveAccentTokens(accentPreset, customAccentHex).hex,
@@ -69,13 +91,18 @@ export function WorldMapScreen({
   const cameraControllerRef = useRef<MapCameraController | null>(null);
 
   const airportsQuery = useAirportsQuery(world?.worldId ?? null, world?.stateVersion);
-  const routesQuery = useRoutesQuery(world?.worldId ?? null, world?.stateVersion, 'public');
+  const routePairsQuery = useRoutePairsQuery(
+    world?.worldId ?? null,
+    world?.stateVersion,
+    world?.planQueueRevision ?? 0,
+  );
   const fleetQuery = useFleetQuery(world?.worldId ?? null, world?.stateVersion);
 
   const rawAirports = useMemo(
     () => (world ? (airportsQuery.data?.airports ?? []) : preWorldAirports),
     [airportsQuery.data?.airports, preWorldAirports, world],
   );
+  const rawAirportById = useMemo(() => getAirportByIdMap(rawAirports), [rawAirports]);
 
   const fleet = fleetQuery.data?.fleet;
   const baseAirportIds = useMemo(() => {
@@ -102,6 +129,11 @@ export function WorldMapScreen({
     return counts;
   }, [world]);
 
+  const rivalOrder = useMemo(
+    () => (world ? world.rivals.map((r) => r.id) : []),
+    [world],
+  );
+
   const mapAirports: readonly MapAirportView[] = useMemo(() => {
     return rawAirports.map((ap) => ({
       id: ap.id,
@@ -120,98 +152,46 @@ export function WorldMapScreen({
     }));
   }, [rawAirports, baseAirportIds]);
 
-  const airportById = useMemo(() => {
-    const map = new Map<string, MapAirportView>();
-    for (const ap of mapAirports) {
-      map.set(ap.id, ap);
-    }
-    return map;
-  }, [mapAirports]);
+  const airportById = useMemo(() => getAirportByIdMap(mapAirports), [mapAirports]);
 
-  const committedRoutes: readonly MapRouteView[] = useMemo(() => {
-    if (!world) return EMPTY_ROUTES;
-    const services = routesQuery.data?.services ?? [];
-    const results: MapRouteView[] = [];
-    for (const svc of services) {
-      if (svc.lifecycle === 'discontinued') continue;
-      const isOwn = svc.airlineId === world.playerAirlineId;
-      if (mapRouteFilter === 'own' && !isOwn) continue;
-      if (mapRouteFilter === 'rivals' && isOwn) continue;
-      const orig = airportById.get(svc.originId);
-      const dest = airportById.get(svc.destinationId);
-      if (!orig || !dest) continue;
-      results.push({
-        id: svc.id,
-        originId: svc.originId,
-        destinationId: svc.destinationId,
-        origin: { lon: orig.lon, lat: orig.lat },
-        destination: { lon: dest.lon, lat: dest.lat },
-        isPlayerOwned: isOwn,
-        active: true,
-      });
-    }
-    return results;
-  }, [routesQuery.data?.services, airportById, mapRouteFilter, world]);
+  const draftPreviewPairs = useMemo(() => {
+    if (!mapPickSession) return EMPTY_DRAFT_PREVIEW;
+    const pairs = buildMapPickPreviewLegPairs(mapPickSession);
+    return pairs.length > 0 ? pairs : EMPTY_DRAFT_PREVIEW;
+  }, [mapPickSession]);
 
-  // Temporary dotted great-circle preview arcs during origin_destination / stop_chain map-pick
-  const effectiveMapRoutes: readonly MapRouteView[] = useMemo(() => {
-    if (!mapPickSession) {
-      return committedRoutes;
-    }
-    const previewPairs = buildMapPickPreviewLegPairs(mapPickSession);
-    if (previewPairs.length === 0) {
-      return committedRoutes;
-    }
-    const [accR, accG, accB] = parseMapHexToRgb(activeAccentHex);
-    const previewRoutes: MapRouteView[] = [];
-    for (let i = 0; i < previewPairs.length; i += 1) {
-      const pair = previewPairs[i];
-      if (!pair) continue;
-      const orig = airportById.get(pair[0]);
-      const dest = airportById.get(pair[1]);
-      if (!orig || !dest) continue;
-      previewRoutes.push({
-        id: `map-pick-preview-${String(i)}-${orig.id}-${dest.id}`,
-        originId: orig.id,
-        destinationId: dest.id,
-        origin: { lon: orig.lon, lat: orig.lat },
-        destination: { lon: dest.lon, lat: dest.lat },
-        isPlayerOwned: true,
-        active: true,
-        style: 'dotted',
-        colorRgba: [accR, accG, accB, 255],
-      });
-    }
-    if (previewRoutes.length === 0) {
-      return committedRoutes;
-    }
-    return [...committedRoutes, ...previewRoutes];
-  }, [activeAccentHex, airportById, committedRoutes, mapPickSession]);
+  const partitionedRouteLayers = useMemo(() => {
+    return partitionMapRoutePairs({
+      routePairs: world ? (routePairsQuery.data?.pairs ?? []) : [],
+      airportById,
+      preferences: mapLayerPrefs,
+      accentColorHex: activeAccentHex,
+      selectedPairKey: routePairModalTarget?.pairKey ?? null,
+      hoveredPairKey: hoveredRoutePairKey,
+      draftPreviewPairs,
+      rivalOrder,
+    });
+  }, [
+    activeAccentHex,
+    airportById,
+    draftPreviewPairs,
+    hoveredRoutePairKey,
+    mapLayerPrefs,
+    rivalOrder,
+    routePairModalTarget?.pairKey,
+    routePairsQuery.data?.pairs,
+    world,
+  ]);
 
-  const mapFlights: readonly MapFlightView[] = useMemo(() => {
-    if (!world) return EMPTY_FLIGHTS;
-    const occurrences = routesQuery.data?.occurrences ?? [];
-    const results: MapFlightView[] = [];
-    for (const occ of occurrences) {
-      const isOwn = occ.operatingAirlineId === world.playerAirlineId;
-      if (mapRouteFilter === 'own' && !isOwn) continue;
-      if (mapRouteFilter === 'rivals' && isOwn) continue;
-      const orig = airportById.get(occ.originId);
-      const dest = airportById.get(occ.destinationId);
-      if (!orig || !dest) continue;
-      results.push({
-        id: occ.id,
-        serviceId: occ.serviceId,
-        origin: { lon: orig.lon, lat: orig.lat },
-        destination: { lon: dest.lon, lat: dest.lat },
-        departureMinute: occ.departureMinute,
-        arrivalMinute: occ.arrivalMinute,
-        isPlayerOwned: isOwn,
-        status: 'airborne',
-      });
-    }
-    return results;
-  }, [routesQuery.data?.occurrences, airportById, mapRouteFilter, world]);
+  const eligibleRoutePairs: readonly PartitionedRoutePair[] = useMemo(() => {
+    return [
+      ...partitionedRouteLayers.selected,
+      ...partitionedRouteLayers.ownCommitted,
+      ...partitionedRouteLayers.ownQueued,
+      ...partitionedRouteLayers.partner,
+      ...partitionedRouteLayers.rivalHighlighted,
+    ];
+  }, [partitionedRouteLayers]);
 
   const isMapPickActive = mapPickSession !== null;
   const effectiveSelectedAirportId: AirportId | null = isMapPickActive
@@ -223,13 +203,9 @@ export function WorldMapScreen({
   const selectedAirport = effectiveSelectedAirportId
     ? (airportById.get(effectiveSelectedAirportId) ?? null)
     : null;
-  const selectedRawAirport = useMemo(
-    () =>
-      effectiveSelectedAirportId
-        ? (rawAirports.find((ap) => ap.id === effectiveSelectedAirportId) ?? null)
-        : null,
-    [effectiveSelectedAirportId, rawAirports],
-  );
+  const selectedRawAirport = effectiveSelectedAirportId
+    ? (rawAirportById.get(effectiveSelectedAirportId) ?? null)
+    : null;
   const selectedPlateau = selectedRawAirport
     ? resolveAirportPlateauCategory(selectedRawAirport)
     : null;
@@ -248,19 +224,54 @@ export function WorldMapScreen({
 
   const handleSelectAirportOnCanvas = useCallback(
     (airportId: AirportId | null) => {
+      setChooserState(null);
+      setHoveredRoutePairKey(null);
       if (useAppStore.getState().mapPickSession !== null) {
         if (airportId !== null) {
           pickAirportInMapSession(airportId);
         }
         return;
       }
-      setSelectedAirportId(airportId);
+      if (airportId !== null) {
+        openAirportModal(airportId);
+      } else {
+        setSelectedAirportId(null);
+      }
     },
-    [pickAirportInMapSession, setSelectedAirportId],
+    [openAirportModal, pickAirportInMapSession, setHoveredRoutePairKey, setSelectedAirportId],
+  );
+
+  const handlePickRoutePairsOnCanvas = useCallback(
+    (result: MapRoutePickResult) => {
+      if (useAppStore.getState().mapPickSession !== null) {
+        return;
+      }
+      if (result.candidates.length === 0) {
+        setChooserState(null);
+        setHoveredRoutePairKey(null);
+        return;
+      }
+      if (result.candidates.length === 1) {
+        const only = result.candidates[0];
+        setChooserState(null);
+        setHoveredRoutePairKey(null);
+        if (only) {
+          openRoutePairModal(only.airportAId, only.airportBId);
+        }
+        return;
+      }
+      setChooserState({
+        candidates: result.candidates,
+        anchorX: result.clientX,
+        anchorY: result.clientY,
+      });
+    },
+    [openRoutePairModal, setHoveredRoutePairKey],
   );
 
   const handleFocusAirport = useCallback(
     (airport: MapAirportView) => {
+      setChooserState(null);
       if (useAppStore.getState().mapPickSession !== null) {
         focusAirportInMapSession(airport.id);
       } else {
@@ -283,9 +294,11 @@ export function WorldMapScreen({
         }`}
       >
         <WorldMapCanvas
+          catalogId={world?.catalogId ?? 'default'}
           airports={mapAirports}
-          routes={effectiveMapRoutes}
-          flights={mapFlights}
+          routes={EMPTY_ROUTES}
+          partitionedRouteLayers={partitionedRouteLayers}
+          flights={EMPTY_FLIGHTS}
           simMinute={world?.simMinute ?? 0}
           projection={mapProjection}
           locale={locale}
@@ -298,6 +311,7 @@ export function WorldMapScreen({
           suspended={suspended}
           fullViewport
           onSelectAirport={handleSelectAirportOnCanvas}
+          onPickRoutePairs={handlePickRoutePairsOnCanvas}
           onControllerReady={handleControllerReady}
         />
       </div>
@@ -309,6 +323,24 @@ export function WorldMapScreen({
           baseAirportIds={baseAirportIds}
           locale={locale}
           onFocusAirport={handleFocusAirport}
+        />
+      )}
+
+      {/* Cursor-Adjacent Nearby Crossing-Arc Chooser */}
+      {!suspended && !isMapPickActive && !dimmed && chooserState && (
+        <NearbyPairChooser
+          candidates={chooserState.candidates}
+          anchorX={chooserState.anchorX}
+          anchorY={chooserState.anchorY}
+          airportById={airportById}
+          onHoverPair={setHoveredRoutePairKey}
+          onSelectPair={(a, b) => {
+            setChooserState(null);
+            openRoutePairModal(a, b);
+          }}
+          onClose={() => {
+            setChooserState(null);
+          }}
         />
       )}
 
@@ -325,18 +357,26 @@ export function WorldMapScreen({
             locale={locale}
             projection={mapProjection}
             labelMode={mapLabelMode}
-            routeFilter={mapRouteFilter}
+            layerPrefs={mapLayerPrefs}
+            rivals={world?.rivals ?? []}
+            eligibleRoutePairs={eligibleRoutePairs}
             pickMode={isMapPickActive}
             onSetProjection={setMapProjection}
             onSetLabelMode={setMapLabelMode}
-            onSetRouteFilter={setMapRouteFilter}
+            onSetLayerPrefs={setMapLayerPrefs}
+            onToggleHighlightedRival={toggleHighlightedRival}
+            onResetLayerPrefs={resetMapLayerPrefs}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
             onFocusAirport={handleFocusAirport}
+            onOpenRoutePair={(a, b) => {
+              setChooserState(null);
+              openRoutePairModal(a, b);
+            }}
           />
 
           {!isMapPickActive && world && (
-            <div className="pointer-events-none absolute bottom-3 left-3 z-20 max-w-[min(34rem,calc(100vw-1.5rem))]">
+            <div className="pointer-events-none absolute bottom-3 left-3 z-20 max-w-[min(40rem,calc(100vw-1.5rem))]">
               <div
                 data-testid="live-map-selection-bar"
                 className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-2 text-xs text-[var(--text-primary)] shadow-xl"
@@ -387,16 +427,38 @@ export function WorldMapScreen({
                 )}
 
                 {selectedAirport && (
-                  <button
-                    type="button"
-                    data-testid="live-map-inspect-market-btn"
-                    onClick={() => {
-                      setActiveScreen('airports');
-                    }}
-                    className="at-accent-outline rounded border px-2.5 py-0.5 text-xs font-medium"
-                  >
-                    {t('map.inspectMarketAction')}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      data-testid="live-map-open-airport-modal-btn"
+                      onClick={() => {
+                        openAirportModal(selectedAirport.id);
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                    >
+                      {t('airportModal.inspectAirportAction')}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="live-map-create-service-btn"
+                      onClick={() => {
+                        openCreateServiceModal({ originId: selectedAirport.id });
+                      }}
+                      className="at-accent-btn rounded px-2.5 py-0.5 text-xs font-semibold"
+                    >
+                      {t('airportModal.createServiceAction')}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="live-map-inspect-market-btn"
+                      onClick={() => {
+                        setActiveScreen('airports');
+                      }}
+                      className="at-accent-outline rounded border px-2.5 py-0.5 text-xs font-medium"
+                    >
+                      {t('map.inspectMarketAction')}
+                    </button>
+                  </>
                 )}
               </div>
             </div>

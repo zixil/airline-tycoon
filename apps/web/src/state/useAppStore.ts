@@ -1,13 +1,21 @@
-import type {
-  AircraftCabinConfig,
-  AircraftId,
-  AirportId,
-  ApiErrorEnvelope,
-  Difficulty,
-  JobId,
-  WorldId,
+import {
+  buildGeographicPairKey,
+  normalizeGeographicPair,
+  type AircraftCabinConfig,
+  type AircraftId,
+  type AirlineId,
+  type AirportId,
+  type ApiErrorEnvelope,
+  type Difficulty,
+  type JobId,
+  type WorldId,
 } from '@airline-tycoon/shared';
 import { create } from 'zustand';
+import {
+  DEFAULT_MAP_LAYER_PREFERENCES,
+  clampRivalOpacity,
+  type MapRouteLayerPreferences,
+} from '../map/routePairs.js';
 import type { MapLabelMode, MapProjectionMode } from '../map/types.js';
 import {
   ACCENT_PRESETS,
@@ -30,6 +38,7 @@ import {
 
 const MAP_PROJECTION_STORAGE_KEY = 'airline-tycoon.mapProjection';
 const MAP_LABEL_MODE_STORAGE_KEY = 'airline-tycoon.mapLabelMode';
+const MAP_LAYER_PREFS_STORAGE_KEY = 'airline-tycoon.mapLayerPrefs';
 const THEME_STORAGE_KEY = 'airline-tycoon.theme';
 const ACCENT_PRESET_STORAGE_KEY = 'airline-tycoon.accentPreset';
 const CUSTOM_ACCENT_STORAGE_KEY = 'airline-tycoon.customAccentHex';
@@ -84,6 +93,36 @@ function readPersistedMapProjection(): MapProjectionMode {
 function readPersistedMapLabelMode(): MapLabelMode {
   const raw = safeReadStorage(MAP_LABEL_MODE_STORAGE_KEY);
   return isValidMapLabelMode(raw) ? raw : 'city';
+}
+
+function readPersistedMapLayerPrefs(): MapRouteLayerPreferences {
+  const raw = safeReadStorage(MAP_LAYER_PREFS_STORAGE_KEY);
+  if (!raw) return DEFAULT_MAP_LAYER_PREFERENCES;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return DEFAULT_MAP_LAYER_PREFERENCES;
+    }
+    const rec = parsed as Record<string, unknown>;
+    return {
+      showOwn: typeof rec.showOwn === 'boolean' ? rec.showOwn : true,
+      showPartner: typeof rec.showPartner === 'boolean' ? rec.showPartner : true,
+      showRival: typeof rec.showRival === 'boolean' ? rec.showRival : true,
+      highlightedRivalIds: Array.isArray(rec.highlightedRivalIds)
+        ? rec.highlightedRivalIds.filter((v): v is AirlineId => typeof v === 'string' && v.length > 0)
+        : [],
+      rivalOpacity:
+        typeof rec.rivalOpacity === 'number'
+          ? clampRivalOpacity(rec.rivalOpacity)
+          : DEFAULT_MAP_LAYER_PREFERENCES.rivalOpacity,
+    };
+  } catch {
+    return DEFAULT_MAP_LAYER_PREFERENCES;
+  }
+}
+
+function persistMapLayerPrefs(prefs: MapRouteLayerPreferences): void {
+  safeWriteStorage(MAP_LAYER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
 }
 
 function readPersistedTheme(): UiThemeId {
@@ -205,6 +244,17 @@ export interface StartMapPickInput {
   readonly returnFocusElement?: HTMLElement | null;
 }
 
+export interface RoutePairModalTarget {
+  readonly pairKey: string;
+  readonly airportAId: AirportId;
+  readonly airportBId: AirportId;
+}
+
+export interface CreateServiceModalTarget {
+  readonly originId: AirportId | null;
+  readonly destinationId: AirportId | null;
+}
+
 export interface AppUiState {
   readonly mainMenuView: MainMenuSubView;
   readonly activeScreen: AppScreenId;
@@ -214,6 +264,11 @@ export interface AppUiState {
   readonly mapProjection: MapProjectionMode;
   readonly mapLabelMode: MapLabelMode;
   readonly mapRouteFilter: MapRouteFilter;
+  readonly mapLayerPrefs: MapRouteLayerPreferences;
+  readonly airportModalAirportId: AirportId | null;
+  readonly routePairModalTarget: RoutePairModalTarget | null;
+  readonly createServiceModalTarget: CreateServiceModalTarget | null;
+  readonly hoveredRoutePairKey: string | null;
   readonly theme: UiThemeId;
   readonly accentPreset: AccentPresetId;
   readonly customAccentHex: string;
@@ -238,6 +293,16 @@ export interface AppUiState {
   setMapProjection: (projection: MapProjectionMode) => void;
   setMapLabelMode: (mode: MapLabelMode) => void;
   setMapRouteFilter: (filter: MapRouteFilter) => void;
+  setMapLayerPrefs: (patch: Partial<MapRouteLayerPreferences>) => void;
+  toggleHighlightedRival: (airlineId: AirlineId) => void;
+  resetMapLayerPrefs: () => void;
+  openAirportModal: (airportId: AirportId) => void;
+  closeAirportModal: () => void;
+  openRoutePairModal: (airportAId: AirportId, airportBId: AirportId) => void;
+  closeRoutePairModal: () => void;
+  openCreateServiceModal: (target?: Partial<CreateServiceModalTarget>) => void;
+  closeCreateServiceModal: () => void;
+  setHoveredRoutePairKey: (pairKey: string | null) => void;
   setTheme: (theme: UiThemeId) => void;
   setAccentPreset: (preset: AccentPresetId) => void;
   setCustomAccentHex: (hex: string) => void;
@@ -340,6 +405,11 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   mapProjection: readPersistedMapProjection(),
   mapLabelMode: readPersistedMapLabelMode(),
   mapRouteFilter: 'all',
+  mapLayerPrefs: readPersistedMapLayerPrefs(),
+  airportModalAirportId: null,
+  routePairModalTarget: null,
+  createServiceModalTarget: null,
+  hoveredRoutePairKey: null,
   theme: readPersistedTheme(),
   accentPreset: readPersistedAccentPreset(),
   customAccentHex: readPersistedCustomAccentHex(),
@@ -369,6 +439,10 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       suspendedForMapPick: false,
       mapPickSession: null,
       mapPickFeedback: null,
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+      hoveredRoutePairKey: null,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -383,6 +457,10 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       suspendedForMapPick: false,
       mapPickSession: null,
       mapPickFeedback: null,
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+      hoveredRoutePairKey: null,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -404,6 +482,81 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   },
   setMapRouteFilter: (mapRouteFilter) => {
     set({ mapRouteFilter });
+  },
+  setMapLayerPrefs: (patch) => {
+    set((state) => {
+      const next: MapRouteLayerPreferences = {
+        ...state.mapLayerPrefs,
+        ...patch,
+        ...(patch.rivalOpacity !== undefined
+          ? { rivalOpacity: clampRivalOpacity(patch.rivalOpacity) }
+          : {}),
+      };
+      persistMapLayerPrefs(next);
+      return { mapLayerPrefs: next };
+    });
+  },
+  toggleHighlightedRival: (airlineId) => {
+    set((state) => {
+      const exists = state.mapLayerPrefs.highlightedRivalIds.includes(airlineId);
+      const nextHighlighted = exists
+        ? state.mapLayerPrefs.highlightedRivalIds.filter((id) => id !== airlineId)
+        : [...state.mapLayerPrefs.highlightedRivalIds, airlineId];
+      const next: MapRouteLayerPreferences = {
+        ...state.mapLayerPrefs,
+        highlightedRivalIds: nextHighlighted,
+      };
+      persistMapLayerPrefs(next);
+      return { mapLayerPrefs: next };
+    });
+  },
+  resetMapLayerPrefs: () => {
+    persistMapLayerPrefs(DEFAULT_MAP_LAYER_PREFERENCES);
+    set({ mapLayerPrefs: DEFAULT_MAP_LAYER_PREFERENCES });
+  },
+  openAirportModal: (airportId) => {
+    set({
+      selectedAirportId: airportId,
+      airportModalAirportId: airportId,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+    });
+  },
+  closeAirportModal: () => {
+    set({ airportModalAirportId: null });
+  },
+  openRoutePairModal: (airportAId, airportBId) => {
+    if (airportAId === airportBId) return;
+    const [normA, normB] = normalizeGeographicPair(airportAId, airportBId);
+    set({
+      airportModalAirportId: null,
+      createServiceModalTarget: null,
+      hoveredRoutePairKey: null,
+      routePairModalTarget: {
+        pairKey: buildGeographicPairKey(normA, normB),
+        airportAId: normA,
+        airportBId: normB,
+      },
+    });
+  },
+  closeRoutePairModal: () => {
+    set({ routePairModalTarget: null });
+  },
+  openCreateServiceModal: (target) => {
+    set({
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: {
+        originId: target?.originId ?? null,
+        destinationId: target?.destinationId ?? null,
+      },
+    });
+  },
+  closeCreateServiceModal: () => {
+    set({ createServiceModalTarget: null });
+  },
+  setHoveredRoutePairKey: (hoveredRoutePairKey) => {
+    set({ hoveredRoutePairKey });
   },
   setTheme: (theme) => {
     safeWriteStorage(THEME_STORAGE_KEY, theme);
@@ -616,6 +769,10 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       suspendedForMapPick: false,
       mapPickSession: null,
       mapPickFeedback: null,
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+      hoveredRoutePairKey: null,
       recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
       lastError: null,
       staleNoticeVersion: null,
@@ -645,6 +802,10 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       suspendedForMapPick: false,
       mapPickSession: null,
       mapPickFeedback: null,
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+      hoveredRoutePairKey: null,
       recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
       lastError: null,
       staleNoticeVersion: null,

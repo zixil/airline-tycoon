@@ -17,7 +17,9 @@ import {
   ServiceIdSchema,
   ThroughServiceIdSchema,
   WorldIdSchema,
+  type AirportId,
 } from '../ids/index.js';
+import { compareCodepoint } from '../units/index.js';
 import { CommandBatchSchema, ScheduleRevisionSchema } from '../commands/index.js';
 import {
   AircraftCabinConfigSchema,
@@ -844,3 +846,205 @@ export const SystemExitResponseSchema = z.object({
   status: z.literal('exiting'),
 });
 export type SystemExitResponse = z.infer<typeof SystemExitResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Geographic Route-Pair Read Projections & Airport Summary (UI_DESIGN_v0.2.2 P0-4, ADR 0012 §2.4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical unordered geographic pair ordering by UTF-16 codepoint (`airportAId < airportBId`).
+ * Distinct co-terminal airports remain strictly distinct pairs.
+ */
+export function normalizeGeographicPair(
+  a: AirportId,
+  b: AirportId,
+): readonly [AirportId, AirportId] {
+  return compareCodepoint(a, b) <= 0 ? [a, b] : [b, a];
+}
+
+/**
+ * Unambiguous canonical pair key for an unordered geographic pair `{A, B}`.
+ * `|` is forbidden in `AirportId` (`[A-Za-z0-9._:-]`), guaranteeing collision-free keys.
+ */
+export function buildGeographicPairKey(a: AirportId, b: AirportId): string {
+  const [normA, normB] = normalizeGeographicPair(a, b);
+  return `${normA}|${normB}`;
+}
+
+export const RoutePairRelationshipSchema = z.enum(['own', 'partner', 'rival']);
+export type RoutePairRelationship = z.infer<typeof RoutePairRelationshipSchema>;
+
+export const RoutePairDirectionSchema = z.enum(['A_TO_B', 'B_TO_A']);
+export type RoutePairDirection = z.infer<typeof RoutePairDirectionSchema>;
+
+export const RoutePairIndexItemSchema = z.object({
+  pairKey: z.string().min(3),
+  airportAId: AirportIdSchema,
+  airportBId: AirportIdSchema,
+  hasOwnCommitted: z.boolean(),
+  hasOwnQueued: z.boolean(),
+  partnerAirlineIds: z.array(AirlineIdSchema),
+  rivalAirlineIds: z.array(AirlineIdSchema),
+});
+export type RoutePairIndexItem = z.infer<typeof RoutePairIndexItemSchema>;
+
+export const ListRoutePairsResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  planQueueRevision: z.number().int().min(0),
+  pairs: z.array(RoutePairIndexItemSchema),
+});
+export type ListRoutePairsResponse = z.infer<typeof ListRoutePairsResponseSchema>;
+
+export const RoutePairDirectionShareSchema = z.object({
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  relationship: RoutePairRelationshipSchema,
+  marketShareBps: z.number().int().min(0).max(10_000),
+});
+export type RoutePairDirectionShare = z.infer<typeof RoutePairDirectionShareSchema>;
+
+export const RoutePairOwnFinancialsSchema = z.object({
+  legRevenueCents: DecimalBigIntStringSchema,
+  legOperatingCostCents: DecimalBigIntStringSchema,
+  legContributionCents: DecimalBigIntStringSchema,
+});
+export type RoutePairOwnFinancials = z.infer<typeof RoutePairOwnFinancialsSchema>;
+
+export const RoutePairPlannedAircraftRefSchema = z.object({
+  planId: BatchIdSchema,
+  batchRef: z.string().min(1).max(64),
+});
+export type RoutePairPlannedAircraftRef = z.infer<typeof RoutePairPlannedAircraftRefSchema>;
+
+export const RoutePairPendingRevisionRefSchema = z.object({
+  revisionId: RevisionIdSchema,
+  effectiveFromMinute: z.number().int().min(0),
+});
+export type RoutePairPendingRevisionRef = z.infer<typeof RoutePairPendingRevisionRefSchema>;
+
+export const RoutePairQueuedServiceChangeSchema = z.object({
+  batchId: BatchIdSchema,
+  kind: z.enum(['upsert', 'cancel', 'schedule']),
+  fareCents: DecimalBigIntStringSchema.optional(),
+  effectiveFromMinute: z.number().int().min(0).optional(),
+});
+export type RoutePairQueuedServiceChange = z.infer<typeof RoutePairQueuedServiceChangeSchema>;
+
+export const RoutePairOccurrenceItemSchema = z.object({
+  id: OccurrenceIdSchema,
+  departureMinute: z.number().int().min(0),
+  arrivalMinute: z.number().int().min(0),
+  capacity: z.number().int().min(1),
+  aircraftTypeId: AircraftTypeIdSchema,
+  source: z.enum(['committed', 'queued']),
+  /** Strictly own-only; omitted for partners and rivals. */
+  aircraftId: AircraftIdSchema.optional(),
+  plannedAircraft: RoutePairPlannedAircraftRefSchema.optional(),
+  reservedSeats: z.number().int().min(0).optional(),
+  frozen: z.boolean().optional(),
+});
+export type RoutePairOccurrenceItem = z.infer<typeof RoutePairOccurrenceItemSchema>;
+
+export const RoutePairFlightPatternSchema = z.object({
+  patternKey: z.string().min(1),
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  relationship: RoutePairRelationshipSchema,
+  direction: RoutePairDirectionSchema,
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  serviceId: ServiceIdSchema,
+  throughServiceIds: z.array(ThroughServiceIdSchema),
+  aircraftTypeId: AircraftTypeIdSchema,
+  operatingDays: z.array(z.number().int().min(0).max(6)),
+  localDepartureMinuteOfDay: z.number().int().min(0).max(1439),
+  localArrivalMinuteOfDay: z.number().int().min(0).max(1439),
+  localArrivalDayOffset: z.number().int().min(-2).max(4),
+  weeklyFrequency: z.number().int().min(1),
+  capacity: z.number().int().min(1),
+  fareCents: DecimalBigIntStringSchema,
+  maxBoardedPassengers: z.number().int().min(1).nullable(),
+  effectiveFromMinute: z.number().int().min(0).nullable(),
+  lastWeekTraffic: PublicServiceWeeklyTrafficSchema.nullable(),
+  source: z.enum(['committed', 'queued']),
+  /** Strictly own-only; always null/empty for partners and rivals. */
+  aircraftId: AircraftIdSchema.nullable(),
+  plannedAircraft: RoutePairPlannedAircraftRefSchema.nullable(),
+  pendingRevisions: z.array(RoutePairPendingRevisionRefSchema),
+  discontinueEffectiveMinute: z.number().int().min(0).nullable(),
+  ownLastWeekFinancials: RoutePairOwnFinancialsSchema.nullable(),
+  occurrences: z.array(RoutePairOccurrenceItemSchema),
+});
+export type RoutePairFlightPattern = z.infer<typeof RoutePairFlightPatternSchema>;
+
+export const RoutePairServiceSummarySchema = z.object({
+  serviceId: ServiceIdSchema,
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  relationship: RoutePairRelationshipSchema,
+  direction: RoutePairDirectionSchema,
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  throughServiceIds: z.array(ThroughServiceIdSchema),
+  fareCents: DecimalBigIntStringSchema,
+  maxBoardedPassengers: z.number().int().min(1).nullable(),
+  lifecycle: ServiceLifecycleSchema,
+  weeklyFrequency: z.number().int().min(0),
+  aircraftTypeIds: z.array(AircraftTypeIdSchema),
+  effectiveFromMinute: z.number().int().min(0).nullable(),
+  lastWeekTraffic: PublicServiceWeeklyTrafficSchema.nullable(),
+  /** Strictly own-only (or already active public discontinuation). */
+  discontinueEffectiveMinute: z.number().int().min(0).nullable(),
+  isQueuedOnly: z.boolean(),
+  queuedChanges: z.array(RoutePairQueuedServiceChangeSchema),
+  ownLastWeekFinancials: RoutePairOwnFinancialsSchema.nullable(),
+});
+export type RoutePairServiceSummary = z.infer<typeof RoutePairServiceSummarySchema>;
+
+export const RoutePairDetailResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  planQueueRevision: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  nextBoundaryMinute: z.number().int().min(0),
+  pairKey: z.string().min(3),
+  airportAId: AirportIdSchema,
+  airportBId: AirportIdSchema,
+  distanceMeters: z.number().int().min(0),
+  airportA: PublicAirportViewSchema,
+  airportB: PublicAirportViewSchema,
+  demandAtoB: OdDemandCurve24hSchema,
+  demandBtoA: OdDemandCurve24hSchema,
+  marketShare: z.object({
+    latestWeekIndex: z.number().int().min(0).nullable(),
+    aToB: z.array(RoutePairDirectionShareSchema),
+    bToA: z.array(RoutePairDirectionShareSchema),
+  }),
+  totals: z.object({
+    airlineCount: z.number().int().min(0),
+    ownAirlineActive: z.boolean(),
+    partnerAirlineCount: z.number().int().min(0),
+    rivalAirlineCount: z.number().int().min(0),
+    weeklyCommittedFlights: z.number().int().min(0),
+    weeklyQueuedOwnFlights: z.number().int().min(0),
+  }),
+  services: z.array(RoutePairServiceSummarySchema),
+  patterns: z.array(RoutePairFlightPatternSchema),
+});
+export type RoutePairDetailResponse = z.infer<typeof RoutePairDetailResponseSchema>;
+
+export const AirportSummaryResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  planQueueRevision: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  airport: PublicAirportViewSchema,
+  slotCurve: AirportSlotCurve24hSchema,
+  outboundDemandCurve: z.object({
+    utcOffsetMinutes: z.number().int().min(-720).max(840),
+    weeklyPotentialDemand: DecimalBigIntStringSchema,
+    hourly: z.array(LocalHourDemandPointSchema).length(24),
+  }),
+  peak60MinMovements: z.number().int().min(0),
+  peak15MinMovements: z.number().int().min(0),
+  totalWeeklyMovements: z.number().int().min(0),
+});
+export type AirportSummaryResponse = z.infer<typeof AirportSummaryResponseSchema>;

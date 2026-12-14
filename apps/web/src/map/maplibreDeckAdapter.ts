@@ -37,6 +37,16 @@ import {
   selectVisibleCountryLabels,
   type VisibleCountryLabelDatum,
 } from './offlineBasemap.js';
+import {
+  PairArcGeometryCache,
+  orderPickedRoutePairCandidates,
+  pointToSegmentDistancePx,
+  type MapRouteBaseRelationship,
+  type MapRoutePairTier,
+  type PartitionedRouteLayers,
+  type PartitionedRoutePair,
+  type PickedRoutePairCandidate,
+} from './routePairs.js';
 import type {
   CardinalProbeScreenMeasurement,
   InterpolatedFlightPosition,
@@ -47,16 +57,34 @@ import type {
   MapProjectionMode,
   MapRendererAdapter,
   MapRendererProps,
+  MapRouteLayerDebugSnapshot,
   MapRouteView,
   MapRuntimeTelemetry,
 } from './types.js';
 
 interface PrecomputedRouteSegment {
   readonly id: string;
+  readonly pairKey?: string;
+  readonly airportAId?: AirportId;
+  readonly airportBId?: AirportId;
+  readonly tier?: MapRoutePairTier;
+  readonly baseRelationship?: MapRouteBaseRelationship;
   readonly path: readonly (readonly [number, number, number])[];
   readonly color: [number, number, number, number];
   readonly width: number;
 }
+
+const ROUTE_PICK_RADIUS_PX = 5;
+
+const ROUTE_LAYER_IDS = {
+  rivalOrdinary: 'route-pairs-rival-ordinary',
+  partner: 'route-pairs-partner',
+  rivalHighlighted: 'route-pairs-rival-highlighted',
+  ownQueued: 'route-pairs-own-queued',
+  ownCommitted: 'route-pairs-own-committed',
+  selected: 'route-pairs-selected',
+  draftPreview: 'route-pairs-draft-preview',
+} as const;
 
 interface PositionedFlightDatum extends InterpolatedFlightPosition {
   readonly iconAngleDeg: number;
@@ -240,12 +268,21 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private airplaneAtlasUrl = '';
 
   private cachedRoutesRef: readonly MapRouteView[] | null = null;
+  private cachedPartitionedRef: PartitionedRouteLayers | null | undefined = undefined;
+  private cachedRoutesCatalogId = 'default';
   private cachedRoutesProjection: MapProjectionMode | null = null;
   private cachedRoutesAccentHex = '';
   private cachedAccentHex = '#C9A66B';
   private cachedActiveRouteEndpointIds: ReadonlySet<string> = new Set();
   private cachedRouteSegments: readonly PrecomputedRouteSegment[] = [];
-  private cachedRouteLayer: PathLayer<PrecomputedRouteSegment> | null = null;
+  private cachedRouteLayers: readonly PathLayer<PrecomputedRouteSegment>[] = [];
+  private cachedPickableRouteLayerIds: readonly string[] = [];
+  private cachedRouteSegmentsByPairKey = new Map<string, readonly PrecomputedRouteSegment[]>();
+  private cachedPairCountsByLayer: Record<string, number> = {};
+  private cachedDashedPairKeys: readonly string[] = [];
+  private cachedTotalUniquePairs = 0;
+  private routeBufferRebuildCount = 0;
+  private readonly pairGeometryCache = new PairArcGeometryCache();
   private cachedAirportsRef: readonly MapAirportView[] | null = null;
   private airportsRefVersion = 0;
   private cachedAirportsSourceKey = '';
@@ -392,7 +429,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleAirportMouseMove = (evt: MapMouseEvent): void => {
-    if (this.suspended || !this.map || !this.styleLoaded) {
+    if (this.suspended || !this.map || !this.styleLoaded || this.map.isMoving()) {
       return;
     }
     const features = this.map.queryRenderedFeatures(evt.point, {
@@ -425,18 +462,35 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   };
 
   private readonly handleAirportClick = (evt: MapMouseEvent): void => {
-    if (this.suspended || !this.map || !this.props?.onSelectAirport) {
+    if (this.suspended || !this.map) {
       return;
     }
+    // Strict click priority: visible airport dots always take precedence over route arcs (UI_DESIGN_v0.2.2 §4.5).
     const features = this.map.queryRenderedFeatures(evt.point, {
       layers: [AIRPORT_POINT_LAYER_ID],
     });
     const pickedId = pickTopVisibleAirportId(features, this.map.getZoom());
     if (pickedId !== null) {
-      this.props.onSelectAirport(pickedId as AirportId);
-    } else {
-      this.props.onSelectAirport(null);
+      this.props?.onSelectAirport?.(pickedId as AirportId);
+      return;
     }
+
+    if (this.props?.onPickRoutePairs && this.cachedPickableRouteLayerIds.length > 0) {
+      const candidates = this.pickRoutePairsAtPoint(evt.point.x, evt.point.y);
+      const origEvent = evt.originalEvent as { readonly clientX?: number; readonly clientY?: number } | undefined;
+      this.props.onPickRoutePairs({
+        candidates,
+        pointX: evt.point.x,
+        pointY: evt.point.y,
+        clientX: typeof origEvent?.clientX === 'number' ? origEvent.clientX : evt.point.x,
+        clientY: typeof origEvent?.clientY === 'number' ? origEvent.clientY : evt.point.y,
+      });
+      if (candidates.length > 0) {
+        return;
+      }
+    }
+
+    this.props?.onSelectAirport?.(null);
   };
 
   public mount(container: HTMLElement, initialProps: MapRendererProps): void {
@@ -464,7 +518,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
     this.airplaneAtlasUrl = createOfflineAirplaneAtlasDataUrl();
     this.cachedAccentHex = buildAirportHubHaloStrokeColor(initialProps.accentColorHex);
-    this.precomputeRoutesIfNeeded(initialProps.routes, initialProps.projection, this.cachedAccentHex);
+    this.precomputeRoutesIfNeeded(
+      initialProps.routes,
+      initialProps.partitionedRouteLayers,
+      initialProps.catalogId ?? 'default',
+      initialProps.projection,
+      this.cachedAccentHex,
+    );
     this.cachedAirportsRef = initialProps.airports;
     this.cachedCityIndex = buildMultiAirportCityIndex(initialProps.airports);
     this.ensureDotMinZoomsUpToDate(initialProps);
@@ -551,8 +611,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const nextSuspended = nextProps.suspended ?? false;
     const visualPropsChanged =
       prevProps === null ||
+      prevProps.catalogId !== nextProps.catalogId ||
       prevProps.airports !== nextProps.airports ||
       prevProps.routes !== nextProps.routes ||
+      prevProps.partitionedRouteLayers !== nextProps.partitionedRouteLayers ||
       prevProps.flights !== nextProps.flights ||
       prevProps.simMinute !== nextProps.simMinute ||
       prevProps.projection !== nextProps.projection ||
@@ -631,7 +693,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
 
     const nextAccentHex = buildAirportHubHaloStrokeColor(nextProps.accentColorHex);
-    this.precomputeRoutesIfNeeded(nextProps.routes, nextProps.projection, nextAccentHex);
+    this.precomputeRoutesIfNeeded(
+      nextProps.routes,
+      nextProps.partitionedRouteLayers,
+      nextProps.catalogId ?? 'default',
+      nextProps.projection,
+      nextAccentHex,
+    );
 
     if (this.cachedAirportsRef !== nextProps.airports) {
       this.cachedAirportsRef = nextProps.airports;
@@ -708,7 +776,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       return;
     }
     if (this.props) {
-      this.precomputeRoutesIfNeeded(this.props.routes, mode, this.cachedAccentHex);
+      this.precomputeRoutesIfNeeded(
+        this.props.routes,
+        this.props.partitionedRouteLayers,
+        this.props.catalogId ?? 'default',
+        mode,
+        this.cachedAccentHex,
+      );
     }
     if (this.map && this.styleLoaded) {
       this.isMapIdle = false;
@@ -783,6 +857,109 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.lastFrameMs = 0;
   }
 
+  public projectGeoPoint(
+    lon: number,
+    lat: number,
+  ): { readonly x: number; readonly y: number; readonly visibleHemisphere: boolean } | null {
+    if (!this.map) return null;
+    const p = projectToScreen(this.map, lon, lat);
+    const visibleHemisphere = computeHemisphereVisibility(this.map, this.projection, lon, lat);
+    return {
+      x: Math.round(p.x * 100) / 100,
+      y: Math.round(p.y * 100) / 100,
+      visibleHemisphere,
+    };
+  }
+
+  public getRouteLayerSnapshot(): MapRouteLayerDebugSnapshot {
+    const cacheStats = this.pairGeometryCache.getStats();
+    return {
+      layerIds: this.cachedRouteLayers.map((l) => l.id),
+      pickableLayerIds: [...this.cachedPickableRouteLayerIds],
+      pairCountsByLayer: { ...this.cachedPairCountsByLayer },
+      totalUniquePairs: this.cachedTotalUniquePairs,
+      dashedPairKeys: [...this.cachedDashedPairKeys],
+      routeBufferRebuildCount: this.routeBufferRebuildCount,
+      geometryCacheSize: cacheStats.size,
+      geometryComputeCount: cacheStats.computeCount,
+    };
+  }
+
+  private computeMinScreenDistanceToPairPx(pairKey: string, px: number, py: number): number {
+    if (!this.map) return Number.POSITIVE_INFINITY;
+    const segs = this.cachedRouteSegmentsByPairKey.get(pairKey);
+    if (!segs || segs.length === 0) return Number.POSITIVE_INFINITY;
+
+    let minDist = Number.POSITIVE_INFINITY;
+    for (const seg of segs) {
+      const path = seg.path;
+      for (let i = 0; i + 1 < path.length; i += 1) {
+        const a = path[i];
+        const b = path[i + 1];
+        if (!a || !b) continue;
+        if (
+          this.projection === 'globe' &&
+          !computeHemisphereVisibility(this.map, this.projection, a[0], a[1]) &&
+          !computeHemisphereVisibility(this.map, this.projection, b[0], b[1])
+        ) {
+          continue;
+        }
+        const pa = projectToScreen(this.map, a[0], a[1]);
+        const pb = projectToScreen(this.map, b[0], b[1]);
+        const d = pointToSegmentDistancePx(px, py, pa.x, pa.y, pb.x, pb.y);
+        if (d < minDist) {
+          minDist = d;
+        }
+      }
+    }
+    return minDist;
+  }
+
+  public pickRoutePairsAtPoint(x: number, y: number): readonly PickedRoutePairCandidate[] {
+    if (!this.map || !this.overlay || this.cachedPickableRouteLayerIds.length === 0) {
+      return [];
+    }
+
+    const rawCandidates: PickedRoutePairCandidate[] = [];
+    if (typeof this.overlay.pickMultipleObjects === 'function') {
+      try {
+        const picks = this.overlay.pickMultipleObjects({
+          x,
+          y,
+          radius: ROUTE_PICK_RADIUS_PX,
+          layerIds: [...this.cachedPickableRouteLayerIds],
+          depth: 20,
+        });
+        const seen = new Set<string>();
+        for (const info of picks) {
+          const obj = info.object as PrecomputedRouteSegment | undefined;
+          if (!obj?.pairKey || !obj.airportAId || !obj.airportBId || !obj.tier || !obj.baseRelationship) {
+            continue;
+          }
+          if (obj.tier === 'rival_ordinary' || obj.tier === 'draft_preview') continue;
+          if (seen.has(obj.pairKey)) continue;
+          seen.add(obj.pairKey);
+          const dist = this.computeMinScreenDistanceToPairPx(obj.pairKey, x, y);
+          if (this.projection === 'globe' && !Number.isFinite(dist)) {
+            continue;
+          }
+          rawCandidates.push({
+            pairKey: obj.pairKey,
+            airportAId: obj.airportAId,
+            airportBId: obj.airportBId,
+            tier: obj.tier,
+            baseRelationship: obj.baseRelationship,
+            distancePx: Number.isFinite(dist) ? dist : ROUTE_PICK_RADIUS_PX,
+          });
+        }
+      } catch {
+        // Fallback below if GPU picking context is unavailable (e.g., headless mock)
+      }
+    }
+
+    return orderPickedRoutePairCandidates(rawCandidates);
+  }
+
   public measureCardinalProbes(): readonly CardinalProbeScreenMeasurement[] {
     if (!this.map || !this.props) {
       return [];
@@ -842,8 +1019,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       webglAntialiasActual: this.webglAntialiasActual,
       webglRenderer: this.webglRenderer,
       airportCount: this.props?.airports.length ?? 0,
-      routeCount: this.props?.routes.length ?? 0,
+      routeCount:
+        this.props?.partitionedRouteLayers !== undefined &&
+        this.props.partitionedRouteLayers !== null
+          ? this.cachedTotalUniquePairs
+          : (this.props?.routes.length ?? 0),
       routeSegmentCount: this.cachedRouteSegments.length,
+      routeBufferRebuildCount: this.routeBufferRebuildCount,
       activeFlightCount: this.lastInterpolatedFlights.length,
       domAirportMarkerCount: 0,
       frameCount: this.frameCount,
@@ -1001,22 +1183,215 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
   }
 
+  private buildSegmentsForPairs(
+    pairs: readonly PartitionedRoutePair[],
+    catalogId: string,
+    projection: MapProjectionMode,
+    isDense: boolean,
+  ): PrecomputedRouteSegment[] {
+    const out: PrecomputedRouteSegment[] = [];
+    for (const pair of pairs) {
+      const parts = this.pairGeometryCache.getSegments({
+        catalogId,
+        pairKey: pair.pairKey,
+        origin: pair.origin,
+        destination: pair.destination,
+        projection,
+        lineStyle: pair.lineStyle,
+        isDense,
+      });
+      const rgba: [number, number, number, number] = [
+        pair.colorRgba[0],
+        pair.colorRgba[1],
+        pair.colorRgba[2],
+        pair.colorRgba[3],
+      ];
+      const pairSegs: PrecomputedRouteSegment[] = [];
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        if (!part || part.length < 2) continue;
+        const seg: PrecomputedRouteSegment = {
+          id: `${pair.tier}:${pair.pairKey}#${String(i)}`,
+          pairKey: pair.pairKey,
+          airportAId: pair.airportAId,
+          airportBId: pair.airportBId,
+          tier: pair.tier,
+          baseRelationship: pair.baseRelationship,
+          path: part,
+          color: rgba,
+          width: pair.widthPx,
+        };
+        out.push(seg);
+        pairSegs.push(seg);
+      }
+      if (pairSegs.length > 0) {
+        this.cachedRouteSegmentsByPairKey.set(pair.pairKey, pairSegs);
+      }
+    }
+    return out;
+  }
+
   private precomputeRoutesIfNeeded(
     routes: readonly MapRouteView[],
+    partitioned: PartitionedRouteLayers | null | undefined,
+    catalogId: string,
     projection: MapProjectionMode,
     accentColorHex: string,
   ): void {
+    if (partitioned !== undefined && partitioned !== null) {
+      if (
+        this.cachedPartitionedRef === partitioned &&
+        this.cachedRoutesCatalogId === catalogId &&
+        this.cachedRoutesProjection === projection &&
+        this.cachedRoutesAccentHex === accentColorHex
+      ) {
+        return;
+      }
+      this.cachedPartitionedRef = partitioned;
+      this.cachedRoutesRef = routes;
+      this.cachedRoutesCatalogId = catalogId;
+      this.cachedRoutesProjection = projection;
+      this.cachedRoutesAccentHex = accentColorHex;
+      this.routeBufferRebuildCount += 1;
+
+      this.cachedActiveRouteEndpointIds = partitioned.activeEndpointIds;
+      this.cachedRouteSegmentsByPairKey = new Map();
+      const totalUniquePairs = partitioned.byPairKey.size;
+      const isDense = totalUniquePairs > 500;
+
+      const allSegments: PrecomputedRouteSegment[] = [];
+      const layers: PathLayer<PrecomputedRouteSegment>[] = [];
+      const pickableIds: string[] = [];
+      const pairCounts: Record<string, number> = {};
+      const dashedKeys: string[] = [];
+
+      for (const pair of partitioned.byPairKey.values()) {
+        if (pair.lineStyle === 'dashed') {
+          dashedKeys.push(pair.pairKey);
+        }
+      }
+
+      const layerSpecs: readonly {
+        readonly id: string;
+        readonly pairs: readonly PartitionedRoutePair[];
+        readonly pickable: boolean;
+        readonly widthMinPixels: number;
+        readonly widthMaxPixels: number;
+      }[] = [
+        {
+          id: ROUTE_LAYER_IDS.rivalOrdinary,
+          pairs: partitioned.rivalOrdinary,
+          pickable: false,
+          widthMinPixels: 0.6,
+          widthMaxPixels: 2,
+        },
+        {
+          id: ROUTE_LAYER_IDS.partner,
+          pairs: partitioned.partner,
+          pickable: true,
+          widthMinPixels: 1.2,
+          widthMaxPixels: 3,
+        },
+        {
+          id: ROUTE_LAYER_IDS.rivalHighlighted,
+          pairs: partitioned.rivalHighlighted,
+          pickable: true,
+          widthMinPixels: 1.8,
+          widthMaxPixels: 3,
+        },
+        {
+          id: ROUTE_LAYER_IDS.ownQueued,
+          pairs: partitioned.ownQueued,
+          pickable: true,
+          widthMinPixels: 2,
+          widthMaxPixels: 4,
+        },
+        {
+          id: ROUTE_LAYER_IDS.ownCommitted,
+          pairs: partitioned.ownCommitted,
+          pickable: true,
+          widthMinPixels: 2,
+          widthMaxPixels: 4,
+        },
+        {
+          id: ROUTE_LAYER_IDS.selected,
+          pairs: partitioned.selected,
+          pickable: true,
+          widthMinPixels: 3,
+          widthMaxPixels: 5,
+        },
+        {
+          id: ROUTE_LAYER_IDS.draftPreview,
+          pairs: partitioned.draftPreview,
+          pickable: false,
+          widthMinPixels: 2,
+          widthMaxPixels: 4,
+        },
+      ];
+
+      for (const spec of layerSpecs) {
+        if (spec.pairs.length === 0) continue;
+        pairCounts[spec.id] = spec.pairs.length;
+        const segs = this.buildSegmentsForPairs(spec.pairs, catalogId, projection, isDense);
+        if (segs.length === 0) continue;
+        for (const s of segs) {
+          allSegments.push(s);
+        }
+        layers.push(
+          new PathLayer<PrecomputedRouteSegment>({
+            id: spec.id,
+            data: segs,
+            getPath: (d) => d.path as [number, number, number][],
+            getColor: (d) => d.color,
+            getWidth: (d) => d.width,
+            widthUnits: 'pixels',
+            widthMinPixels: spec.widthMinPixels,
+            widthMaxPixels: spec.widthMaxPixels,
+            billboard: true,
+            capRounded: !isDense,
+            jointRounded: !isDense,
+            pickable: spec.pickable,
+            parameters: {
+              depthWriteEnabled: false,
+            },
+          }),
+        );
+        if (spec.pickable) {
+          pickableIds.push(spec.id);
+        }
+      }
+
+      this.cachedRouteSegments = allSegments;
+      this.cachedRouteLayers = layers;
+      this.cachedPickableRouteLayerIds = pickableIds;
+      this.cachedPairCountsByLayer = pairCounts;
+      this.cachedDashedPairKeys = dashedKeys;
+      this.cachedTotalUniquePairs = totalUniquePairs;
+      return;
+    }
+
+    // Legacy single-layer path (retained untouched for `/?prototype=globe` 1,000-aircraft / 5,000-route stress rig).
     if (
+      this.cachedPartitionedRef === null &&
       this.cachedRoutesRef === routes &&
       this.cachedRoutesProjection === projection &&
       this.cachedRoutesAccentHex === accentColorHex
     ) {
       return;
     }
+    this.cachedPartitionedRef = null;
     this.cachedRoutesRef = routes;
+    this.cachedRoutesCatalogId = catalogId;
     this.cachedRoutesProjection = projection;
     this.cachedRoutesAccentHex = accentColorHex;
+    this.routeBufferRebuildCount += 1;
     this.cachedActiveRouteEndpointIds = collectActiveRouteEndpointIds(routes);
+    this.cachedRouteSegmentsByPairKey = new Map();
+    this.cachedPickableRouteLayerIds = [];
+    this.cachedPairCountsByLayer = {};
+    this.cachedDashedPairKeys = [];
+    this.cachedTotalUniquePairs = routes.length;
+
     const segments: PrecomputedRouteSegment[] = [];
     const isDense = routes.length > 500;
     const [accR, accG, accB] = parseMapHexToRgb(accentColorHex);
@@ -1063,23 +1438,25 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
 
     this.cachedRouteSegments = segments;
-    this.cachedRouteLayer = new PathLayer<PrecomputedRouteSegment>({
-      id: 'airline-routes-great-circle',
-      data: segments,
-      getPath: (d) => d.path as [number, number, number][],
-      getColor: (d) => d.color,
-      getWidth: (d) => d.width,
-      widthUnits: 'pixels',
-      widthMinPixels: 1,
-      widthMaxPixels: isDense ? 2 : 4,
-      billboard: true,
-      capRounded: !isDense,
-      jointRounded: !isDense,
-      pickable: false,
-      parameters: {
-        depthWriteEnabled: false,
-      },
-    });
+    this.cachedRouteLayers = [
+      new PathLayer<PrecomputedRouteSegment>({
+        id: 'airline-routes-great-circle',
+        data: segments,
+        getPath: (d) => d.path as [number, number, number][],
+        getColor: (d) => d.color,
+        getWidth: (d) => d.width,
+        widthUnits: 'pixels',
+        widthMinPixels: 1,
+        widthMaxPixels: isDense ? 2 : 4,
+        billboard: true,
+        capRounded: !isDense,
+        jointRounded: !isDense,
+        pickable: false,
+        parameters: {
+          depthWriteEnabled: false,
+        },
+      }),
+    ];
   }
 
   private syncOverlayLayers(): void {
@@ -1291,8 +1668,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     if (this.cachedCountryLabelLayer) {
       layers.push(this.cachedCountryLabelLayer);
     }
-    if (this.cachedRouteLayer) {
-      layers.push(this.cachedRouteLayer);
+    for (const routeLayer of this.cachedRouteLayers) {
+      layers.push(routeLayer);
     }
     layers.push(aircraftLayer);
     if (this.cachedLabelLayer) {

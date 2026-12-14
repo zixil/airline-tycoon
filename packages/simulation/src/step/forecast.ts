@@ -231,7 +231,7 @@ export function stripHiddenRivalPendingRevisions(
   return nextState as unknown as WorldState;
 }
 
-function collectAirportRingMovements(params: {
+export function collectAirportRingMovements(params: {
   readonly state: WorldState;
   readonly catalog: CatalogIndex;
   readonly airportIds: ReadonlySet<AirportId>;
@@ -277,7 +277,7 @@ function collectAirportRingMovements(params: {
   return result;
 }
 
-function buildAirportSlotCurve24h(params: {
+export function buildAirportSlotCurve24h(params: {
   readonly airportId: AirportId;
   readonly catalog: CatalogIndex;
   readonly existingRingMinutes: readonly number[];
@@ -354,7 +354,7 @@ function buildAirportSlotCurve24h(params: {
   };
 }
 
-function buildOdDemandCurve24h(params: {
+export function buildOdDemandCurve24h(params: {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly catalog: CatalogIndex;
@@ -402,6 +402,78 @@ function buildOdDemandCurve24h(params: {
     destinationId,
     originUtcOffsetMinutes: origin.utcOffsetMinutes,
     weeklyPotentialDemand: (entry?.weeklyPotentialDemand ?? 0n).toString(10),
+    hourly: Array.from({ length: 24 }, (_, localHour) => {
+      const leisure = bySegHour.leisure[localHour] ?? 0n;
+      const business = bySegHour.business[localHour] ?? 0n;
+      const premium = bySegHour.premium[localHour] ?? 0n;
+      const total = leisure + business + premium;
+      return {
+        localHour,
+        leisureDemand: leisure.toString(10),
+        businessDemand: business.toString(10),
+        premiumDemand: premium.toString(10),
+        totalDemand: total.toString(10),
+      };
+    }),
+  };
+}
+
+/**
+ * Pure static catalog read helper: aggregates an airport's local 24-hour outbound demand profile
+ * across all operational destination airports in the catalog without mutating WorldState.
+ */
+export function buildAirportOutboundDemandCurve24h(params: {
+  readonly airportId: AirportId;
+  readonly catalog: CatalogIndex;
+  readonly rulesVersion: string;
+}): {
+  readonly utcOffsetMinutes: number;
+  readonly weeklyPotentialDemand: string;
+  readonly hourly: ForecastResponse['local24hDemandCurves'][number]['hourly'];
+} | null {
+  const { airportId, catalog, rulesVersion } = params;
+  const origin = catalog.airports.get(airportId);
+  if (!origin) {
+    return null;
+  }
+
+  const staticTable = getStaticCatalogOdDemandTable(catalog, rulesVersion);
+  const bySegHour: Record<'leisure' | 'business' | 'premium', bigint[]> = {
+    leisure: new Array<bigint>(24).fill(0n),
+    business: new Array<bigint>(24).fill(0n),
+    premium: new Array<bigint>(24).fill(0n),
+  };
+  let weeklyPotentialDemand = 0n;
+
+  for (const dest of catalog.sortedAirports) {
+    if (dest.id === airportId) continue;
+    const entry = staticTable.getPairBaseDemand(airportId, dest.id);
+    if (!entry || entry.weeklyPotentialDemand <= 0n) continue;
+    weeklyPotentialDemand += entry.weeklyPotentialDemand;
+    for (const seg of PASSENGER_SEGMENTS) {
+      const anchors = entry.getSegment84Anchors(seg);
+      const targetArr = bySegHour[seg];
+      for (let winIdx = 0; winIdx < WINDOWS_PER_WEEK; winIdx += 1) {
+        const winCount = (anchors[winIdx * 2] ?? 0n) + (anchors[winIdx * 2 + 1] ?? 0n);
+        if (winCount <= 0n) continue;
+        const startHour = (winIdx % WINDOWS_PER_DAY) * 4;
+        const split4 = allocateLargestRemainder(winCount, [
+          { id: '0', weight: 1n },
+          { id: '1', weight: 1n },
+          { id: '2', weight: 1n },
+          { id: '3', weight: 1n },
+        ]);
+        for (let hOff = 0; hOff < 4; hOff += 1) {
+          const hour = (startHour + hOff) % 24;
+          targetArr[hour] = (targetArr[hour] ?? 0n) + (split4[hOff]?.allocated ?? 0n);
+        }
+      }
+    }
+  }
+
+  return {
+    utcOffsetMinutes: origin.utcOffsetMinutes,
+    weeklyPotentialDemand: weeklyPotentialDemand.toString(10),
     hourly: Array.from({ length: 24 }, (_, localHour) => {
       const leisure = bySegHour.leisure[localHour] ?? 0n;
       const business = bySegHour.business[localHour] ?? 0n;

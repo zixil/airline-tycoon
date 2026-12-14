@@ -1,4 +1,4 @@
-import type { AirportId, OccurrenceId, ServiceId } from '@airline-tycoon/shared';
+import type { AirlineId, AirportId, OccurrenceId, ServiceId } from '@airline-tycoon/shared';
 
 export type MapProjectionMode = 'globe' | 'mercator';
 
@@ -94,9 +94,99 @@ export interface MapCameraController {
   readonly focusPoint: (lon: number, lat: number, zoom?: number) => void;
 }
 
+export type MapRoutePairTier =
+  | 'selected'
+  | 'own_committed'
+  | 'own_queued'
+  | 'partner'
+  | 'rival_highlighted'
+  | 'rival_ordinary'
+  | 'draft_preview';
+
+export type MapRouteBaseRelationship =
+  | 'own_committed'
+  | 'own_queued'
+  | 'partner'
+  | 'rival_highlighted'
+  | 'rival_ordinary'
+  | 'draft_preview';
+
+export type MapRouteLineStyle = 'solid' | 'dashed' | 'dotted';
+
+export interface MapRouteLayerPreferences {
+  readonly showOwn: boolean;
+  readonly showPartner: boolean;
+  readonly showRival: boolean;
+  readonly highlightedRivalIds: readonly AirlineId[];
+  /** Ordinary rival opacity in [0.15, 0.50] (default 0.26 = 26%). */
+  readonly rivalOpacity: number;
+}
+
+export interface PartitionedRoutePair {
+  readonly pairKey: string;
+  readonly airportAId: AirportId;
+  readonly airportBId: AirportId;
+  readonly origin: MapGeoPoint;
+  readonly destination: MapGeoPoint;
+  readonly tier: MapRoutePairTier;
+  readonly baseRelationship: MapRouteBaseRelationship;
+  readonly lineStyle: MapRouteLineStyle;
+  readonly colorRgba: readonly [number, number, number, number];
+  readonly widthPx: number;
+  readonly pickable: boolean;
+  readonly hasOwnCommitted: boolean;
+  readonly hasOwnQueued: boolean;
+  readonly partnerAirlineIds: readonly AirlineId[];
+  readonly rivalAirlineIds: readonly AirlineId[];
+  readonly representativeRivalId: AirlineId | null;
+}
+
+export interface PartitionedRouteLayers {
+  readonly selected: readonly PartitionedRoutePair[];
+  readonly ownCommitted: readonly PartitionedRoutePair[];
+  readonly ownQueued: readonly PartitionedRoutePair[];
+  readonly partner: readonly PartitionedRoutePair[];
+  readonly rivalHighlighted: readonly PartitionedRoutePair[];
+  readonly rivalOrdinary: readonly PartitionedRoutePair[];
+  readonly draftPreview: readonly PartitionedRoutePair[];
+  readonly byPairKey: ReadonlyMap<string, PartitionedRoutePair>;
+  readonly activeEndpointIds: ReadonlySet<string>;
+}
+
+export interface PickedRoutePairCandidate {
+  readonly pairKey: string;
+  readonly airportAId: AirportId;
+  readonly airportBId: AirportId;
+  readonly tier: MapRoutePairTier;
+  readonly baseRelationship: MapRouteBaseRelationship;
+  readonly distancePx: number;
+}
+
+export interface MapRoutePickResult {
+  readonly candidates: readonly PickedRoutePairCandidate[];
+  readonly pointX: number;
+  readonly pointY: number;
+  readonly clientX: number;
+  readonly clientY: number;
+}
+
+export interface MapRouteLayerDebugSnapshot {
+  readonly layerIds: readonly string[];
+  readonly pickableLayerIds: readonly string[];
+  readonly pairCountsByLayer: Readonly<Record<string, number>>;
+  readonly totalUniquePairs: number;
+  readonly dashedPairKeys: readonly string[];
+  readonly routeBufferRebuildCount: number;
+  readonly geometryCacheSize: number;
+  readonly geometryComputeCount: number;
+}
+
 export interface MapRendererProps {
+  readonly catalogId?: string;
   readonly airports: readonly MapAirportView[];
   readonly routes: readonly MapRouteView[];
+  /** Optional partitioned undirected geographic route layers (`P0-4`). When omitted, falls back to legacy `routes` (`/?prototype=globe`). */
+  readonly partitionedRouteLayers?: PartitionedRouteLayers | null;
   readonly flights: readonly MapFlightView[];
   /** Authoritative simulation clock minute (may be fractional during continuous interpolation). */
   readonly simMinute: number;
@@ -114,6 +204,7 @@ export interface MapRendererProps {
   /** Suspends hover picking and unnecessary redraws while the canvas is covered by an opaque workspace. */
   readonly suspended?: boolean;
   readonly onSelectAirport?: (airportId: AirportId | null) => void;
+  readonly onPickRoutePairs?: (result: MapRoutePickResult) => void;
   readonly onTelemetry?: (telemetry: MapRuntimeTelemetry) => void;
 }
 
@@ -148,6 +239,7 @@ export interface MapRuntimeTelemetry {
   readonly airportCount: number;
   readonly routeCount: number;
   readonly routeSegmentCount: number;
+  readonly routeBufferRebuildCount?: number;
   readonly activeFlightCount: number;
   readonly domAirportMarkerCount: number;
   readonly frameCount: number;
@@ -172,6 +264,9 @@ export interface MapDebugBridge {
   readonly getCamera?: () => MapCameraView | null;
   readonly zoomBy?: (delta: number) => void;
   readonly focusPoint?: (lon: number, lat: number, zoom?: number) => void;
+  readonly projectGeoPoint?: (lon: number, lat: number) => { readonly x: number; readonly y: number; readonly visibleHemisphere: boolean } | null;
+  readonly getRouteLayerSnapshot?: () => MapRouteLayerDebugSnapshot | null;
+  readonly pickRoutePairsAtPoint?: (x: number, y: number) => readonly PickedRoutePairCandidate[];
   readonly resetFrameStats: () => void;
 }
 
@@ -190,6 +285,9 @@ export interface MapRendererAdapter {
   getCamera?(): MapCameraView | null;
   zoomBy?(delta: number): void;
   focusPoint?(lon: number, lat: number, zoom?: number): void;
+  projectGeoPoint?(lon: number, lat: number): { readonly x: number; readonly y: number; readonly visibleHemisphere: boolean } | null;
+  getRouteLayerSnapshot?(): MapRouteLayerDebugSnapshot | null;
+  pickRoutePairsAtPoint?(x: number, y: number): readonly PickedRoutePairCandidate[];
   resetFrameStats(): void;
   measureCardinalProbes(): readonly CardinalProbeScreenMeasurement[];
   getTelemetry(): MapRuntimeTelemetry;

@@ -2,6 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import {
   AdvanceWorldRequestSchema,
   AdvanceWorldResponseSchema,
+  AirportIdSchema,
+  AirportSummaryResponseSchema,
   AmendCommandBatchRequestSchema,
   AmendCommandBatchResponseSchema,
   BatchIdSchema,
@@ -21,12 +23,14 @@ import {
   JobIdSchema,
   ListAirportsQuerySchema,
   ListAirportsResponseSchema,
+  ListRoutePairsResponseSchema,
   ListRoutesQuerySchema,
   ListRoutesResponseSchema,
   ListSavesResponseSchema,
   ListWorldsResponseSchema,
   PlanProjectionResponseSchema,
   ReportsQuerySchema,
+  RoutePairDetailResponseSchema,
   SaveIdSchema,
   SubmitCommandBatchRequestSchema,
   SubmitCommandBatchResponseSchema,
@@ -85,6 +89,15 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     return reply.status(200).send(ListAirportsResponseSchema.parse(result));
   });
 
+  // GET /api/v1/worlds/:id/airports/:airportId/summary
+  app.get('/api/v1/worlds/:id/airports/:airportId/summary', async (request, reply) => {
+    const { id, airportId } = request.params as { id: string; airportId: string };
+    const worldId = WorldIdSchema.parse(id);
+    const parsedAirportId = AirportIdSchema.parse(airportId);
+    const result = await worldService.getAirportSummary(worldId, parsedAirportId);
+    return reply.status(200).send(AirportSummaryResponseSchema.parse(result));
+  });
+
   // GET /api/v1/worlds/:id/routes
   app.get('/api/v1/worlds/:id/routes', async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -92,6 +105,28 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     const query = ListRoutesQuerySchema.parse(request.query);
     const result = await worldService.listRoutes(worldId, query);
     return reply.status(200).send(ListRoutesResponseSchema.parse(result));
+  });
+
+  // GET /api/v1/worlds/:id/route-pairs
+  app.get('/api/v1/worlds/:id/route-pairs', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const result = await worldService.listRoutePairs(worldId);
+    return reply.status(200).send(ListRoutePairsResponseSchema.parse(result));
+  });
+
+  // GET /api/v1/worlds/:id/route-pairs/:airportAId/:airportBId
+  app.get('/api/v1/worlds/:id/route-pairs/:airportAId/:airportBId', async (request, reply) => {
+    const { id, airportAId, airportBId } = request.params as {
+      id: string;
+      airportAId: string;
+      airportBId: string;
+    };
+    const worldId = WorldIdSchema.parse(id);
+    const parsedA = AirportIdSchema.parse(airportAId);
+    const parsedB = AirportIdSchema.parse(airportBId);
+    const result = await worldService.getRoutePairDetail(worldId, parsedA, parsedB);
+    return reply.status(200).send(RoutePairDetailResponseSchema.parse(result));
   });
 
   // GET /api/v1/worlds/:id/fleet

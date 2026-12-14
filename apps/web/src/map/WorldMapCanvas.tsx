@@ -8,6 +8,7 @@ import type {
   MapDebugBridge,
   MapRendererAdapter,
   MapRendererProps,
+  MapRoutePickResult,
   MapRuntimeTelemetry,
 } from './types.js';
 
@@ -25,8 +26,10 @@ export interface WorldMapCanvasProps extends MapRendererProps {
 }
 
 export function WorldMapCanvas({
+  catalogId,
   airports,
   routes,
+  partitionedRouteLayers,
   flights,
   simMinute,
   projection,
@@ -40,6 +43,7 @@ export function WorldMapCanvas({
   singleWorldMercator,
   suspended = false,
   onSelectAirport,
+  onPickRoutePairs,
   onTelemetry,
   heightPx = 520,
   fullViewport = false,
@@ -50,6 +54,7 @@ export function WorldMapCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<MapRendererAdapter | null>(null);
   const onSelectAirportRef = useRef<MapRendererProps['onSelectAirport']>(onSelectAirport);
+  const onPickRoutePairsRef = useRef<MapRendererProps['onPickRoutePairs']>(onPickRoutePairs);
   const onTelemetryRef = useRef<MapRendererProps['onTelemetry']>(onTelemetry);
   const onControllerReadyRef = useRef<WorldMapCanvasProps['onControllerReady']>(onControllerReady);
   const adapterFactoryRef = useRef<WorldMapCanvasProps['adapterFactory']>(adapterFactory);
@@ -58,10 +63,15 @@ export function WorldMapCanvas({
   const [webgl2Available] = useState<boolean>(() => detectWebGL2Support());
 
   const hasSelectAirportListener = onSelectAirport !== undefined;
+  const hasPickRoutePairsListener = onPickRoutePairs !== undefined;
   const hasTelemetryListener = onTelemetry !== undefined;
 
   const stableOnSelectAirport = useCallback((airportId: AirportId | null) => {
     onSelectAirportRef.current?.(airportId);
+  }, []);
+
+  const stableOnPickRoutePairs = useCallback((result: MapRoutePickResult) => {
+    onPickRoutePairsRef.current?.(result);
   }, []);
 
   const stableOnTelemetry = useCallback((telemetry: MapRuntimeTelemetry) => {
@@ -77,6 +87,8 @@ export function WorldMapCanvas({
       projection,
       locale,
       suspended,
+      ...(catalogId !== undefined ? { catalogId } : {}),
+      ...(partitionedRouteLayers !== undefined ? { partitionedRouteLayers } : {}),
       ...(labelMode !== undefined ? { labelMode } : {}),
       ...(baseAirportIds !== undefined ? { baseAirportIds } : {}),
       ...(iconOrientationMode !== undefined ? { iconOrientationMode } : {}),
@@ -84,11 +96,14 @@ export function WorldMapCanvas({
       ...(accentColorHex !== undefined ? { accentColorHex } : {}),
       ...(singleWorldMercator !== undefined ? { singleWorldMercator } : {}),
       ...(hasSelectAirportListener ? { onSelectAirport: stableOnSelectAirport } : {}),
+      ...(hasPickRoutePairsListener ? { onPickRoutePairs: stableOnPickRoutePairs } : {}),
       ...(hasTelemetryListener ? { onTelemetry: stableOnTelemetry } : {}),
     }),
     [
+      catalogId,
       airports,
       routes,
+      partitionedRouteLayers,
       flights,
       simMinute,
       projection,
@@ -101,8 +116,10 @@ export function WorldMapCanvas({
       accentColorHex,
       singleWorldMercator,
       hasSelectAirportListener,
+      hasPickRoutePairsListener,
       hasTelemetryListener,
       stableOnSelectAirport,
+      stableOnPickRoutePairs,
       stableOnTelemetry,
     ],
   );
@@ -112,6 +129,10 @@ export function WorldMapCanvas({
   useEffect(() => {
     onSelectAirportRef.current = onSelectAirport;
   }, [onSelectAirport]);
+
+  useEffect(() => {
+    onPickRoutePairsRef.current = onPickRoutePairs;
+  }, [onPickRoutePairs]);
 
   useEffect(() => {
     onTelemetryRef.current = onTelemetry;
@@ -180,6 +201,9 @@ export function WorldMapCanvas({
       focusPoint: (lon, lat, zoom) => {
         adapterRef.current?.focusPoint?.(lon, lat, zoom);
       },
+      projectGeoPoint: (lon, lat) => adapterRef.current?.projectGeoPoint?.(lon, lat) ?? null,
+      getRouteLayerSnapshot: () => adapterRef.current?.getRouteLayerSnapshot?.() ?? null,
+      pickRoutePairsAtPoint: (x, y) => adapterRef.current?.pickRoutePairsAtPoint?.(x, y) ?? [],
       resetFrameStats: () => {
         adapterRef.current?.resetFrameStats();
       },

@@ -295,23 +295,6 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
         ) {
           scheduleByRef.set(env.command.aircraft.batchRef, env.command.revision);
         }
-        if (env.command.kind === 'UpsertService') {
-          const a =
-            compareCodepoint(env.command.originId, env.command.destinationId) <= 0
-              ? env.command.originId
-              : env.command.destinationId;
-          const b =
-            a === env.command.originId ? env.command.destinationId : env.command.originId;
-          if (a !== b) {
-            const key = `${a}:${b}`;
-            let entry = pairBatches.get(key);
-            if (!entry) {
-              entry = { a, b, batchIds: new Set<BatchId>() };
-              pairBatches.set(key, entry);
-            }
-            entry.batchIds.add(plan.batchId);
-          }
-        }
         if (env.command.kind === 'SetAircraftSchedule') {
           for (const rot of env.command.revision.rotations) {
             for (const leg of rot.legs) {
@@ -449,7 +432,8 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
         })),
       }));
 
-    // Count projected weekly flights per queued own route pair in [horizonStartMin, horizonEndMin).
+    // Count projected weekly flights per queued own route pair in [horizonStartMin, horizonEndMin),
+    // falling back to scheduled leg counts in active/pending revisions if effectiveFromMinute > horizonStartMin.
     const weeklyFlightsByPair = new Map<string, number>();
     for (const occ of Object.values(workingState.occurrences)) {
       if (occ.operatingAirlineId !== actorAirlineId) continue;
@@ -461,14 +445,35 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
       weeklyFlightsByPair.set(key, (weeklyFlightsByPair.get(key) ?? 0) + 1);
     }
 
+    const scheduledLegFallbackByPair = new Map<string, number>();
+    for (const plan of orderedPlans) {
+      for (const env of plan.batch.commands) {
+        if (env.command.kind !== 'SetAircraftSchedule') continue;
+        for (const rot of env.command.revision.rotations) {
+          for (const leg of rot.legs) {
+            const svc = workingState.services[leg.serviceId];
+            if (!svc || svc.originId === svc.destinationId) continue;
+            const a =
+              compareCodepoint(svc.originId, svc.destinationId) <= 0
+                ? svc.originId
+                : svc.destinationId;
+            const b = a === svc.originId ? svc.destinationId : svc.originId;
+            const key = `${a}:${b}`;
+            scheduledLegFallbackByPair.set(key, (scheduledLegFallbackByPair.get(key) ?? 0) + 1);
+          }
+        }
+      }
+    }
+
     const queuedOwnRoutePairs: PlannedRoutePairSummary[] = [...pairBatches.entries()]
       .sort((a, b) => compareCodepoint(a[0], b[0]))
       .map(([key, item]) => ({
         airportAId: item.a,
         airportBId: item.b,
         batchIds: [...item.batchIds].sort(compareCodepoint),
-        weeklyFlights: weeklyFlightsByPair.get(key) ?? 0,
-      }));
+        weeklyFlights: weeklyFlightsByPair.get(key) ?? scheduledLegFallbackByPair.get(key) ?? 0,
+      }))
+      .filter((item) => item.weeklyFlights > 0);
 
     const projection = deepFreezeProjection<PlanProjectionResponse>({
       stateVersion: committedState.currentVersion,

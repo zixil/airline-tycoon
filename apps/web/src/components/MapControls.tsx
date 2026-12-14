@@ -1,15 +1,18 @@
+import type { AirlineId, AirportId, PublicRivalSummary } from '@airline-tycoon/shared';
 import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { shouldIgnoreShortcutEvent } from '../hooks/useKeyboardShortcuts.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   resolveLocalizedAirportName,
+  resolveRivalHighlightHex,
   type MapAirportView,
   type MapLabelMode,
   type MapProjectionMode,
+  type MapRouteLayerPreferences,
+  type PartitionedRoutePair,
 } from '../map/index.js';
-import type { MapRouteFilter } from '../state/useAppStore.js';
-import { resolveLocalizedCountryName, searchAirports } from './airportSearch.js';
+import { getAirportByIdMap, resolveLocalizedCountryName, searchAirports } from './airportSearch.js';
 
 export interface MapControlsProps {
   readonly airports: readonly MapAirportView[];
@@ -17,19 +20,25 @@ export interface MapControlsProps {
   readonly locale: SupportedLocale;
   readonly projection: MapProjectionMode;
   readonly labelMode: MapLabelMode;
-  readonly routeFilter: MapRouteFilter;
+  readonly layerPrefs: MapRouteLayerPreferences;
+  readonly rivals: readonly PublicRivalSummary[];
+  readonly eligibleRoutePairs: readonly PartitionedRoutePair[];
   readonly onSetProjection: (projection: MapProjectionMode) => void;
   readonly onSetLabelMode: (mode: MapLabelMode) => void;
-  readonly onSetRouteFilter: (filter: MapRouteFilter) => void;
+  readonly onSetLayerPrefs: (patch: Partial<MapRouteLayerPreferences>) => void;
+  readonly onToggleHighlightedRival: (airlineId: AirlineId) => void;
+  readonly onResetLayerPrefs: () => void;
   readonly onZoomIn: () => void;
   readonly onZoomOut: () => void;
   readonly onFocusAirport: (airport: MapAirportView) => void;
-  /** When true (during Map-Pick mode), hides search/route-filter controls so MapPickBar owns search. */
+  readonly onOpenRoutePair?: (airportAId: AirportId, airportBId: AirportId) => void;
+  /** When true (during Map-Pick mode), hides search/route-layer controls so MapPickBar owns search. */
   readonly pickMode?: boolean;
 }
 
 const MAX_SEARCH_RESULTS = 12;
 const EMPTY_SEARCH_MATCHES: readonly MapAirportView[] = Object.freeze([]);
+const EMPTY_PAIR_MATCHES: readonly PartitionedRoutePair[] = Object.freeze([]);
 
 export function MapControls({
   airports,
@@ -37,23 +46,32 @@ export function MapControls({
   locale,
   projection,
   labelMode,
-  routeFilter,
+  layerPrefs,
+  rivals,
+  eligibleRoutePairs,
   onSetProjection,
   onSetLabelMode,
-  onSetRouteFilter,
+  onSetLayerPrefs,
+  onToggleHighlightedRival,
+  onResetLayerPrefs,
   onZoomIn,
   onZoomOut,
   onFocusAirport,
+  onOpenRoutePair,
   pickMode = false,
 }: MapControlsProps) {
   const { t } = useTranslation('common');
   const [searchOpen, setSearchOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchTab, setSearchTab] = useState<'airports' | 'routes'>('airports');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  const airportById = useMemo(() => getAirportByIdMap(airports), [airports]);
+  const rivalOrder = useMemo(() => rivals.map((r) => r.id), [rivals]);
+
   const searchMatches = useMemo(() => {
-    if (pickMode || !searchOpen) {
+    if (pickMode || !searchOpen || searchTab !== 'airports') {
       return EMPTY_SEARCH_MATCHES;
     }
     return searchAirports(airports, {
@@ -62,7 +80,28 @@ export function MapControls({
       limit: MAX_SEARCH_RESULTS,
       priorityAirportIds: baseAirportIds,
     }).items;
-  }, [airports, baseAirportIds, locale, pickMode, searchOpen, searchQuery]);
+  }, [airports, baseAirportIds, locale, pickMode, searchOpen, searchQuery, searchTab]);
+
+  const routePairMatches = useMemo(() => {
+    if (pickMode || !searchOpen || searchTab !== 'routes') {
+      return EMPTY_PAIR_MATCHES;
+    }
+    const q = searchQuery.trim().toLowerCase();
+    const out: PartitionedRoutePair[] = [];
+    for (const pair of eligibleRoutePairs) {
+      if (!pair.pickable) continue;
+      if (q.length > 0) {
+        const apA = airportById.get(pair.airportAId);
+        const apB = airportById.get(pair.airportBId);
+        const hay = `${apA?.iataCode ?? ''} ${apB?.iataCode ?? ''} ${apA?.city ?? ''} ${apB?.city ?? ''} ${apA?.name ?? ''} ${apB?.name ?? ''}`.toLowerCase();
+        const tokens = q.split(/[\s\-↔→]+/).filter((tok) => tok.length > 0);
+        if (!tokens.every((tok) => hay.includes(tok))) continue;
+      }
+      out.push(pair);
+      if (out.length >= MAX_SEARCH_RESULTS) break;
+    }
+    return out;
+  }, [airportById, eligibleRoutePairs, pickMode, searchOpen, searchQuery, searchTab]);
 
   const handleToggleSearch = () => {
     const next = !searchOpen;
@@ -88,29 +127,78 @@ export function MapControls({
     setSearchOpen(false);
   };
 
+  const handlePickRoutePair = (pair: PartitionedRoutePair) => {
+    onOpenRoutePair?.(pair.airportAId, pair.airportBId);
+    setSearchOpen(false);
+  };
+
   return (
     <div
       data-testid="map-floating-controls"
       className="pointer-events-none absolute right-3 top-3 z-20 flex items-start gap-2"
     >
-      {/* Floating Search Popover */}
+      {/* Floating Search Popover (Airports + Eligible Geographic Route Pairs keyboard access) */}
       {!pickMode && searchOpen && (
         <div
           role="region"
           aria-label={t('map.searchTitle')}
           data-testid="map-search-popover"
-          className="pointer-events-auto w-72 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 p-2.5 shadow-2xl"
+          className="pointer-events-auto w-76 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 p-2.5 shadow-2xl"
         >
-          <label htmlFor="map-airport-search-input" className="block text-[11px] font-medium text-[var(--text-secondary)]">
-            {t('map.searchTitle')}
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="map-airport-search-input" className="block text-[11px] font-medium text-[var(--text-secondary)]">
+              {searchTab === 'airports' ? t('map.searchTitle') : t('map.searchRoutesTitle')}
+            </label>
+            {onOpenRoutePair && (
+              <div
+                role="tablist"
+                aria-label={t('map.searchTitle')}
+                className="flex overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] text-[10px]"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={searchTab === 'airports'}
+                  data-testid="map-search-tab-airports"
+                  onClick={() => {
+                    setSearchTab('airports');
+                  }}
+                  className={`px-2 py-0.5 font-medium ${
+                    searchTab === 'airports'
+                      ? 'at-accent-btn font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t('toolbar.airports')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={searchTab === 'routes'}
+                  data-testid="map-search-tab-routes"
+                  onClick={() => {
+                    setSearchTab('routes');
+                  }}
+                  className={`border-l border-[var(--border-subtle)] px-2 py-0.5 font-medium ${
+                    searchTab === 'routes'
+                      ? 'at-accent-btn font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {t('toolbar.routes')} ({eligibleRoutePairs.length})
+                </button>
+              </div>
+            )}
+          </div>
           <input
             ref={searchInputRef}
             id="map-airport-search-input"
             data-testid="map-search-input"
             type="text"
             value={searchQuery}
-            placeholder={t('map.searchPlaceholder')}
+            placeholder={
+              searchTab === 'airports' ? t('map.searchPlaceholder') : t('map.searchRoutesPlaceholder')
+            }
             onChange={(e) => {
               setSearchQuery(e.target.value);
             }}
@@ -121,11 +209,15 @@ export function MapControls({
                 setSearchOpen(false);
               } else if (
                 e.key === 'Enter' &&
-                !shouldIgnoreShortcutEvent(e.nativeEvent, { allowInInputs: true }) &&
-                searchMatches[0]
+                !shouldIgnoreShortcutEvent(e.nativeEvent, { allowInInputs: true })
               ) {
-                e.preventDefault();
-                handlePickAirport(searchMatches[0]);
+                if (searchTab === 'airports' && searchMatches[0]) {
+                  e.preventDefault();
+                  handlePickAirport(searchMatches[0]);
+                } else if (searchTab === 'routes' && routePairMatches[0]) {
+                  e.preventDefault();
+                  handlePickRoutePair(routePairMatches[0]);
+                }
               }
             }}
             className="mt-1.5 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
@@ -135,41 +227,86 @@ export function MapControls({
             data-testid="map-search-results"
             className="mt-2 max-h-60 space-y-1 overflow-y-auto"
           >
-            {searchMatches.length === 0 ? (
+            {searchTab === 'airports' ? (
+              searchMatches.length === 0 ? (
+                <li className="px-2 py-2 text-xs text-[var(--text-secondary)]">
+                  {t('map.searchEmpty')}
+                </li>
+              ) : (
+                searchMatches.map((ap) => {
+                  const isBase = baseAirportIds.has(ap.id);
+                  return (
+                    <li key={ap.id}>
+                      <button
+                        type="button"
+                        data-testid={`map-search-result-${ap.iataCode}`}
+                        onClick={() => {
+                          handlePickAirport(ap);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-surface-hover)]"
+                      >
+                        <span className="min-w-0 truncate">
+                          <span className="font-mono font-semibold text-[var(--accent)]">
+                            {ap.iataCode}
+                          </span>{' '}
+                          <span className="text-[var(--text-primary)]">
+                            {resolveLocalizedAirportName(ap, locale)}
+                          </span>
+                          {ap.country && (
+                            <span className="ml-1 text-[10px] text-[var(--text-secondary)]">
+                              {resolveLocalizedCountryName(ap.country, locale)}
+                            </span>
+                          )}
+                        </span>
+                        {isBase && (
+                          <span className="shrink-0 rounded border border-[#65B88A]/45 bg-[#65B88A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#A7DFBF]">
+                            {t('map.playerBaseBadge')}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })
+              )
+            ) : routePairMatches.length === 0 ? (
               <li className="px-2 py-2 text-xs text-[var(--text-secondary)]">
-                {t('map.searchEmpty')}
+                {t('map.searchRoutesEmpty')}
               </li>
             ) : (
-              searchMatches.map((ap) => {
-                const isBase = baseAirportIds.has(ap.id);
+              routePairMatches.map((pair) => {
+                const apA = airportById.get(pair.airportAId);
+                const apB = airportById.get(pair.airportBId);
+                const iataA = apA?.iataCode ?? pair.airportAId;
+                const iataB = apB?.iataCode ?? pair.airportBId;
+                const relKey =
+                  pair.baseRelationship === 'own_committed'
+                    ? 'map.relOwn'
+                    : pair.baseRelationship === 'own_queued'
+                      ? 'map.relQueuedOwn'
+                      : pair.baseRelationship === 'partner'
+                        ? 'map.relPartner'
+                        : 'map.relHighlightedRival';
                 return (
-                  <li key={ap.id}>
+                  <li key={pair.pairKey}>
                     <button
                       type="button"
-                      data-testid={`map-search-result-${ap.iataCode}`}
+                      data-testid={`map-search-route-${iataA}-${iataB}`}
                       onClick={() => {
-                        handlePickAirport(ap);
+                        handlePickRoutePair(pair);
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-surface-hover)]"
                     >
                       <span className="min-w-0 truncate">
                         <span className="font-mono font-semibold text-[var(--accent)]">
-                          {ap.iataCode}
+                          {iataA} ↔ {iataB}
                         </span>{' '}
-                        <span className="text-[var(--text-primary)]">
-                          {resolveLocalizedAirportName(ap, locale)}
+                        <span className="text-[11px] text-[var(--text-secondary)]">
+                          {apA?.city ?? ''} ↔ {apB?.city ?? ''}
                         </span>
-                        {ap.country && (
-                          <span className="ml-1 text-[10px] text-[var(--text-secondary)]">
-                            {resolveLocalizedCountryName(ap.country, locale)}
-                          </span>
-                        )}
                       </span>
-                      {isBase && (
-                        <span className="shrink-0 rounded border border-[#65B88A]/45 bg-[#65B88A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#A7DFBF]">
-                          {t('map.playerBaseBadge')}
-                        </span>
-                      )}
+                      <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        {t(relKey)}
+                      </span>
                     </button>
                   </li>
                 );
@@ -264,26 +401,147 @@ export function MapControls({
           </div>
 
           {!pickMode && (
-            <div>
-              <label
-                htmlFor="live-map-filter"
-                className="block text-[11px] font-medium text-[var(--text-secondary)]"
-              >
-                {t('map.filterLabel')}
-              </label>
-              <select
-                id="live-map-filter"
-                data-testid="live-map-filter"
-                value={routeFilter}
-                onChange={(e) => {
-                  onSetRouteFilter(e.target.value as MapRouteFilter);
-                }}
-                className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-              >
-                <option value="all">{t('map.filterAll')}</option>
-                <option value="own">{t('map.filterOwn')}</option>
-                <option value="rivals">{t('map.filterRivals')}</option>
-              </select>
+            <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  {t('map.networkLayersLabel')}
+                </span>
+                <button
+                  type="button"
+                  data-testid="map-layers-reset-btn"
+                  onClick={onResetLayerPrefs}
+                  className="text-[10px] font-medium text-[var(--accent)] hover:underline"
+                >
+                  {t('appearance.resetAction')}
+                </button>
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-surface-hover)]">
+                  <span className="flex items-center gap-2 text-[var(--text-primary)]">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-2 w-4 rounded-sm bg-[var(--accent)]"
+                    />
+                    {t('map.layerOwnToggle')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="map-layer-toggle-own"
+                    checked={layerPrefs.showOwn}
+                    onChange={(e) => {
+                      onSetLayerPrefs({ showOwn: e.target.checked });
+                    }}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-surface-hover)]">
+                  <span className="flex items-center gap-2 text-[var(--text-primary)]">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-2 w-4 rounded-sm bg-[#60B6A0]"
+                    />
+                    {t('map.layerPartnerToggle')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="map-layer-toggle-partner"
+                    checked={layerPrefs.showPartner}
+                    onChange={(e) => {
+                      onSetLayerPrefs({ showPartner: e.target.checked });
+                    }}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-surface-hover)]">
+                  <span className="flex items-center gap-2 text-[var(--text-primary)]">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-2 w-4 rounded-sm bg-[#A8AEB8]/60"
+                    />
+                    {t('map.layerRivalToggle')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="map-layer-toggle-rival"
+                    checked={layerPrefs.showRival}
+                    onChange={(e) => {
+                      onSetLayerPrefs({ showRival: e.target.checked });
+                    }}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                </label>
+              </div>
+
+              {layerPrefs.showRival && (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                      <label htmlFor="map-rival-opacity-slider">
+                        {t('map.rivalOpacityLabel')}
+                      </label>
+                      <span className="font-mono tabular-nums">
+                        {Math.round(layerPrefs.rivalOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      id="map-rival-opacity-slider"
+                      data-testid="map-rival-opacity-slider"
+                      type="range"
+                      min={15}
+                      max={50}
+                      step={1}
+                      value={Math.round(layerPrefs.rivalOpacity * 100)}
+                      onChange={(e) => {
+                        onSetLayerPrefs({ rivalOpacity: Number(e.target.value) / 100 });
+                      }}
+                      className="mt-1 w-full accent-[var(--accent)]"
+                    />
+                  </div>
+
+                  {rivals.length > 0 && (
+                    <div>
+                      <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                        {t('map.highlightRivalsLabel')}
+                      </span>
+                      <div className="mt-1.5 flex max-h-32 flex-col gap-1 overflow-y-auto">
+                        {rivals.map((rival) => {
+                          const highlighted = layerPrefs.highlightedRivalIds.includes(rival.id);
+                          const hex = resolveRivalHighlightHex(rival.id, rivalOrder);
+                          return (
+                            <label
+                              key={rival.id}
+                              className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs hover:bg-[var(--bg-surface-hover)]"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  aria-hidden="true"
+                                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: hex }}
+                                />
+                                <span className="truncate text-[var(--text-primary)]">
+                                  {rival.name}
+                                </span>
+                              </span>
+                              <input
+                                type="checkbox"
+                                data-testid={`map-highlight-rival-${rival.id}`}
+                                checked={highlighted}
+                                onChange={() => {
+                                  onToggleHighlightedRival(rival.id);
+                                }}
+                                className="h-3.5 w-3.5 accent-[var(--accent)]"
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>

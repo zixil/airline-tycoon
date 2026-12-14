@@ -1,18 +1,20 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type {
-  AdvanceWorldRequest,
-  AmendCommandBatchRequest,
-  BatchId,
-  CancelCommandBatchRequest,
-  CommandBatch,
-  CreateWorldRequest,
-  CreateWorldSaveRequest,
-  JobId,
-  SaveId,
-  SubmitCommandBatchRequest,
-  UpdateWorldSettingsRequest,
-  WorldId,
-  WorldSummaryResponse,
+import {
+  normalizeGeographicPair,
+  type AdvanceWorldRequest,
+  type AirportId,
+  type AmendCommandBatchRequest,
+  type BatchId,
+  type CancelCommandBatchRequest,
+  type CommandBatch,
+  type CreateWorldRequest,
+  type CreateWorldSaveRequest,
+  type JobId,
+  type SaveId,
+  type SubmitCommandBatchRequest,
+  type UpdateWorldSettingsRequest,
+  type WorldId,
+  type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import {
   advanceWorld,
@@ -23,15 +25,18 @@ import {
   deleteWorldSave,
   fetchDefaultCatalog,
   forecastBatch,
+  getAirportSummary,
   getFleet,
   getJob,
   getPlanProjection,
   getReports,
+  getRoutePairDetail,
   getSystemRuntime,
   getWorldSummary,
   importWorldSave,
   listAirports,
   listAllSaves,
+  listRoutePairs,
   listRoutes,
   listWorldSaves,
   listWorlds,
@@ -48,8 +53,26 @@ export const queryKeys = {
   worldSaves: (worldId: WorldId) => ['saves', 'world', worldId] as const,
   worldSummary: (worldId: WorldId) => ['world', worldId, 'summary'] as const,
   airports: (worldId: WorldId, version: number) => ['world', worldId, version, 'airports'] as const,
+  airportSummary: (
+    worldId: WorldId,
+    version: number,
+    queueRevision: number,
+    airportId: AirportId,
+  ) => ['world', worldId, version, 'airportSummary', queueRevision, airportId] as const,
   routes: (worldId: WorldId, version: number, scope: 'public' | 'own') =>
     ['world', worldId, version, 'routes', scope] as const,
+  routePairs: (worldId: WorldId, version: number, queueRevision: number) =>
+    ['world', worldId, version, 'routePairs', queueRevision] as const,
+  routePairDetail: (
+    worldId: WorldId,
+    version: number,
+    queueRevision: number,
+    airportAId: AirportId,
+    airportBId: AirportId,
+  ) => {
+    const [normA, normB] = normalizeGeographicPair(airportAId, airportBId);
+    return ['world', worldId, version, 'routePairDetail', queueRevision, normA, normB] as const;
+  },
   fleet: (worldId: WorldId, version: number) => ['world', worldId, version, 'fleet'] as const,
   planProjection: (worldId: WorldId, version: number, queueRevision: number) =>
     ['world', worldId, version, 'planProjection', queueRevision] as const,
@@ -207,6 +230,75 @@ export function usePlanProjectionQuery(
     enabled: worldId !== null && version !== undefined,
     staleTime: VERSIONED_READ_STALE_TIME_MS,
     placeholderData: keepPreviousData,
+  });
+}
+
+export function useRoutePairsQuery(
+  worldId: WorldId | null,
+  version: number | undefined,
+  queueRevision = 0,
+) {
+  const safeVersion = version ?? 0;
+  return useQuery({
+    queryKey: worldId
+      ? queryKeys.routePairs(worldId, safeVersion, queueRevision)
+      : ['world', 'none', 0, 'routePairs', 0],
+    queryFn: () => {
+      if (!worldId) throw new Error('No world selected');
+      return listRoutePairs(worldId);
+    },
+    enabled: worldId !== null && version !== undefined,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useRoutePairDetailQuery(
+  worldId: WorldId | null,
+  version: number | undefined,
+  queueRevision: number,
+  airportAId: AirportId | null,
+  airportBId: AirportId | null,
+  enabled: boolean,
+) {
+  const safeVersion = version ?? 0;
+  const pair =
+    airportAId && airportBId && airportAId !== airportBId
+      ? normalizeGeographicPair(airportAId, airportBId)
+      : null;
+  return useQuery({
+    queryKey:
+      worldId && pair
+        ? queryKeys.routePairDetail(worldId, safeVersion, queueRevision, pair[0], pair[1])
+        : ['world', 'none', 0, 'routePairDetail', 0, 'none', 'none'],
+    queryFn: () => {
+      if (!worldId || !pair) throw new Error('No route pair selected');
+      return getRoutePairDetail(worldId, pair[0], pair[1]);
+    },
+    enabled: enabled && worldId !== null && version !== undefined && pair !== null,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
+  });
+}
+
+export function useAirportSummaryQuery(
+  worldId: WorldId | null,
+  version: number | undefined,
+  queueRevision: number,
+  airportId: AirportId | null,
+  enabled: boolean,
+) {
+  const safeVersion = version ?? 0;
+  return useQuery({
+    queryKey:
+      worldId && airportId
+        ? queryKeys.airportSummary(worldId, safeVersion, queueRevision, airportId)
+        : ['world', 'none', 0, 'airportSummary', 0, 'none'],
+    queryFn: () => {
+      if (!worldId || !airportId) throw new Error('No airport selected');
+      return getAirportSummary(worldId, airportId);
+    },
+    enabled: enabled && worldId !== null && version !== undefined && airportId !== null,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
   });
 }
 

@@ -4,11 +4,15 @@ import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
   requestSystemExit,
+  useAirportsQuery,
   useDefaultCatalogQuery,
   usePlanProjectionQuery,
+  useRoutePairsQuery,
   useSystemRuntimeQuery,
   useWorldSummaryQuery,
 } from './api/index.js';
+import { AirportModal } from './components/AirportModal.js';
+import { CreateServiceModal } from './components/CreateServiceModal.js';
 import {
   ExitGameDialog,
   ExitedScreen,
@@ -20,6 +24,7 @@ import { GameHUD, type HudSaveStatusBadge } from './components/GameHUD.js';
 import { InGameMenuModal } from './components/InGameMenuModal.js';
 import { QueuedPlansModal } from './components/QueuedPlansModal.js';
 import { SaveLoadModal } from './components/SaveLoadModal.js';
+import { SinglePairModal } from './components/SinglePairModal.js';
 import { useAdvanceWeekController } from './hooks/useAdvanceWeekController.js';
 import { useGlobalGameShortcuts } from './hooks/useKeyboardShortcuts.js';
 import { formatWeekNumber, translateApiError } from './i18n/format.js';
@@ -87,6 +92,16 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const setActiveJobId = useAppStore((s) => s.setActiveJobId);
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
   const mapPickSession = useAppStore((s) => s.mapPickSession);
+  const airportModalAirportId = useAppStore((s) => s.airportModalAirportId);
+  const closeAirportModal = useAppStore((s) => s.closeAirportModal);
+  const routePairModalTarget = useAppStore((s) => s.routePairModalTarget);
+  const openRoutePairModal = useAppStore((s) => s.openRoutePairModal);
+  const closeRoutePairModal = useAppStore((s) => s.closeRoutePairModal);
+  const createServiceModalTarget = useAppStore((s) => s.createServiceModalTarget);
+  const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
+  const closeCreateServiceModal = useAppStore((s) => s.closeCreateServiceModal);
+  const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
+  const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
   const routeEditorDirty = useAppStore((s) => s.routeEditorDirty);
   const lastError = useAppStore((s) => s.lastError);
   const setLastError = useAppStore((s) => s.setLastError);
@@ -132,6 +147,18 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     world?.planQueueRevision ?? 0,
   );
   const planProjection = planProjectionQuery.data ?? null;
+
+  const modalNeedsAirports =
+    airportModalAirportId !== null || createServiceModalTarget !== null;
+  const shellAirportsQuery = useAirportsQuery(
+    modalNeedsAirports && !isExiting ? activeWorldId : null,
+    world?.stateVersion,
+  );
+  const shellRoutePairsQuery = useRoutePairsQuery(
+    airportModalAirportId !== null && !isExiting ? activeWorldId : null,
+    world?.stateVersion,
+    world?.planQueueRevision ?? 0,
+  );
 
   const advanceController = useAdvanceWeekController(world);
 
@@ -199,6 +226,9 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     (inGameMenuOpen ||
       saveLoadOpen ||
       queuedPlansOpen ||
+      airportModalAirportId !== null ||
+      routePairModalTarget !== null ||
+      createServiceModalTarget !== null ||
       leaveDialogMode !== null ||
       Boolean(world?.pausedForBankruptcy));
 
@@ -649,6 +679,67 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           }}
           onJumpToWorkspace={(screen) => {
             setActiveScreen(screen);
+          }}
+        />
+      )}
+
+      {airportModalAirportId !== null && world && (
+        <AirportModal
+          open
+          airportId={airportModalAirportId}
+          world={world}
+          airports={shellAirportsQuery.data?.airports ?? []}
+          routePairs={shellRoutePairsQuery.data?.pairs ?? []}
+          locale={currentLocale}
+          onClose={closeAirportModal}
+          onOpenPair={(a, b) => {
+            openRoutePairModal(a, b);
+          }}
+          onCreateService={(originId) => {
+            openCreateServiceModal({ originId });
+          }}
+          onCompareInMarket={(airportId) => {
+            setSelectedAirportId(airportId);
+            closeAirportModal();
+            setActiveScreen('airports');
+          }}
+        />
+      )}
+
+      {routePairModalTarget !== null && world && (
+        <SinglePairModal
+          open
+          airportAId={routePairModalTarget.airportAId}
+          airportBId={routePairModalTarget.airportBId}
+          world={world}
+          locale={currentLocale}
+          onClose={closeRoutePairModal}
+          onOpenCreateService={(originId, destinationId) => {
+            openCreateServiceModal({ originId, destinationId });
+          }}
+          onOpenInSchedule={(originId, destinationId) => {
+            patchRouteEditorDraft({
+              structureMode: 'chain',
+              stopAirportIds: [originId, destinationId],
+            });
+            closeRoutePairModal();
+            setActiveScreen('schedule');
+          }}
+        />
+      )}
+
+      {createServiceModalTarget !== null && world && (
+        <CreateServiceModal
+          open
+          initialOriginId={createServiceModalTarget.originId}
+          initialDestinationId={createServiceModalTarget.destinationId}
+          world={world}
+          airports={shellAirportsQuery.data?.airports ?? []}
+          locale={currentLocale}
+          suspendedForMapPick={isMapPickActive}
+          onClose={closeCreateServiceModal}
+          onOpenInSchedule={() => {
+            setActiveScreen('schedule');
           }}
         />
       )}

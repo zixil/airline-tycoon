@@ -16,6 +16,7 @@ import {
   type AdvanceWorldResponse,
   type AirlineId,
   type AirportId,
+  type AirportSummaryResponse,
   type AmendCommandBatchRequest,
   type AmendCommandBatchResponse,
   type BatchId,
@@ -39,6 +40,7 @@ import {
   type JobId,
   type ListAirportsQuery,
   type ListAirportsResponse,
+  type ListRoutePairsResponse,
   type ListRoutesQuery,
   type ListRoutesResponse,
   type ListSavesResponse,
@@ -53,6 +55,7 @@ import {
   type PublicScheduledLegView,
   type PublicServiceWeeklyTraffic,
   type ReportsQuery,
+  type RoutePairDetailResponse,
   type RouteServiceView,
   type RouteThroughServiceView,
   type SaveId,
@@ -114,6 +117,11 @@ import {
   PlanQueueValidator,
   type PlanProjectionCacheStats,
 } from './planQueueValidator.js';
+import {
+  buildAirportSummaryProjection,
+  buildRoutePairDetail,
+  buildRoutePairsIndex,
+} from './routePairProjection.js';
 import {
   FencedWorldAdvanceCoordinator,
   WorldWorkerClient,
@@ -1874,6 +1882,98 @@ export class WorldService {
       throughServices: throughServicesView,
       occurrences: occurrencesView,
     };
+  }
+
+  public async listRoutePairs(worldId: WorldId): Promise<ListRoutePairsResponse> {
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+    const planProjection = await this.getPlanProjection(worldId);
+    return buildRoutePairsIndex({
+      state,
+      catalog,
+      actorAirlineId: playerAirline.id,
+      stateVersion: world.currentVersion,
+      planQueueRevision: world.planQueueRevision,
+      planProjection,
+    });
+  }
+
+  public async getRoutePairDetail(
+    worldId: WorldId,
+    rawAirportAId: AirportId,
+    rawAirportBId: AirportId,
+  ): Promise<RoutePairDetailResponse> {
+    if (rawAirportAId === rawAirportBId) {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Geographic route pair endpoints must be distinct ("${rawAirportAId}")`,
+        details: { reason: 'IDENTICAL_AIRPORT_PAIR', airportId: rawAirportAId },
+      });
+    }
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+    if (!catalog.airports.has(rawAirportAId)) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Airport "${rawAirportAId}" not found in catalog "${catalog.catalogId}"`,
+        details: { reason: 'UNKNOWN_AIRPORT', airportId: rawAirportAId },
+      });
+    }
+    if (!catalog.airports.has(rawAirportBId)) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Airport "${rawAirportBId}" not found in catalog "${catalog.catalogId}"`,
+        details: { reason: 'UNKNOWN_AIRPORT', airportId: rawAirportBId },
+      });
+    }
+
+    const planProjection = await this.getPlanProjection(worldId);
+    const ownPendingPlans =
+      planProjection.pendingPlans.length > 0
+        ? (
+            await this.persistence.worlds.listPendingPlans(worldId, world.currentVersion)
+          ).filter((p) => p.airlineId === playerAirline.id)
+        : [];
+    const weeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
+
+    return buildRoutePairDetail({
+      state,
+      catalog,
+      actorAirlineId: playerAirline.id,
+      rawAirportAId,
+      rawAirportBId,
+      stateVersion: world.currentVersion,
+      planQueueRevision: world.planQueueRevision,
+      planProjection,
+      ownPendingPlans,
+      weeklyReports,
+      marketIntel,
+    });
+  }
+
+  public async getAirportSummary(
+    worldId: WorldId,
+    airportId: AirportId,
+  ): Promise<AirportSummaryResponse> {
+    const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+    if (!catalog.airports.has(airportId)) {
+      throw new ApiHttpError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: `Airport "${airportId}" not found in catalog "${catalog.catalogId}"`,
+        details: { reason: 'UNKNOWN_AIRPORT', airportId },
+      });
+    }
+    return buildAirportSummaryProjection({
+      state,
+      catalog,
+      actorAirlineId: playerAirline.id,
+      airportId,
+      stateVersion: world.currentVersion,
+      planQueueRevision: world.planQueueRevision,
+    });
   }
 
   public async getFleet(worldId: WorldId, query: FleetQuery): Promise<GetFleetResponse> {

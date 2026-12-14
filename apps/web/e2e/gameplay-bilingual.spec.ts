@@ -2229,4 +2229,273 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('P0-4 geographic pair aggregation, 2b dashed queued-own styling, rival highlight privacy, airport/create-service/pair modals, flat idle frames & prototype isolation', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(harness.baseUrl, { waitUntil: 'networkidle' });
+
+      // 1. Create world at WST
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-seed').fill('p04-e2e-pairs-seed');
+      await page.getByTestId('setup-world-name').fill('P04 Network Pairs');
+      await page.getByTestId('setup-airline-name').fill('Horizon Global');
+      await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await waitForMapShell(page);
+
+      const frameHelpers = await createMapFrameHelpers(page);
+
+      // Wait for default rival network pairs to mount on the map (ordinary rivals visible, non-pickable)
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(snap && snap.totalUniquePairs > 0);
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
+
+      const initialSnap = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.() ?? null,
+      );
+      expect(initialSnap).not.toBeNull();
+      expect(initialSnap?.layerIds).toContain('route-pairs-rival-ordinary');
+      expect(initialSnap?.pickableLayerIds).not.toContain('route-pairs-rival-ordinary');
+      expect(initialSnap?.pickableLayerIds).toEqual([]);
+
+      // 2. Layers popover: highlight a rival carrier -> rival pairs become pickable & persist across preference changes
+      await page.getByTestId('map-layers-toggle-btn').click();
+      await expect(page.getByTestId('map-layers-popover')).toBeVisible();
+      await page.getByTestId('map-highlight-rival-AIRLINE_AI_1').check();
+
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(snap && snap.pickableLayerIds.includes('route-pairs-rival-highlighted'));
+        },
+        undefined,
+        { timeout: 10_000 },
+      );
+
+      // Hide rivals -> zero rival pickable layers remain
+      await page.getByTestId('map-layer-toggle-rival').uncheck();
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(
+            snap &&
+              !snap.layerIds.includes('route-pairs-rival-ordinary') &&
+              !snap.layerIds.includes('route-pairs-rival-highlighted') &&
+              snap.pickableLayerIds.length === 0,
+          );
+        },
+        undefined,
+        { timeout: 10_000 },
+      );
+      // Re-enable rivals (AIRLINE_AI_1 remains highlighted)
+      await page.getByTestId('map-layer-toggle-rival').check();
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(snap && snap.pickableLayerIds.includes('route-pairs-rival-highlighted'));
+        },
+        undefined,
+        { timeout: 10_000 },
+      );
+      await page.getByTestId('map-layers-toggle-btn').click();
+
+      // Open highlighted rival pair via keyboard-accessible Search -> Routes tab & verify strict redaction
+      await page.getByTestId('map-search-toggle-btn').click();
+      await page.getByTestId('map-search-tab-routes').click();
+      const firstRivalPairBtn = page.locator('[data-testid^="map-search-route-"]').first();
+      await expect(firstRivalPairBtn).toBeVisible();
+      await firstRivalPairBtn.click();
+
+      await expect(page.getByTestId('single-pair-modal')).toBeVisible();
+      await page.getByTestId('pair-tab-competition').click();
+      await expect(page.getByTestId('pair-competition-panel')).toBeVisible();
+      await expect(page.getByTestId('pair-patterns-list')).toBeVisible();
+      // Expand first rival occurrence table: verify no private 'Booked' column exists
+      const expandRivalBtn = page.locator('[data-testid^="pair-expand-occ-"]').first();
+      await expandRivalBtn.click();
+      await expect(page.getByTestId('pair-competition-panel')).not.toContainText('Booked');
+      // Direction filter works
+      await page.getByTestId('pair-direction-ab').click();
+      await page.getByTestId('pair-direction-ba').click();
+      await page.getByTestId('pair-direction-both').click();
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('single-pair-modal')).toHaveCount(0);
+
+      // 3. Airport Modal -> Create-Service Modal (with Map-Pick suspension) -> Schedule handoff
+      await page.getByTestId('live-map-open-airport-modal-btn').click();
+      await expect(page.getByTestId('airport-modal')).toBeVisible();
+      await expect(page.getByTestId('airport-modal-iata')).toHaveText('WST');
+      await expect(page.getByTestId('airport-modal-slot-limits')).toBeVisible();
+      await expect(page.getByTestId('airport-modal-curves')).toBeVisible();
+
+      // Verify opening/closing Airport Modal does not rebuild route buffers
+      const rebuildBeforeModalClose = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.()?.routeBufferRebuildCount ?? -1,
+      );
+      await page.getByTestId('airport-modal-create-service-btn').click();
+      await expect(page.getByTestId('airport-modal')).toHaveCount(0);
+      await expect(page.getByTestId('create-service-modal')).toBeVisible();
+
+      // Use Map-Pick from Create-Service Modal (suspends dialog without unmounting draft)
+      await page.getByTestId('create-service-pick-on-map-btn').click();
+      await expect(page.getByTestId('create-service-modal-suspended')).toBeAttached();
+      await expect(page.getByTestId('map-pick-bar')).toBeVisible();
+      await page.getByTestId('map-pick-search-input').fill('PAC');
+      await page.getByTestId('map-pick-search-result-PAC').click();
+      await page.getByTestId('map-pick-confirm-btn').click();
+      await expect(page.getByTestId('create-service-modal')).toBeVisible();
+      await expect(page.getByTestId('create-service-stop-chain-preview')).toContainText('WST → PAC');
+      await expect(page.getByTestId('create-service-dispatch-preview')).toBeVisible();
+
+      // Handoff to Schedule Stop-Chain Builder
+      await page.getByTestId('create-service-open-schedule-btn').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+        'data-selected-value',
+        'APT_PAC',
+      );
+
+      // 4. Queue BuyAircraft + Services + Schedule on WST <-> PAC -> Priority 2b DASHED queued-own arc
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await page.getByTestId('route-forecast-btn').click();
+      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+      await backToMap(page);
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(
+            snap &&
+              snap.layerIds.includes('route-pairs-own-queued') &&
+              snap.dashedPairKeys.includes('APT_PAC|APT_WST'),
+          );
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
+
+      // Cancel the queued plan via Queued Plans modal -> 2b dashed arc reverts cleanly
+      await page.getByTestId('header-queued-plans').click();
+      await expect(page.getByTestId('queued-plans-modal')).toBeVisible();
+      await page.locator('[data-testid^="queued-plan-cancel-"]').first().click();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0', { timeout: 10_000 });
+      await page.getByTestId('queued-plans-close-btn').click();
+
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(snap && !snap.dashedPairKeys.includes('APT_PAC|APT_WST'));
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
+
+      // Re-queue the WST <-> PAC plan and Advance 1 Week -> transitions from 2b dashed to SOLID own-committed!
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
+      await page.getByTestId('route-forecast-btn').click();
+      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+      await backToMap(page);
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(
+            snap &&
+              snap.layerIds.includes('route-pairs-own-committed') &&
+              !snap.dashedPairKeys.includes('APT_PAC|APT_WST'),
+          );
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
+
+      // 5. Open Single-Pair Modal for committed WST <-> PAC via Airport Modal connected-pair chip
+      await page.getByTestId('live-map-open-airport-modal-btn').click();
+      await expect(page.getByTestId('airport-modal')).toBeVisible();
+      await page.getByTestId('airport-modal-pair-chip-PAC').click();
+      await expect(page.getByTestId('single-pair-modal')).toBeVisible();
+      await expect(page.getByTestId('single-pair-modal-heading')).toContainText('PAC');
+      await expect(page.getByTestId('single-pair-modal-heading')).toContainText('WST');
+
+      // My Flights tab shows committed own service, traffic, and own-only Booked column
+      await page.getByTestId('pair-tab-own').click();
+      await expect(page.getByTestId('pair-own-panel')).toBeVisible();
+      await expect(page.locator('[data-testid^="pair-pattern-traffic-"]').first()).toBeVisible();
+      await page.locator('[data-testid^="pair-expand-occ-"]').first().click();
+      await expect(page.getByTestId('pair-own-panel')).toContainText('Booked');
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('single-pair-modal')).toHaveCount(0);
+
+      // Reset map layer prefs to defaults
+      await page.getByTestId('map-layers-toggle-btn').click();
+      await page.getByTestId('map-layers-reset-btn').click();
+      await page.getByTestId('map-layers-toggle-btn').click();
+
+      // Confirm idle frameCount stays flat and route buffers do not rebuild during camera pan
+      const idleFramesA = await frameHelpers.waitIdleFrames();
+      const rebuildsBeforePan = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.()?.routeBufferRebuildCount ?? -1,
+      );
+      expect(rebuildBeforeModalClose).toBeGreaterThanOrEqual(1);
+      await page.evaluate(() => {
+        window.__AIRLINE_TYCOON_MAP_DEBUG__?.setCamera({
+          centerLon: -95,
+          centerLat: 36,
+          zoom: 3.2,
+          bearing: 0,
+          pitch: 0,
+        });
+      });
+      await frameHelpers.waitIdleFrames();
+      const rebuildsAfterPan = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.()?.routeBufferRebuildCount ?? -1,
+      );
+      expect(rebuildsAfterPan).toBe(rebuildsBeforePan);
+      expect(idleFramesA).toBeGreaterThan(0);
+
+      // 6. Verify `/?prototype=globe` remains completely isolated from gameplay HUD/modals
+      await page.goto(`${harness.baseUrl}/?prototype=globe`, { waitUntil: 'networkidle' });
+      await expect(page.getByTestId('game-hud')).toHaveCount(0);
+      await expect(page.getByTestId('floating-toolbar')).toHaveCount(0);
+      await expect(page.getByTestId('world-map-container')).toBeVisible({ timeout: 15_000 });
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

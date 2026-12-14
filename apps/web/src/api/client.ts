@@ -1,5 +1,6 @@
 import {
   AdvanceWorldResponseSchema,
+  AirportSummaryResponseSchema,
   AmendCommandBatchResponseSchema,
   ApiErrorEnvelopeSchema,
   CancelCommandBatchResponseSchema,
@@ -11,17 +12,22 @@ import {
   GetJobResponseSchema,
   GetReportsResponseSchema,
   ListAirportsResponseSchema,
+  ListRoutePairsResponseSchema,
   ListRoutesResponseSchema,
   ListSavesResponseSchema,
   ListWorldsResponseSchema,
   PlanProjectionResponseSchema,
+  RoutePairDetailResponseSchema,
   SubmitCommandBatchResponseSchema,
   SystemExitResponseSchema,
   SystemRuntimeResponseSchema,
   UpdateWorldSettingsResponseSchema,
   WorldSummaryResponseSchema,
+  normalizeGeographicPair,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
+  type AirportId,
+  type AirportSummaryResponse,
   type AmendCommandBatchRequest,
   type AmendCommandBatchResponse,
   type ApiErrorEnvelope,
@@ -41,10 +47,12 @@ import {
   type GetReportsResponse,
   type JobId,
   type ListAirportsResponse,
+  type ListRoutePairsResponse,
   type ListRoutesResponse,
   type ListSavesResponse,
   type ListWorldsResponse,
   type PlanProjectionResponse,
+  type RoutePairDetailResponse,
   type SaveId,
   type SubmitCommandBatchRequest,
   type SubmitCommandBatchResponse,
@@ -185,6 +193,35 @@ export async function listRoutes(
   return requestJson(
     `/api/v1/worlds/${encodeURIComponent(worldId)}/routes?${params.toString()}`,
     ListRoutesResponseSchema,
+  );
+}
+
+export async function listRoutePairs(worldId: WorldId): Promise<ListRoutePairsResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/route-pairs`,
+    ListRoutePairsResponseSchema,
+  );
+}
+
+export async function getRoutePairDetail(
+  worldId: WorldId,
+  airportAId: AirportId,
+  airportBId: AirportId,
+): Promise<RoutePairDetailResponse> {
+  const [normA, normB] = normalizeGeographicPair(airportAId, airportBId);
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/route-pairs/${encodeURIComponent(normA)}/${encodeURIComponent(normB)}`,
+    RoutePairDetailResponseSchema,
+  );
+}
+
+export async function getAirportSummary(
+  worldId: WorldId,
+  airportId: AirportId,
+): Promise<AirportSummaryResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/airports/${encodeURIComponent(airportId)}/summary`,
+    AirportSummaryResponseSchema,
   );
 }
 
