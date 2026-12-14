@@ -11,13 +11,42 @@ import type { SupportedLocale } from './index.js';
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
+const numberFormatCache = new Map<string, Intl.NumberFormat>();
+const dateTimeFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedNumberFormat(
+  locale: SupportedLocale,
+  optionsKey: string,
+  options: Intl.NumberFormatOptions,
+): Intl.NumberFormat {
+  const cacheKey = `${locale}:${optionsKey}`;
+  const cached = numberFormatCache.get(cacheKey);
+  if (cached) return cached;
+  const created = new Intl.NumberFormat(locale, options);
+  numberFormatCache.set(cacheKey, created);
+  return created;
+}
+
+function getCachedDateTimeFormat(
+  locale: SupportedLocale,
+  optionsKey: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const cacheKey = `${locale}:${optionsKey}`;
+  const cached = dateTimeFormatCache.get(cacheKey);
+  if (cached) return cached;
+  const created = new Intl.DateTimeFormat(locale, options);
+  dateTimeFormatCache.set(cacheKey, created);
+  return created;
+}
+
 /**
  * Formats integer/bigint USD cents for presentation without currency conversion.
  */
 export function formatUsdCents(cents: MoneyCents | bigint, locale: SupportedLocale): string {
   const bigCents = typeof cents === 'bigint' ? cents : BigInt(cents);
   const absCents = bigCents < 0n ? -bigCents : bigCents;
-  const formatter = new Intl.NumberFormat(locale, {
+  const formatter = getCachedNumberFormat(locale, 'currency:USD:2', {
     style: 'currency',
     currency: 'USD',
     minimumFractionDigits: 2,
@@ -55,7 +84,7 @@ export function formatBpsPercent(bps: number | null | undefined, locale: Support
   if (bps === null || bps === undefined || !Number.isFinite(bps)) {
     return '—';
   }
-  return new Intl.NumberFormat(locale, {
+  return getCachedNumberFormat(locale, 'percent:1', {
     style: 'percent',
     minimumFractionDigits: 1,
     maximumFractionDigits: 1,
@@ -75,7 +104,7 @@ export function formatUnitRateFixed(
   }
   const val = parseDecimalBigInt(fixedRaw);
   const centsPerKm = Number(val) / 1_000_000;
-  const formatted = new Intl.NumberFormat(locale, {
+  const formatted = getCachedNumberFormat(locale, 'decimal:2', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(centsPerKm);
@@ -89,12 +118,12 @@ export function formatIntegerCount(
   if (raw === null || raw === undefined) return '—';
   const num = typeof raw === 'bigint' ? Number(raw) : typeof raw === 'string' ? Number(raw) : raw;
   if (!Number.isFinite(num)) return String(raw);
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(num);
+  return getCachedNumberFormat(locale, 'integer:0', { maximumFractionDigits: 0 }).format(num);
 }
 
 export function formatDistanceKm(distanceMeters: number, locale: SupportedLocale): string {
   const km = Math.round(distanceMeters / 1000);
-  return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(km)} km`;
+  return `${getCachedNumberFormat(locale, 'integer:0', { maximumFractionDigits: 0 }).format(km)} km`;
 }
 
 export function formatWeekNumber(simMinute: number): number {
@@ -109,7 +138,7 @@ export function formatSaveTimestamp(isoString: string, locale: SupportedLocale):
   if (Number.isNaN(date.getTime())) {
     return isoString;
   }
-  return new Intl.DateTimeFormat(locale, {
+  return getCachedDateTimeFormat(locale, 'saveTimestamp', {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -154,7 +183,7 @@ export function formatAirportLocalTime(
   const refDate = new Date(
     Date.UTC(2024, 0, 1 + parts.localDayOfWeek, parts.localHour, parts.localMinuteOfHour),
   );
-  const weekdayText = new Intl.DateTimeFormat(locale, {
+  const weekdayText = getCachedDateTimeFormat(locale, 'weekdayShortUtc', {
     weekday: 'short',
     timeZone: 'UTC',
   }).format(refDate);

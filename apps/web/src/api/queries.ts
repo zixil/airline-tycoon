@@ -85,11 +85,13 @@ export function useWorldSavesQuery(worldId: WorldId | null, enabled = true) {
   });
 }
 
+const VERSIONED_READ_STALE_TIME_MS = 5 * 60_000;
+
 export function useDefaultCatalogQuery() {
   return useQuery({
     queryKey: queryKeys.defaultCatalog,
     queryFn: fetchDefaultCatalog,
-    staleTime: 5 * 60_000,
+    staleTime: Infinity,
   });
 }
 
@@ -149,7 +151,7 @@ export function useAirportsQuery(worldId: WorldId | null, version: number | unde
       };
     },
     enabled: worldId !== null && version !== undefined,
-    staleTime: 60_000,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
     placeholderData: keepPreviousData,
   });
 }
@@ -169,6 +171,7 @@ export function useRoutesQuery(
       return listRoutes(worldId, { scope, page: 1, pageSize: 200 });
     },
     enabled: worldId !== null && version !== undefined,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
     placeholderData: keepPreviousData,
   });
 }
@@ -182,6 +185,7 @@ export function useFleetQuery(worldId: WorldId | null, version: number | undefin
       return getFleet(worldId);
     },
     enabled: worldId !== null && version !== undefined,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
     placeholderData: keepPreviousData,
   });
 }
@@ -201,6 +205,7 @@ export function usePlanProjectionQuery(
       return getPlanProjection(worldId);
     },
     enabled: worldId !== null && version !== undefined,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
     placeholderData: keepPreviousData,
   });
 }
@@ -214,6 +219,7 @@ export function useReportsQuery(worldId: WorldId | null, version: number | undef
       return getReports(worldId);
     },
     enabled: worldId !== null && version !== undefined,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
   });
 }
 

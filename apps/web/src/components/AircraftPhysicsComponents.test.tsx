@@ -8,6 +8,8 @@ import {
   asRevisionId,
   asRotationId,
   asServiceId,
+  asSimMinute,
+  asUtcOffsetMinutes,
   computeCabinRefitCostCents,
   getDefaultAircraftCabinConfig,
   shouldEmitCabinReconfiguration,
@@ -18,9 +20,20 @@ import {
   type RealPhysicsAircraftType,
 } from '@airline-tycoon/shared';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { memo, Profiler, useCallback, useRef, useState } from 'react';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formatDecimalCentsString } from '../i18n/format.js';
+import * as formatMod from '../i18n/format.js';
+import {
+  formatAirportLocalTime,
+  formatBpsPercent,
+  formatDecimalCentsString,
+  formatDistanceKm,
+  formatIntegerCount,
+  formatSaveTimestamp,
+  formatUnitRateFixed,
+  formatUsdCents,
+} from '../i18n/format.js';
 import { createWebI18n } from '../i18n/index.js';
 import { AircraftMarketPicker } from './AircraftMarketPicker.js';
 import { CabinConfiguratorModal } from './CabinConfiguratorModal.js';
@@ -468,5 +481,201 @@ describe('AircraftMarketPicker & CabinConfiguratorModal UI components', () => {
       </I18nextProvider>,
     );
     expect(screen.queryByTestId('cabin-server-error')).toBeNull();
+  });
+
+  it('P0-3.1: virtualizes 144-aircraft catalog, reveals lower rows via scroll/search/select, keeps <=30 unwindowed, and skips re-renders on parent delivery-base updates', async () => {
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const baseTemplates: readonly RealPhysicsAircraftType[] = [
+      A320NEO,
+      A380_800,
+      CONCORDE,
+      L410NG,
+    ];
+    const all144: RealPhysicsAircraftType[] = Array.from({ length: 144 }, (_, idx) => {
+      const tpl = baseTemplates[idx % baseTemplates.length] ?? A320NEO;
+      const num = String(idx + 1).padStart(3, '0');
+      return {
+        ...tpl,
+        id: asAircraftTypeId(`AC_REAL_${num}`),
+        modelCode: `M${num}`,
+        icaoTypeCode: `T${num}`,
+        name: `${tpl.name} #${num}`,
+      };
+    });
+    const firstModel = all144[0];
+    const lastModel = all144[all144.length - 1];
+    expect(firstModel).toBeDefined();
+    expect(lastModel).toBeDefined();
+    if (!firstModel || !lastModel) return;
+
+    const formatIntSpy = vi.spyOn(formatMod, 'formatIntegerCount');
+    const formatUsdSpy = vi.spyOn(formatMod, 'formatDecimalCentsString');
+    let pickerCommitCount = 0;
+    const onBuySpy = vi.fn();
+
+    const ProfiledPicker = memo(function ProfiledPicker(props: {
+      readonly aircraftTypes: readonly AircraftTypeFixture[];
+      readonly onAction: (acType: AircraftTypeFixture) => void;
+    }) {
+      return (
+        <Profiler
+          id="aircraft-market-picker"
+          onRender={() => {
+            pickerCommitCount += 1;
+          }}
+        >
+          <AircraftMarketPicker
+            aircraftTypes={props.aircraftTypes}
+            locale="en"
+            actionMode="buy"
+            actionPending={false}
+            onAction={props.onAction}
+          />
+        </Profiler>
+      );
+    });
+
+    function DeliveryBaseParentHarness() {
+      const [deliveryBaseId, setDeliveryBaseId] = useState('APT_JFK');
+      const baseRef = useRef(deliveryBaseId);
+      const handleAction = useCallback((acType: AircraftTypeFixture) => {
+        onBuySpy(acType.id, baseRef.current);
+      }, []);
+
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="switch-delivery-base-btn"
+            onClick={() => {
+              const next = deliveryBaseId === 'APT_JFK' ? 'APT_LAX' : 'APT_JFK';
+              baseRef.current = next;
+              setDeliveryBaseId(next);
+            }}
+          >
+            {deliveryBaseId}
+          </button>
+          <ProfiledPicker aircraftTypes={all144} onAction={handleAction} />
+        </div>
+      );
+    }
+
+    try {
+      const { container } = render(
+        <I18nextProvider i18n={i18n}>
+          <DeliveryBaseParentHarness />
+        </I18nextProvider>,
+      );
+
+      // 1. Bounded initial DOM rows (virtualized window) while header reports full 144 catalog count
+      const initialRows = container.querySelectorAll('[data-testid^="aircraft-catalog-row-"]');
+      expect(initialRows.length).toBeGreaterThan(0);
+      expect(initialRows.length).toBeLessThanOrEqual(26);
+      expect(screen.getByTestId('aircraft-market-count').textContent).toContain('144');
+      expect(screen.getByTestId(`aircraft-catalog-row-${firstModel.id}`)).toBeTruthy();
+      expect(screen.queryByTestId(`aircraft-catalog-row-${lastModel.id}`)).toBeNull();
+
+      // 2. Parent delivery-base state changes MUST trigger 0 extra AircraftMarketPicker / row renders
+      const commitsBeforeBaseChange = pickerCommitCount;
+      const intCallsBefore = formatIntSpy.mock.calls.length;
+      const usdCallsBefore = formatUsdSpy.mock.calls.length;
+      fireEvent.click(screen.getByTestId('switch-delivery-base-btn'));
+      fireEvent.click(screen.getByTestId('switch-delivery-base-btn'));
+      fireEvent.click(screen.getByTestId('switch-delivery-base-btn'));
+      expect(pickerCommitCount).toBe(commitsBeforeBaseChange);
+      expect(formatIntSpy.mock.calls.length).toBe(intCallsBefore);
+      expect(formatUsdSpy.mock.calls.length).toBe(usdCallsBefore);
+
+      // Clicking Buy still reads the latest delivery base via ref ('APT_LAX')
+      fireEvent.click(screen.getByTestId(`buy-aircraft-${firstModel.id}`));
+      expect(onBuySpy).toHaveBeenCalledWith(firstModel.id, 'APT_LAX');
+
+      // 3. Scrolling down reveals the bottom row inside the sliding window while keeping mounted count bounded
+      const scrollBox = screen.getByTestId('aircraft-market-scroll-container');
+      fireEvent.scroll(scrollBox, { target: { scrollTop: 144 * 56 } });
+      expect(screen.getByTestId(`aircraft-catalog-row-${lastModel.id}`)).toBeTruthy();
+      expect(
+        container.querySelectorAll('[data-testid^="aircraft-catalog-row-"]').length,
+      ).toBeLessThanOrEqual(26);
+
+      // 4. Searching resets scroll and reveals a deep model cleanly without window cutoff
+      fireEvent.change(screen.getByTestId('aircraft-market-search'), {
+        target: { value: lastModel.modelCode },
+      });
+      expect(screen.getByTestId(`aircraft-catalog-row-${lastModel.id}`)).toBeTruthy();
+      expect(scrollBox.scrollTop).toBe(0);
+
+      // 5. Catalogs with <= 30 rows render ALL rows unwindowed (no spacer virtualization cutoff)
+      cleanup();
+      const subset15 = all144.slice(0, 15);
+      const unwindowed = render(
+        <I18nextProvider i18n={i18n}>
+          <AircraftMarketPicker
+            aircraftTypes={subset15}
+            locale="en"
+            actionMode="buy"
+            onAction={vi.fn()}
+          />
+        </I18nextProvider>,
+      );
+      expect(
+        unwindowed.container.querySelectorAll('[data-testid^="aircraft-catalog-row-"]').length,
+      ).toBe(15);
+
+      // 6. Opening in 'select' mode with a selectedTypeId far down the 144-model list scrolls it into view
+      cleanup();
+      render(
+        <I18nextProvider i18n={i18n}>
+          <AircraftMarketPicker
+            aircraftTypes={all144}
+            locale="en"
+            actionMode="select"
+            selectedTypeId={lastModel.id}
+            onAction={vi.fn()}
+          />
+        </I18nextProvider>,
+      );
+      expect(screen.getByTestId(`aircraft-catalog-row-${lastModel.id}`)).toBeTruthy();
+    } finally {
+      formatIntSpy.mockRestore();
+      formatUsdSpy.mockRestore();
+    }
+  });
+
+  it('P0-3.1: cached Intl formatters produce identical deterministic output in en and zh-CN', () => {
+    const bigCents = 99_999_999_999_999_999_945n;
+    for (const locale of ['en', 'zh-CN'] as const) {
+      const usd1 = formatUsdCents(12_345_678 as never, locale);
+      const usd2 = formatUsdCents(12_345_678 as never, locale);
+      expect(usd1).toBe(usd2);
+      expect(usd1).toContain('123,456.78');
+
+      const bigUsd1 = formatUsdCents(bigCents, locale);
+      const bigUsd2 = formatUsdCents(bigCents, locale);
+      expect(bigUsd1).toBe(bigUsd2);
+      expect(bigUsd1).toMatch(/\.45$/);
+
+      expect(formatBpsPercent(8750, locale)).toBe(formatBpsPercent(8750, locale));
+      expect(formatBpsPercent(8750, locale)).toContain('87.5');
+
+      expect(formatUnitRateFixed('12345678', locale)).toBe(
+        formatUnitRateFixed('12345678', locale),
+      );
+      expect(formatUnitRateFixed('12345678', locale)).toBe('12.35¢');
+
+      expect(formatIntegerCount(144_500, locale)).toBe('144,500');
+      expect(formatDistanceKm(5_980_000, locale)).toBe('5,980 km');
+
+      const ts1 = formatSaveTimestamp('2026-01-15T14:30:00.000Z', locale);
+      const ts2 = formatSaveTimestamp('2026-01-15T14:30:00.000Z', locale);
+      expect(ts1).toBe(ts2);
+      expect(ts1.length).toBeGreaterThan(0);
+
+      const local1 = formatAirportLocalTime(asSimMinute(600), asUtcOffsetMinutes(-300), locale);
+      const local2 = formatAirportLocalTime(asSimMinute(600), asUtcOffsetMinutes(-300), locale);
+      expect(local1).toEqual(local2);
+      expect(local1.timeText).toBe('05:00');
+      expect(local1.offsetText).toBe('UTC-05:00');
+    }
   });
 });

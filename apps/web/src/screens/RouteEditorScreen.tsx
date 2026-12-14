@@ -6,6 +6,7 @@ import {
   hasRealAircraftPhysics,
   type AircraftCabinConfig,
   type AircraftRef,
+  type AircraftTypeFixture,
   type AirportId,
   type CommandBatch,
   type ForecastResponse,
@@ -14,7 +15,7 @@ import {
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import type { EChartsCoreOption } from 'echarts';
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -542,6 +543,14 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     }
     recordRecentAirport(asAirportId(airportId));
   };
+
+  const handleSelectCatalogAircraft = useCallback(
+    (acType: AircraftTypeFixture) => {
+      patchDraft({ buyTypeId: acType.id, buyCabinConfig: null });
+      setAircraftPickerOpen(false);
+    },
+    [patchDraft],
+  );
 
   const evaluateOperatingBaseEligibility = (
     ap: PublicAirportView,
@@ -2778,10 +2787,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               locale={locale}
               actionMode="select"
               selectedTypeId={effectiveAircraftType?.id ?? null}
-              onAction={(acType) => {
-                patchDraft({ buyTypeId: acType.id, buyCabinConfig: null });
-                setAircraftPickerOpen(false);
-              }}
+              onAction={handleSelectCatalogAircraft}
               maxHeightClassName="max-h-[65vh]"
             />
           </div>

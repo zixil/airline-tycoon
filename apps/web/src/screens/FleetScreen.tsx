@@ -16,7 +16,7 @@ import {
   type PublicAirportView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -63,7 +63,267 @@ function createFleetSuffix(version: number): string {
   return `${String(version)}-${String(n)}`;
 }
 
-export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScreenProps) {
+interface AircraftMarketWorkspaceProps {
+  readonly world: WorldSummaryResponse;
+  readonly locale: SupportedLocale;
+}
+
+function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps) {
+  const { t } = useTranslation(['common', 'errors']);
+  const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const setLastError = useAppStore((s) => s.setLastError);
+  const recentAirportIds = useAppStore((s) => s.recentAirportIds);
+  const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
+  const startMapPick = useAppStore((s) => s.startMapPick);
+
+  const ownedBaseIds = useMemo(
+    () =>
+      world.player.operatingBaseIds.length > 0
+        ? world.player.operatingBaseIds
+        : [world.player.homeAirportId],
+    [world.player.homeAirportId, world.player.operatingBaseIds],
+  );
+
+  const [baseAirportId, setBaseAirportId] = useState<string>(
+    ownedBaseIds[0] ?? world.player.homeAirportId,
+  );
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
+  const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
+  const planProjectionQuery = usePlanProjectionQuery(
+    world.worldId,
+    world.stateVersion,
+    world.planQueueRevision ?? 0,
+  );
+  const submitMutation = useSubmitCommandBatchMutation(world.worldId);
+
+  const pendingPlans = useMemo(
+    () => planProjectionQuery.data?.pendingPlans ?? [],
+    [planProjectionQuery.data?.pendingPlans],
+  );
+
+  // Delivery bases for NEW BuyAircraft include both committed operating bases and queued EstablishBase plans
+  const deliveryBaseScope = useMemo(
+    () =>
+      computeEligibleBaseIdsForPlan({
+        committedOperatingBaseIds: ownedBaseIds,
+        homeAirportId: world.player.homeAirportId,
+        pendingPlans,
+        targetPlanId: null,
+      }),
+    [ownedBaseIds, pendingPlans, world.player.homeAirportId],
+  );
+  const deliveryEligibleSet = useMemo(
+    () => new Set<string>(deliveryBaseScope.allEligibleBaseIds),
+    [deliveryBaseScope.allEligibleBaseIds],
+  );
+
+  const effectiveDeliveryBaseId = deliveryEligibleSet.has(baseAirportId)
+    ? baseAirportId
+    : (deliveryBaseScope.allEligibleBaseIds[0] ?? world.player.homeAirportId);
+
+  const buyContextRef = useRef({
+    effectiveDeliveryBaseId,
+    worldId: world.worldId,
+    playerAirlineId: world.playerAirlineId,
+    stateVersion: world.stateVersion,
+    mutateAsync: submitMutation.mutateAsync,
+    t,
+  });
+  useEffect(() => {
+    buyContextRef.current = {
+      effectiveDeliveryBaseId,
+      worldId: world.worldId,
+      playerAirlineId: world.playerAirlineId,
+      stateVersion: world.stateVersion,
+      mutateAsync: submitMutation.mutateAsync,
+      t,
+    };
+  }, [
+    effectiveDeliveryBaseId,
+    submitMutation.mutateAsync,
+    t,
+    world.playerAirlineId,
+    world.stateVersion,
+    world.worldId,
+  ]);
+
+  const handleBuyAircraft = useCallback(
+    (acType: AircraftTypeFixture) => {
+      const ctx = buyContextRef.current;
+      setLastError(null);
+      setNotice(null);
+      const suffix = createFleetSuffix(ctx.stateVersion);
+      void (async () => {
+        try {
+          const receipt = await ctx.mutateAsync({
+            id: asBatchId(`batch-buy-${suffix}`),
+            commands: [
+              {
+                id: asCommandId(`cmd-buy-${suffix}`),
+                worldId: ctx.worldId,
+                airlineId: ctx.playerAirlineId,
+                expectedVersion: ctx.stateVersion,
+                command: {
+                  kind: 'BuyAircraft',
+                  ref: `buy-${suffix}`,
+                  typeId: acType.id,
+                  baseId: asAirportId(ctx.effectiveDeliveryBaseId),
+                },
+              },
+            ],
+          });
+          setNotice(
+            ctx.t('common:fleet.batchQueuedNotice', {
+              batchId: receipt.batchId,
+              status: ctx.t(`common:batchStatus.${receipt.status}`),
+            }),
+          );
+        } catch (err) {
+          if (err instanceof ApiClientError) {
+            setLastError(err.toEnvelopeError());
+          } else {
+            setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+          }
+        }
+      })();
+    },
+    [setLastError],
+  );
+
+  const aircraftTypes = useMemo(
+    () => fleetQuery.data?.aircraftTypes ?? [],
+    [fleetQuery.data?.aircraftTypes],
+  );
+  const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
+
+  const evaluateDeliveryBaseEligibility = useCallback(
+    (ap: PublicAirportView): AirportEligibilityResult => {
+      if (!isAirportOperationalForBase(ap)) {
+        return {
+          eligible: false,
+          badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
+          badgeTone: 'danger',
+          reason: t('common:airportPicker.ineligibleZeroCapacity'),
+        };
+      }
+      if (!deliveryEligibleSet.has(ap.id)) {
+        return {
+          eligible: false,
+          badgeLabel: t('common:airportPicker.badgeNotBase'),
+          badgeTone: 'warning',
+          reason: t('common:airportPicker.ineligibleNotOperatingBase'),
+        };
+      }
+      return { eligible: true };
+    },
+    [deliveryEligibleSet, t],
+  );
+
+  return (
+    <div className="space-y-4" data-testid="aircraft-market-screen">
+      {notice && (
+        <div
+          data-testid="fleet-batch-notice"
+          className="rounded-[5px] border border-[var(--status-positive)]/55 bg-[var(--status-positive)]/14 px-3 py-2 text-xs text-[#A7DFBF]"
+        >
+          {notice}
+        </div>
+      )}
+
+      <PanelCard
+        title={t('common:fleet.catalogTitle')}
+        actions={
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label htmlFor="fleet-delivery-base" className="text-[var(--text-secondary)]">
+              {t('common:fleet.baseSelectLabel')}
+            </label>
+            <div className="w-64">
+              <AirportPicker
+                id="fleet-delivery-base"
+                testId="fleet-delivery-base"
+                ariaLabel={t('common:fleet.baseSelectLabel')}
+                airports={airports}
+                value={effectiveDeliveryBaseId}
+                locale={locale}
+                compact
+                ownedBaseIds={deliveryBaseScope.ownedBaseIds}
+                plannedBaseIds={deliveryBaseScope.plannedOnlyBaseIds}
+                recentAirportIds={recentAirportIds}
+                evaluateEligibility={evaluateDeliveryBaseEligibility}
+                onChange={(nextId) => {
+                  buyContextRef.current.effectiveDeliveryBaseId = nextId;
+                  setBaseAirportId(nextId);
+                  recordRecentAirport(asAirportId(nextId));
+                }}
+                onPickOnMap={() => {
+                  startMapPick({
+                    mode: 'single',
+                    title: t('common:mapPick.deliveryBaseTitle'),
+                    instruction: t('common:mapPick.deliveryBaseInstruction'),
+                    initialSelectedIds: effectiveDeliveryBaseId
+                      ? [asAirportId(effectiveDeliveryBaseId)]
+                      : [],
+                    eligibleAirportIds: deliveryEligibleSet,
+                    defaultIneligibleReason: t('common:airportPicker.ineligibleNotOperatingBase'),
+                    onConfirm: (pickedIds: readonly AirportId[]) => {
+                      const picked = pickedIds[0];
+                      if (picked) {
+                        buyContextRef.current.effectiveDeliveryBaseId = picked;
+                        setBaseAirportId(picked);
+                      }
+                    },
+                  });
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              data-testid="fleet-open-base-link"
+              onClick={() => {
+                setActiveScreen('airports');
+              }}
+              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {t('common:fleet.openNewBaseLink')}
+            </button>
+            <button
+              type="button"
+              data-testid="aircraft-view-fleet-btn"
+              onClick={() => {
+                setActiveScreen('fleet');
+              }}
+              className="at-accent-outline rounded-[4px] border px-2.5 py-1 text-xs font-semibold"
+            >
+              {t('common:fleet.viewFleetAction')}
+            </button>
+          </div>
+        }
+      >
+        {fleetQuery.isLoading ? (
+          <p className="text-sm text-[var(--text-secondary)]">{t('common:states.loading')}</p>
+        ) : (
+          <AircraftMarketPicker
+            aircraftTypes={aircraftTypes}
+            locale={locale}
+            actionMode="buy"
+            actionPending={submitMutation.isPending}
+            onAction={handleBuyAircraft}
+          />
+        )}
+      </PanelCard>
+    </div>
+  );
+}
+
+interface OwnedFleetWorkspaceProps {
+  readonly world: WorldSummaryResponse;
+  readonly locale: SupportedLocale;
+  readonly onOpenQueuedPlans?: () => void;
+}
+
+function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWorkspaceProps) {
   const { t } = useTranslation(['common', 'errors']);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const routeDraftStops = useAppStore((s) => s.routeEditorDraft.stopAirportIds);
@@ -83,9 +343,6 @@ export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScr
   );
   const ownedBaseSet = useMemo(() => new Set<string>(ownedBaseIds), [ownedBaseIds]);
 
-  const [baseAirportId, setBaseAirportId] = useState<string>(
-    ownedBaseIds[0] ?? world.player.homeAirportId,
-  );
   const [baseFilter, setBaseFilter] = useState<string>('ALL');
   const [notice, setNotice] = useState<string | null>(null);
   const [configuringAircraftId, setConfiguringAircraftId] = useState<string | null>(null);
@@ -116,7 +373,7 @@ export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScr
     [planProjectionQuery.data?.pendingPlans],
   );
 
-  // Delivery bases for NEW BuyAircraft include both committed operating bases and queued EstablishBase plans
+  // Eligible bases for filtering include both committed operating bases and queued EstablishBase plans
   const deliveryBaseScope = useMemo(
     () =>
       computeEligibleBaseIdsForPlan({
@@ -132,50 +389,10 @@ export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScr
     [deliveryBaseScope.allEligibleBaseIds],
   );
 
-  const effectiveDeliveryBaseId = deliveryEligibleSet.has(baseAirportId)
-    ? baseAirportId
-    : (deliveryBaseScope.allEligibleBaseIds[0] ?? world.player.homeAirportId);
   const effectiveBaseFilter =
     baseFilter === 'ALL' || deliveryEligibleSet.has(baseFilter) ? baseFilter : 'ALL';
 
   const nextIdSuffix = () => createFleetSuffix(world.stateVersion);
-
-  const handleBuyAircraft = async (acType: AircraftTypeFixture) => {
-    setLastError(null);
-    setNotice(null);
-    const suffix = nextIdSuffix();
-    try {
-      const receipt = await submitMutation.mutateAsync({
-        id: asBatchId(`batch-buy-${suffix}`),
-        commands: [
-          {
-            id: asCommandId(`cmd-buy-${suffix}`),
-            worldId: world.worldId,
-            airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
-            command: {
-              kind: 'BuyAircraft',
-              ref: `buy-${suffix}`,
-              typeId: acType.id,
-              baseId: asAirportId(effectiveDeliveryBaseId),
-            },
-          },
-        ],
-      });
-      setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
 
   const handleSellAircraft = async (ac: OwnAircraftView) => {
     setLastError(null);
@@ -592,26 +809,6 @@ export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScr
     [airports, deliveryEligibleSet],
   );
 
-  const evaluateDeliveryBaseEligibility = (ap: PublicAirportView): AirportEligibilityResult => {
-    if (!isAirportOperationalForBase(ap)) {
-      return {
-        eligible: false,
-        badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
-        badgeTone: 'danger',
-        reason: t('common:airportPicker.ineligibleZeroCapacity'),
-      };
-    }
-    if (!deliveryEligibleSet.has(ap.id)) {
-      return {
-        eligible: false,
-        badgeLabel: t('common:airportPicker.badgeNotBase'),
-        badgeTone: 'warning',
-        reason: t('common:airportPicker.ineligibleNotOperatingBase'),
-      };
-    }
-    return { eligible: true };
-  };
-
   const openScheduleForPlannedAircraft = (
     pf: PlannedAircraftView,
     overrideBaseId?: AirportId,
@@ -632,105 +829,6 @@ export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScr
     });
     setActiveScreen('schedule');
   };
-
-  if (mode === 'aircraft') {
-    return (
-      <div className="space-y-4" data-testid="aircraft-market-screen">
-        {notice && (
-          <div
-            data-testid="fleet-batch-notice"
-            className="rounded-[5px] border border-[var(--status-positive)]/55 bg-[var(--status-positive)]/14 px-3 py-2 text-xs text-[#A7DFBF]"
-          >
-            {notice}
-          </div>
-        )}
-
-        <PanelCard
-          title={t('common:fleet.catalogTitle')}
-          actions={
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <label htmlFor="fleet-delivery-base" className="text-[var(--text-secondary)]">
-                {t('common:fleet.baseSelectLabel')}
-              </label>
-              <div className="w-64">
-                <AirportPicker
-                  id="fleet-delivery-base"
-                  testId="fleet-delivery-base"
-                  ariaLabel={t('common:fleet.baseSelectLabel')}
-                  airports={airports}
-                  value={effectiveDeliveryBaseId}
-                  locale={locale}
-                  compact
-                  ownedBaseIds={deliveryBaseScope.ownedBaseIds}
-                  plannedBaseIds={deliveryBaseScope.plannedOnlyBaseIds}
-                  recentAirportIds={recentAirportIds}
-                  evaluateEligibility={evaluateDeliveryBaseEligibility}
-                  onChange={(nextId) => {
-                    setBaseAirportId(nextId);
-                    recordRecentAirport(asAirportId(nextId));
-                  }}
-                  onPickOnMap={() => {
-                    startMapPick({
-                      mode: 'single',
-                      title: t('common:mapPick.deliveryBaseTitle'),
-                      instruction: t('common:mapPick.deliveryBaseInstruction'),
-                      initialSelectedIds: effectiveDeliveryBaseId
-                        ? [asAirportId(effectiveDeliveryBaseId)]
-                        : [],
-                      eligibleAirportIds: deliveryEligibleSet,
-                      defaultIneligibleReason: t(
-                        'common:airportPicker.ineligibleNotOperatingBase',
-                      ),
-                      onConfirm: (pickedIds: readonly AirportId[]) => {
-                        const picked = pickedIds[0];
-                        if (picked) {
-                          setBaseAirportId(picked);
-                        }
-                      },
-                    });
-                  }}
-                />
-              </div>
-              <button
-                type="button"
-                data-testid="fleet-open-base-link"
-                onClick={() => {
-                  setActiveScreen('airports');
-                }}
-                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-              >
-                {t('common:fleet.openNewBaseLink')}
-              </button>
-              <button
-                type="button"
-                data-testid="aircraft-view-fleet-btn"
-                onClick={() => {
-                  setActiveScreen('fleet');
-                }}
-                className="at-accent-outline rounded-[4px] border px-2.5 py-1 text-xs font-semibold"
-              >
-                {t('common:fleet.viewFleetAction')}
-              </button>
-            </div>
-          }
-        >
-          {fleetQuery.isLoading ? (
-            <p className="text-sm text-[var(--text-secondary)]">{t('common:states.loading')}</p>
-          ) : (
-            <AircraftMarketPicker
-              aircraftTypes={aircraftTypes}
-              locale={locale}
-              actionMode="buy"
-              actionPending={submitMutation.isPending}
-              onAction={(acType) => {
-                void handleBuyAircraft(acType);
-              }}
-            />
-          )}
-        </PanelCard>
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-4" data-testid="fleet-screen">
@@ -1637,5 +1735,18 @@ export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScr
         />
       )}
     </div>
+  );
+}
+
+export function FleetScreen({ world, locale, mode, onOpenQueuedPlans }: FleetScreenProps) {
+  if (mode === 'aircraft') {
+    return <AircraftMarketWorkspace world={world} locale={locale} />;
+  }
+  return (
+    <OwnedFleetWorkspace
+      world={world}
+      locale={locale}
+      {...(onOpenQueuedPlans ? { onOpenQueuedPlans } : {})}
+    />
   );
 }

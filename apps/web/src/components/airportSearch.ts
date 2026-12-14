@@ -27,7 +27,7 @@ interface CountryNameEntry {
 }
 
 let cachedOfflineCountryNames: ReadonlyMap<string, CountryNameEntry> | null = null;
-const displayNamesCache = new Map<SupportedLocale, Intl.DisplayNames | null>();
+const displayNamesCache = new Map<string, Intl.DisplayNames | null>();
 
 function getOfflineCountryNameMap(): ReadonlyMap<string, CountryNameEntry> {
   if (cachedOfflineCountryNames !== null) {
@@ -46,8 +46,9 @@ function getOfflineCountryNameMap(): ReadonlyMap<string, CountryNameEntry> {
 }
 
 function getRegionDisplayNames(locale: SupportedLocale): Intl.DisplayNames | null {
-  if (displayNamesCache.has(locale)) {
-    return displayNamesCache.get(locale) ?? null;
+  const cacheKey = `${locale}:region`;
+  if (displayNamesCache.has(cacheKey)) {
+    return displayNamesCache.get(cacheKey) ?? null;
   }
   let instance: Intl.DisplayNames | null = null;
   try {
@@ -57,7 +58,7 @@ function getRegionDisplayNames(locale: SupportedLocale): Intl.DisplayNames | nul
   } catch {
     instance = null;
   }
-  displayNamesCache.set(locale, instance);
+  displayNamesCache.set(cacheKey, instance);
   return instance;
 }
 
