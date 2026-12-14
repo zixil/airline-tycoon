@@ -654,6 +654,27 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
     [t],
   );
 
+  const marketEligibilityResults = useMemo(
+    () => ({
+      eligible: { eligible: true } as const,
+      zeroCapacityInspectable: {
+        eligible: true,
+        badgeLabel: t('airportPicker.badgeZeroCapacity'),
+        badgeTone: 'warning' as const,
+        reason: t('airportPicker.ineligibleZeroCapacity'),
+      },
+    }),
+    [t],
+  );
+
+  const evaluateMarketAirportEligibility = useCallback(
+    (ap: AirportItem) =>
+      isAirportOperationalForBase(ap)
+        ? marketEligibilityResults.eligible
+        : marketEligibilityResults.zeroCapacityInspectable,
+    [marketEligibilityResults],
+  );
+
   const handleSelectAirport = useCallback(
     (airportId: AirportItem['id']) => {
       setSelectedAirportId(airportId);
@@ -757,16 +778,7 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
                   ownedBaseIds={playerBaseIds}
                   plannedBaseIds={plannedOnlyBaseIds}
                   recentAirportIds={recentAirportIds}
-                  evaluateEligibility={(ap) =>
-                    isAirportOperationalForBase(ap)
-                      ? { eligible: true }
-                      : {
-                          eligible: true,
-                          badgeLabel: t('airportPicker.badgeZeroCapacity'),
-                          badgeTone: 'warning',
-                          reason: t('airportPicker.ineligibleZeroCapacity'),
-                        }
-                  }
+                  evaluateEligibility={evaluateMarketAirportEligibility}
                   onChange={(nextId) => {
                     const apId = asAirportId(nextId);
                     handleSelectAirport(apId);

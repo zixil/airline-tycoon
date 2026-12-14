@@ -552,70 +552,125 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     [patchDraft],
   );
 
-  const evaluateOperatingBaseEligibility = (
-    ap: PublicAirportView,
-    scopeSet: ReadonlySet<string>,
-  ): AirportEligibilityResult => {
-    if (!isAirportOperationalForBase(ap)) {
-      return {
+  const routeEligibilityResults = useMemo<{
+    readonly eligible: AirportEligibilityResult;
+    readonly zeroCapacity: AirportEligibilityResult;
+    readonly notBase: AirportEligibilityResult;
+    readonly runwayTooShort: AirportEligibilityResult;
+    readonly runwayWarning: AirportEligibilityResult;
+  }>(
+    () => ({
+      eligible: { eligible: true },
+      zeroCapacity: {
         eligible: false,
         badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
         badgeTone: 'danger',
         reason: t('common:airportPicker.ineligibleZeroCapacity'),
-      };
-    }
-    if (!scopeSet.has(ap.id)) {
-      return {
+      },
+      notBase: {
         eligible: false,
         badgeLabel: t('common:airportPicker.badgeNotBase'),
         badgeTone: 'warning',
         reason: t('common:airportPicker.ineligibleNotOperatingBase'),
-      };
-    }
-    if (effectiveAircraftType) {
-      const compat = checkBaseAirportAircraftCompatibility(
-        ap,
-        effectiveAircraftType,
-        activeAircraftCabinConfig,
-      );
-      if (!compat.compatible) {
-        return {
-          eligible: false,
-          badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
-          badgeTone: 'danger',
-          reason: t('common:airportPicker.ineligibleRunwayTooShort'),
-        };
-      }
-    }
-    return { eligible: true };
-  };
-
-  const evaluateDestinationEligibility = (ap: PublicAirportView): AirportEligibilityResult => {
-    if (!isAirportOperationalForBase(ap)) {
-      return {
+      },
+      runwayTooShort: {
         eligible: false,
-        badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
+        badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
         badgeTone: 'danger',
-        reason: t('common:airportPicker.ineligibleZeroCapacity'),
-      };
-    }
-    if (effectiveAircraftType) {
-      const compat = checkBaseAirportAircraftCompatibility(
-        ap,
-        effectiveAircraftType,
-        activeAircraftCabinConfig,
-      );
-      if (!compat.compatible) {
-        return {
-          eligible: true,
-          badgeLabel: t('common:airportPicker.badgeRunwayWarning'),
-          badgeTone: 'warning',
-          reason: t('common:airportPicker.warningRunwayOrElevation'),
-        };
+        reason: t('common:airportPicker.ineligibleRunwayTooShort'),
+      },
+      runwayWarning: {
+        eligible: true,
+        badgeLabel: t('common:airportPicker.badgeRunwayWarning'),
+        badgeTone: 'warning',
+        reason: t('common:airportPicker.warningRunwayOrElevation'),
+      },
+    }),
+    [t],
+  );
+
+  const evaluateOperatingBaseEligibility = useCallback(
+    (ap: PublicAirportView, scopeSet: ReadonlySet<string>): AirportEligibilityResult => {
+      if (!isAirportOperationalForBase(ap)) {
+        return routeEligibilityResults.zeroCapacity;
       }
-    }
-    return { eligible: true };
-  };
+      if (!scopeSet.has(ap.id)) {
+        return routeEligibilityResults.notBase;
+      }
+      if (effectiveAircraftType) {
+        const compat = checkBaseAirportAircraftCompatibility(
+          ap,
+          effectiveAircraftType,
+          activeAircraftCabinConfig,
+        );
+        if (!compat.compatible) {
+          return routeEligibilityResults.runwayTooShort;
+        }
+      }
+      return routeEligibilityResults.eligible;
+    },
+    [activeAircraftCabinConfig, effectiveAircraftType, routeEligibilityResults],
+  );
+
+  const evaluateOwnedBaseEligibility = useCallback(
+    (ap: PublicAirportView) => evaluateOperatingBaseEligibility(ap, ownedBaseSet),
+    [evaluateOperatingBaseEligibility, ownedBaseSet],
+  );
+
+  const isOwnedBaseEligible = useCallback(
+    (ap: PublicAirportView): boolean => {
+      if (!ownedBaseSet.has(ap.id) || !isAirportOperationalForBase(ap)) return false;
+      if (effectiveAircraftType) {
+        return checkBaseAirportAircraftCompatibility(
+          ap,
+          effectiveAircraftType,
+          activeAircraftCabinConfig,
+        ).compatible;
+      }
+      return true;
+    },
+    [activeAircraftCabinConfig, effectiveAircraftType, ownedBaseSet],
+  );
+
+  const evaluatePlannedBaseEligibility = useCallback(
+    (ap: PublicAirportView) => evaluateOperatingBaseEligibility(ap, plannedBaseSet),
+    [evaluateOperatingBaseEligibility, plannedBaseSet],
+  );
+
+  const isPlannedBaseEligible = useCallback(
+    (ap: PublicAirportView): boolean => {
+      if (!plannedBaseSet.has(ap.id) || !isAirportOperationalForBase(ap)) return false;
+      if (effectiveAircraftType) {
+        return checkBaseAirportAircraftCompatibility(
+          ap,
+          effectiveAircraftType,
+          activeAircraftCabinConfig,
+        ).compatible;
+      }
+      return true;
+    },
+    [activeAircraftCabinConfig, effectiveAircraftType, plannedBaseSet],
+  );
+
+  const evaluateDestinationEligibility = useCallback(
+    (ap: PublicAirportView): AirportEligibilityResult => {
+      if (!isAirportOperationalForBase(ap)) {
+        return routeEligibilityResults.zeroCapacity;
+      }
+      if (effectiveAircraftType) {
+        const compat = checkBaseAirportAircraftCompatibility(
+          ap,
+          effectiveAircraftType,
+          activeAircraftCabinConfig,
+        );
+        if (!compat.compatible) {
+          return routeEligibilityResults.runwayWarning;
+        }
+      }
+      return routeEligibilityResults.eligible;
+    },
+    [activeAircraftCabinConfig, effectiveAircraftType, routeEligibilityResults],
+  );
 
   const operationalAirportIdSet = useMemo(() => {
     const set = new Set<string>();
@@ -1283,9 +1338,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                       ownedBaseIds={plannedBaseScope.ownedBaseIds}
                       plannedBaseIds={plannedBaseScope.plannedOnlyBaseIds}
                       recentAirportIds={recentAirportIds}
-                      evaluateEligibility={(ap) =>
-                        evaluateOperatingBaseEligibility(ap, plannedBaseSet)
-                      }
+                      evaluateEligibility={evaluatePlannedBaseEligibility}
+                      isAirportEligible={isPlannedBaseEligible}
                       onChange={(nextId) => {
                         handleStopChange(0, nextId);
                       }}
@@ -1421,9 +1475,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     ownedBaseIds={buyBaseScope.ownedBaseIds}
                     plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
                     recentAirportIds={recentAirportIds}
-                    evaluateEligibility={(ap) =>
-                      evaluateOperatingBaseEligibility(ap, ownedBaseSet)
-                    }
+                    evaluateEligibility={evaluateOwnedBaseEligibility}
+                    isAirportEligible={isOwnedBaseEligible}
                     onChange={(nextId) => {
                       handleStopChange(0, nextId);
                     }}
@@ -2075,8 +2128,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                         recentAirportIds={recentAirportIds}
                         evaluateEligibility={
                           idx === 0
-                            ? (ap) => evaluateOperatingBaseEligibility(ap, ownedBaseSet)
+                            ? evaluateOwnedBaseEligibility
                             : evaluateDestinationEligibility
+                        }
+                        isAirportEligible={
+                          idx === 0 ? isOwnedBaseEligible : isAirportOperationalForBase
                         }
                         onChange={(nextId) => {
                           handleStopChange(idx, nextId);
@@ -2192,6 +2248,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                                 plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
                                 recentAirportIds={recentAirportIds}
                                 evaluateEligibility={evaluateDestinationEligibility}
+                                isAirportEligible={isAirportOperationalForBase}
                                 onChange={(nextId) => {
                                   handleUpdateCustomLeg(leg.id, { originId: nextId });
                                   recordRecentAirport(asAirportId(nextId));
@@ -2212,6 +2269,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                                 plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
                                 recentAirportIds={recentAirportIds}
                                 evaluateEligibility={evaluateDestinationEligibility}
+                                isAirportEligible={isAirportOperationalForBase}
                                 onChange={(nextId) => {
                                   handleUpdateCustomLeg(leg.id, { destinationId: nextId });
                                   recordRecentAirport(asAirportId(nextId));

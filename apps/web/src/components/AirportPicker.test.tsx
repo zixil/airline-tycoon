@@ -5,7 +5,9 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebI18n } from '../i18n/index.js';
 import { AirportPicker } from './AirportPicker.js';
+import * as airportSearchMod from './airportSearch.js';
 import {
+  getAirportByIdMap,
   isAirportOperationalForBase,
   searchAirports,
   type SearchableAirportRecord,
@@ -217,5 +219,79 @@ describe('AirportPicker & airportSearch', () => {
     const options = screen.getAllByRole('option');
     expect(options.length).toBeLessThanOrEqual(25);
     expect(screen.getByTestId('capped-picker-truncated-hint')).toBeTruthy();
+  });
+
+  it('P0-3.2: skips searchAirports while closed, shares WeakMap byId map, and evaluates isEligible at most once per airport', async () => {
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const largeCatalog = buildLargeCatalog(250);
+
+    // WeakMap byId lookup returns the exact same Map instance for the same catalog array reference
+    const mapA = getAirportByIdMap(largeCatalog);
+    const mapB = getAirportByIdMap(largeCatalog);
+    expect(mapA).toBe(mapB);
+    expect(mapA.get('APT_JFK')?.iataCode).toBe('JFK');
+
+    // Empty-query and non-empty-query searchAirports never evaluate isEligible inside a sort comparator
+    const emptyQueryEligibleSpy = vi.fn((ap: SearchableAirportRecord) => ap.id === 'APT_JFK');
+    const emptyRes = searchAirports(largeCatalog, {
+      query: '',
+      locale: 'en',
+      limit: 20,
+      isEligible: emptyQueryEligibleSpy,
+    });
+    expect(emptyRes.items[0]?.id).toBe('APT_JFK');
+    expect(emptyQueryEligibleSpy.mock.calls.length).toBeLessThanOrEqual(largeCatalog.length);
+
+    const matchQueryEligibleSpy = vi.fn((ap: SearchableAirportRecord) => ap.id === 'APT_LHR');
+    const matchRes = searchAirports(largeCatalog, {
+      query: 'EGLL',
+      locale: 'en',
+      limit: 20,
+      isEligible: matchQueryEligibleSpy,
+    });
+    expect(matchRes.items.length).toBe(1);
+    expect(matchRes.items[0]?.id).toBe('APT_LHR');
+    expect(matchQueryEligibleSpy).toHaveBeenCalledTimes(1);
+
+    // Mounting and re-rendering closed AirportPicker MUST NOT invoke searchAirports
+    const searchSpy = vi.spyOn(airportSearchMod, 'searchAirports');
+    try {
+      const { rerender } = render(
+        <I18nextProvider i18n={i18n}>
+          <AirportPicker
+            testId="closed-picker"
+            airports={largeCatalog}
+            value="APT_JFK"
+            locale="en"
+            onChange={vi.fn()}
+          />
+        </I18nextProvider>,
+      );
+
+      expect(searchSpy).not.toHaveBeenCalled();
+
+      // Re-rendering while still closed (even with omitted default array props) still skips searchAirports
+      rerender(
+        <I18nextProvider i18n={i18n}>
+          <AirportPicker
+            testId="closed-picker"
+            airports={largeCatalog}
+            value="APT_LHR"
+            locale="en"
+            onChange={vi.fn()}
+          />
+        </I18nextProvider>,
+      );
+      expect(searchSpy).not.toHaveBeenCalled();
+
+      // Pressing ArrowDown while closed opens dropdown, highlights index 0, and invokes searchAirports
+      const input = screen.getByTestId('closed-picker');
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+      expect(input.getAttribute('aria-expanded')).toBe('true');
+      expect(input.getAttribute('aria-activedescendant')).toMatch(/-opt-0$/);
+      expect(searchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      searchSpy.mockRestore();
+    }
   });
 });

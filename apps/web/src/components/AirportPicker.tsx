@@ -13,6 +13,7 @@ import { shouldIgnoreShortcutEvent } from '../hooks/useKeyboardShortcuts.js';
 import { formatFixedUtcOffset } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
+  getAirportByIdMap,
   resolveLocalizedCountryName,
   resolveSearchAirportName,
   searchAirports,
@@ -47,7 +48,9 @@ export interface AirportPickerProps<T extends SearchableAirportRecord = Searchab
   readonly recentAirportIds?: readonly string[];
   readonly allowAllOption?: AirportPickerAllOption;
   /** Optional explicit eligibility evaluator (infeasible airports remain inspectable with reasons). */
-  readonly evaluateEligibility?: (airport: T) => AirportEligibilityResult;
+  readonly evaluateEligibility?: ((airport: T) => AirportEligibilityResult) | undefined;
+  /** Optional zero-allocation boolean fast-path used for ranking; falls back to evaluateEligibility. */
+  readonly isAirportEligible?: ((airport: T) => boolean) | undefined;
   /** When true, ineligible airports can still be clicked (e.g. for read-only inspection or server validation). */
   readonly allowSelectIneligible?: boolean;
   /** Optional capped result count per view (default 40; never renders unfiltered 3,000+ lists). */
@@ -78,6 +81,10 @@ type FlatPickerItem<T extends SearchableAirportRecord> =
       readonly isPlannedBase: boolean;
       readonly eligibility: AirportEligibilityResult;
     };
+
+const EMPTY_IDS: readonly string[] = Object.freeze([]);
+const EMPTY_FLAT_ITEMS: readonly never[] = Object.freeze([]);
+const DEFAULT_ELIGIBLE_RESULT: AirportEligibilityResult = Object.freeze({ eligible: true });
 
 function isImeComposingKeyEvent(
   event: KeyboardEvent<HTMLInputElement>,
@@ -112,11 +119,12 @@ export function AirportPicker<T extends SearchableAirportRecord = SearchableAirp
   disabled = false,
   compact = false,
   placeholder,
-  ownedBaseIds = [],
-  plannedBaseIds = [],
-  recentAirportIds = [],
+  ownedBaseIds = EMPTY_IDS,
+  plannedBaseIds = EMPTY_IDS,
+  recentAirportIds = EMPTY_IDS,
   allowAllOption,
   evaluateEligibility,
+  isAirportEligible,
   allowSelectIneligible = false,
   maxResults = 40,
   onPickOnMap,
@@ -138,13 +146,7 @@ export function AirportPicker<T extends SearchableAirportRecord = SearchableAirp
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState<number>(0);
 
-  const airportById = useMemo(() => {
-    const map = new Map<string, T>();
-    for (const ap of airports) {
-      map.set(ap.id, ap);
-    }
-    return map;
-  }, [airports]);
+  const airportById = useMemo(() => getAirportByIdMap(airports), [airports]);
 
   const ownedBaseSet = useMemo(() => new Set<string>(ownedBaseIds), [ownedBaseIds]);
   const plannedBaseSet = useMemo(() => new Set<string>(plannedBaseIds), [plannedBaseIds]);
@@ -176,11 +178,27 @@ export function AirportPicker<T extends SearchableAirportRecord = SearchableAirp
 
   const getEligibility = useCallback(
     (airport: T): AirportEligibilityResult =>
-      evaluateEligibility ? evaluateEligibility(airport) : { eligible: true },
+      evaluateEligibility ? evaluateEligibility(airport) : DEFAULT_ELIGIBLE_RESULT,
     [evaluateEligibility],
   );
 
-  const { flatItems, totalMatched } = useMemo(() => {
+  const checkEligibleFast = useMemo<((airport: T) => boolean) | undefined>(() => {
+    if (isAirportEligible) return isAirportEligible;
+    if (evaluateEligibility) return (ap: T) => evaluateEligibility(ap).eligible;
+    return undefined;
+  }, [evaluateEligibility, isAirportEligible]);
+
+  const { flatItems, totalMatched } = useMemo<{
+    readonly flatItems: readonly FlatPickerItem<T>[];
+    readonly totalMatched: number;
+  }>(() => {
+    if (!open) {
+      return {
+        flatItems: EMPTY_FLAT_ITEMS,
+        totalMatched: 0,
+      };
+    }
+
     const trimmed = query.trim();
     const items: FlatPickerItem<T>[] = [];
     const seen = new Set<string>();
@@ -247,16 +265,16 @@ export function AirportPicker<T extends SearchableAirportRecord = SearchableAirp
         }
       }
 
-      // 3. Remaining airports (hub-ranked, capped to maxResults total)
+      // 3. Remaining airports (hub-ranked, capped to maxResults total; pass full `airports` ref for WeakMap index hit)
       const remainingSlots = Math.max(0, maxResults - items.length);
       if (remainingSlots > 0) {
-        const unshown = airports.filter((ap) => !seen.has(ap.id));
-        const ranked = searchAirports(unshown, {
+        const ranked = searchAirports(airports, {
           query: '',
           locale,
           limit: remainingSlots,
           priorityAirportIds: priorityBaseSet,
-          ...(evaluateEligibility ? { isEligible: (ap: T) => evaluateEligibility(ap).eligible } : {}),
+          excludeIds: seen,
+          ...(checkEligibleFast ? { isEligible: checkEligibleFast } : {}),
         });
         for (const ap of ranked.items) {
           seen.add(ap.id);
@@ -299,7 +317,7 @@ export function AirportPicker<T extends SearchableAirportRecord = SearchableAirp
       locale,
       limit: Math.max(1, maxResults - items.length),
       priorityAirportIds: priorityBaseSet,
-      ...(evaluateEligibility ? { isEligible: (ap: T) => evaluateEligibility(ap).eligible } : {}),
+      ...(checkEligibleFast ? { isEligible: checkEligibleFast } : {}),
     });
 
     for (const ap of searchResult.items) {
@@ -323,10 +341,11 @@ export function AirportPicker<T extends SearchableAirportRecord = SearchableAirp
     airportById,
     airports,
     allowAllOption,
-    evaluateEligibility,
+    checkEligibleFast,
     getEligibility,
     locale,
     maxResults,
+    open,
     ownedBaseIds,
     ownedBaseSet,
     plannedBaseIds,

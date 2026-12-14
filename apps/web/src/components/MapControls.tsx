@@ -29,6 +29,7 @@ export interface MapControlsProps {
 }
 
 const MAX_SEARCH_RESULTS = 12;
+const EMPTY_SEARCH_MATCHES: readonly MapAirportView[] = Object.freeze([]);
 
 export function MapControls({
   airports,
@@ -51,16 +52,17 @@ export function MapControls({
   const [searchQuery, setSearchQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const searchMatches = useMemo(
-    () =>
-      searchAirports(airports, {
-        query: searchQuery,
-        locale,
-        limit: MAX_SEARCH_RESULTS,
-        priorityAirportIds: baseAirportIds,
-      }).items,
-    [airports, baseAirportIds, locale, searchQuery],
-  );
+  const searchMatches = useMemo(() => {
+    if (pickMode || !searchOpen) {
+      return EMPTY_SEARCH_MATCHES;
+    }
+    return searchAirports(airports, {
+      query: searchQuery,
+      locale,
+      limit: MAX_SEARCH_RESULTS,
+      priorityAirportIds: baseAirportIds,
+    }).items;
+  }, [airports, baseAirportIds, locale, pickMode, searchOpen, searchQuery]);
 
   const handleToggleSearch = () => {
     const next = !searchOpen;

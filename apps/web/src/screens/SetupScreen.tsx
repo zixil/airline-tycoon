@@ -74,19 +74,28 @@ export function SetupScreen({ locale, onBackToMenu }: SetupScreenProps) {
     return defaultHomeAirportId;
   }, [defaultHomeAirportId, operationalAirportIds, setupDraft.homeAirportId]);
 
-  const evaluateHomeBaseEligibility = useCallback(
-    (ap: PublicAirportView): AirportEligibilityResult => {
-      if (!isAirportOperationalForBase(ap)) {
-        return {
-          eligible: false,
-          badgeLabel: t('airportPicker.badgeZeroCapacity'),
-          badgeTone: 'danger',
-          reason: t('airportPicker.ineligibleZeroCapacity'),
-        };
-      }
-      return { eligible: true };
-    },
+  const homeBaseEligibilityResults = useMemo<{
+    readonly eligible: AirportEligibilityResult;
+    readonly zeroCapacity: AirportEligibilityResult;
+  }>(
+    () => ({
+      eligible: { eligible: true },
+      zeroCapacity: {
+        eligible: false,
+        badgeLabel: t('airportPicker.badgeZeroCapacity'),
+        badgeTone: 'danger',
+        reason: t('airportPicker.ineligibleZeroCapacity'),
+      },
+    }),
     [t],
+  );
+
+  const evaluateHomeBaseEligibility = useCallback(
+    (ap: PublicAirportView): AirportEligibilityResult =>
+      isAirportOperationalForBase(ap)
+        ? homeBaseEligibilityResults.eligible
+        : homeBaseEligibilityResults.zeroCapacity,
+    [homeBaseEligibilityResults],
   );
 
   const handleOpenHomeBaseMapPick = useCallback(() => {
@@ -242,6 +251,7 @@ export function SetupScreen({ locale, onBackToMenu }: SetupScreenProps) {
                 }
                 recentAirportIds={recentAirportIds}
                 evaluateEligibility={evaluateHomeBaseEligibility}
+                isAirportEligible={isAirportOperationalForBase}
                 onChange={(nextId) => {
                   patchSetupDraft({ homeAirportId: nextId });
                   recordRecentAirport(asAirportId(nextId));

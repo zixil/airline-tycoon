@@ -198,27 +198,46 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   );
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
 
+  const deliveryEligibilityResults = useMemo<{
+    readonly eligible: AirportEligibilityResult;
+    readonly zeroCapacity: AirportEligibilityResult;
+    readonly notBase: AirportEligibilityResult;
+  }>(
+    () => ({
+      eligible: { eligible: true },
+      zeroCapacity: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
+        badgeTone: 'danger',
+        reason: t('common:airportPicker.ineligibleZeroCapacity'),
+      },
+      notBase: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeNotBase'),
+        badgeTone: 'warning',
+        reason: t('common:airportPicker.ineligibleNotOperatingBase'),
+      },
+    }),
+    [t],
+  );
+
+  const isDeliveryBaseEligible = useCallback(
+    (ap: PublicAirportView): boolean =>
+      deliveryEligibleSet.has(ap.id) && isAirportOperationalForBase(ap),
+    [deliveryEligibleSet],
+  );
+
   const evaluateDeliveryBaseEligibility = useCallback(
     (ap: PublicAirportView): AirportEligibilityResult => {
       if (!isAirportOperationalForBase(ap)) {
-        return {
-          eligible: false,
-          badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
-          badgeTone: 'danger',
-          reason: t('common:airportPicker.ineligibleZeroCapacity'),
-        };
+        return deliveryEligibilityResults.zeroCapacity;
       }
       if (!deliveryEligibleSet.has(ap.id)) {
-        return {
-          eligible: false,
-          badgeLabel: t('common:airportPicker.badgeNotBase'),
-          badgeTone: 'warning',
-          reason: t('common:airportPicker.ineligibleNotOperatingBase'),
-        };
+        return deliveryEligibilityResults.notBase;
       }
-      return { eligible: true };
+      return deliveryEligibilityResults.eligible;
     },
-    [deliveryEligibleSet, t],
+    [deliveryEligibilityResults, deliveryEligibleSet],
   );
 
   return (
@@ -252,6 +271,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
                 plannedBaseIds={deliveryBaseScope.plannedOnlyBaseIds}
                 recentAirportIds={recentAirportIds}
                 evaluateEligibility={evaluateDeliveryBaseEligibility}
+                isAirportEligible={isDeliveryBaseEligible}
                 onChange={(nextId) => {
                   buyContextRef.current.effectiveDeliveryBaseId = nextId;
                   setBaseAirportId(nextId);
@@ -387,6 +407,43 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const deliveryEligibleSet = useMemo(
     () => new Set<string>(deliveryBaseScope.allEligibleBaseIds),
     [deliveryBaseScope.allEligibleBaseIds],
+  );
+
+  const fleetEligibilityResults = useMemo<{
+    readonly eligible: AirportEligibilityResult;
+    readonly notOwnedAtPlanOrder: AirportEligibilityResult;
+    readonly notOwnedActiveBase: AirportEligibilityResult;
+    readonly zeroCapacityRunway: AirportEligibilityResult;
+    readonly runwayTooShort: AirportEligibilityResult;
+  }>(
+    () => ({
+      eligible: { eligible: true },
+      notOwnedAtPlanOrder: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeNotBase'),
+        badgeTone: 'warning',
+        reason: t('common:airportPicker.ineligibleNotOwnedAtPlanOrder'),
+      },
+      notOwnedActiveBase: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeNotBase'),
+        badgeTone: 'warning',
+        reason: t('common:airportPicker.ineligibleNotOwnedActiveBase'),
+      },
+      zeroCapacityRunway: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
+        badgeTone: 'danger',
+        reason: t('common:airportPicker.ineligibleZeroCapacity'),
+      },
+      runwayTooShort: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
+        badgeTone: 'danger',
+        reason: t('common:airportPicker.ineligibleRunwayTooShort'),
+      },
+    }),
+    [t],
   );
 
   const effectiveBaseFilter =
@@ -898,16 +955,20 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                   const hasPendingBaseDraft = draftTargetBaseId !== pf.plannedBaseId;
                   const baseAmendError = plannedBaseErrorByKey[pf.planningKey] ?? null;
 
+                  const isPlannedBaseEligible = (ap: PublicAirportView): boolean => {
+                    if (!planEligibleBaseSet.has(ap.id)) return false;
+                    if (acType) {
+                      return checkBaseAirportAircraftCompatibility(ap, acType, pf.cabinConfig)
+                        .compatible;
+                    }
+                    return true;
+                  };
+
                   const evaluatePlannedBaseEligibility = (
                     ap: PublicAirportView,
                   ): AirportEligibilityResult => {
                     if (!planEligibleBaseSet.has(ap.id)) {
-                      return {
-                        eligible: false,
-                        badgeLabel: t('common:airportPicker.badgeNotBase'),
-                        badgeTone: 'warning',
-                        reason: t('common:airportPicker.ineligibleNotOwnedAtPlanOrder'),
-                      };
+                      return fleetEligibilityResults.notOwnedAtPlanOrder;
                     }
                     if (acType) {
                       const compat = checkBaseAirportAircraftCompatibility(
@@ -916,37 +977,19 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                         pf.cabinConfig,
                       );
                       if (!compat.compatible) {
-                        return {
-                          eligible: false,
-                          badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
-                          badgeTone: 'danger',
-                          reason:
-                            compat.reason === 'ZERO_AIRPORT_CAPACITY'
-                              ? t('common:airportPicker.ineligibleZeroCapacity')
-                              : t('common:airportPicker.ineligibleRunwayTooShort'),
-                        };
+                        return compat.reason === 'ZERO_AIRPORT_CAPACITY'
+                          ? fleetEligibilityResults.zeroCapacityRunway
+                          : fleetEligibilityResults.runwayTooShort;
                       }
                     }
-                    return { eligible: true };
+                    return fleetEligibilityResults.eligible;
                   };
 
-                  const eligibleMapBaseIds = new Set<string>();
-                  const mapIneligibleReasons = new Map<string, string>();
-                  for (const ap of airports) {
-                    const res = evaluatePlannedBaseEligibility(ap);
-                    if (res.eligible) {
-                      eligibleMapBaseIds.add(ap.id);
-                    } else if (res.reason) {
-                      mapIneligibleReasons.set(ap.id, res.reason);
-                    }
-                  }
-
+                  const selectedDraftAirport = airportById.get(draftTargetBaseId);
                   const selectedDraftCompat =
-                    acType && airportById.get(draftTargetBaseId)
-                      ? evaluatePlannedBaseEligibility(
-                          airportById.get(draftTargetBaseId) as PublicAirportView,
-                        )
-                      : { eligible: true };
+                    acType && selectedDraftAirport
+                      ? evaluatePlannedBaseEligibility(selectedDraftAirport)
+                      : fleetEligibilityResults.eligible;
 
                   return (
                     <tr key={pf.planningKey} data-testid={`planned-aircraft-row-${pf.batchRef}`}>
@@ -1035,6 +1078,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                                   plannedBaseIds={planBaseScope.plannedOnlyBaseIds}
                                   recentAirportIds={recentAirportIds}
                                   evaluateEligibility={evaluatePlannedBaseEligibility}
+                                  isAirportEligible={isPlannedBaseEligible}
                                   onChange={(nextId) => {
                                     setPlannedBaseDraftByKey((prev) => ({
                                       ...prev,
@@ -1043,6 +1087,16 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                                     recordRecentAirport(asAirportId(nextId));
                                   }}
                                   onPickOnMap={() => {
+                                    const eligibleMapBaseIds = new Set<string>();
+                                    const mapIneligibleReasons = new Map<string, string>();
+                                    for (const ap of airports) {
+                                      const res = evaluatePlannedBaseEligibility(ap);
+                                      if (res.eligible) {
+                                        eligibleMapBaseIds.add(ap.id);
+                                      } else if (res.reason) {
+                                        mapIneligibleReasons.set(ap.id, res.reason);
+                                      }
+                                    }
                                     startMapPick({
                                       mode: 'single',
                                       title: t('common:mapPick.plannedBaseTitle', {
@@ -1347,12 +1401,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                       };
                     }
                     if (!ownedBaseSet.has(ap.id)) {
-                      return {
-                        eligible: false,
-                        badgeLabel: t('common:airportPicker.badgeNotBase'),
-                        badgeTone: 'warning',
-                        reason: t('common:airportPicker.ineligibleNotOwnedActiveBase'),
-                      };
+                      return fleetEligibilityResults.notOwnedActiveBase;
                     }
                     if (acType) {
                       const compat = checkBaseAirportAircraftCompatibility(
@@ -1361,18 +1410,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                         ac.cabinConfig,
                       );
                       if (!compat.compatible) {
-                        return {
-                          eligible: false,
-                          badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
-                          badgeTone: 'danger',
-                          reason:
-                            compat.reason === 'ZERO_AIRPORT_CAPACITY'
-                              ? t('common:airportPicker.ineligibleZeroCapacity')
-                              : t('common:airportPicker.ineligibleRunwayTooShort'),
-                        };
+                        return compat.reason === 'ZERO_AIRPORT_CAPACITY'
+                          ? fleetEligibilityResults.zeroCapacityRunway
+                          : fleetEligibilityResults.runwayTooShort;
                       }
                     }
-                    return { eligible: true };
+                    return fleetEligibilityResults.eligible;
                   };
 
                   const compatibleRebaseAirports = rebaseCandidateAirports.filter(

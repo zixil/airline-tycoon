@@ -4,7 +4,7 @@ import { shouldIgnoreShortcutEvent } from '../hooks/useKeyboardShortcuts.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { resolveLocalizedAirportName, type MapAirportView } from '../map/index.js';
 import { useAppStore } from '../state/useAppStore.js';
-import { resolveLocalizedCountryName, searchAirports } from './airportSearch.js';
+import { getAirportByIdMap, resolveLocalizedCountryName, searchAirports } from './airportSearch.js';
 
 export interface MapPickBarProps {
   readonly airports: readonly MapAirportView[];
@@ -38,16 +38,10 @@ export function MapPickBar({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
 
-  const airportById = useMemo(() => {
-    const map = new Map<string, MapAirportView>();
-    for (const ap of airports) {
-      map.set(ap.id, ap);
-    }
-    return map;
-  }, [airports]);
+  const airportById = useMemo(() => getAirportByIdMap(airports), [airports]);
 
   const searchMatches = useMemo(() => {
-    if (!session) return [];
+    if (!session || !searchOpen) return [];
     const eligibleSet = session.eligibleAirportIds;
     return searchAirports(airports, {
       query: searchQuery,
@@ -56,7 +50,7 @@ export function MapPickBar({
       priorityAirportIds: baseAirportIds,
       ...(eligibleSet ? { isEligible: (ap: MapAirportView) => eligibleSet.has(ap.id) } : {}),
     }).items;
-  }, [airports, baseAirportIds, locale, searchQuery, session]);
+  }, [airports, baseAirportIds, locale, searchOpen, searchQuery, session]);
 
   const sessionId = session?.id ?? null;
 
