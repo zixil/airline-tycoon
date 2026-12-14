@@ -443,4 +443,39 @@ describe('MapLibreDeckAdapter suspended lifecycle', () => {
 
     adapter.destroy();
   });
+
+  it('renders dotted preview arcs via great-circle segments and clears them cleanly on map-pick exit', () => {
+    const container = document.createElement('div');
+    setContainerSize(container, 1440, 900);
+    const adapter = new MapLibreDeckAdapter();
+    const baseProps = createBaseProps();
+
+    adapter.mount(container, baseProps);
+    const { map } = requireMockInstances();
+    map.emit('load');
+    map.emit('render');
+    map.emit('idle');
+    expect(adapter.getTelemetry().routeSegmentCount).toBe(0);
+
+    const sampleRoute = ROUTES_A[0];
+    expect(sampleRoute).toBeDefined();
+    const dottedPreview: readonly MapRouteView[] = sampleRoute
+      ? [
+          {
+            ...sampleRoute,
+            id: 'map-pick-preview-0',
+            style: 'dotted',
+          },
+        ]
+      : [];
+    adapter.update({ ...baseProps, routes: dottedPreview });
+    // 48 great-circle steps split into alternating dot micro-segments => ~24 segments
+    expect(adapter.getTelemetry().routeSegmentCount).toBeGreaterThanOrEqual(20);
+
+    // Clearing preview routes removes all temporary geometry
+    adapter.update({ ...baseProps, routes: [] });
+    expect(adapter.getTelemetry().routeSegmentCount).toBe(0);
+
+    adapter.destroy();
+  });
 });

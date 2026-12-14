@@ -9,6 +9,7 @@ import {
   type MapProjectionMode,
 } from '../map/index.js';
 import type { MapRouteFilter } from '../state/useAppStore.js';
+import { resolveLocalizedCountryName, searchAirports } from './airportSearch.js';
 
 export interface MapControlsProps {
   readonly airports: readonly MapAirportView[];
@@ -23,6 +24,8 @@ export interface MapControlsProps {
   readonly onZoomIn: () => void;
   readonly onZoomOut: () => void;
   readonly onFocusAirport: (airport: MapAirportView) => void;
+  /** When true (during Map-Pick mode), hides search/route-filter controls so MapPickBar owns search. */
+  readonly pickMode?: boolean;
 }
 
 const MAX_SEARCH_RESULTS = 12;
@@ -40,6 +43,7 @@ export function MapControls({
   onZoomIn,
   onZoomOut,
   onFocusAirport,
+  pickMode = false,
 }: MapControlsProps) {
   const { t } = useTranslation('common');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -47,51 +51,16 @@ export function MapControls({
   const [searchQuery, setSearchQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (q.length === 0) {
-      const bases = airports.filter((ap) => baseAirportIds.has(ap.id));
-      const topHubs = airports
-        .filter((ap) => !baseAirportIds.has(ap.id))
-        .slice(0, Math.max(0, MAX_SEARCH_RESULTS - bases.length));
-      return [...bases, ...topHubs].slice(0, MAX_SEARCH_RESULTS);
-    }
-
-    const scored: { readonly airport: MapAirportView; readonly rank: number }[] = [];
-    for (const ap of airports) {
-      const iata = ap.iataCode.toLowerCase();
-      const icao = (ap.icaoCode ?? '').toLowerCase();
-      const name = ap.name.toLowerCase();
-      const localName = resolveLocalizedAirportName(ap, locale).toLowerCase();
-      const city = ap.city.toLowerCase();
-
-      let rank = -1;
-      if (iata === q) rank = 0;
-      else if (iata.startsWith(q)) rank = 1;
-      else if (icao === q || icao.startsWith(q)) rank = 2;
-      else if (city.startsWith(q) || name.startsWith(q) || localName.startsWith(q)) rank = 3;
-      else if (
-        city.includes(q) ||
-        name.includes(q) ||
-        localName.includes(q) ||
-        iata.includes(q)
-      ) {
-        rank = 4;
-      }
-
-      if (rank >= 0) {
-        scored.push({ airport: ap, rank });
-      }
-    }
-    scored.sort(
-      (a, b) =>
-        a.rank - b.rank ||
-        (baseAirportIds.has(b.airport.id) ? 1 : 0) - (baseAirportIds.has(a.airport.id) ? 1 : 0) ||
-        (b.airport.movementsPerHour ?? 0) - (a.airport.movementsPerHour ?? 0) ||
-        a.airport.iataCode.localeCompare(b.airport.iataCode),
-    );
-    return scored.slice(0, MAX_SEARCH_RESULTS).map((entry) => entry.airport);
-  }, [airports, baseAirportIds, locale, searchQuery]);
+  const searchMatches = useMemo(
+    () =>
+      searchAirports(airports, {
+        query: searchQuery,
+        locale,
+        limit: MAX_SEARCH_RESULTS,
+        priorityAirportIds: baseAirportIds,
+      }).items,
+    [airports, baseAirportIds, locale, searchQuery],
+  );
 
   const handleToggleSearch = () => {
     const next = !searchOpen;
@@ -123,7 +92,7 @@ export function MapControls({
       className="pointer-events-none absolute right-3 top-3 z-20 flex items-start gap-2"
     >
       {/* Floating Search Popover */}
-      {searchOpen && (
+      {!pickMode && searchOpen && (
         <div
           role="region"
           aria-label={t('map.searchTitle')}
@@ -188,6 +157,11 @@ export function MapControls({
                         <span className="text-[var(--text-primary)]">
                           {resolveLocalizedAirportName(ap, locale)}
                         </span>
+                        {ap.country && (
+                          <span className="ml-1 text-[10px] text-[var(--text-secondary)]">
+                            {resolveLocalizedCountryName(ap.country, locale)}
+                          </span>
+                        )}
                       </span>
                       {isBase && (
                         <span className="shrink-0 rounded border border-[#65B88A]/45 bg-[#65B88A]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#A7DFBF]">
@@ -287,51 +261,55 @@ export function MapControls({
             </div>
           </div>
 
-          <div>
-            <label
-              htmlFor="live-map-filter"
-              className="block text-[11px] font-medium text-[var(--text-secondary)]"
-            >
-              {t('map.filterLabel')}
-            </label>
-            <select
-              id="live-map-filter"
-              data-testid="live-map-filter"
-              value={routeFilter}
-              onChange={(e) => {
-                onSetRouteFilter(e.target.value as MapRouteFilter);
-              }}
-              className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-            >
-              <option value="all">{t('map.filterAll')}</option>
-              <option value="own">{t('map.filterOwn')}</option>
-              <option value="rivals">{t('map.filterRivals')}</option>
-            </select>
-          </div>
+          {!pickMode && (
+            <div>
+              <label
+                htmlFor="live-map-filter"
+                className="block text-[11px] font-medium text-[var(--text-secondary)]"
+              >
+                {t('map.filterLabel')}
+              </label>
+              <select
+                id="live-map-filter"
+                data-testid="live-map-filter"
+                value={routeFilter}
+                onChange={(e) => {
+                  onSetRouteFilter(e.target.value as MapRouteFilter);
+                }}
+                className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+              >
+                <option value="all">{t('map.filterAll')}</option>
+                <option value="own">{t('map.filterOwn')}</option>
+                <option value="rivals">{t('map.filterRivals')}</option>
+              </select>
+            </div>
+          )}
         </div>
       )}
 
       {/* Right-Edge Vertical Control Rail */}
       <div className="pointer-events-auto flex flex-col gap-1.5">
-        <button
-          type="button"
-          data-testid="map-search-toggle-btn"
-          aria-expanded={searchOpen}
-          aria-label={t('map.searchButtonLabel')}
-          title={t('map.searchButtonLabel')}
-          onClick={handleToggleSearch}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium shadow-lg transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] ${
-            searchOpen
-              ? 'at-accent-btn border-transparent font-semibold'
-              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
-          }`}
-        >
-          <svg aria-hidden="true" viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="2">
-            <circle cx="11" cy="11" r="7" />
-            <path d="M21 21l-4.35-4.35" strokeLinecap="round" />
-          </svg>
-          <span>{t('map.searchButtonLabel')}</span>
-        </button>
+        {!pickMode && (
+          <button
+            type="button"
+            data-testid="map-search-toggle-btn"
+            aria-expanded={searchOpen}
+            aria-label={t('map.searchButtonLabel')}
+            title={t('map.searchButtonLabel')}
+            onClick={handleToggleSearch}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium shadow-lg transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] ${
+              searchOpen
+                ? 'at-accent-btn border-transparent font-semibold'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
+            }`}
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M21 21l-4.35-4.35" strokeLinecap="round" />
+            </svg>
+            <span>{t('map.searchButtonLabel')}</span>
+          </button>
+        )}
 
         <div
           role="group"

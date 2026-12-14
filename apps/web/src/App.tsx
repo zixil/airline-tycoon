@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
   requestSystemExit,
+  useDefaultCatalogQuery,
   usePlanProjectionQuery,
   useSystemRuntimeQuery,
   useWorldSummaryQuery,
@@ -85,6 +86,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const activeJobId = useAppStore((s) => s.activeJobId);
   const setActiveJobId = useAppStore((s) => s.setActiveJobId);
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
+  const mapPickSession = useAppStore((s) => s.mapPickSession);
   const routeEditorDirty = useAppStore((s) => s.routeEditorDirty);
   const lastError = useAppStore((s) => s.lastError);
   const setLastError = useAppStore((s) => s.setLastError);
@@ -103,6 +105,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     });
   }, [accentPreset, customAccentHex, density, theme]);
 
+  const [hasActivatedMap, setHasActivatedMap] = useState(false);
   const [recoveryDismissed, setRecoveryDismissed] = useState(false);
   const [inGameMenuOpen, setInGameMenuOpen] = useState(false);
   const [saveLoadOpen, setSaveLoadOpen] = useState(false);
@@ -110,7 +113,13 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const [leaveDialogMode, setLeaveDialogMode] = useState<SessionLeaveDialogMode | null>(null);
   const [isExiting, setIsExiting] = useState(false);
 
+  const isMapPickActive = suspendedForMapPick || mapPickSession !== null;
+  if (!hasActivatedMap && (activeWorldId !== null || isMapPickActive)) {
+    setHasActivatedMap(true);
+  }
+
   const runtimeQuery = useSystemRuntimeQuery(!isExiting);
+  const defaultCatalogQuery = useDefaultCatalogQuery();
   const deploymentMode = runtimeQuery.data?.deploymentMode ?? 'local_singleplayer';
   const recoveryNotice = !recoveryDismissed ? (runtimeQuery.data?.recoveryNotice ?? null) : null;
 
@@ -186,7 +195,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
 
   const isWorkspaceOpen = activeScreen !== 'map';
   const hasOpenModal =
-    !suspendedForMapPick &&
+    !isMapPickActive &&
     (inGameMenuOpen ||
       saveLoadOpen ||
       queuedPlansOpen ||
@@ -198,7 +207,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   }, [setActiveScreen]);
 
   useGlobalGameShortcuts({
-    enabled: activeWorldId !== null && !isExiting,
+    enabled: activeWorldId !== null && !isExiting && !isMapPickActive,
     hasOpenModal,
     activeScreen,
     onBackToMap: handleBackToMap,
@@ -318,80 +327,105 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     </>
   );
 
-  // Dedicated Main Menu outside the active gameplay shell whenever no world is active (UI_DESIGN_v0.2.2 §4.1)
-  if (activeWorldId === null) {
-    return (
-      <div className="min-h-screen bg-[var(--bg-workspace)] text-[var(--text-primary)]">
-        <div inert={leaveDialogMode !== null} aria-hidden={leaveDialogMode !== null ? 'true' : undefined}>
-          {(recoveryNotice !== null || lastError !== null) && (
-            <div className="mx-auto max-w-5xl space-y-2 px-6 pt-3">{renderNotifications()}</div>
-          )}
-          <MainMenuScreen
-            locale={currentLocale}
-            deploymentMode={deploymentMode}
-            isExiting={isExiting}
-            onChangeLocale={handleLanguageChange}
-            onRequestExitDesktop={() => {
-              setLeaveDialogMode('exit_to_desktop');
-            }}
-          />
-        </div>
-        {leaveDialogMode !== null && (
-          <ExitGameDialog
-            mode={leaveDialogMode}
-            world={null}
-            hasUnsavedTurns={false}
-            hasUnsavedDrafts={false}
-            hasPendingBatches={false}
-            isExiting={isExiting}
-            onCancel={() => {
-              setLeaveDialogMode(null);
-            }}
-            onConfirmExit={handleConfirmLeaveOrExit}
-          />
-        )}
-      </div>
-    );
-  }
-
-  const isMapInert = isWorkspaceOpen || hasOpenModal;
+  const isMapInert =
+    activeWorldId === null
+      ? !isMapPickActive
+      : !isMapPickActive && (isWorkspaceOpen || hasOpenModal);
+  const isMapSuspended =
+    activeWorldId === null
+      ? !isMapPickActive
+      : !isMapPickActive && isWorkspaceOpen;
+  const isMapDimmed =
+    activeWorldId !== null && !isMapPickActive && hasOpenModal && !isWorkspaceOpen;
   const hasNotifications = recoveryNotice !== null || lastError !== null;
 
   return (
     <div
-      className="relative h-[100dvh] w-[100vw] overflow-hidden bg-[var(--bg-workspace)] text-[var(--text-primary)]"
-      data-testid="gameplay-shell"
+      className={
+        activeWorldId === null && !isMapPickActive
+          ? 'relative min-h-screen bg-[var(--bg-workspace)] text-[var(--text-primary)]'
+          : 'relative h-[100dvh] w-[100vw] overflow-hidden bg-[var(--bg-workspace)] text-[var(--text-primary)]'
+      }
+      data-testid={activeWorldId !== null ? 'gameplay-shell' : 'preworld-shell'}
     >
-      {/* Persistent Edge-to-Edge WorldMapCanvas Layer (never display:none; inert + suspended when covered) */}
-      <div
-        data-testid="persistent-map-layer"
-        inert={isMapInert}
-        aria-hidden={isMapInert ? 'true' : undefined}
-        className="absolute inset-0 z-0 h-full w-full"
-      >
-        {world ? (
-          <WorldMapScreen
-            world={world}
-            locale={currentLocale}
-            suspended={isWorkspaceOpen}
-            dimmed={hasOpenModal && !isWorkspaceOpen}
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center bg-[var(--bg-workspace)] text-sm text-[var(--text-secondary)]">
-            {t('common:states.loading')}
-          </div>
-        )}
-      </div>
+      {/* Single Shared Persistent Edge-to-Edge WorldMapCanvas Layer (Setup + Gameplay; never remounted) */}
+      {hasActivatedMap && (
+        <div
+          data-testid="persistent-map-layer"
+          inert={isMapInert}
+          aria-hidden={isMapInert ? 'true' : undefined}
+          className="fixed inset-0 z-0 h-[100dvh] w-[100vw]"
+        >
+          {activeWorldId === null || world ? (
+            <WorldMapScreen
+              world={activeWorldId === null ? null : world}
+              preWorldAirports={defaultCatalogQuery.data?.airports ?? []}
+              locale={currentLocale}
+              suspended={isMapSuspended}
+              dimmed={isMapDimmed}
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center bg-[var(--bg-workspace)] text-sm text-[var(--text-secondary)]">
+              {t('common:states.loading')}
+            </div>
+          )}
+        </div>
+      )}
 
-      {/* Interactive Shell Layer (inert whenever a modal dialog is open) */}
-      <div
-        data-testid="gameplay-chrome-layer"
-        inert={hasOpenModal}
-        aria-hidden={hasOpenModal ? 'true' : undefined}
-        className={`relative z-10 flex h-full w-full flex-col ${
-          isWorkspaceOpen ? 'pointer-events-auto bg-[var(--bg-workspace)]' : 'pointer-events-none'
-        }`}
-      >
+      {/* Dedicated Main Menu / Setup outside gameplay shell whenever no world is active (UI_DESIGN_v0.2.2 §4.1) */}
+      {activeWorldId === null ? (
+        <>
+          <div
+            data-testid="main-menu-layer"
+            inert={leaveDialogMode !== null || isMapPickActive}
+            aria-hidden={leaveDialogMode !== null || isMapPickActive ? 'true' : undefined}
+            className={`relative z-10 min-h-screen bg-[var(--bg-workspace)] ${
+              isMapPickActive ? 'pointer-events-none invisible opacity-0' : ''
+            }`}
+          >
+            {(recoveryNotice !== null || lastError !== null) && (
+              <div className="mx-auto max-w-5xl space-y-2 px-6 pt-3">{renderNotifications()}</div>
+            )}
+            <MainMenuScreen
+              locale={currentLocale}
+              deploymentMode={deploymentMode}
+              isExiting={isExiting}
+              onChangeLocale={handleLanguageChange}
+              onRequestExitDesktop={() => {
+                setLeaveDialogMode('exit_to_desktop');
+              }}
+            />
+          </div>
+          {leaveDialogMode !== null && (
+            <ExitGameDialog
+              mode={leaveDialogMode}
+              world={null}
+              hasUnsavedTurns={false}
+              hasUnsavedDrafts={false}
+              hasPendingBatches={false}
+              isExiting={isExiting}
+              onCancel={() => {
+                setLeaveDialogMode(null);
+              }}
+              onConfirmExit={handleConfirmLeaveOrExit}
+            />
+          )}
+        </>
+      ) : (
+        <>
+          {/* Interactive Shell Layer (inert + hidden without unmounting during Map-Pick so drafts & scroll survive) */}
+          <div
+            data-testid="gameplay-chrome-layer"
+            inert={hasOpenModal || isMapPickActive}
+            aria-hidden={hasOpenModal || isMapPickActive ? 'true' : undefined}
+            className={`relative z-10 flex h-full w-full flex-col ${
+              isMapPickActive
+                ? 'pointer-events-none invisible opacity-0'
+                : isWorkspaceOpen
+                  ? 'pointer-events-auto bg-[var(--bg-workspace)]'
+                  : 'pointer-events-none'
+            }`}
+          >
         {world && (
           <GameHUD
             world={world}
@@ -636,46 +670,48 @@ function AppShell({ onEnteredExited }: AppShellProps) {
         />
       )}
 
-      {/* Authoritative Bankruptcy Pause Dialog */}
-      {world?.pausedForBankruptcy && (
-        <GameDialog
-          open
-          titleId="bankruptcy-dialog-title"
-          testId="bankruptcy-dialog"
-          maxWidthClass="max-w-md"
-          borderClass="border-[#DF7474]/70"
-          dismissible={false}
-        >
-          <div className="p-5">
-            <h2 id="bankruptcy-dialog-title" className="text-base font-bold text-[#F4B6B6]">
-              ✕ {t('common:bankruptcy.title')}
-            </h2>
-            <p className="mt-2 text-sm text-[var(--text-primary)]">
-              {t('common:bankruptcy.body', { week: formatWeekNumber(world.simMinute) })}
-            </p>
-            <div className="mt-4 flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  leaveWorldToMainMenu();
-                  setMainMenuView('new_game');
-                }}
-                className="at-accent-btn rounded-lg px-3 py-2 text-xs font-semibold transition"
-              >
-                {t('common:bankruptcy.newWorldAction')}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSaveLoadOpen(true);
-                }}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-              >
-                {t('common:bankruptcy.loadSaveAction')}
-              </button>
-            </div>
-          </div>
-        </GameDialog>
+          {world?.pausedForBankruptcy && (
+            <GameDialog
+              open
+              suspendedForMapPick={isMapPickActive}
+              titleId="bankruptcy-dialog-title"
+              testId="bankruptcy-dialog"
+              maxWidthClass="max-w-md"
+              borderClass="border-[#DF7474]/70"
+              dismissible={false}
+            >
+              <div className="p-5">
+                <h2 id="bankruptcy-dialog-title" className="text-base font-bold text-[#F4B6B6]">
+                  ✕ {t('common:bankruptcy.title')}
+                </h2>
+                <p className="mt-2 text-sm text-[var(--text-primary)]">
+                  {t('common:bankruptcy.body', { week: formatWeekNumber(world.simMinute) })}
+                </p>
+                <div className="mt-4 flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      leaveWorldToMainMenu();
+                      setMainMenuView('new_game');
+                    }}
+                    className="at-accent-btn rounded-lg px-3 py-2 text-xs font-semibold transition"
+                  >
+                    {t('common:bankruptcy.newWorldAction')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSaveLoadOpen(true);
+                    }}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    {t('common:bankruptcy.loadSaveAction')}
+                  </button>
+                </div>
+              </div>
+            </GameDialog>
+          )}
+        </>
       )}
     </div>
   );

@@ -1,4 +1,5 @@
 import type {
+  AircraftCabinConfig,
   AircraftId,
   AirportId,
   ApiErrorEnvelope,
@@ -19,6 +20,13 @@ import {
   type UiDensityMode,
   type UiThemeId,
 } from '../theme/tokens.js';
+import {
+  applyAirportPickToSession,
+  removeAirportPickAtIndex,
+  reorderAirportPickItem,
+  undoAirportPickInSession,
+  type MapPickSession,
+} from './mapPickController.js';
 
 const MAP_PROJECTION_STORAGE_KEY = 'airline-tycoon.mapProjection';
 const MAP_LABEL_MODE_STORAGE_KEY = 'airline-tycoon.mapLabelMode';
@@ -153,7 +161,10 @@ export interface RouteEditorDraftState {
   readonly aircraftId: string;
   readonly buyTypeId: string;
   readonly buyBatchRef: string;
+  readonly buyCabinConfig: AircraftCabinConfig | null;
   readonly bundleEstablishBase: boolean;
+  /** Optional pending-aircraft base override when editing a planned fleet member in Schedule. */
+  readonly plannedBaseOverrideId: string | null;
   readonly structureMode: RouteStructureMode;
   readonly loopPattern: RouteLoopPattern;
   /** Ordered sequence of 2..5 stops starting from the aircraft base (in chain mode). */
@@ -173,6 +184,27 @@ export interface RouteEditorDraftState {
   readonly effectiveFromMinute: string;
 }
 
+export interface MapPickFeedback {
+  readonly code: 'ineligible' | 'duplicate_adjacent' | 'max_stops';
+  readonly reason?: string;
+}
+
+export interface StartMapPickInput {
+  readonly mode: MapPickSession['mode'];
+  readonly title: string;
+  readonly instruction: string;
+  readonly initialSelectedIds?: readonly AirportId[];
+  readonly minCount?: number;
+  readonly maxCount?: number;
+  readonly lockFirstStop?: boolean;
+  readonly loopPattern?: RouteLoopPattern;
+  readonly eligibleAirportIds?: ReadonlySet<string>;
+  readonly ineligibleReasonByAirportId?: ReadonlyMap<string, string>;
+  readonly defaultIneligibleReason?: string;
+  readonly onConfirm: (airportIds: readonly AirportId[]) => void;
+  readonly returnFocusElement?: HTMLElement | null;
+}
+
 export interface AppUiState {
   readonly mainMenuView: MainMenuSubView;
   readonly activeScreen: AppScreenId;
@@ -188,6 +220,9 @@ export interface AppUiState {
   readonly density: UiDensityMode;
   readonly activeJobId: JobId | null;
   readonly suspendedForMapPick: boolean;
+  readonly mapPickSession: MapPickSession | null;
+  readonly mapPickFeedback: MapPickFeedback | null;
+  readonly recentAirportIds: readonly AirportId[];
   readonly lastError: ApiErrorEnvelope['error'] | null;
   readonly staleNoticeVersion: number | null;
   readonly setupDraft: SetupDraftState;
@@ -210,6 +245,16 @@ export interface AppUiState {
   resetAppearancePreferences: () => void;
   setActiveJobId: (jobId: JobId | null) => void;
   setSuspendedForMapPick: (suspended: boolean) => void;
+  recordRecentAirport: (airportId: AirportId) => void;
+  startMapPick: (input: StartMapPickInput) => void;
+  pickAirportInMapSession: (airportId: AirportId) => boolean;
+  focusAirportInMapSession: (airportId: AirportId | null) => void;
+  undoMapPick: () => void;
+  removeMapPickAt: (index: number) => void;
+  reorderMapPickItem: (index: number, direction: -1 | 1) => void;
+  confirmMapPick: () => void;
+  cancelMapPick: () => void;
+  clearMapPickFeedback: () => void;
   setLastError: (error: ApiErrorEnvelope['error'] | null) => void;
   setStaleNoticeVersion: (version: number | null) => void;
   patchSetupDraft: (patch: Partial<SetupDraftState>) => void;
@@ -233,7 +278,9 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   aircraftId: '',
   buyTypeId: '',
   buyBatchRef: 'new-ac-1',
+  buyCabinConfig: null,
   bundleEstablishBase: false,
+  plannedBaseOverrideId: null,
   structureMode: 'chain',
   loopPattern: 'out_and_back',
   stopAirportIds: [],
@@ -249,7 +296,42 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   effectiveFromMinute: '',
 };
 
-export const useAppStore = create<AppUiState>((set) => ({
+let mapPickSessionSeq = 1;
+const MAX_RECENT_AIRPORTS = 10;
+
+function appendRecentAirports(
+  existing: readonly AirportId[],
+  added: readonly AirportId[],
+): readonly AirportId[] {
+  const next: AirportId[] = [];
+  const seen = new Set<string>();
+  for (let i = added.length - 1; i >= 0; i -= 1) {
+    const id = added[i];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      next.push(id);
+    }
+  }
+  for (const id of existing) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      next.push(id);
+    }
+    if (next.length >= MAX_RECENT_AIRPORTS) break;
+  }
+  return next.slice(0, MAX_RECENT_AIRPORTS);
+}
+
+function restoreReturnFocus(el: HTMLElement | null | undefined): void {
+  if (!el || typeof window === 'undefined') return;
+  window.requestAnimationFrame(() => {
+    if (el.isConnected && !el.closest('[inert]')) {
+      el.focus();
+    }
+  });
+}
+
+export const useAppStore = create<AppUiState>((set, get) => ({
   mainMenuView: 'home',
   activeScreen: 'map',
   activeWorldId: null,
@@ -264,6 +346,9 @@ export const useAppStore = create<AppUiState>((set) => ({
   density: readPersistedDensity(),
   activeJobId: null,
   suspendedForMapPick: false,
+  mapPickSession: null,
+  mapPickFeedback: null,
+  recentAirportIds: [],
   lastError: null,
   staleNoticeVersion: null,
   setupDraft: DEFAULT_SETUP_DRAFT,
@@ -282,6 +367,8 @@ export const useAppStore = create<AppUiState>((set) => ({
       ...(activeWorldId === null ? { mainMenuView: 'home' as const } : {}),
       activeJobId: null,
       suspendedForMapPick: false,
+      mapPickSession: null,
+      mapPickFeedback: null,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -294,6 +381,8 @@ export const useAppStore = create<AppUiState>((set) => ({
       activeScreen: 'map',
       activeJobId: null,
       suspendedForMapPick: false,
+      mapPickSession: null,
+      mapPickFeedback: null,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -350,7 +439,153 @@ export const useAppStore = create<AppUiState>((set) => ({
     set({ activeJobId });
   },
   setSuspendedForMapPick: (suspendedForMapPick) => {
-    set({ suspendedForMapPick });
+    set((state) => ({
+      suspendedForMapPick,
+      ...(suspendedForMapPick
+        ? {}
+        : { mapPickSession: null, mapPickFeedback: null }),
+      ...(suspendedForMapPick ? { mapPickSession: state.mapPickSession } : {}),
+    }));
+  },
+  recordRecentAirport: (airportId) => {
+    set((state) => ({
+      recentAirportIds: appendRecentAirports(state.recentAirportIds, [airportId]),
+    }));
+  },
+  startMapPick: (input) => {
+    const initialIds = [...(input.initialSelectedIds ?? [])];
+    const minCount =
+      input.minCount ?? (input.mode === 'single' ? 1 : 2);
+    const maxCount =
+      input.maxCount ?? (input.mode === 'single' ? 1 : input.mode === 'origin_destination' ? 2 : 5);
+    const activeEl =
+      input.returnFocusElement !== undefined
+        ? input.returnFocusElement
+        : typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+    const session: MapPickSession = {
+      id: `mappick-${String(mapPickSessionSeq++)}`,
+      mode: input.mode,
+      title: input.title,
+      instruction: input.instruction,
+      selectedIds: initialIds.slice(0, maxCount),
+      focusedAirportId: initialIds[initialIds.length - 1] ?? null,
+      minCount,
+      maxCount,
+      lockFirstStop: input.lockFirstStop ?? false,
+      ...(input.loopPattern !== undefined ? { loopPattern: input.loopPattern } : {}),
+      ...(input.eligibleAirportIds !== undefined
+        ? { eligibleAirportIds: input.eligibleAirportIds }
+        : {}),
+      ...(input.ineligibleReasonByAirportId !== undefined
+        ? { ineligibleReasonByAirportId: input.ineligibleReasonByAirportId }
+        : {}),
+      ...(input.defaultIneligibleReason !== undefined
+        ? { defaultIneligibleReason: input.defaultIneligibleReason }
+        : {}),
+      onConfirm: input.onConfirm,
+      returnFocusElement: activeEl,
+    };
+    set({
+      mapPickSession: session,
+      suspendedForMapPick: true,
+      mapPickFeedback: null,
+    });
+  },
+  pickAirportInMapSession: (airportId) => {
+    const current = get().mapPickSession;
+    if (!current) return false;
+    const outcome = applyAirportPickToSession(current, airportId);
+    set({
+      mapPickSession: outcome.session,
+      mapPickFeedback: outcome.accepted
+        ? null
+        : outcome.feedbackCode
+          ? {
+              code: outcome.feedbackCode,
+              ...(outcome.feedbackReason !== undefined
+                ? { reason: outcome.feedbackReason }
+                : {}),
+            }
+          : null,
+    });
+    return outcome.accepted;
+  },
+  focusAirportInMapSession: (airportId) => {
+    set((state) =>
+      state.mapPickSession
+        ? {
+            mapPickSession: {
+              ...state.mapPickSession,
+              focusedAirportId: airportId,
+            },
+          }
+        : state,
+    );
+  },
+  undoMapPick: () => {
+    set((state) =>
+      state.mapPickSession
+        ? {
+            mapPickSession: undoAirportPickInSession(state.mapPickSession),
+            mapPickFeedback: null,
+          }
+        : state,
+    );
+  },
+  removeMapPickAt: (index) => {
+    set((state) =>
+      state.mapPickSession
+        ? {
+            mapPickSession: removeAirportPickAtIndex(state.mapPickSession, index),
+            mapPickFeedback: null,
+          }
+        : state,
+    );
+  },
+  reorderMapPickItem: (index, direction) => {
+    set((state) =>
+      state.mapPickSession
+        ? {
+            mapPickSession: reorderAirportPickItem(state.mapPickSession, index, direction),
+            mapPickFeedback: null,
+          }
+        : state,
+    );
+  },
+  confirmMapPick: () => {
+    const session = get().mapPickSession;
+    if (!session || session.selectedIds.length < session.minCount) {
+      return;
+    }
+    const chosen = [...session.selectedIds];
+    const returnEl = session.returnFocusElement;
+    set((state) => ({
+      mapPickSession: null,
+      suspendedForMapPick: false,
+      mapPickFeedback: null,
+      recentAirportIds: appendRecentAirports(state.recentAirportIds, chosen),
+    }));
+    session.onConfirm(chosen);
+    restoreReturnFocus(returnEl);
+  },
+  cancelMapPick: () => {
+    const session = get().mapPickSession;
+    if (!session) {
+      set({ suspendedForMapPick: false, mapPickFeedback: null });
+      return;
+    }
+    const returnEl = session.returnFocusElement;
+    set({
+      mapPickSession: null,
+      suspendedForMapPick: false,
+      mapPickFeedback: null,
+    });
+    restoreReturnFocus(returnEl);
+  },
+  clearMapPickFeedback: () => {
+    set({ mapPickFeedback: null });
   },
   setLastError: (lastError) => {
     set({ lastError });
@@ -379,13 +614,18 @@ export const useAppStore = create<AppUiState>((set) => ({
       selectedAircraftId: null,
       activeJobId: null,
       suspendedForMapPick: false,
+      mapPickSession: null,
+      mapPickFeedback: null,
+      recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
       routeEditorDraft: {
         ...state.routeEditorDraft,
         aircraftId: '',
+        buyCabinConfig: null,
         bundleEstablishBase: false,
+        plannedBaseOverrideId: null,
         stopAirportIds: [homeAirportId],
         customLegs: [],
         serviceOverrides: {},
@@ -395,7 +635,7 @@ export const useAppStore = create<AppUiState>((set) => ({
     }));
   },
   resetForLoadedWorld: (worldId, homeAirportId) => {
-    set({
+    set((state) => ({
       activeWorldId: worldId,
       mainMenuView: 'home',
       activeScreen: 'map',
@@ -403,6 +643,9 @@ export const useAppStore = create<AppUiState>((set) => ({
       selectedAircraftId: null,
       activeJobId: null,
       suspendedForMapPick: false,
+      mapPickSession: null,
+      mapPickFeedback: null,
+      recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -410,6 +653,6 @@ export const useAppStore = create<AppUiState>((set) => ({
         ...DEFAULT_ROUTE_DRAFT,
         stopAirportIds: [homeAirportId],
       },
-    });
+    }));
   },
 }));

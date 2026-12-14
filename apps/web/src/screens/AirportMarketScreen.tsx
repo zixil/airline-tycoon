@@ -1,8 +1,10 @@
 import {
+  asAirportId,
   asBatchId,
   asCommandId,
   asSimMinute,
   asUtcOffsetMinutes,
+  type AirportId,
   type PendingBaseChangeView,
   type PublicRivalSummary,
   type RouteServiceView,
@@ -14,9 +16,12 @@ import {
   ApiClientError,
   useAirportsQuery,
   useFleetQuery,
+  usePlanProjectionQuery,
   useRoutesQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
+import { AirportPicker } from '../components/AirportPicker.js';
+import { isAirportOperationalForBase, resolveLocalizedCountryName } from '../components/airportSearch.js';
 import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatAirportLocalTime,
@@ -544,6 +549,9 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
   const { t } = useTranslation('common');
   const selectedAirportId = useAppStore((s) => s.selectedAirportId);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
+  const recentAirportIds = useAppStore((s) => s.recentAirportIds);
+  const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
+  const startMapPick = useAppStore((s) => s.startMapPick);
 
   const [search, setSearch] = useState('');
   const [regionFilter, setRegionFilter] = useState('ALL');
@@ -554,13 +562,26 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'public');
+  const planProjectionQuery = usePlanProjectionQuery(
+    world.worldId,
+    world.stateVersion,
+    world.planQueueRevision ?? 0,
+  );
 
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
 
-  const playerBaseSet = useMemo(() => {
-    const bases = getAirlineBaseIds(world.player.operatingBaseIds, world.player.homeAirportId);
-    return new Set<string>(bases);
-  }, [world.player.homeAirportId, world.player.operatingBaseIds]);
+  const playerBaseIds = useMemo(
+    () => getAirlineBaseIds(world.player.operatingBaseIds, world.player.homeAirportId),
+    [world.player.homeAirportId, world.player.operatingBaseIds],
+  );
+  const playerBaseSet = useMemo(() => new Set<string>(playerBaseIds), [playerBaseIds]);
+  const plannedOnlyBaseIds = useMemo(
+    () =>
+      (planProjectionQuery.data?.plannedOperatingBaseIds ?? []).filter(
+        (id) => !playerBaseSet.has(id),
+      ),
+    [planProjectionQuery.data?.plannedOperatingBaseIds, playerBaseSet],
+  );
 
   const rivalsByBaseAirport = useMemo(() => {
     const map = new Map<string, PublicRivalSummary[]>();
@@ -597,14 +618,18 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
     return airports.filter((ap) => {
       if (regionFilter !== 'ALL' && ap.region !== regionFilter) return false;
       if (!q) return true;
+      const countryLocal = resolveLocalizedCountryName(ap.country, locale).toLowerCase();
       return (
         ap.iataCode.toLowerCase().includes(q) ||
+        ap.icaoCode.toLowerCase().includes(q) ||
         ap.name.toLowerCase().includes(q) ||
+        (ap.localizedNames?.[locale]?.toLowerCase().includes(q) ?? false) ||
         ap.city.toLowerCase().includes(q) ||
-        ap.country.toLowerCase().includes(q)
+        ap.country.toLowerCase().includes(q) ||
+        countryLocal.includes(q)
       );
     });
-  }, [airports, regionFilter, search]);
+  }, [airports, locale, regionFilter, search]);
 
   const activeAirport = useMemo(() => {
     const fallbackBase = world.player.operatingBaseIds[0] ?? world.player.homeAirportId;
@@ -632,10 +657,39 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
   const handleSelectAirport = useCallback(
     (airportId: AirportItem['id']) => {
       setSelectedAirportId(airportId);
-      // setNotice(null);
+      recordRecentAirport(airportId);
     },
-    [setSelectedAirportId],
+    [recordRecentAirport, setSelectedAirportId],
   );
+
+  const scrollToAirportRow = useCallback(
+    (airportId: AirportId) => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const idx = filtered.findIndex((ap) => ap.id === airportId);
+      if (idx < 0) return;
+      const targetTop = Math.max(0, idx * ROW_HEIGHT_PX - Math.floor(VIEWPORT_HEIGHT_PX / 2));
+      el.scrollTop = targetTop;
+      setScrollRow(Math.floor(targetTop / ROW_HEIGHT_PX));
+    },
+    [filtered],
+  );
+
+  const handleOpenMarketMapPick = useCallback(() => {
+    startMapPick({
+      mode: 'single',
+      title: t('mapPick.marketFocusTitle'),
+      instruction: t('mapPick.marketFocusInstruction'),
+      initialSelectedIds: activeAirport ? [activeAirport.id] : [],
+      onConfirm: (pickedIds: readonly AirportId[]) => {
+        const picked = pickedIds[0];
+        if (picked) {
+          setSelectedAirportId(picked);
+          scrollToAirportRow(picked);
+        }
+      },
+    });
+  }, [activeAirport, scrollToAirportRow, setSelectedAirportId, startMapPick, t]);
 
   const resetScroll = useCallback(() => {
     setScrollRow(0);
@@ -690,6 +744,37 @@ export function AirportMarketScreen({ world, locale }: AirportMarketScreenProps)
           title={t('airports.title')}
           actions={
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="w-64">
+                <AirportPicker
+                  id="airport-market-picker"
+                  testId="airport-market-picker"
+                  ariaLabel={t('airports.quickJumpLabel')}
+                  airports={airports}
+                  value={activeAirport?.id ?? ''}
+                  locale={locale}
+                  compact
+                  placeholder={t('airports.quickJumpPlaceholder')}
+                  ownedBaseIds={playerBaseIds}
+                  plannedBaseIds={plannedOnlyBaseIds}
+                  recentAirportIds={recentAirportIds}
+                  evaluateEligibility={(ap) =>
+                    isAirportOperationalForBase(ap)
+                      ? { eligible: true }
+                      : {
+                          eligible: true,
+                          badgeLabel: t('airportPicker.badgeZeroCapacity'),
+                          badgeTone: 'warning',
+                          reason: t('airportPicker.ineligibleZeroCapacity'),
+                        }
+                  }
+                  onChange={(nextId) => {
+                    const apId = asAirportId(nextId);
+                    handleSelectAirport(apId);
+                    scrollToAirportRow(apId);
+                  }}
+                  onPickOnMap={handleOpenMarketMapPick}
+                />
+              </div>
               <label htmlFor="airport-market-search" className="sr-only">
                 {t('airports.searchLabel')}
               </label>

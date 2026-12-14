@@ -39,6 +39,7 @@ export interface MapRouteView {
   readonly destination: MapGeoPoint;
   readonly isPlayerOwned: boolean;
   readonly active?: boolean;
+  readonly style?: 'solid' | 'dotted';
   readonly colorRgba?: readonly [number, number, number, number];
 }
 

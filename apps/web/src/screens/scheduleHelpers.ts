@@ -10,6 +10,7 @@ import {
   asThroughServiceId,
   floorMod,
   hasRealAircraftPhysics,
+  shouldEmitCabinReconfiguration,
   type AircraftCabinConfig,
   type AircraftRef,
   type AircraftTypeFixture,
@@ -647,7 +648,7 @@ export function buildRoundTripRotations(params: {
 
 /**
  * Compiles one atomic `CommandBatch` in authoritative order:
- * `[EstablishBase?] -> [BuyAircraft?] -> UpsertService[] -> enabled UpsertThroughService[] -> SetAircraftSchedule`.
+ * `[EstablishBase?] -> [BuyAircraft?] -> [ReconfigureAircraftCabin? iff shouldEmitCabinReconfiguration] -> UpsertService[] -> enabled UpsertThroughService[] -> SetAircraftSchedule`.
  */
 export function compileAtomicMultiStopBatch(params: {
   readonly batchTag: string;
@@ -660,6 +661,8 @@ export function compileAtomicMultiStopBatch(params: {
     readonly ref: string;
     readonly typeId: string;
     readonly baseId: string;
+    readonly aircraftType?: AircraftTypeFixture | null;
+    readonly cabinConfig?: AircraftCabinConfig | null;
   };
   readonly resolvedServices: readonly ResolvedDraftService[];
   readonly throughOffers: readonly ResolvedDraftThroughOffer[];
@@ -694,6 +697,28 @@ export function compileAtomicMultiStopBatch(params: {
         baseId: params.buyAircraft.baseId as PublicAirportView['id'],
       },
     });
+
+    if (
+      params.buyAircraft.aircraftType &&
+      params.buyAircraft.cabinConfig &&
+      shouldEmitCabinReconfiguration(
+        params.buyAircraft.aircraftType,
+        params.buyAircraft.cabinConfig,
+        undefined,
+      )
+    ) {
+      commands.push({
+        id: asCommandId(`cmd-${params.batchTag}-cabin`),
+        worldId: params.worldId,
+        airlineId: params.airlineId,
+        expectedVersion: params.expectedVersion,
+        command: {
+          kind: 'ReconfigureAircraftCabin',
+          aircraft: { batchRef: params.buyAircraft.ref },
+          cabinConfig: params.buyAircraft.cabinConfig,
+        },
+      });
+    }
   }
 
   for (let i = 0; i < params.resolvedServices.length; i += 1) {

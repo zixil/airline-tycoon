@@ -1,15 +1,20 @@
-import type {
-  BatchId,
-  CommandEnvelope,
-  PendingPlanSummaryView,
-  PlanProjectionResponse,
-  WorldSummaryResponse,
+import {
+  hasRealAircraftPhysics,
+  type AircraftCabinConfig,
+  type AircraftTypeFixture,
+  type BatchId,
+  type CommandEnvelope,
+  type PendingPlanSummaryView,
+  type PlanProjectionResponse,
+  type PlannedAircraftView,
+  type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
   useAirportsQuery,
+  useAmendCommandBatchMutation,
   useCancelCommandBatchMutation,
   useFleetQuery,
 } from '../api/index.js';
@@ -19,7 +24,9 @@ import {
   translateApiError,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
-import type { AppScreenId } from '../state/useAppStore.js';
+import { compilePendingAircraftBatchAmendment } from '../screens/pendingPlanCompiler.js';
+import { useAppStore, type AppScreenId } from '../state/useAppStore.js';
+import { CabinConfiguratorModal } from './CabinConfiguratorModal.js';
 import { GameDialog } from './GameDialog.js';
 import { StatusBadge } from './UiPrimitives.js';
 
@@ -115,14 +122,18 @@ export function QueuedPlansModal({
   onJumpToWorkspace,
 }: QueuedPlansModalProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const cancelMutation = useCancelCommandBatchMutation(world.worldId);
+  const amendMutation = useAmendCommandBatchMutation(world.worldId);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [dependencyConflict, setDependencyConflict] = useState<DependencyConflictState | null>(null);
   const [cancellingBatchId, setCancellingBatchId] = useState<BatchId | null>(null);
+  const [configuringPlannedKey, setConfiguringPlannedKey] = useState<string | null>(null);
+  const [cabinServerError, setCabinServerError] = useState<string | null>(null);
 
   const iataByAirportId = useMemo(() => {
     const map = new Map<string, string>();
@@ -132,6 +143,14 @@ export function QueuedPlansModal({
     return map;
   }, [airportsQuery.data?.airports]);
 
+  const aircraftTypeById = useMemo(() => {
+    const map = new Map<string, AircraftTypeFixture>();
+    for (const acType of fleetQuery.data?.aircraftTypes ?? []) {
+      map.set(acType.id, acType);
+    }
+    return map;
+  }, [fleetQuery.data?.aircraftTypes]);
+
   const modelByTypeId = useMemo(() => {
     const map = new Map<string, string>();
     for (const acType of fleetQuery.data?.aircraftTypes ?? []) {
@@ -139,6 +158,33 @@ export function QueuedPlansModal({
     }
     return map;
   }, [fleetQuery.data?.aircraftTypes]);
+
+  const plannedFleet = useMemo(
+    () => planProjection?.plannedFleet ?? [],
+    [planProjection?.plannedFleet],
+  );
+  const plannedByBatchId = useMemo(() => {
+    const map = new Map<string, PlannedAircraftView[]>();
+    for (const pf of plannedFleet) {
+      const list = map.get(pf.planId) ?? [];
+      list.push(pf);
+      map.set(pf.planId, list);
+    }
+    return map;
+  }, [plannedFleet]);
+
+  const configuringPlanned = useMemo(
+    () =>
+      configuringPlannedKey
+        ? (plannedFleet.find((pf) => pf.planningKey === configuringPlannedKey) ?? null)
+        : null,
+    [configuringPlannedKey, plannedFleet],
+  );
+  const configuringPlannedType = useMemo(() => {
+    if (!configuringPlanned) return null;
+    const found = aircraftTypeById.get(configuringPlanned.typeId);
+    return found && hasRealAircraftPhysics(found) ? found : null;
+  }, [aircraftTypeById, configuringPlanned]);
 
   const pendingPlans = planProjection?.pendingPlans ?? [];
   const effectiveWeek = formatWeekNumber(
@@ -268,18 +314,71 @@ export function QueuedPlansModal({
     }
   };
 
+  const handleAmendPlannedCabin = async (
+    pf: PlannedAircraftView,
+    acType: AircraftTypeFixture,
+    nextCabinConfig: AircraftCabinConfig,
+  ) => {
+    if (!planProjection) return;
+    setCabinServerError(null);
+    setErrorMessage(null);
+    setNotice(null);
+    const parentPlan = pendingPlans.find((p) => p.batchId === pf.planId);
+    if (!parentPlan) {
+      setCabinServerError(t('common:fleet.pendingPlanMissingError'));
+      return;
+    }
+    const amendedBatch = compilePendingAircraftBatchAmendment({
+      parentPlan,
+      batchRef: pf.batchRef,
+      aircraftType: acType,
+      worldId: world.worldId,
+      airlineId: world.playerAirlineId,
+      expectedVersion: world.stateVersion,
+      commandTag: `qp-${String(world.stateVersion)}-${String(parentPlan.planRevision)}`,
+      nextCabinConfig,
+    });
+    try {
+      const receipt = await amendMutation.mutateAsync({
+        batchId: parentPlan.batchId,
+        payload: {
+          expectedWorldVersion: world.stateVersion,
+          expectedQueueRevision: planProjection.planQueueRevision,
+          expectedPlanRevision: parentPlan.planRevision,
+          ...(parentPlan.label ? { label: parentPlan.label } : {}),
+          batch: amendedBatch,
+        },
+      });
+      setConfiguringPlannedKey(null);
+      setNotice(
+        t('common:fleet.pendingCabinAmendedNotice', {
+          ref: pf.batchRef,
+          batchId: receipt.batchId,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setCabinServerError(translateApiError(t, err.toEnvelopeError(), locale));
+      } else {
+        setCabinServerError(String(err));
+      }
+    }
+  };
+
   const conflictSourcePlan = dependencyConflict
     ? (pendingPlans.find((p) => p.batchId === dependencyConflict.batchId) ?? null)
     : null;
 
   return (
-    <GameDialog
-      open={open}
-      titleId="queued-plans-modal-title"
-      testId="queued-plans-modal"
-      maxWidthClass="max-w-3xl"
-      onClose={onClose}
-    >
+    <>
+      <GameDialog
+        open={open}
+        suspendedForMapPick={suspendedForMapPick}
+        titleId="queued-plans-modal-title"
+        testId="queued-plans-modal"
+        maxWidthClass="max-w-3xl"
+        onClose={onClose}
+      >
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
         <div>
           <h2 id="queued-plans-modal-title" className="text-base font-bold text-[var(--text-primary)]">
@@ -473,6 +572,27 @@ export function QueuedPlansModal({
                       </div>
 
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {(plannedByBatchId.get(plan.batchId) ?? []).map((pf) => {
+                          const acType = aircraftTypeById.get(pf.typeId);
+                          if (!acType || !hasRealAircraftPhysics(acType)) {
+                            return null;
+                          }
+                          return (
+                            <button
+                              key={pf.planningKey}
+                              type="button"
+                              data-testid={`queued-plan-configure-cabin-${pf.batchRef}`}
+                              disabled={isWorldBusy}
+                              onClick={() => {
+                                setCabinServerError(null);
+                                setConfiguringPlannedKey(pf.planningKey);
+                              }}
+                              className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent)] hover:brightness-110 disabled:opacity-50"
+                            >
+                              {t('common:fleet.configureCabinAction')}
+                            </button>
+                          );
+                        })}
                         <button
                           type="button"
                           data-testid={`queued-plan-open-${plan.batchId}`}
@@ -559,6 +679,27 @@ export function QueuedPlansModal({
           )}
         </section>
       </div>
-    </GameDialog>
+      </GameDialog>
+
+      {configuringPlanned && configuringPlannedType && planProjection && (
+        <CabinConfiguratorModal
+          plannedAircraft={configuringPlanned}
+          aircraftType={configuringPlannedType}
+          availableCashCents={planProjection.projectedRemainingCashCents}
+          nextBoundaryMinute={planProjection.nextBoundaryMinute}
+          locale={locale}
+          isSubmitting={amendMutation.isPending}
+          serverError={cabinServerError}
+          suspendedForMapPick={suspendedForMapPick}
+          onClose={() => {
+            setConfiguringPlannedKey(null);
+            setCabinServerError(null);
+          }}
+          onSubmit={(nextConfig) =>
+            handleAmendPlannedCabin(configuringPlanned, configuringPlannedType, nextConfig)
+          }
+        />
+      )}
+    </>
   );
 }

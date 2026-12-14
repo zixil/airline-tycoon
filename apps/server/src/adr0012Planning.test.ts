@@ -1169,4 +1169,320 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
     },
     60_000,
   );
+
+  it(
+    'P0-3 real-physics same-turn BuyAircraft -> PUT Cabin + Planned Base Amendment + Schedule -> rejected 422 rollback preserves prior accepted plan -> 1 Advance Week delivers exact tail',
+    async () => {
+      const mini = buildCompactRealPhysicsCatalogFixture();
+      const persistence = await createPersistence({
+        driver: 'pglite',
+        pgliteDataDir: 'memory://',
+      });
+      await persistence.migrate();
+      const app = buildServerApp({
+        persistence,
+        defaultCatalog: mini.loaded,
+      });
+
+      try {
+        const createRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds',
+          payload: {
+            seed: 'p03-real-physics-amend-01',
+            name: 'P0-3 Real Physics Amend World',
+            airlineName: 'Alpine Express',
+            homeAirportId: mini.hubAId,
+            difficulty: 'easy',
+            startingCashCents: '500000000000',
+            autosaveEnabled: false,
+          },
+        });
+        expect(createRes.statusCode, createRes.body).toBe(201);
+        const world = WorldSummaryResponseSchema.parse(createRes.json());
+        const worldId = world.worldId;
+        const v = world.stateVersion;
+
+        // Plan 1: Establish secondary base FRA
+        const plan1Res = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            batch: {
+              id: asBatchId('p03-open-fra'),
+              commands: [
+                {
+                  id: asCommandId('p03-cmd-open-fra'),
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: v,
+                  command: {
+                    kind: 'EstablishBase',
+                    airportId: asAirportId(mini.hubBId),
+                  },
+                },
+              ],
+            },
+            expectedQueueRevision: 0,
+          },
+        });
+        expect(plan1Res.statusCode).toBe(202);
+        const r1 = SubmitCommandBatchResponseSchema.parse(plan1Res.json());
+
+        // Plan 2: Initial BuyAircraft at home base LHR (no cabin refit, no schedule yet)
+        const buyBatchId = asBatchId('p03-buy-jet');
+        const plan2Res = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            batch: {
+              id: buyBatchId,
+              commands: [
+                {
+                  id: asCommandId('p03-cmd-buy'),
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: v,
+                  command: {
+                    kind: 'BuyAircraft',
+                    ref: 'p03-jet',
+                    typeId: mini.realAircraft.id,
+                    baseId: asAirportId(mini.hubAId),
+                  },
+                },
+              ],
+            },
+            expectedQueueRevision: r1.planQueueRevision,
+          },
+        });
+        expect(plan2Res.statusCode).toBe(202);
+        const r2 = SubmitCommandBatchResponseSchema.parse(plan2Res.json());
+
+        // Amend Plan 2 in-place: move delivery base to FRA (planned base from Plan 1) + 2-class cabin + FRA<->AMS schedule
+        const amendedBatch: CommandBatch = {
+          id: buyBatchId,
+          commands: [
+            {
+              id: asCommandId('p03-cmd-buy'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'BuyAircraft',
+                ref: 'p03-jet',
+                typeId: mini.realAircraft.id,
+                baseId: asAirportId(mini.hubBId),
+              },
+            },
+            {
+              id: asCommandId('p03-cmd-cabin'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'ReconfigureAircraftCabin',
+                aircraft: { batchRef: 'p03-jet' },
+                cabinConfig: mini.twoClassCabin,
+              },
+            },
+            {
+              id: asCommandId('p03-cmd-svc-out'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'UpsertService',
+                serviceId: asServiceId('SVC_FRA_AMS'),
+                originId: asAirportId(mini.hubBId),
+                destinationId: asAirportId(mini.destCId),
+                fareCents: 21_000,
+              },
+            },
+            {
+              id: asCommandId('p03-cmd-svc-ret'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'UpsertService',
+                serviceId: asServiceId('SVC_AMS_FRA'),
+                originId: asAirportId(mini.destCId),
+                destinationId: asAirportId(mini.hubBId),
+                fareCents: 21_000,
+              },
+            },
+            {
+              id: asCommandId('p03-cmd-sched'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'SetAircraftSchedule',
+                aircraft: { batchRef: 'p03-jet' },
+                revision: {
+                  revisionId: asRevisionId('REV_P03_FRA'),
+                  effectiveFromMinute: asSimMinute(0),
+                  rotations: [
+                    {
+                      rotationId: asRotationId('ROT_P03_MON'),
+                      aircraft: { batchRef: 'p03-jet' },
+                      departureMinuteOfWeek: 480,
+                      legs: [
+                        {
+                          legId: 'L1',
+                          serviceId: asServiceId('SVC_FRA_AMS'),
+                          dwellAfterArrivalMinutes: 60,
+                        },
+                        {
+                          legId: 'L2',
+                          serviceId: asServiceId('SVC_AMS_FRA'),
+                          dwellAfterArrivalMinutes: 60,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        };
+
+        const amendRes = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/worlds/${worldId}/commands/${buyBatchId}`,
+          payload: {
+            expectedWorldVersion: v,
+            expectedQueueRevision: r2.planQueueRevision,
+            expectedPlanRevision: r2.planRevision,
+            batch: amendedBatch,
+          },
+        });
+        expect(amendRes.statusCode, amendRes.body).toBe(200);
+        const amended = AmendCommandBatchResponseSchema.parse(amendRes.json());
+        expect(amended.planRevision).toBe(2);
+
+        // Attempt a rejected amendment: changing BuyAircraft.baseId back to LHR while attached rotation starts at FRA!
+        const badBaseAmendRes = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/worlds/${worldId}/commands/${buyBatchId}`,
+          payload: {
+            expectedWorldVersion: v,
+            expectedQueueRevision: amended.planQueueRevision,
+            expectedPlanRevision: amended.planRevision,
+            batch: {
+              ...amendedBatch,
+              commands: amendedBatch.commands.map((env) =>
+                env.command.kind === 'BuyAircraft'
+                  ? {
+                      ...env,
+                      command: {
+                        ...env.command,
+                        baseId: asAirportId(mini.hubAId),
+                      },
+                    }
+                  : env,
+              ),
+            },
+          },
+        });
+        expect(badBaseAmendRes.statusCode).toBe(422);
+        const badErr = ApiErrorEnvelopeSchema.parse(badBaseAmendRes.json());
+        expect(badErr.error.code).toBeTruthy();
+
+        // Attempt a second rejected amendment: invalid cabin exceeding exit limit
+        const badCabinAmendRes = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/worlds/${worldId}/commands/${buyBatchId}`,
+          payload: {
+            expectedWorldVersion: v,
+            expectedQueueRevision: amended.planQueueRevision,
+            expectedPlanRevision: amended.planRevision,
+            batch: {
+              ...amendedBatch,
+              commands: amendedBatch.commands.map((env) =>
+                env.command.kind === 'ReconfigureAircraftCabin'
+                  ? {
+                      ...env,
+                      command: {
+                        ...env.command,
+                        cabinConfig: {
+                          sections: [
+                            {
+                              seatClassId: 'slimline_economy',
+                              seats: 999,
+                              abreast: 6,
+                            },
+                          ],
+                        },
+                      },
+                    }
+                  : env,
+              ),
+            },
+          },
+        });
+        expect(badCabinAmendRes.statusCode).toBe(422);
+
+        // Verify prior accepted plan (FRA base, 2-class cabin, FRA<->AMS schedule, planRevision=2) is 100% intact!
+        const projAfterReject = PlanProjectionResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/v1/worlds/${worldId}/plan-projection`,
+            })
+          ).json(),
+        );
+        expect(projAfterReject.planQueueRevision).toBe(amended.planQueueRevision);
+        const projectedTail = projAfterReject.plannedFleet.find(
+          (pf) => pf.planId === buyBatchId && pf.batchRef === 'p03-jet',
+        );
+        expect(projectedTail?.plannedBaseId).toBe(mini.hubBId);
+        expect(projectedTail?.configuredSeats).toBe(
+          getAircraftConfiguredSeats(mini.realAircraft, mini.twoClassCabin),
+        );
+
+        // Advance 1 week -> verify atomic execution & (planId, batchRef) resolution to delivered tail!
+        const advRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: {
+            weeks: 1,
+            expectedVersion: v,
+            idempotencyKey: 'p03-adv-w1',
+          },
+        });
+        expect(advRes.statusCode).toBe(202);
+        const advJob = AdvanceWorldResponseSchema.parse(advRes.json());
+        const done = await pollJobUntilDone(app, worldId, advJob.jobId);
+        expect(done.status).toBe('SUCCEEDED');
+
+        const summaryAfter = WorldSummaryResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}` })).json(),
+        );
+        const applied = summaryAfter.recentBatches.find((b) => b.batchId === buyBatchId);
+        expect(applied?.status).toBe('APPLIED');
+        const resolvedId = (
+          applied?.outcome as { resolvedAircraftRefs?: Record<string, string> } | undefined
+        )?.resolvedAircraftRefs?.['p03-jet'];
+        expect(typeof resolvedId).toBe('string');
+
+        const fleetAfter = GetFleetResponseSchema.parse(
+          (
+            await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}/fleet?scope=own` })
+          ).json(),
+        );
+        const deliveredTail = fleetAfter.fleet.find((ac) => ac.id === resolvedId);
+        expect(deliveredTail).toBeDefined();
+        expect(deliveredTail?.maintenanceBaseId).toBe(mini.hubBId);
+        expect(deliveredTail?.configuredSeats).toBe(
+          getAircraftConfiguredSeats(mini.realAircraft, mini.twoClassCabin),
+        );
+        expect(deliveredTail?.activeRevision?.rotations.length).toBe(1);
+      } finally {
+        await app.close();
+        await persistence.close();
+      }
+    },
+    45_000,
+  );
 });

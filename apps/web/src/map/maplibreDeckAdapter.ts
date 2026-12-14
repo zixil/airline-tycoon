@@ -1023,9 +1023,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
     for (const route of routes) {
       if (route.active === false) continue;
+      const isDotted = route.style === 'dotted';
       const parts = buildGreatCircleArcSegments(route.origin, route.destination, {
-        steps: isDense ? 8 : 28,
-        peakAltitudeMeters: isDense ? 0 : 12_000,
+        steps: isDotted ? 48 : isDense ? 8 : 28,
+        peakAltitudeMeters: isDotted ? 16_000 : isDense ? 0 : 12_000,
         projection,
       });
       const rgba: [number, number, number, number] = route.colorRgba
@@ -1033,17 +1034,31 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         : route.isPlayerOwned
           ? [accR, accG, accB, isDense ? 155 : 235]
           : [161, 161, 161, isDense ? 40 : 78];
-      const width = route.isPlayerOwned ? (isDense ? 1.4 : 2.2) : 0.8;
+      const width = isDotted ? 3.2 : route.isPlayerOwned ? (isDense ? 1.4 : 2.2) : 0.8;
 
       for (let i = 0; i < parts.length; i += 1) {
         const part = parts[i];
         if (!part || part.length < 2) continue;
-        segments.push({
-          id: `${route.id}#${String(i)}`,
-          path: part,
-          color: rgba,
-          width,
-        });
+        if (isDotted) {
+          for (let k = 0; k + 1 < part.length; k += 2) {
+            const p0 = part[k];
+            const p1 = part[k + 1];
+            if (!p0 || !p1) continue;
+            segments.push({
+              id: `${route.id}#${String(i)}#${String(k)}`,
+              path: [p0, p1],
+              color: rgba,
+              width,
+            });
+          }
+        } else {
+          segments.push({
+            id: `${route.id}#${String(i)}`,
+            path: part,
+            color: rgba,
+            width,
+          });
+        }
       }
     }
 

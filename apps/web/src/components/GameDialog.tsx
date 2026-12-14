@@ -64,11 +64,16 @@ export function GameDialog({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const triggerElementRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const suspendedRef = useRef(suspendedForMapPick);
   const isVisible = open && !suspendedForMapPick;
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    suspendedRef.current = suspendedForMapPick;
+  }, [suspendedForMapPick]);
 
   useEffect(() => {
     if (!isVisible) {
@@ -141,9 +146,9 @@ export function GameDialog({
       }
       const trigger = triggerElementRef.current;
       triggerElementRef.current = null;
-      if (trigger && trigger.isConnected) {
+      if (trigger && trigger.isConnected && !suspendedRef.current) {
         window.requestAnimationFrame(() => {
-          if (trigger.isConnected && !trigger.closest('[inert]')) {
+          if (trigger.isConnected && !suspendedRef.current && !trigger.closest('[inert]')) {
             trigger.focus();
           }
         });
@@ -151,8 +156,27 @@ export function GameDialog({
     };
   }, [dialogId, dismissible, isVisible]);
 
-  if (!isVisible) {
+  if (!open) {
     return null;
+  }
+
+  if (suspendedForMapPick) {
+    // Keep dialog children mounted while suspended for map-picking so local React drafts
+    // and scroll state survive intact (UI_DESIGN_v0.2.2 §3 & P0-3).
+    return (
+      <div
+        data-testid={`${testId}-suspended`}
+        inert
+        aria-hidden="true"
+        className="pointer-events-none invisible fixed inset-0 z-0 opacity-0"
+      >
+        <div
+          className={`flex max-h-[88dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border ${borderClass} bg-[var(--bg-surface-elevated)]`}
+        >
+          {children}
+        </div>
+      </div>
+    );
   }
 
   return (

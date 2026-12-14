@@ -1,17 +1,22 @@
 import {
   asAirportId,
-  asUtcOffsetMinutes,
+  type AirportId,
   type Difficulty,
+  type PublicAirportView,
 } from '@airline-tycoon/shared';
-import { useMemo, useState, type SyntheticEvent } from 'react';
+import { useCallback, useMemo, type SyntheticEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
   useCreateWorldMutation,
   useDefaultCatalogQuery,
 } from '../api/index.js';
+import {
+  AirportPicker,
+  type AirportEligibilityResult,
+} from '../components/AirportPicker.js';
+import { isAirportOperationalForBase } from '../components/airportSearch.js';
 import { PanelCard } from '../components/UiPrimitives.js';
-import { formatFixedUtcOffset } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { ACCENT_PRESETS } from '../theme/tokens.js';
@@ -21,7 +26,7 @@ export interface SetupScreenProps {
   readonly onBackToMenu?: () => void;
 }
 
-export function SetupScreen({ onBackToMenu }: SetupScreenProps) {
+export function SetupScreen({ locale, onBackToMenu }: SetupScreenProps) {
   const { t } = useTranslation('common');
   const setupDraft = useAppStore((s) => s.setupDraft);
   const patchSetupDraft = useAppStore((s) => s.patchSetupDraft);
@@ -29,8 +34,9 @@ export function SetupScreen({ onBackToMenu }: SetupScreenProps) {
   const setLastError = useAppStore((s) => s.setLastError);
   const accentPreset = useAppStore((s) => s.accentPreset);
   const setAccentPreset = useAppStore((s) => s.setAccentPreset);
-
-  const [airportSearch, setAirportSearch] = useState('');
+  const recentAirportIds = useAppStore((s) => s.recentAirportIds);
+  const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
+  const startMapPick = useAppStore((s) => s.startMapPick);
 
   const catalogQuery = useDefaultCatalogQuery();
   const createWorldMutation = useCreateWorldMutation();
@@ -39,47 +45,68 @@ export function SetupScreen({ onBackToMenu }: SetupScreenProps) {
     () => catalogQuery.data?.airports ?? [],
     [catalogQuery.data?.airports],
   );
+
+  const operationalAirportIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ap of catalogAirports) {
+      if (isAirportOperationalForBase(ap)) {
+        set.add(ap.id);
+      }
+    }
+    return set;
+  }, [catalogAirports]);
+
   const defaultHomeAirportId = useMemo(
     () =>
-      catalogAirports.find((ap) => ap.runwayCount > 0 && ap.movementsPerHour > 0)?.id ??
+      catalogAirports.find((ap) => isAirportOperationalForBase(ap))?.id ??
       catalogAirports[0]?.id ??
       '',
     [catalogAirports],
   );
-  const selectedHomeAirportId = useMemo(() => {
+
+  const effectiveHomeAirportId = useMemo(() => {
     if (
       setupDraft.homeAirportId &&
-      catalogAirports.some((ap) => ap.id === setupDraft.homeAirportId)
+      operationalAirportIds.has(setupDraft.homeAirportId)
     ) {
       return setupDraft.homeAirportId;
     }
     return defaultHomeAirportId;
-  }, [catalogAirports, defaultHomeAirportId, setupDraft.homeAirportId]);
+  }, [defaultHomeAirportId, operationalAirportIds, setupDraft.homeAirportId]);
 
-  const filteredAirports = useMemo(() => {
-    const q = airportSearch.trim().toLowerCase();
-    if (!q) return catalogAirports;
-    return catalogAirports.filter(
-      (ap) =>
-        ap.iataCode.toLowerCase().includes(q) ||
-        ap.icaoCode.toLowerCase().includes(q) ||
-        ap.name.toLowerCase().includes(q) ||
-        ap.city.toLowerCase().includes(q) ||
-        ap.country.toLowerCase().includes(q) ||
-        ap.region.toLowerCase().includes(q) ||
-        ap.id.toLowerCase().includes(q),
-    );
-  }, [catalogAirports, airportSearch]);
+  const evaluateHomeBaseEligibility = useCallback(
+    (ap: PublicAirportView): AirportEligibilityResult => {
+      if (!isAirportOperationalForBase(ap)) {
+        return {
+          eligible: false,
+          badgeLabel: t('airportPicker.badgeZeroCapacity'),
+          badgeTone: 'danger',
+          reason: t('airportPicker.ineligibleZeroCapacity'),
+        };
+      }
+      return { eligible: true };
+    },
+    [t],
+  );
 
-  const effectiveHomeAirportId = useMemo(() => {
-    if (
-      selectedHomeAirportId &&
-      filteredAirports.some((ap) => ap.id === selectedHomeAirportId)
-    ) {
-      return selectedHomeAirportId;
-    }
-    return filteredAirports[0]?.id ?? selectedHomeAirportId;
-  }, [filteredAirports, selectedHomeAirportId]);
+  const handleOpenHomeBaseMapPick = useCallback(() => {
+    startMapPick({
+      mode: 'single',
+      title: t('mapPick.setupHomeBaseTitle'),
+      instruction: t('mapPick.setupHomeBaseInstruction'),
+      initialSelectedIds: effectiveHomeAirportId
+        ? [asAirportId(effectiveHomeAirportId)]
+        : [],
+      eligibleAirportIds: operationalAirportIds,
+      defaultIneligibleReason: t('airportPicker.ineligibleZeroCapacity'),
+      onConfirm: (pickedIds: readonly AirportId[]) => {
+        const picked = pickedIds[0];
+        if (picked) {
+          patchSetupDraft({ homeAirportId: picked });
+        }
+      },
+    });
+  }, [effectiveHomeAirportId, operationalAirportIds, patchSetupDraft, startMapPick, t]);
 
   const handleCreateSubmit = async (evt: SyntheticEvent<HTMLFormElement>) => {
     evt.preventDefault();
@@ -194,50 +221,35 @@ export function SetupScreen({ onBackToMenu }: SetupScreenProps) {
 
           <div>
             <label
-              htmlFor="setup-airport-search"
-              className="block text-xs font-medium text-[var(--text-secondary)]"
-            >
-              {t('setup.homeAirportSearchLabel')}
-            </label>
-            <input
-              id="setup-airport-search"
-              data-testid="setup-airport-search"
-              type="search"
-              value={airportSearch}
-              placeholder={t('setup.homeAirportSearchPlaceholder')}
-              onChange={(e) => {
-                setAirportSearch(e.target.value);
-              }}
-              className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label
               htmlFor="setup-home-airport"
               className="block text-xs font-medium text-[var(--text-secondary)]"
             >
               {t('setup.homeAirportLabel')}
             </label>
-            <select
-              id="setup-home-airport"
-              data-testid="setup-home-airport"
-              value={effectiveHomeAirportId}
-              onChange={(e) => {
-                patchSetupDraft({ homeAirportId: e.target.value });
-              }}
-              className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-            >
-              {catalogQuery.isLoading && (
-                <option value={effectiveHomeAirportId}>{t('states.loading')}</option>
-              )}
-              {filteredAirports.map((ap) => (
-                <option key={ap.id} value={ap.id}>
-                  {ap.iataCode} — {ap.name} ({ap.region}, UTC
-                  {formatFixedUtcOffset(asUtcOffsetMinutes(ap.utcOffsetMinutes))})
-                </option>
-              ))}
-            </select>
+            <div className="mt-1">
+              <AirportPicker
+                id="setup-home-airport"
+                testId="setup-home-airport"
+                ariaLabel={t('setup.homeAirportLabel')}
+                airports={catalogAirports}
+                value={effectiveHomeAirportId}
+                locale={locale}
+                disabled={catalogQuery.isLoading}
+                placeholder={
+                  catalogQuery.isLoading
+                    ? t('states.loading')
+                    : t('setup.homeAirportSearchPlaceholder')
+                }
+                recentAirportIds={recentAirportIds}
+                evaluateEligibility={evaluateHomeBaseEligibility}
+                onChange={(nextId) => {
+                  patchSetupDraft({ homeAirportId: nextId });
+                  recordRecentAirport(asAirportId(nextId));
+                }}
+                onPickOnMap={handleOpenHomeBaseMapPick}
+                mapPickDisabled={catalogAirports.length === 0}
+              />
+            </div>
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">

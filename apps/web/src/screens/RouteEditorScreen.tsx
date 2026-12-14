@@ -1,9 +1,12 @@
 import {
+  asAirportId,
   asSimMinute,
   asUtcOffsetMinutes,
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
+  type AircraftCabinConfig,
   type AircraftRef,
+  type AirportId,
   type CommandBatch,
   type ForecastResponse,
   type PlannedAircraftView,
@@ -24,7 +27,14 @@ import {
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
 import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
+import {
+  AirportPicker,
+  type AirportEligibilityResult,
+} from '../components/AirportPicker.js';
+import { isAirportOperationalForBase } from '../components/airportSearch.js';
+import { CabinConfiguratorModal } from '../components/CabinConfiguratorModal.js';
 import { EChartPanel } from '../components/EChartPanel.js';
+import { GameDialog } from '../components/GameDialog.js';
 import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatAirportLocalTime,
@@ -45,11 +55,16 @@ import {
   type TimeLockMode,
 } from '../state/useAppStore.js';
 import {
+  checkBaseAirportAircraftCompatibility,
   evaluateLegDispatchTelemetry,
   findMaxLegalBoardedPassengers,
   resolveAirportPlateauCategory,
   type DispatchBottleneckReason,
 } from './aircraftPhysicsUi.js';
+import {
+  compilePendingAircraftBatchAmendment,
+  computeEligibleBaseIdsForPlan,
+} from './pendingPlanCompiler.js';
 import {
   MAX_THROUGH_DWELL_MINUTES,
   buildMultiLegRotations,
@@ -94,11 +109,17 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const markRouteEditorSubmitted = useAppStore((s) => s.markRouteEditorSubmitted);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const setLastError = useAppStore((s) => s.setLastError);
+  const recentAirportIds = useAppStore((s) => s.recentAirportIds);
+  const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
+  const startMapPick = useAppStore((s) => s.startMapPick);
+  const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
 
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
   const [proposal, setProposal] = useState<AutoSpaceProposal | null>(null);
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
   const [aircraftPickerOpen, setAircraftPickerOpen] = useState(false);
+  const [cabinModalMode, setCabinModalMode] = useState<'planned' | 'buy_draft' | null>(null);
+  const [cabinServerError, setCabinServerError] = useState<string | null>(null);
   const [autoCapImpossibleByPair, setAutoCapImpossibleByPair] = useState<
     Readonly<Record<string, DispatchBottleneckReason>>
   >({});
@@ -175,29 +196,75 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const minTurnaround = effectiveAircraftType?.turnaroundMinutes ?? 45;
   const effectiveDwell = Math.max(minTurnaround, draft.dwellMinutes);
 
-  const ownedBaseIds = useMemo(() => {
-    const baseSet = new Set<string>(
+  const committedOwnedBaseIds = useMemo(
+    () =>
       world.player.operatingBaseIds.length > 0
         ? world.player.operatingBaseIds
         : [world.player.homeAirportId],
-    );
-    for (const plannedBaseId of planProjectionQuery.data?.plannedOperatingBaseIds ?? []) {
-      baseSet.add(plannedBaseId);
-    }
-    return Array.from(baseSet);
-  }, [planProjectionQuery.data?.plannedOperatingBaseIds, world.player.homeAirportId, world.player.operatingBaseIds]);
+    [world.player.homeAirportId, world.player.operatingBaseIds],
+  );
 
+  // Eligible bases for new Buy+Schedule plans (owned + all currently queued EstablishBase plans)
+  const buyBaseScope = useMemo(
+    () =>
+      computeEligibleBaseIdsForPlan({
+        committedOperatingBaseIds: committedOwnedBaseIds,
+        homeAirportId: world.player.homeAirportId,
+        pendingPlans,
+        targetPlanId: null,
+      }),
+    [committedOwnedBaseIds, pendingPlans, world.player.homeAirportId],
+  );
+
+  // Eligible bases for amending the currently selected planned aircraft (respects queueOrder)
+  const plannedBaseScope = useMemo(
+    () =>
+      selectedPlannedAircraft
+        ? computeEligibleBaseIdsForPlan({
+            committedOperatingBaseIds: committedOwnedBaseIds,
+            homeAirportId: world.player.homeAirportId,
+            pendingPlans,
+            targetPlanId: selectedPlannedAircraft.planId,
+          })
+        : buyBaseScope,
+    [
+      buyBaseScope,
+      committedOwnedBaseIds,
+      pendingPlans,
+      selectedPlannedAircraft,
+      world.player.homeAirportId,
+    ],
+  );
+
+  const ownedBaseIds = useMemo(
+    () => [...buyBaseScope.allEligibleBaseIds],
+    [buyBaseScope.allEligibleBaseIds],
+  );
   const ownedBaseSet = useMemo(() => new Set<string>(ownedBaseIds), [ownedBaseIds]);
+  const plannedBaseSet = useMemo(
+    () => new Set<string>(plannedBaseScope.allEligibleBaseIds),
+    [plannedBaseScope.allEligibleBaseIds],
+  );
   const ownedBaseAirports = useMemo(
     () => airports.filter((ap) => ownedBaseSet.has(ap.id)),
     [airports, ownedBaseSet],
   );
 
-  // Effective Stop 1 (Base): locked to aircraft maintenance base in existing-aircraft mode,
-  // and restricted to owned operating bases otherwise.
+  // Effective Stop 1 (Base):
+  // - Committed existing aircraft: locked to aircraft maintenance base
+  // - Planned aircraft: uses optional `plannedBaseOverrideId` (if eligible at its queueOrder) else `plannedBaseId`
+  // - Buy + Schedule: restricted to owned + planned operating bases
   const effectiveBaseAirportId = useMemo(() => {
     if (draft.assignmentMode === 'existing') {
-      if (selectedPlannedAircraft) return selectedPlannedAircraft.plannedBaseId;
+      if (selectedPlannedAircraft) {
+        if (
+          draft.plannedBaseOverrideId &&
+          plannedBaseSet.has(draft.plannedBaseOverrideId)
+        ) {
+          return draft.plannedBaseOverrideId;
+        }
+        return selectedPlannedAircraft.plannedBaseId;
+      }
       if (selectedAircraft) return selectedAircraft.maintenanceBaseId;
     }
     const candidate = draft.stopAirportIds[0];
@@ -207,9 +274,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     return ownedBaseIds[0] ?? world.player.homeAirportId;
   }, [
     draft.assignmentMode,
+    draft.plannedBaseOverrideId,
     draft.stopAirportIds,
     ownedBaseIds,
     ownedBaseSet,
+    plannedBaseSet,
     selectedAircraft,
     selectedPlannedAircraft,
     world.player.homeAirportId,
@@ -261,7 +330,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const activeAircraftCabinConfig =
     draft.assignmentMode === 'existing'
       ? (selectedPlannedAircraft?.cabinConfig ?? selectedAircraft?.cabinConfig)
-      : undefined;
+      : (draft.buyCabinConfig ?? undefined);
 
   const resolvedServices = useMemo(
     () =>
@@ -459,7 +528,145 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const handleStopChange = (stopIndex: number, airportId: string) => {
     const next = [...effectiveStopIds];
     next[stopIndex] = airportId;
-    patchDraft({ stopAirportIds: next });
+    if (stopIndex === 0 && draft.assignmentMode === 'existing' && selectedPlannedAircraft) {
+      if (next[1] === airportId) {
+        const alt = airports.find((a) => a.id !== airportId)?.id ?? next[1];
+        next[1] = alt;
+      }
+      patchDraft({
+        plannedBaseOverrideId: airportId,
+        stopAirportIds: next,
+      });
+    } else {
+      patchDraft({ stopAirportIds: next });
+    }
+    recordRecentAirport(asAirportId(airportId));
+  };
+
+  const evaluateOperatingBaseEligibility = (
+    ap: PublicAirportView,
+    scopeSet: ReadonlySet<string>,
+  ): AirportEligibilityResult => {
+    if (!isAirportOperationalForBase(ap)) {
+      return {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
+        badgeTone: 'danger',
+        reason: t('common:airportPicker.ineligibleZeroCapacity'),
+      };
+    }
+    if (!scopeSet.has(ap.id)) {
+      return {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeNotBase'),
+        badgeTone: 'warning',
+        reason: t('common:airportPicker.ineligibleNotOperatingBase'),
+      };
+    }
+    if (effectiveAircraftType) {
+      const compat = checkBaseAirportAircraftCompatibility(
+        ap,
+        effectiveAircraftType,
+        activeAircraftCabinConfig,
+      );
+      if (!compat.compatible) {
+        return {
+          eligible: false,
+          badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
+          badgeTone: 'danger',
+          reason: t('common:airportPicker.ineligibleRunwayTooShort'),
+        };
+      }
+    }
+    return { eligible: true };
+  };
+
+  const evaluateDestinationEligibility = (ap: PublicAirportView): AirportEligibilityResult => {
+    if (!isAirportOperationalForBase(ap)) {
+      return {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeZeroCapacity'),
+        badgeTone: 'danger',
+        reason: t('common:airportPicker.ineligibleZeroCapacity'),
+      };
+    }
+    if (effectiveAircraftType) {
+      const compat = checkBaseAirportAircraftCompatibility(
+        ap,
+        effectiveAircraftType,
+        activeAircraftCabinConfig,
+      );
+      if (!compat.compatible) {
+        return {
+          eligible: true,
+          badgeLabel: t('common:airportPicker.badgeRunwayWarning'),
+          badgeTone: 'warning',
+          reason: t('common:airportPicker.warningRunwayOrElevation'),
+        };
+      }
+    }
+    return { eligible: true };
+  };
+
+  const operationalAirportIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const ap of airports) {
+      if (isAirportOperationalForBase(ap)) {
+        set.add(ap.id);
+      }
+    }
+    return set;
+  }, [airports]);
+
+  const handleAmendPlannedCabinInSchedule = async (nextCabinConfig: AircraftCabinConfig) => {
+    if (!selectedPlannedAircraft || !effectiveAircraftType) return;
+    setCabinServerError(null);
+    setLastError(null);
+    setSubmitNotice(null);
+    const parentPlan = pendingPlans.find((p) => p.batchId === selectedPlannedAircraft.planId);
+    if (!parentPlan) {
+      setCabinServerError(t('common:fleet.pendingPlanMissingError'));
+      return;
+    }
+    const tag = `cab-${createRouteSuffix(world.stateVersion)}`;
+    const amendedBatch = compilePendingAircraftBatchAmendment({
+      parentPlan,
+      batchRef: selectedPlannedAircraft.batchRef,
+      aircraftType: effectiveAircraftType,
+      worldId: world.worldId,
+      airlineId: world.playerAirlineId,
+      expectedVersion: world.stateVersion,
+      commandTag: tag,
+      nextCabinConfig,
+    });
+    try {
+      const receipt = await amendMutation.mutateAsync({
+        batchId: parentPlan.batchId,
+        payload: {
+          expectedWorldVersion: world.stateVersion,
+          expectedQueueRevision:
+            planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+          expectedPlanRevision: parentPlan.planRevision,
+          ...(parentPlan.label ? { label: parentPlan.label } : {}),
+          batch: amendedBatch,
+        },
+      });
+      setCabinModalMode(null);
+      setSubmitNotice(
+        t('common:fleet.pendingCabinAmendedNotice', {
+          ref: selectedPlannedAircraft.batchRef,
+          batchId: receipt.batchId,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setCabinServerError(translateApiError(t, err.toEnvelopeError(), locale));
+        setLastError(err.toEnvelopeError());
+      } else {
+        setCabinServerError(String(err));
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
   };
 
   const handleAddStop = () => {
@@ -600,7 +807,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
 
     if (draft.assignmentMode === 'existing' && selectedPlannedAircraft) {
       const parentPlan = pendingPlans.find((p) => p.batchId === selectedPlannedAircraft.planId);
-      if (!parentPlan) {
+      if (!parentPlan || !effectiveAircraftType) {
         setLastError({ code: 'INVALID_INPUT', message: t('common:routes.noAircraftHint') });
         return null;
       }
@@ -616,31 +823,21 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         effectiveFromMinute: resolvedEffectiveMinute,
       });
 
-      const newServiceIds = new Set<string>();
-      const newThroughIds = new Set<string>();
-      for (const env of routeDelta.commands) {
-        if (env.command.kind === 'UpsertService') newServiceIds.add(env.command.serviceId);
-        if (env.command.kind === 'UpsertThroughService') {
-          newThroughIds.add(env.command.throughServiceId);
-        }
-      }
+      const nextBaseId =
+        effectiveBaseAirportId !== selectedPlannedAircraft.plannedBaseId
+          ? asAirportId(effectiveBaseAirportId)
+          : undefined;
 
-      const retained = parentPlan.batch.commands.filter((env) => {
-        const cmd = env.command;
-        if (
-          cmd.kind === 'SetAircraftSchedule' &&
-          'batchRef' in cmd.aircraft &&
-          cmd.aircraft.batchRef === selectedPlannedAircraft.batchRef
-        ) {
-          return false;
-        }
-        if (cmd.kind === 'UpsertService' && newServiceIds.has(cmd.serviceId)) {
-          return false;
-        }
-        if (cmd.kind === 'UpsertThroughService' && newThroughIds.has(cmd.throughServiceId)) {
-          return false;
-        }
-        return true;
+      const amendedBatch = compilePendingAircraftBatchAmendment({
+        parentPlan,
+        batchRef: selectedPlannedAircraft.batchRef,
+        aircraftType: effectiveAircraftType,
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        commandTag: tag,
+        ...(nextBaseId !== undefined ? { nextBaseId } : {}),
+        nextRouteCommands: routeDelta.commands,
       });
 
       return {
@@ -650,10 +847,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         expectedQueueRevision:
           planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
         label: parentPlan.label,
-        batch: {
-          id: parentPlan.batch.id,
-          commands: [...retained, ...routeDelta.commands],
-        },
+        batch: amendedBatch,
       };
     }
 
@@ -676,6 +870,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 ref: draft.buyBatchRef.trim() || 'new-ac-1',
                 typeId: effectiveAircraftType?.id ?? draft.buyTypeId,
                 baseId: effectiveBaseAirportId,
+                aircraftType: effectiveAircraftType,
+                cabinConfig: draft.buyCabinConfig,
               },
             }
           : {}),
@@ -763,6 +959,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
           },
         });
         markRouteEditorSubmitted();
+        if (draft.plannedBaseOverrideId !== null) {
+          patchDraft({ plannedBaseOverrideId: null });
+          markRouteEditorSubmitted();
+        }
         setSubmitNotice(
           t('common:fleet.batchQueuedNotice', {
             batchId: receipt.batchId,
@@ -772,6 +972,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       } else {
         const receipt = await submitMutation.mutateAsync(plan.batch);
         markRouteEditorSubmitted();
+        if (draft.plannedBaseOverrideId !== null) {
+          patchDraft({ plannedBaseOverrideId: null });
+          markRouteEditorSubmitted();
+        }
         setSubmitNotice(
           t('common:fleet.batchQueuedNotice', {
             batchId: receipt.batchId,
@@ -969,6 +1173,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   }
                   patchDraft({
                     aircraftId: val,
+                    plannedBaseOverrideId: null,
                     stopAirportIds: nextStops,
                   });
                 }}
@@ -1034,6 +1239,77 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                       label={t('common:fleet.highPlateauCertifiedShort')}
                     />
                   )}
+                  {selectedPlannedAircraft && hasRealAircraftPhysics(effectiveAircraftType) && (
+                    <button
+                      type="button"
+                      data-testid="route-planned-configure-cabin-btn"
+                      onClick={() => {
+                        setCabinServerError(null);
+                        setCabinModalMode('planned');
+                      }}
+                      className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                    >
+                      {t('common:fleet.configureCabinAction')}
+                    </button>
+                  )}
+                </div>
+              )}
+              {selectedPlannedAircraft && plannedBaseScope.allEligibleBaseIds.length >= 1 && (
+                <div className="mt-2">
+                  <label
+                    htmlFor="route-planned-base"
+                    className="block text-[11px] text-[var(--text-secondary)]"
+                  >
+                    {t('common:routes.plannedBaseLabel')}
+                  </label>
+                  <div className="mt-1">
+                    <AirportPicker
+                      id="route-planned-base"
+                      testId="route-planned-base"
+                      ariaLabel={t('common:routes.plannedBaseLabel')}
+                      airports={airports}
+                      value={effectiveBaseAirportId}
+                      locale={locale}
+                      compact
+                      ownedBaseIds={plannedBaseScope.ownedBaseIds}
+                      plannedBaseIds={plannedBaseScope.plannedOnlyBaseIds}
+                      recentAirportIds={recentAirportIds}
+                      evaluateEligibility={(ap) =>
+                        evaluateOperatingBaseEligibility(ap, plannedBaseSet)
+                      }
+                      onChange={(nextId) => {
+                        handleStopChange(0, nextId);
+                      }}
+                      onPickOnMap={() => {
+                        const eligibleIds = new Set<string>();
+                        const reasons = new Map<string, string>();
+                        for (const ap of airports) {
+                          const res = evaluateOperatingBaseEligibility(ap, plannedBaseSet);
+                          if (res.eligible) eligibleIds.add(ap.id);
+                          else if (res.reason) reasons.set(ap.id, res.reason);
+                        }
+                        startMapPick({
+                          mode: 'single',
+                          title: t('common:mapPick.plannedBaseTitle', {
+                            ref: selectedPlannedAircraft.batchRef,
+                          }),
+                          instruction: t('common:mapPick.plannedBaseInstruction'),
+                          initialSelectedIds: [asAirportId(effectiveBaseAirportId)],
+                          eligibleAirportIds: eligibleIds,
+                          ineligibleReasonByAirportId: reasons,
+                          defaultIneligibleReason: t(
+                            'common:airportPicker.ineligibleNotOwnedAtPlanOrder',
+                          ),
+                          onConfirm: (pickedIds: readonly AirportId[]) => {
+                            const picked = pickedIds[0];
+                            if (picked) {
+                              handleStopChange(0, picked);
+                            }
+                          },
+                        });
+                      }}
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -1049,7 +1325,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     data-testid="route-buy-type"
                     value={effectiveAircraftType?.id ?? ''}
                     onChange={(e) => {
-                      patchDraft({ buyTypeId: e.target.value });
+                      patchDraft({ buyTypeId: e.target.value, buyCabinConfig: null });
                     }}
                     className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                   >
@@ -1085,6 +1361,26 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     </button>
                   </div>
                 )}
+                {effectiveAircraftType && hasRealAircraftPhysics(effectiveAircraftType) && (
+                  <button
+                    type="button"
+                    data-testid="route-buy-configure-cabin-btn"
+                    onClick={() => {
+                      setCabinServerError(null);
+                      setCabinModalMode('buy_draft');
+                    }}
+                    className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    {draft.buyCabinConfig
+                      ? t('common:routes.editBuyCabinAction', {
+                          seats: formatIntegerCount(
+                            getAircraftConfiguredSeats(effectiveAircraftType, draft.buyCabinConfig),
+                            locale,
+                          ),
+                        })
+                      : t('common:fleet.configureCabinAction')}
+                  </button>
+                )}
               </div>
               <div>
                 <label htmlFor="route-batch-ref" className="block text-xs text-[var(--text-secondary)]">
@@ -1104,21 +1400,52 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 <label htmlFor="route-buy-base" className="block text-xs text-[var(--text-secondary)]">
                   {t('common:routes.buyBaseLabel')}
                 </label>
-                <select
-                  id="route-buy-base"
-                  data-testid="route-buy-base"
-                  value={effectiveBaseAirportId}
-                  onChange={(e) => {
-                    handleStopChange(0, e.target.value);
-                  }}
-                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  {ownedBaseAirports.map((ap) => (
-                    <option key={ap.id} value={ap.id}>
-                      {ap.iataCode} - {ap.name}
-                    </option>
-                  ))}
-                </select>
+                <div className="mt-1">
+                  <AirportPicker
+                    id="route-buy-base"
+                    testId="route-buy-base"
+                    ariaLabel={t('common:routes.buyBaseLabel')}
+                    airports={airports}
+                    value={effectiveBaseAirportId}
+                    locale={locale}
+                    compact
+                    ownedBaseIds={buyBaseScope.ownedBaseIds}
+                    plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
+                    recentAirportIds={recentAirportIds}
+                    evaluateEligibility={(ap) =>
+                      evaluateOperatingBaseEligibility(ap, ownedBaseSet)
+                    }
+                    onChange={(nextId) => {
+                      handleStopChange(0, nextId);
+                    }}
+                    onPickOnMap={() => {
+                      const eligibleIds = new Set<string>();
+                      const reasons = new Map<string, string>();
+                      for (const ap of airports) {
+                        const res = evaluateOperatingBaseEligibility(ap, ownedBaseSet);
+                        if (res.eligible) eligibleIds.add(ap.id);
+                        else if (res.reason) reasons.set(ap.id, res.reason);
+                      }
+                      startMapPick({
+                        mode: 'single',
+                        title: t('common:mapPick.deliveryBaseTitle'),
+                        instruction: t('common:mapPick.deliveryBaseInstruction'),
+                        initialSelectedIds: [asAirportId(effectiveBaseAirportId)],
+                        eligibleAirportIds: eligibleIds,
+                        ineligibleReasonByAirportId: reasons,
+                        defaultIneligibleReason: t(
+                          'common:airportPicker.ineligibleNotOperatingBase',
+                        ),
+                        onConfirm: (pickedIds: readonly AirportId[]) => {
+                          const picked = pickedIds[0];
+                          if (picked) {
+                            handleStopChange(0, picked);
+                          }
+                        },
+                      });
+                    }}
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -1624,6 +1951,35 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             actions={
               draft.structureMode === 'chain' ? (
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="route-pick-chain-on-map-btn"
+                    onClick={() => {
+                      const validInitial = effectiveStopIds
+                        .filter((id) => id.trim().length > 0)
+                        .map((id) => asAirportId(id));
+                      startMapPick({
+                        mode: 'stop_chain',
+                        title: t('common:mapPick.stopChainTitle'),
+                        instruction: t('common:mapPick.stopChainInstruction'),
+                        initialSelectedIds: validInitial,
+                        minCount: 2,
+                        maxCount: 5,
+                        lockFirstStop: true,
+                        loopPattern: draft.loopPattern,
+                        eligibleAirportIds: operationalAirportIdSet,
+                        defaultIneligibleReason: t('common:airportPicker.ineligibleZeroCapacity'),
+                        onConfirm: (pickedIds: readonly AirportId[]) => {
+                          if (pickedIds.length >= 2) {
+                            patchDraft({ stopAirportIds: [...pickedIds] });
+                          }
+                        },
+                      });
+                    }}
+                    className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-medium"
+                  >
+                    {t('common:routes.pickChainOnMapAction')}
+                  </button>
                   <select
                     id="route-loop-pattern"
                     data-testid="route-loop-pattern"
@@ -1688,26 +2044,67 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                           </button>
                         )}
                       </div>
-                      <select
+                      <AirportPicker
                         id={`route-stop-${String(idx)}`}
-                        data-testid={idx === 1 ? 'route-destination' : `route-stop-${String(idx)}`}
+                        testId={idx === 1 ? 'route-destination' : `route-stop-${String(idx)}`}
+                        ariaLabel={
+                          idx === 0
+                            ? t('common:routes.stopBaseBadge')
+                            : t('common:routes.stopLabel', { index: idx + 1 })
+                        }
+                        airports={idx === 0 ? ownedBaseAirports : airports}
+                        value={stopId}
+                        locale={locale}
+                        compact
                         disabled={
                           idx === 0 &&
                           draft.assignmentMode === 'existing' &&
                           (selectedAircraft !== null || selectedPlannedAircraft !== null)
                         }
-                        value={stopId}
-                        onChange={(e) => {
-                          handleStopChange(idx, e.target.value);
+                        ownedBaseIds={buyBaseScope.ownedBaseIds}
+                        plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
+                        recentAirportIds={recentAirportIds}
+                        evaluateEligibility={
+                          idx === 0
+                            ? (ap) => evaluateOperatingBaseEligibility(ap, ownedBaseSet)
+                            : evaluateDestinationEligibility
+                        }
+                        onChange={(nextId) => {
+                          handleStopChange(idx, nextId);
                         }}
-                        className="w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)] disabled:opacity-70"
-                      >
-                        {(idx === 0 ? ownedBaseAirports : airports).map((ap) => (
-                          <option key={ap.id} value={ap.id}>
-                            {ap.iataCode} — {ap.name} ({ap.region})
-                          </option>
-                        ))}
-                      </select>
+                        onPickOnMap={
+                          idx === 0 &&
+                          draft.assignmentMode === 'existing' &&
+                          (selectedAircraft !== null || selectedPlannedAircraft !== null)
+                            ? undefined
+                            : () => {
+                                startMapPick({
+                                  mode: 'single',
+                                  title:
+                                    idx === 0
+                                      ? t('common:mapPick.deliveryBaseTitle')
+                                      : t('common:mapPick.stopPickTitle', { index: idx + 1 }),
+                                  instruction:
+                                    idx === 0
+                                      ? t('common:mapPick.deliveryBaseInstruction')
+                                      : t('common:mapPick.stopPickInstruction'),
+                                  initialSelectedIds: stopId ? [asAirportId(stopId)] : [],
+                                  eligibleAirportIds:
+                                    idx === 0 ? ownedBaseSet : operationalAirportIdSet,
+                                  defaultIneligibleReason:
+                                    idx === 0
+                                      ? t('common:airportPicker.ineligibleNotOperatingBase')
+                                      : t('common:airportPicker.ineligibleZeroCapacity'),
+                                  onConfirm: (pickedIds: readonly AirportId[]) => {
+                                    const picked = pickedIds[0];
+                                    if (picked) {
+                                      handleStopChange(idx, picked);
+                                    }
+                                  },
+                                });
+                              }
+                        }
+                      />
                       {(() => {
                         const stopAp = airportById.get(stopId);
                         if (!stopAp) return null;
@@ -1774,36 +2171,44 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                         <tr key={leg.id}>
                           <td className="py-1.5 pr-2 font-mono text-[var(--text-secondary)]">L{idx + 1}</td>
                           <td className="py-1.5 pr-2">
-                            <select
-                              aria-label={`Leg ${String(idx + 1)} origin`}
-                              value={leg.originId}
-                              onChange={(e) => {
-                                handleUpdateCustomLeg(leg.id, { originId: e.target.value });
-                              }}
-                              className="w-28 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-1.5 py-1 text-xs text-[var(--text-primary)]"
-                            >
-                              {airports.map((ap) => (
-                                <option key={ap.id} value={ap.id}>
-                                  {ap.iataCode} — {ap.name}
-                                </option>
-                              ))}
-                            </select>
+                            <div className="w-40">
+                              <AirportPicker
+                                testId={`custom-leg-origin-${String(idx)}`}
+                                ariaLabel={`Leg ${String(idx + 1)} origin`}
+                                airports={airports}
+                                value={leg.originId}
+                                locale={locale}
+                                compact
+                                ownedBaseIds={buyBaseScope.ownedBaseIds}
+                                plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
+                                recentAirportIds={recentAirportIds}
+                                evaluateEligibility={evaluateDestinationEligibility}
+                                onChange={(nextId) => {
+                                  handleUpdateCustomLeg(leg.id, { originId: nextId });
+                                  recordRecentAirport(asAirportId(nextId));
+                                }}
+                              />
+                            </div>
                           </td>
                           <td className="py-1.5 pr-2">
-                            <select
-                              aria-label={`Leg ${String(idx + 1)} destination`}
-                              value={leg.destinationId}
-                              onChange={(e) => {
-                                handleUpdateCustomLeg(leg.id, { destinationId: e.target.value });
-                              }}
-                              className="w-28 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-1.5 py-1 text-xs text-[var(--text-primary)]"
-                            >
-                              {airports.map((ap) => (
-                                <option key={ap.id} value={ap.id}>
-                                  {ap.iataCode} — {ap.name}
-                                </option>
-                              ))}
-                            </select>
+                            <div className="w-40">
+                              <AirportPicker
+                                testId={`custom-leg-dest-${String(idx)}`}
+                                ariaLabel={`Leg ${String(idx + 1)} destination`}
+                                airports={airports}
+                                value={leg.destinationId}
+                                locale={locale}
+                                compact
+                                ownedBaseIds={buyBaseScope.ownedBaseIds}
+                                plannedBaseIds={buyBaseScope.plannedOnlyBaseIds}
+                                recentAirportIds={recentAirportIds}
+                                evaluateEligibility={evaluateDestinationEligibility}
+                                onChange={(nextId) => {
+                                  handleUpdateCustomLeg(leg.id, { destinationId: nextId });
+                                  recordRecentAirport(asAirportId(nextId));
+                                }}
+                              />
+                            </div>
                           </td>
                           <td className="py-1.5 pr-2">
                             <input
@@ -1820,15 +2225,51 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                             />
                           </td>
                           <td className="py-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                handleRemoveCustomLeg(leg.id);
-                              }}
-                              className="rounded-[4px] border border-[var(--status-negative)]/55 px-2 py-0.5 text-[11px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/15"
-                            >
-                              {t('common:routes.removeCustomLegAction')}
-                            </button>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid={`custom-leg-pick-sector-${String(idx)}`}
+                                onClick={() => {
+                                  startMapPick({
+                                    mode: 'origin_destination',
+                                    title: t('common:mapPick.sectorTitle', { index: idx + 1 }),
+                                    instruction: t('common:mapPick.sectorInstruction'),
+                                    initialSelectedIds:
+                                      leg.originId && leg.destinationId
+                                        ? [asAirportId(leg.originId), asAirportId(leg.destinationId)]
+                                        : [],
+                                    minCount: 2,
+                                    maxCount: 2,
+                                    eligibleAirportIds: operationalAirportIdSet,
+                                    defaultIneligibleReason: t(
+                                      'common:airportPicker.ineligibleZeroCapacity',
+                                    ),
+                                    onConfirm: (pickedIds: readonly AirportId[]) => {
+                                      const orig = pickedIds[0];
+                                      const dest = pickedIds[1];
+                                      if (orig && dest) {
+                                        handleUpdateCustomLeg(leg.id, {
+                                          originId: orig,
+                                          destinationId: dest,
+                                        });
+                                      }
+                                    },
+                                  });
+                                }}
+                                className="at-accent-outline rounded-[4px] border px-2 py-0.5 text-[11px] font-medium"
+                              >
+                                {t('common:airportPicker.pickOnMapShort')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleRemoveCustomLeg(leg.id);
+                                }}
+                                className="rounded-[4px] border border-[var(--status-negative)]/55 px-2 py-0.5 text-[11px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/15"
+                              >
+                                {t('common:routes.removeCustomLegAction')}
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -2303,53 +2744,106 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       </div>
 
       {aircraftPickerOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="route-aircraft-picker-title"
-          data-testid="route-aircraft-picker-modal"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setAircraftPickerOpen(false);
-            }
+        <GameDialog
+          open
+          suspendedForMapPick={suspendedForMapPick}
+          titleId="route-aircraft-picker-title"
+          testId="route-aircraft-picker-modal"
+          maxWidthClass="max-w-6xl"
+          onClose={() => {
+            setAircraftPickerOpen(false);
           }}
         >
-          <div className="flex max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl">
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3">
-              <h2
-                id="route-aircraft-picker-title"
-                className="text-base font-semibold text-[var(--text-primary)]"
-              >
-                {t('common:routes.selectAircraftModalTitle')}
-              </h2>
-              <button
-                type="button"
-                data-testid="route-aircraft-picker-close"
-                onClick={() => {
-                  setAircraftPickerOpen(false);
-                }}
-                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-              >
-                {t('common:saves.closeAction')}
-              </button>
-            </div>
-            <div className="overflow-y-auto p-4">
-              <AircraftMarketPicker
-                aircraftTypes={aircraftTypes}
-                locale={locale}
-                actionMode="select"
-                selectedTypeId={effectiveAircraftType?.id ?? null}
-                onAction={(acType) => {
-                  patchDraft({ buyTypeId: acType.id });
-                  setAircraftPickerOpen(false);
-                }}
-                maxHeightClassName="max-h-[65vh]"
-              />
-            </div>
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3">
+            <h2
+              id="route-aircraft-picker-title"
+              className="text-base font-semibold text-[var(--text-primary)]"
+            >
+              {t('common:routes.selectAircraftModalTitle')}
+            </h2>
+            <button
+              type="button"
+              data-testid="route-aircraft-picker-close"
+              onClick={() => {
+                setAircraftPickerOpen(false);
+              }}
+              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {t('common:saves.closeAction')}
+            </button>
           </div>
-        </div>
+          <div className="overflow-y-auto p-4">
+            <AircraftMarketPicker
+              aircraftTypes={aircraftTypes}
+              locale={locale}
+              actionMode="select"
+              selectedTypeId={effectiveAircraftType?.id ?? null}
+              onAction={(acType) => {
+                patchDraft({ buyTypeId: acType.id, buyCabinConfig: null });
+                setAircraftPickerOpen(false);
+              }}
+              maxHeightClassName="max-h-[65vh]"
+            />
+          </div>
+        </GameDialog>
       )}
+
+      {cabinModalMode === 'planned' &&
+        selectedPlannedAircraft &&
+        effectiveAircraftType &&
+        hasRealAircraftPhysics(effectiveAircraftType) && (
+          <CabinConfiguratorModal
+            plannedAircraft={selectedPlannedAircraft}
+            aircraftType={effectiveAircraftType}
+            availableCashCents={
+              planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents
+            }
+            nextBoundaryMinute={
+              planProjectionQuery.data?.nextBoundaryMinute ??
+              fleetQuery.data?.nextBoundaryMinute ??
+              world.simMinute
+            }
+            locale={locale}
+            isSubmitting={amendMutation.isPending}
+            serverError={cabinServerError}
+            suspendedForMapPick={suspendedForMapPick}
+            onClose={() => {
+              setCabinModalMode(null);
+              setCabinServerError(null);
+            }}
+            onSubmit={handleAmendPlannedCabinInSchedule}
+          />
+        )}
+
+      {cabinModalMode === 'buy_draft' &&
+        draft.assignmentMode === 'buy_and_schedule' &&
+        effectiveAircraftType &&
+        hasRealAircraftPhysics(effectiveAircraftType) && (
+          <CabinConfiguratorModal
+            draftPurchaseLabel={draft.buyBatchRef.trim() || 'new-ac-1'}
+            initialCabinConfig={draft.buyCabinConfig}
+            aircraftType={effectiveAircraftType}
+            availableCashCents={
+              planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents
+            }
+            nextBoundaryMinute={
+              planProjectionQuery.data?.nextBoundaryMinute ??
+              fleetQuery.data?.nextBoundaryMinute ??
+              world.simMinute
+            }
+            locale={locale}
+            isSubmitting={false}
+            suspendedForMapPick={suspendedForMapPick}
+            onClose={() => {
+              setCabinModalMode(null);
+            }}
+            onSubmit={(nextConfig) => {
+              patchDraft({ buyCabinConfig: nextConfig });
+              setCabinModalMode(null);
+              return Promise.resolve();
+            }}
+          />
+        )}
     </div>
   );
 }

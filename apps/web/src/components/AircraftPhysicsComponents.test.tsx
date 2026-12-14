@@ -4,14 +4,17 @@ import {
   asAircraftTypeId,
   asAirlineId,
   asAirportId,
+  asBatchId,
   asRevisionId,
   asRotationId,
   asServiceId,
   computeCabinRefitCostCents,
   getDefaultAircraftCabinConfig,
+  shouldEmitCabinReconfiguration,
   type AircraftCabinConfig,
   type AircraftTypeFixture,
   type OwnAircraftView,
+  type PlannedAircraftView,
   type RealPhysicsAircraftType,
 } from '@airline-tycoon/shared';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -357,5 +360,113 @@ describe('AircraftMarketPicker & CabinConfiguratorModal UI components', () => {
     fireEvent.click(screen.getByTestId('cabin-preset-two_class_mainline'));
     expect(screen.getByTestId<HTMLButtonElement>('cabin-submit-btn').disabled).toBe(true);
     expect(screen.getByTestId('cabin-submit-disabled-reason').textContent).toContain('Insufficient cash');
+  });
+
+  it('supports PlannedAircraftView cabin reconfiguration with factory-to-target cost, prior-refit cash credit, 422 inline error retention, and factory-default omission', async () => {
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const priorCustomCabin: AircraftCabinConfig = {
+      sections: [{ seatClassId: 'slimline_economy', seats: 186, abreast: 6 }],
+    };
+    const priorRefitCost = computeCabinRefitCostCents(
+      getDefaultAircraftCabinConfig(A320NEO),
+      priorCustomCabin,
+      A320NEO,
+    );
+
+    const plannedAircraft: PlannedAircraftView = {
+      planId: asBatchId('batch-buy-planned-1'),
+      batchRef: 'buy-1',
+      planningKey: 'batch-buy-planned-1:buy-1',
+      typeId: A320NEO.id,
+      plannedBaseId: asAirportId('APT_JFK'),
+      cabinConfig: priorCustomCabin,
+      configuredSeats: 186,
+      purchasePriceCents: A320NEO.purchasePriceCents,
+      cabinRefitCostCents: priorRefitCost.toString(10),
+      plannedScheduleRevision: {
+        revisionId: asRevisionId('rev-planned'),
+        effectiveFromMinute: 10_080,
+        rotations: [
+          {
+            rotationId: asRotationId('ROT_1'),
+            aircraft: { batchRef: 'buy-1' },
+            departureMinuteOfWeek: 480,
+            legs: [
+              {
+                legId: 'L1',
+                serviceId: asServiceId('SVC_1'),
+                dwellAfterArrivalMinutes: 45,
+              },
+            ],
+          },
+        ],
+      },
+      effectiveFromMinute: 10_080,
+      plannedOccurrences: [],
+    };
+
+    // Projected cash after prior refit is only $1,000,000 — WITHOUT crediting back priorRefitCost,
+    // a new $80,000,000 refit would look unaffordable; WITH credit it stays affordable!
+    const projectedRemainingCash = 100_000_000n;
+    const expectedCreditedCash = projectedRemainingCash + priorRefitCost;
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          plannedAircraft={plannedAircraft}
+          aircraftType={A320NEO}
+          availableCashCents={projectedRemainingCash.toString(10)}
+          nextBoundaryMinute={10_080}
+          locale="en"
+          isSubmitting={false}
+          serverError="Server rejected cabin change: leg exceeds MZFW."
+          onClose={onClose}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+
+    // Inline 422 server error is rendered while modal stays open and editable
+    expect(screen.getByTestId('cabin-server-error').textContent).toContain('exceeds MZFW');
+
+    // Available cash reflects prior refit credit (no double-charging)
+    expect(screen.getByTestId('cabin-available-cash').textContent).toBe(
+      formatDecimalCentsString(expectedCreditedCash, 'en'),
+    );
+
+    // Reverting to Factory Standard is NOT blocked by attached plannedScheduleRevision,
+    // shows $0.00 refit cost, and signals shouldEmitCabinReconfiguration === false
+    fireEvent.click(screen.getByTestId('cabin-preset-factory_standard'));
+    expect(screen.getByTestId('cabin-refit-cost').textContent).toBe(
+      formatDecimalCentsString(0n, 'en'),
+    );
+    expect(screen.getByTestId('cabin-pending-mode-note').textContent).toContain('$0.00');
+    expect(screen.getByTestId<HTMLButtonElement>('cabin-submit-btn').disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId('cabin-submit-btn'));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    const submittedConfig = onSubmit.mock.calls[0]?.[0] as AircraftCabinConfig;
+    expect(shouldEmitCabinReconfiguration(A320NEO, submittedConfig, undefined)).toBe(false);
+
+    // Re-rendering without serverError clears alert cleanly
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          plannedAircraft={plannedAircraft}
+          aircraftType={A320NEO}
+          availableCashCents={projectedRemainingCash.toString(10)}
+          nextBoundaryMinute={10_080}
+          locale="en"
+          isSubmitting={false}
+          serverError={null}
+          onClose={onClose}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByTestId('cabin-server-error')).toBeNull();
   });
 });
