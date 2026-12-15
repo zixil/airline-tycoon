@@ -350,6 +350,7 @@ async function waitForMapShell(page: Page, timeout = 25_000): Promise<void> {
   await expect(page.getByTestId('game-hud')).toBeVisible({ timeout });
   await expect(page.getByTestId('floating-toolbar')).toBeVisible({ timeout });
   await expect(page.getByTestId('world-map-screen')).toBeVisible({ timeout });
+  await expect(page.getByTestId('workspace-overlay')).toHaveCount(0, { timeout });
 }
 
 async function backToMap(page: Page): Promise<void> {
@@ -557,10 +558,48 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(exportedJson.format).toBe('airline-tycoon-save');
       expect(exportedJson.stateHash).toMatch(/^[a-f0-9]{64}$/);
 
-      await page.getByTestId('settings-import-file').setInputFiles(exportedPath);
+      const preImportWorldId = await page.getByTestId('game-hud').getAttribute('data-world-id');
+      expect(preImportWorldId).toBeTruthy();
+
+      // Simulate slow PGlite/CI save import latency to guarantee stale HUD/toolbar controls
+      // cannot race or get clobbered by a late world-switch callback.
+      const importDelayHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        if (route.request().method() === 'POST') {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 450);
+          });
+        }
+        await route.fallback();
+      };
+      await page.route('**/api/v1/worlds/import', importDelayHandler);
+      try {
+        const importResponsePromise = page.waitForResponse(
+          (resp) =>
+            resp.url().endsWith('/api/v1/worlds/import') && resp.request().method() === 'POST',
+          { timeout: 25_000 },
+        );
+        await page.getByTestId('settings-import-file').setInputFiles(exportedPath);
+        await expect(page.getByTestId('nav-overview')).toBeDisabled({ timeout: 5_000 });
+        const importResponse = await importResponsePromise;
+        expect(importResponse.ok()).toBe(true);
+        const importedPayload = (await importResponse.json()) as { readonly worldId?: string };
+        expect(importedPayload.worldId).toBeTruthy();
+        expect(importedPayload.worldId).not.toBe(preImportWorldId);
+
+        await expect(page.getByTestId('game-hud')).toHaveAttribute(
+          'data-world-id',
+          importedPayload.worldId ?? '',
+          { timeout: 20_000 },
+        );
+      } finally {
+        await page.unroute('**/api/v1/worlds/import', importDelayHandler);
+      }
+
       await waitForMapShell(page, 20_000);
       await expect(page.getByTestId('header-week')).toContainText('Week 3');
+      await expect(page.getByTestId('nav-overview')).toBeEnabled();
       await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 2');
 
       expect(blockedExternal).toEqual([]);
@@ -962,9 +1001,17 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         .first();
       await manualRowForLoad.locator('[data-testid^="save-slot-load-"]').click();
       await expect(page.getByTestId('save-load-confirm-box')).toBeVisible();
+      const rewindLoadRespPromise = page.waitForResponse(
+        (resp) =>
+          /\/api\/v1\/saves\/[^/]+\/load$/.test(new URL(resp.url()).pathname) &&
+          resp.request().method() === 'POST',
+        { timeout: 20_000 },
+      );
       await page.getByTestId('save-load-confirm-accept-btn').click();
+      expect((await rewindLoadRespPromise).ok()).toBe(true);
 
       await expect(page.getByTestId('save-load-modal')).toHaveCount(0, { timeout: 15_000 });
+      await waitForMapShell(page, 15_000);
       await expect(page.getByTestId('header-week')).toContainText('Week 1', { timeout: 15_000 });
       await expect(page.getByTestId('header-cash')).toHaveText(week1Cash);
 
@@ -989,11 +1036,18 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('setup-saves-panel')).toBeVisible();
       await expect(page.getByTestId('setup-saves-list')).toBeVisible();
       await expect(page.getByTestId('setup-saves-list')).toContainText('Week 1 Baseline');
+      const menuLoadRespPromise = page.waitForResponse(
+        (resp) =>
+          /\/api\/v1\/saves\/[^/]+\/load$/.test(new URL(resp.url()).pathname) &&
+          resp.request().method() === 'POST',
+        { timeout: 20_000 },
+      );
       await page
         .locator('[data-testid^="setup-save-row-"][data-slot-kind="manual"]')
         .first()
         .locator('[data-testid^="setup-load-save-"]')
         .click();
+      expect((await menuLoadRespPromise).ok()).toBe(true);
       await waitForMapShell(page, 15_000);
 
       // 5. Verify Settings Autosave toggle persists
@@ -1456,11 +1510,18 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('main-menu-load-btn').click();
       await expect(page.getByTestId('setup-saves-list')).toContainText('1 queued plan(s)');
       await expect(page.getByTestId('setup-saves-list')).toContainText('WST');
+      const queuedSaveLoadPromise = page.waitForResponse(
+        (resp) =>
+          /\/api\/v1\/saves\/[^/]+\/load$/.test(new URL(resp.url()).pathname) &&
+          resp.request().method() === 'POST',
+        { timeout: 20_000 },
+      );
       await page
         .locator('[data-testid^="setup-save-row-"][data-slot-kind="manual"]')
         .first()
         .locator('[data-testid^="setup-load-save-"]')
         .click();
+      expect((await queuedSaveLoadPromise).ok()).toBe(true);
 
       // 8. Confirm loaded campaign still has the mid-turn queued plan intact and executes it on Advance 1 Week!
       await waitForMapShell(page, 15_000);
@@ -1468,6 +1529,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
       await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 0');
 
       expect(blockedExternal).toEqual([]);
@@ -2194,11 +2256,21 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         .first();
       await p03ManualRow.locator('[data-testid^="save-slot-load-"]').click();
       await expect(page.getByTestId('save-load-confirm-box')).toBeVisible();
+      const sameWeekLoadPromise = page.waitForResponse(
+        (resp) =>
+          /\/api\/v1\/saves\/[^/]+\/load$/.test(new URL(resp.url()).pathname) &&
+          resp.request().method() === 'POST',
+        { timeout: 20_000 },
+      );
       await page.getByTestId('save-load-confirm-accept-btn').click();
+      expect((await sameWeekLoadPromise).ok()).toBe(true);
       await expect(page.getByTestId('save-load-modal')).toHaveCount(0, { timeout: 15_000 });
+      await waitForMapShell(page, 15_000);
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('2');
 
+      await expect(page.getByTestId('nav-fleet')).toBeEnabled();
       await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-screen')).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId(`planned-aircraft-row-${batchRef}`)).toBeVisible();
       await expect(page.getByTestId(`planned-aircraft-row-${batchRef}`)).toContainText('PAC');
 

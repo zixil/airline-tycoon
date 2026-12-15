@@ -86,6 +86,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const activeScreen = useAppStore((s) => s.activeScreen);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const activeWorldId = useAppStore((s) => s.activeWorldId);
+  const isSwitchingWorld = useAppStore((s) => s.isSwitchingWorld);
   const leaveWorldToMainMenu = useAppStore((s) => s.leaveWorldToMainMenu);
   const setMainMenuView = useAppStore((s) => s.setMainMenuView);
   const activeJobId = useAppStore((s) => s.activeJobId);
@@ -127,6 +128,16 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const [queuedPlansOpen, setQueuedPlansOpen] = useState(false);
   const [leaveDialogMode, setLeaveDialogMode] = useState<SessionLeaveDialogMode | null>(null);
   const [isExiting, setIsExiting] = useState(false);
+  const [prevWorldId, setPrevWorldId] = useState(activeWorldId);
+
+  // Close any transient shell dialogs whenever the active world switches (create, import, load, or leave).
+  if (prevWorldId !== activeWorldId) {
+    setPrevWorldId(activeWorldId);
+    setInGameMenuOpen(false);
+    setSaveLoadOpen(false);
+    setQueuedPlansOpen(false);
+    setLeaveDialogMode(null);
+  }
 
   const isMapPickActive = suspendedForMapPick || mapPickSession !== null;
   if (!hasActivatedMap && (activeWorldId !== null || isMapPickActive)) {
@@ -237,7 +248,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   }, [setActiveScreen]);
 
   useGlobalGameShortcuts({
-    enabled: activeWorldId !== null && !isExiting && !isMapPickActive,
+    enabled: activeWorldId !== null && !isExiting && !isSwitchingWorld && !isMapPickActive,
     hasOpenModal,
     activeScreen,
     onBackToMap: handleBackToMap,
@@ -465,6 +476,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
             advanceController={advanceController}
             saveStatusBadge={saveStatusBadge}
             isUpdatingData={isUpdatingData}
+            isSwitchingWorld={isSwitchingWorld}
             isExiting={isExiting}
             onOpenQueuedPlans={() => {
               setQueuedPlansOpen(true);
@@ -498,8 +510,9 @@ function AppShell({ onEnteredExited }: AppShellProps) {
                   <button
                     type="button"
                     data-testid="workspace-back-to-map-btn"
+                    disabled={isExiting || isSwitchingWorld}
                     onClick={handleBackToMap}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span aria-hidden="true">←</span>
                     <span>{t('common:workspace.backToMap')}</span>
@@ -516,7 +529,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
                   <button
                     type="button"
                     data-testid="workspace-save-load-btn"
-                    disabled={isExiting}
+                    disabled={isExiting || isSwitchingWorld}
                     onClick={() => {
                       setSaveLoadOpen(true);
                     }}
@@ -527,8 +540,9 @@ function AppShell({ onEnteredExited }: AppShellProps) {
                   <button
                     type="button"
                     data-testid="workspace-refresh-btn"
+                    disabled={isExiting || isSwitchingWorld}
                     onClick={handleRefresh}
-                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
                   >
                     {t('common:header.refreshAction')}
                   </button>
@@ -611,6 +625,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           <FloatingToolbar
             activeScreen={activeScreen}
             isExiting={isExiting}
+            isSwitchingWorld={isSwitchingWorld}
             onOpenMenu={() => {
               setInGameMenuOpen(true);
             }}

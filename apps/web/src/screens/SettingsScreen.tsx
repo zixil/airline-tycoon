@@ -29,6 +29,8 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
   const { t } = useTranslation('common');
   const setLastError = useAppStore((s) => s.setLastError);
   const resetForNewWorld = useAppStore((s) => s.resetForNewWorld);
+  const isSwitchingWorld = useAppStore((s) => s.isSwitchingWorld);
+  const setSwitchingWorld = useAppStore((s) => s.setSwitchingWorld);
 
   const [partnerCapRaw, setPartnerCapRaw] = useState<string>(
     String(world.settings.maxPartnersPerAirline),
@@ -40,6 +42,8 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
   const importMutation = useImportWorldMutation();
   const updateSettingsMutation = useUpdateWorldSettingsMutation(world.worldId);
+
+  const isImporting = importMutation.isPending || isSwitchingWorld;
 
   const effectiveAutosaveEnabled = optimisticAutosave ?? world.autosaveEnabled;
 
@@ -145,9 +149,10 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
 
   const handleImportFile = async (evt: ChangeEvent<HTMLInputElement>) => {
     const file = evt.target.files?.[0];
-    if (!file) return;
+    if (!file || isImporting) return;
     setLastError(null);
     setNotice(null);
+    setSwitchingWorld(true);
     try {
       const parsed: unknown = JSON.parse(await file.text());
       const imported = await importMutation.mutateAsync(parsed);
@@ -157,6 +162,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
         imported.player.operatingBaseIds[0] ?? imported.player.homeAirportId,
       );
     } catch (err) {
+      setSwitchingWorld(false);
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
       } else {
@@ -258,7 +264,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
                   type="checkbox"
                   data-testid="settings-autosave-toggle"
                   checked={effectiveAutosaveEnabled}
-                  disabled={updateSettingsMutation.isPending}
+                  disabled={updateSettingsMutation.isPending || isImporting}
                   onChange={(e) => {
                     void handleToggleAutosave(e.target.checked);
                   }}
@@ -299,7 +305,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
                 <button
                   type="button"
                   data-testid="settings-partner-save"
-                  disabled={submitMutation.isPending || !partnerLimitValidation.valid}
+                  disabled={submitMutation.isPending || isImporting || !partnerLimitValidation.valid}
                   onClick={() => {
                     void handleSavePartnerCap();
                   }}
@@ -348,7 +354,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
               <button
                 type="button"
                 data-testid="settings-export-btn"
-                disabled={exporting}
+                disabled={exporting || isImporting}
                 onClick={() => {
                   void handleExport();
                 }}
@@ -359,15 +365,21 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
 
               <label
                 htmlFor="settings-import-file"
-                className="inline-flex cursor-pointer items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                aria-disabled={isImporting ? 'true' : undefined}
+                className={`inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] ${
+                  isImporting
+                    ? 'pointer-events-none cursor-not-allowed opacity-50'
+                    : 'cursor-pointer hover:bg-[var(--bg-surface-hover)]'
+                }`}
               >
-                {t('settings.importAction')}
+                {isImporting ? t('states.loading') : t('settings.importAction')}
               </label>
               <input
                 id="settings-import-file"
                 data-testid="settings-import-file"
                 type="file"
                 accept="application/json,.json"
+                disabled={isImporting}
                 onChange={(e) => {
                   void handleImportFile(e);
                 }}

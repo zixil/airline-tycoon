@@ -4,6 +4,7 @@ import type { AppScreenId } from '../state/useAppStore.js';
 export interface FloatingToolbarProps {
   readonly activeScreen: AppScreenId;
   readonly isExiting: boolean;
+  readonly isSwitchingWorld?: boolean;
   readonly onOpenMenu: () => void;
   readonly onSelectScreen: (screen: AppScreenId) => void;
 }
@@ -69,11 +70,13 @@ const TOOLBAR_ITEMS: readonly ToolbarItem[] = [
 export function FloatingToolbar({
   activeScreen,
   isExiting,
+  isSwitchingWorld = false,
   onOpenMenu,
   onSelectScreen,
 }: FloatingToolbarProps) {
   const { t } = useTranslation('common');
   const isFloatingOnMap = activeScreen === 'map';
+  const isDisabled = isExiting || isSwitchingWorld;
 
   return (
     <nav
@@ -95,9 +98,9 @@ export function FloatingToolbar({
         <button
           type="button"
           data-testid="header-ingame-menu-btn"
-          disabled={isExiting}
+          disabled={isDisabled}
           onClick={onOpenMenu}
-          className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           <svg aria-hidden="true" viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="2">
             <path d="M4 6h16M4 12h16M4 18h16" strokeLinecap="round" />
@@ -115,10 +118,11 @@ export function FloatingToolbar({
               type="button"
               data-testid={item.testId}
               aria-current={active ? 'page' : undefined}
+              disabled={isDisabled}
               onClick={() => {
                 onSelectScreen(item.screen);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1.5 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] ${
+              className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1.5 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50 ${
                 active
                   ? 'at-accent-btn font-semibold'
                   : 'border border-transparent bg-transparent text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'

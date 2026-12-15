@@ -43,6 +43,8 @@ export function SaveLoadModal({
   const { t } = useTranslation('common');
   const setLastError = useAppStore((s) => s.setLastError);
   const resetForLoadedWorld = useAppStore((s) => s.resetForLoadedWorld);
+  const isSwitchingWorld = useAppStore((s) => s.isSwitchingWorld);
+  const setSwitchingWorld = useAppStore((s) => s.setSwitchingWorld);
 
   const currentWeek = formatWeekNumber(world.simMinute);
   const [saveName, setSaveName] = useState('');
@@ -63,8 +65,9 @@ export function SaveLoadModal({
     return map;
   }, [airportsQuery.data?.airports]);
 
+  const isLoadingSave = loadSaveMutation.isPending || isSwitchingWorld;
   const isMutating =
-    createSaveMutation.isPending || loadSaveMutation.isPending || deleteSaveMutation.isPending;
+    createSaveMutation.isPending || isLoadingSave || deleteSaveMutation.isPending;
 
   const reportError = (err: unknown) => {
     if (err instanceof ApiClientError) {
@@ -125,6 +128,7 @@ export function SaveLoadModal({
     setLastError(null);
     setNotice(null);
     setPendingAction(null);
+    setSwitchingWorld(true);
     try {
       const restored = await loadSaveMutation.mutateAsync(slot.saveId);
       resetForLoadedWorld(
@@ -133,6 +137,7 @@ export function SaveLoadModal({
       );
       onClose();
     } catch (err) {
+      setSwitchingWorld(false);
       reportError(err);
     }
   };
@@ -158,6 +163,7 @@ export function SaveLoadModal({
       titleId="save-load-modal-title"
       testId="save-load-modal"
       maxWidthClass="max-w-2xl"
+      dismissible={!isLoadingSave}
       onClose={onClose}
     >
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
@@ -167,8 +173,9 @@ export function SaveLoadModal({
           <button
             type="button"
             data-testid="save-load-close-btn"
+            disabled={isLoadingSave}
             onClick={onClose}
-            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {t('saves.closeAction')}
           </button>

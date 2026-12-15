@@ -46,6 +46,8 @@ export function MainMenuScreen({
   const setMainMenuView = useAppStore((s) => s.setMainMenuView);
   const resetForNewWorld = useAppStore((s) => s.resetForNewWorld);
   const resetForLoadedWorld = useAppStore((s) => s.resetForLoadedWorld);
+  const isSwitchingWorld = useAppStore((s) => s.isSwitchingWorld);
+  const setSwitchingWorld = useAppStore((s) => s.setSwitchingWorld);
   const setLastError = useAppStore((s) => s.setLastError);
 
   const [importNotice, setImportNotice] = useState<string | null>(null);
@@ -100,10 +102,11 @@ export function MainMenuScreen({
   };
 
   const handleLoadSaveSlot = async (slot: WorldSaveSlot) => {
-    if (loadSaveMutation.isPending || deleteSaveMutation.isPending) return;
+    if (loadSaveMutation.isPending || deleteSaveMutation.isPending || isSwitchingWorld) return;
     setLastError(null);
     setSaveNotice(null);
     setConfirmDeleteSlot(null);
+    setSwitchingWorld(true);
     try {
       const restored = await loadSaveMutation.mutateAsync(slot.saveId);
       resetForLoadedWorld(
@@ -111,6 +114,7 @@ export function MainMenuScreen({
         restored.player.operatingBaseIds[0] ?? restored.player.homeAirportId,
       );
     } catch (err) {
+      setSwitchingWorld(false);
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
       } else {
@@ -148,9 +152,10 @@ export function MainMenuScreen({
 
   const handleImportFile = async (evt: ChangeEvent<HTMLInputElement>) => {
     const file = evt.target.files?.[0];
-    if (!file) return;
+    if (!file || importWorldMutation.isPending || isSwitchingWorld) return;
     setLastError(null);
     setImportNotice(null);
+    setSwitchingWorld(true);
     try {
       const rawText = await file.text();
       const parsed: unknown = JSON.parse(rawText);
@@ -161,6 +166,7 @@ export function MainMenuScreen({
         imported.player.operatingBaseIds[0] ?? imported.player.homeAirportId,
       );
     } catch (err) {
+      setSwitchingWorld(false);
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
       } else {
@@ -174,21 +180,29 @@ export function MainMenuScreen({
     }
   };
 
+  const isImporting = importWorldMutation.isPending || isSwitchingWorld;
+
   const renderImportCard = () => (
     <PanelCard title={t('setup.importSectionTitle')}>
       <div className="space-y-2">
         <p className="text-xs text-[var(--text-secondary)]">{t('mainMenu.importHint')}</p>
         <label
           htmlFor="setup-import-file"
-          className="inline-flex cursor-pointer items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+          aria-disabled={isImporting ? 'true' : undefined}
+          className={`inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] ${
+            isImporting
+              ? 'pointer-events-none cursor-not-allowed opacity-50'
+              : 'cursor-pointer hover:bg-[var(--bg-surface-hover)]'
+          }`}
         >
-          {t('setup.importAction')}
+          {isImporting ? t('states.loading') : t('setup.importAction')}
         </label>
         <input
           id="setup-import-file"
           data-testid="setup-import-file"
           type="file"
           accept="application/json,.json"
+          disabled={isImporting}
           onChange={(e) => {
             void handleImportFile(e);
           }}
@@ -559,7 +573,11 @@ export function MainMenuScreen({
                           <button
                             type="button"
                             data-testid={`setup-load-save-${slot.saveId}`}
-                            disabled={loadSaveMutation.isPending || deleteSaveMutation.isPending}
+                            disabled={
+                              loadSaveMutation.isPending ||
+                              deleteSaveMutation.isPending ||
+                              isSwitchingWorld
+                            }
                             onClick={() => {
                               void handleLoadSaveSlot(slot);
                             }}

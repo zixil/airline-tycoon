@@ -30,6 +30,7 @@ export interface GameHUDProps {
   readonly advanceController: AdvanceWeekController;
   readonly saveStatusBadge: HudSaveStatusBadge | null;
   readonly isUpdatingData?: boolean;
+  readonly isSwitchingWorld?: boolean;
   readonly isExiting: boolean;
   readonly onOpenQueuedPlans: () => void;
   readonly onOpenSaveLoad: () => void;
@@ -46,6 +47,7 @@ export function GameHUD({
   advanceController,
   saveStatusBadge,
   isUpdatingData = false,
+  isSwitchingWorld = false,
   isExiting,
   onOpenQueuedPlans,
   onOpenSaveLoad,
@@ -109,6 +111,7 @@ export function GameHUD({
   const weekNumber = formatWeekNumber(world.simMinute);
 
   const isFloatingOnMap = activeScreen === 'map';
+  const isShellLocked = isExiting || isSwitchingWorld;
 
   const saveToneClasses =
     saveStatusBadge?.tone === 'success'
@@ -120,6 +123,7 @@ export function GameHUD({
   return (
     <header
       data-testid="game-hud"
+      data-world-id={world.worldId}
       data-world-version={world.stateVersion}
       className={
         isFloatingOnMap
@@ -139,10 +143,11 @@ export function GameHUD({
           <button
             type="button"
             data-testid="hud-airline-btn"
+            disabled={isShellLocked}
             onClick={() => {
               onOpenScreen('overview');
             }}
-            className="flex min-w-0 items-center gap-2 rounded-[4px] px-1.5 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+            className="flex min-w-0 items-center gap-2 rounded-[4px] px-1.5 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
             title={t('hud.openOverviewHint')}
           >
             <span
@@ -163,10 +168,11 @@ export function GameHUD({
           <button
             type="button"
             data-testid="hud-operating-bases"
+            disabled={isShellLocked}
             onClick={() => {
               onOpenScreen('airports');
             }}
-            className="flex items-center gap-1.5 rounded-[4px] px-1.5 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+            className="flex items-center gap-1.5 rounded-[4px] px-1.5 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
             title={baseIataList.join(', ')}
           >
             <span className="text-[11px] text-[var(--text-secondary)]">
@@ -232,10 +238,11 @@ export function GameHUD({
           <button
             type="button"
             data-testid="hud-fleet-count"
+            disabled={isShellLocked}
             onClick={() => {
               onOpenScreen('fleet');
             }}
-            className="flex items-baseline gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+            className="flex items-baseline gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span className="text-[11px] text-[var(--text-secondary)]">{t('hud.fleetLabel')}</span>
             <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
@@ -281,7 +288,7 @@ export function GameHUD({
             <button
               type="button"
               data-testid="header-save-load-btn"
-              disabled={isExiting}
+              disabled={isShellLocked}
               onClick={onOpenSaveLoad}
               className={`hidden rounded-[4px] border px-2 py-1 text-[11px] font-medium transition hover:brightness-110 disabled:opacity-50 xl:inline-flex ${saveToneClasses}`}
               title={t('header.saveLoadAction')}
@@ -293,8 +300,9 @@ export function GameHUD({
           <button
             type="button"
             data-testid="header-queued-plans"
+            disabled={isShellLocked}
             onClick={onOpenQueuedPlans}
-            className={`inline-flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 text-xs font-semibold tabular-nums transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] ${
+            className={`inline-flex items-center gap-1.5 rounded-[5px] border px-2.5 py-1 text-xs font-semibold tabular-nums transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50 ${
               pendingPlanCount > 0
                 ? 'border-[var(--status-warning)]/60 bg-[var(--status-warning)]/18 text-[#F3DFB3] hover:bg-[var(--status-warning)]/28'
                 : 'border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
@@ -316,7 +324,7 @@ export function GameHUD({
           <button
             type="button"
             data-testid="advance-week-btn"
-            disabled={advanceController.isAdvancing || world.pausedForBankruptcy || isExiting}
+            disabled={advanceController.isAdvancing || world.pausedForBankruptcy || isShellLocked}
             onClick={() => {
               void advanceController.handleAdvanceWeek();
             }}

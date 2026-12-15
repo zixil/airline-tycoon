@@ -279,6 +279,7 @@ export interface AppUiState {
   readonly mainMenuView: MainMenuSubView;
   readonly activeScreen: AppScreenId;
   readonly activeWorldId: WorldId | null;
+  readonly isSwitchingWorld: boolean;
   readonly selectedAirportId: AirportId | null;
   readonly selectedAircraftId: AircraftId | null;
   readonly mapProjection: MapProjectionMode;
@@ -310,6 +311,7 @@ export interface AppUiState {
   setMainMenuView: (view: MainMenuSubView) => void;
   setActiveScreen: (screen: AppScreenId) => void;
   setActiveWorldId: (worldId: WorldId | null) => void;
+  setSwitchingWorld: (switching: boolean) => void;
   leaveWorldToMainMenu: () => void;
   setSelectedAirportId: (airportId: AirportId | null) => void;
   setSelectedAircraftId: (aircraftId: AircraftId | null) => void;
@@ -434,6 +436,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   mainMenuView: 'home',
   activeScreen: 'map',
   activeWorldId: null,
+  isSwitchingWorld: false,
   selectedAirportId: null,
   selectedAircraftId: null,
   mapProjection: readPersistedMapProjection(),
@@ -471,6 +474,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   setActiveWorldId: (activeWorldId) => {
     set({
       activeWorldId,
+      isSwitchingWorld: false,
       ...(activeWorldId === null ? { mainMenuView: 'home' as const } : {}),
       activeJobId: null,
       suspendedForMapPick: false,
@@ -485,9 +489,13 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       routeEditorDirty: false,
     });
   },
+  setSwitchingWorld: (isSwitchingWorld) => {
+    set({ isSwitchingWorld });
+  },
   leaveWorldToMainMenu: () => {
     set({
       activeWorldId: null,
+      isSwitchingWorld: false,
       mainMenuView: 'home',
       activeScreen: 'map',
       activeJobId: null,
@@ -809,6 +817,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   resetForNewWorld: (worldId, homeAirportId) => {
     set((state) => ({
       activeWorldId: worldId,
+      isSwitchingWorld: false,
       mainMenuView: 'home',
       activeScreen: 'map',
       selectedAirportId: homeAirportId,
@@ -846,6 +855,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   resetForLoadedWorld: (worldId, homeAirportId) => {
     set((state) => ({
       activeWorldId: worldId,
+      isSwitchingWorld: false,
       mainMenuView: 'home',
       activeScreen: 'map',
       selectedAirportId: homeAirportId,

@@ -23,12 +23,15 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as apiClient from '../api/client.js';
 import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
+import { FloatingToolbar } from '../components/FloatingToolbar.js';
 import {
   formatBpsPercent,
   formatDecimalCentsString,
   formatUnitRateFixed,
 } from '../i18n/format.js';
 import { createWebI18n } from '../i18n/index.js';
+import { useAppStore } from '../state/useAppStore.js';
+import { OverviewScreen } from './OverviewScreen.js';
 import {
   computeAircraftScheduledUtilization,
   computeGanttLayout,
@@ -46,6 +49,12 @@ import {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  useAppStore.setState({
+    activeWorldId: null,
+    activeScreen: 'map',
+    isSwitchingWorld: false,
+    lastError: null,
+  });
 });
 
 function makeWorldSummary(overrides: Partial<WorldSummaryResponse> = {}): WorldSummaryResponse {
@@ -520,5 +529,111 @@ describe('P1-1 SetPartnerLimit validation/submission & AircraftMarketPicker insp
     fireEvent.click(screen.getByTestId('buy-aircraft-AC_NB_180'));
     expect(onBuy).toHaveBeenCalledWith(SAMPLE_TYPE_A);
     expect(onInspect).toHaveBeenCalledTimes(1);
+  });
+
+  it('locks toolbar & import controls while save import is in flight and transitions cleanly on resolution', async () => {
+    const oldWorld = makeWorldSummary({ worldId: asWorldId('w-old-week3'), simMinute: 20_160 });
+    const importedWorld = makeWorldSummary({
+      worldId: asWorldId('w-imported-week3'),
+      simMinute: 20_160,
+    });
+
+    useAppStore.setState({
+      activeWorldId: oldWorld.worldId,
+      activeScreen: 'settings',
+      isSwitchingWorld: false,
+    });
+
+    let resolveImport!: (value: WorldSummaryResponse) => void;
+    const importPromise = new Promise<WorldSummaryResponse>((resolve) => {
+      resolveImport = resolve;
+    });
+    vi.spyOn(apiClient, 'importWorldSave').mockReturnValue(importPromise);
+
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    function Harness() {
+      const activeScreen = useAppStore((s) => s.activeScreen);
+      const isSwitchingWorld = useAppStore((s) => s.isSwitchingWorld);
+      const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+      return (
+        <>
+          <SettingsScreen world={oldWorld} locale="en" onChangeLocale={() => undefined} />
+          <FloatingToolbar
+            activeScreen={activeScreen}
+            isExiting={false}
+            isSwitchingWorld={isSwitchingWorld}
+            onOpenMenu={() => undefined}
+            onSelectScreen={setActiveScreen}
+          />
+        </>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <Harness />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    const navOverview = screen.getByTestId<HTMLButtonElement>('nav-overview');
+    const fileInput = screen.getByTestId<HTMLInputElement>('settings-import-file');
+    expect(navOverview.disabled).toBe(false);
+
+    const mockFile = new File([JSON.stringify({ format: 'airline-tycoon-save' })], 'save.json', {
+      type: 'application/json',
+    });
+    Object.defineProperty(mockFile, 'text', {
+      value: () => Promise.resolve(JSON.stringify({ format: 'airline-tycoon-save' })),
+    });
+    fireEvent.change(fileInput, { target: { files: [mockFile] } });
+
+    await waitFor(() => {
+      expect(useAppStore.getState().isSwitchingWorld).toBe(true);
+      expect(navOverview.disabled).toBe(true);
+      expect(fileInput.disabled).toBe(true);
+    });
+
+    resolveImport(importedWorld);
+
+    await waitFor(() => {
+      const state = useAppStore.getState();
+      expect(state.activeWorldId).toBe(importedWorld.worldId);
+      expect(state.activeScreen).toBe('map');
+      expect(state.isSwitchingWorld).toBe(false);
+      expect(navOverview.disabled).toBe(false);
+    });
+  });
+
+  it('renders overview-kpi-fleet-routes immediately on mount even while async queries are pending', async () => {
+    const world = makeWorldSummary({
+      worldId: asWorldId('w-fresh-import'),
+      player: {
+        ...makeWorldSummary().player,
+        fleetCount: 1,
+        activeServiceCount: 2,
+      },
+    });
+    // Keep fleet/reports/airports queries unresolved to verify immediate DOM rendering
+    vi.spyOn(apiClient, 'getReports').mockReturnValue(new Promise(() => undefined));
+    vi.spyOn(apiClient, 'listAirports').mockReturnValue(new Promise(() => undefined));
+    vi.spyOn(apiClient, 'getFleet').mockReturnValue(new Promise(() => undefined));
+
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <OverviewScreen world={world} locale="en" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId('overview-screen')).toBeTruthy();
+    expect(screen.getByTestId('overview-kpi-fleet-routes').textContent).toContain('1 / 2');
   });
 });
