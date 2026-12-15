@@ -54,7 +54,7 @@ export function EChartPanel({ option, heightPx = 240, ariaLabel, testId }: EChar
       role="img"
       aria-label={ariaLabel}
       data-testid={testId}
-      className="w-full overflow-hidden rounded-lg bg-slate-950/60"
+      className="w-full overflow-hidden rounded-[5px] border border-[var(--border-subtle)]/60 bg-[var(--bg-workspace)]"
       style={{ height: `${String(heightPx)}px` }}
     />
   );

@@ -165,6 +165,26 @@ export type TimeLockMode = 'departure' | 'arrival';
 export type DayPatternKind = 'daily' | 'weekday' | 'custom';
 export type RouteStructureMode = 'chain' | 'custom';
 export type RouteLoopPattern = 'out_and_back' | 'circular';
+export type TimetableTimezoneMode = 'utc' | 'base_local';
+export type TimetableAxisMode = 'days' | 'continuous';
+export type AirportMarketSortKey =
+  | 'iata'
+  | 'name'
+  | 'distance'
+  | 'catchment'
+  | 'competition'
+  | 'runway'
+  | 'slots'
+  | 'offset';
+export type SortDirection = 'asc' | 'desc';
+
+export interface AirportMarketFilterState {
+  readonly search: string;
+  readonly regionFilter: string;
+  readonly sortBy: AirportMarketSortKey;
+  readonly sortDir: SortDirection;
+  readonly referenceBaseId: string;
+}
 
 export interface SetupDraftState {
   readonly seed: string;
@@ -283,6 +303,9 @@ export interface AppUiState {
   readonly setupDraft: SetupDraftState;
   readonly routeEditorDraft: RouteEditorDraftState;
   readonly routeEditorDirty: boolean;
+  readonly airportMarketFilters: AirportMarketFilterState;
+  readonly timetableTimezoneMode: TimetableTimezoneMode;
+  readonly timetableAxisMode: TimetableAxisMode;
 
   setMainMenuView: (view: MainMenuSubView) => void;
   setActiveScreen: (screen: AppScreenId) => void;
@@ -325,6 +348,9 @@ export interface AppUiState {
   patchSetupDraft: (patch: Partial<SetupDraftState>) => void;
   patchRouteEditorDraft: (patch: Partial<RouteEditorDraftState>) => void;
   markRouteEditorSubmitted: () => void;
+  patchAirportMarketFilters: (patch: Partial<AirportMarketFilterState>) => void;
+  setTimetableTimezoneMode: (mode: TimetableTimezoneMode) => void;
+  setTimetableAxisMode: (mode: TimetableAxisMode) => void;
   resetForNewWorld: (worldId: WorldId, homeAirportId: AirportId) => void;
   resetForLoadedWorld: (worldId: WorldId, homeAirportId: AirportId) => void;
 }
@@ -359,6 +385,14 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   customDays: [true, true, true, true, true, true, true],
   dwellMinutes: 45,
   effectiveFromMinute: '',
+};
+
+const DEFAULT_AIRPORT_MARKET_FILTERS: AirportMarketFilterState = {
+  search: '',
+  regionFilter: 'ALL',
+  sortBy: 'catchment',
+  sortDir: 'desc',
+  referenceBaseId: '',
 };
 
 let mapPickSessionSeq = 1;
@@ -424,6 +458,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   setupDraft: DEFAULT_SETUP_DRAFT,
   routeEditorDraft: DEFAULT_ROUTE_DRAFT,
   routeEditorDirty: false,
+  airportMarketFilters: DEFAULT_AIRPORT_MARKET_FILTERS,
+  timetableTimezoneMode: 'utc',
+  timetableAxisMode: 'days',
 
   setMainMenuView: (mainMenuView) => {
     set({ mainMenuView });
@@ -758,6 +795,17 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   markRouteEditorSubmitted: () => {
     set({ routeEditorDirty: false });
   },
+  patchAirportMarketFilters: (patch) => {
+    set((state) => ({
+      airportMarketFilters: { ...state.airportMarketFilters, ...patch },
+    }));
+  },
+  setTimetableTimezoneMode: (timetableTimezoneMode) => {
+    set({ timetableTimezoneMode });
+  },
+  setTimetableAxisMode: (timetableAxisMode) => {
+    set({ timetableAxisMode });
+  },
   resetForNewWorld: (worldId, homeAirportId) => {
     set((state) => ({
       activeWorldId: worldId,
@@ -777,6 +825,10 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
+      airportMarketFilters: {
+        ...DEFAULT_AIRPORT_MARKET_FILTERS,
+        referenceBaseId: homeAirportId,
+      },
       routeEditorDraft: {
         ...state.routeEditorDraft,
         aircraftId: '',
@@ -810,6 +862,10 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
+      airportMarketFilters: {
+        ...DEFAULT_AIRPORT_MARKET_FILTERS,
+        referenceBaseId: homeAirportId,
+      },
       routeEditorDraft: {
         ...DEFAULT_ROUTE_DRAFT,
         stopAirportIds: [homeAirportId],

@@ -2498,4 +2498,187 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('P1-1 operational workspaces refinement: timetable tz/axis/nudge, aircraft inspector, route contribution, finance tabular & transfer mix, settings SetPartnerLimit, and 4-resolution en/zh-CN overflow checks', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-airline-name').fill('Meridian Airways');
+      await page.getByTestId('setup-world-name').fill('P1-1 Workspace Refinement');
+      await page.getByTestId('setup-seed').fill('p1-1-workspaces-seed');
+      await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await waitForMapShell(page);
+
+      // 1. Aircraft Market Inspector (click row updates inspector without buying)
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-inspector-panel')).toBeVisible();
+      await page.getByTestId('aircraft-catalog-row-AC_NB_180').click();
+      await expect(page.getByTestId('aircraft-inspector-name')).toContainText('Narrowbody 180');
+      await expect(page.getByTestId('aircraft-inspector-cash-after')).toContainText('$48,000,000.00');
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0');
+
+      // 2. Signature Timetable Workspace: timezone toggle, continuous axis, click-to-select & draft-only nudging
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await page.getByTestId('route-buy-type').selectOption('AC_NB_180');
+      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
+
+      // Switch display timezone UTC <-> Base Local (WST UTC-08:00)
+      await expect(page.getByTestId('timetable-active-zone-note')).toContainText('UTC+00:00');
+      await page.getByTestId('timetable-tz-base').click();
+      await expect(page.getByTestId('timetable-active-zone-note')).toContainText('WST UTC-08:00');
+      await page.getByTestId('timetable-tz-utc').click();
+      await expect(page.getByTestId('timetable-active-zone-note')).toContainText('UTC+00:00');
+
+      // Click a flight block on 7-day grid to select it, then apply draft-only nudges (-15m / +15m)
+      const firstBlock = page.locator('[data-testid^="gantt-block-"]').first();
+      await expect(firstBlock).toBeVisible();
+      await firstBlock.click();
+      await expect(page.getByTestId('timetable-selected-block-label')).toBeVisible();
+
+      const hourBefore = await page.getByTestId('route-locked-hour').inputValue();
+      await page.getByTestId('timetable-nudge-+60').click();
+      const hourAfterPlus60 = await page.getByTestId('route-locked-hour').inputValue();
+      expect(Number(hourAfterPlus60)).toBe((Number(hourBefore) + 1) % 24);
+      // Draft nudge must NEVER auto-commit
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0');
+      await page.getByTestId('timetable-nudge--60').click();
+      expect(await page.getByTestId('route-locked-hour').inputValue()).toBe(hourBefore);
+
+      // Toggle Continuous 10,080m weekly axis and back to 7-Day x 24h
+      await page.getByTestId('timetable-axis-continuous').click();
+      await expect(page.getByTestId('aircraft-gantt-continuous')).toBeVisible();
+      await page.getByTestId('timetable-axis-days').click();
+      await expect(page.getByTestId('aircraft-gantt-grid')).toBeVisible();
+
+      // Separate Requested vs Earliest Safe week badges visible
+      await expect(page.getByTestId('timetable-requested-week')).toBeVisible();
+      await expect(page.getByTestId('timetable-earliest-safe-week')).toBeVisible();
+
+      // Submit atomic Buy + Schedule batch and advance Week 1 -> Week 2
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+
+      // 3. Routes Portfolio: settled last-week contribution populated (not "—")
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      const contribCell = page.locator('[data-testid^="portfolio-contrib-"]').first();
+      await expect(contribCell).toBeVisible();
+      const contribText = (await contribCell.textContent()) ?? '';
+      expect(contribText).toContain('$');
+      expect(contribText.trim()).not.toBe('—');
+
+      // 4. Fleet: weekly scheduled utilization & inline sell eligibility hint on scheduled aircraft
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-screen')).toBeVisible();
+      const utilCell = page.locator('[data-testid^="fleet-utilization-"]').first();
+      await expect(utilCell).toContainText('/ 168h');
+      const eligHint = page.locator('[data-testid^="fleet-eligibility-hints-"]').first();
+      await expect(eligHint).toBeVisible();
+
+      // 5. Airport Market: sortable columns, 24h curves chart/table toggle, and Plan Route handoff
+      await page.getByTestId('nav-airports').click();
+      await expect(page.getByTestId('airport-market-screen')).toBeVisible();
+      await page.getByTestId('airport-sort-distance').click();
+      await page.getByTestId('airport-market-search').fill('PAC');
+      await page.getByTestId('airport-row-PAC').click();
+      await expect(page.getByTestId('airport-market-curves')).toBeVisible();
+      await page.getByTestId('airport-curves-view-table').click();
+      await expect(page.getByTestId('airport-curves-table')).toBeVisible();
+      await page.getByTestId('airport-plan-route-btn').click();
+      await expect(page.getByTestId('create-service-modal')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('create-service-modal')).toHaveCount(0);
+      // Verify search filter & selection survived navigation
+      expect(await page.getByTestId('airport-market-search').inputValue()).toBe('PAC');
+
+      // 6. Finance (Reports): leading trend charts, tabular toggle, structured income statement, route contribution, transfer mix
+      await page.getByTestId('nav-reports').click();
+      await expect(page.getByTestId('reports-screen')).toBeVisible();
+      await expect(page.getByTestId('reports-cash-chart')).toBeVisible();
+      await expect(page.getByTestId('reports-profit-chart')).toBeVisible();
+      await expect(page.getByTestId('reports-passenger-mix-chart')).toBeVisible();
+      await expect(page.getByTestId('structured-income-table')).toBeVisible();
+      await expect(page.getByTestId('reports-route-contribution-table')).toBeVisible();
+      await page.getByTestId('reports-view-tables-btn').click();
+      await expect(page.getByTestId('reports-charts-tabular')).toBeVisible();
+      await page.getByTestId('reports-view-charts-btn').click();
+      await expect(page.getByTestId('reports-passenger-mix-chart')).toBeVisible();
+
+      // 7. Rivals: public historical DOT T-100 traffic expansion & strict redaction
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.getByTestId('rivals-screen')).toBeVisible();
+      await page.locator('[data-testid^="rival-toggle-traffic-"]').first().click();
+      await expect(page.locator('[data-testid^="rival-public-detail-"]').first()).toBeVisible();
+      const rivalsText = (await page.getByTestId('rivals-table').textContent()) ?? '';
+      expect(rivalsText).not.toContain('AIRLINE_AI_');
+
+      // 8. Overview: financial headline, trend chart/table toggle
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('overview-screen')).toBeVisible();
+      await expect(page.getByTestId('overview-trend-chart')).toBeVisible();
+      await page.getByTestId('overview-trend-view-table').click();
+      await expect(page.getByTestId('overview-trend-table')).toBeVisible();
+
+      // 9. Settings: density preview, authoritative read-only base fees, and SetPartnerLimit submission
+      await openSettingsFromMenu(page);
+      await expect(page.getByTestId('appearance-density-preview')).toBeVisible();
+      await expect(page.getByTestId('settings-base-fee-value')).toContainText('$15,000,000.00');
+      await page.getByTestId('settings-partner-limit').fill('2');
+      await page.getByTestId('settings-partner-save').click();
+      await expect(page.getByTestId('settings-notice')).toBeVisible();
+
+      // 10. 4-resolution en/zh-CN layout overflow checks on non-WebGL P1-1 workspaces
+      const viewports = [
+        { width: 1280, height: 720 },
+        { width: 1440, height: 900 },
+        { width: 1920, height: 1080 },
+        { width: 2560, height: 1440 },
+      ] as const;
+      const workspaceNavs = ['nav-overview', 'nav-routes', 'nav-fleet', 'nav-reports'] as const;
+
+      for (const locale of ['en', 'zh-CN'] as const) {
+        await switchInGameLocale(page, locale, 'nav-overview');
+        for (const vp of viewports) {
+          await page.setViewportSize({ width: vp.width, height: vp.height });
+          for (const navId of workspaceNavs) {
+            await page.getByTestId(navId).click();
+            const overflowPx = await page.evaluate(
+              () => document.documentElement.scrollWidth - window.innerWidth,
+            );
+            expect(
+              overflowPx,
+              `Overflow detected for ${navId} at ${String(vp.width)}x${String(vp.height)} (${locale})`,
+            ).toBeLessThanOrEqual(4);
+          }
+        }
+      }
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

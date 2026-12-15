@@ -1,22 +1,38 @@
 import type { PlanProjectionResponse, WorldSummaryResponse } from '@airline-tycoon/shared';
-import { useMemo } from 'react';
+import type { EChartsCoreOption } from 'echarts';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useReportsQuery } from '../api/index.js';
-import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
+import { useAirportsQuery, useFleetQuery, useReportsQuery } from '../api/index.js';
+import { EChartPanel } from '../components/EChartPanel.js';
+import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
   formatDecimalCentsString,
   formatUnitRateFixed,
   formatWeekNumber,
+  parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
-import { useAppStore } from '../state/useAppStore.js';
+import { useAppStore, type AppScreenId } from '../state/useAppStore.js';
+import {
+  computeProfitWeekOverWeekDelta,
+  extractWeeklyReportMetrics,
+  getLatestOwnServiceTraffic,
+} from './workspaceMetrics.js';
 
 export interface OverviewScreenProps {
   readonly world: WorldSummaryResponse;
   readonly planProjection?: PlanProjectionResponse | null;
   readonly locale: SupportedLocale;
   readonly onOpenQueuedPlans?: () => void;
+}
+
+interface ActionableAlertItem {
+  readonly id: string;
+  readonly severity: 'danger' | 'warning' | 'info';
+  readonly message: string;
+  readonly actionLabel: string;
+  readonly onAction: () => void;
 }
 
 function summarizeBatchOutcome(outcome: unknown): {
@@ -67,9 +83,11 @@ export function OverviewScreen({
   const { t } = useTranslation('common');
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
+  const [trendView, setTrendView] = useState<'chart' | 'table'>('chart');
 
   const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
+  const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
 
   const airportById = useMemo(() => {
     const map = new Map<string, { readonly iataCode: string; readonly name: string }>();
@@ -84,38 +102,205 @@ export function OverviewScreen({
       ? world.player.operatingBaseIds
       : [world.player.homeAirportId];
 
-  const latestReport = reportsQuery.data?.weeklyReports[reportsQuery.data.weeklyReports.length - 1];
-  const latestMetrics = latestReport?.metrics ?? null;
-  const lastNetProfit =
-    latestMetrics && typeof latestMetrics.netProfitCents === 'string'
-      ? formatDecimalCentsString(latestMetrics.netProfitCents, locale)
-      : '—';
-  const lastLf =
-    latestMetrics && typeof latestMetrics.loadFactorBps === 'number'
-      ? formatBpsPercent(latestMetrics.loadFactorBps, locale)
-      : '—';
-  const lastRask =
-    latestMetrics && (typeof latestMetrics.rask === 'string' || latestMetrics.rask === null)
-      ? formatUnitRateFixed(latestMetrics.rask, locale)
-      : '—';
-  const lastCask =
-    latestMetrics && (typeof latestMetrics.cask === 'string' || latestMetrics.cask === null)
-      ? formatUnitRateFixed(latestMetrics.cask, locale)
-      : '—';
+  const weeklyReports = useMemo(
+    () => reportsQuery.data?.weeklyReports ?? [],
+    [reportsQuery.data?.weeklyReports],
+  );
+  const weeklySummaries = useMemo(
+    () => weeklyReports.map(extractWeeklyReportMetrics),
+    [weeklyReports],
+  );
 
-  const alerts: string[] = [];
-  if (world.player.fleetCount === 0) alerts.push(t('overview.alertNoFleet'));
-  if (world.player.activeServiceCount === 0) alerts.push(t('overview.alertNoRoutes'));
-  if (world.player.status === 'distressed') alerts.push(t('overview.alertDistressed'));
+  const latestSummary = weeklySummaries[weeklySummaries.length - 1] ?? null;
+  const wowDelta = useMemo(() => computeProfitWeekOverWeekDelta(weeklyReports), [weeklyReports]);
+  const latestTraffic = useMemo(() => getLatestOwnServiceTraffic(weeklyReports), [weeklyReports]);
+
+  const idleAircraftCount = useMemo(() => {
+    let count = 0;
+    for (const ac of fleetQuery.data?.fleet ?? []) {
+      if (ac.lifecycle !== 'active') continue;
+      const hasActiveRots = (ac.activeRevision?.rotations.length ?? 0) > 0;
+      const hasPendingRots = ac.pendingRevisions.some((r) => r.rotations.length > 0);
+      if (!hasActiveRots && !hasPendingRots) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [fleetQuery.data?.fleet]);
+
+  const lossMakingRouteCount = useMemo(
+    () =>
+      latestTraffic.items.filter((item) => parseDecimalBigInt(item.legContributionCents) < 0n)
+        .length,
+    [latestTraffic.items],
+  );
+
+  const incomingOfferCount = useMemo(
+    () => world.ownPartnershipOffers.filter((o) => o.direction === 'incoming').length,
+    [world.ownPartnershipOffers],
+  );
+
+  const pendingPlanCount = planProjection?.pendingPlans.length ?? 0;
+  const plannedFleetCount = planProjection?.plannedFleet.length ?? 0;
+  const plannedServicesCount = planProjection?.plannedServices.length ?? 0;
+
+  const alerts: readonly ActionableAlertItem[] = useMemo(() => {
+    const list: ActionableAlertItem[] = [];
+    const jump = (screen: AppScreenId) => () => {
+      setActiveScreen(screen);
+    };
+
+    if (world.player.status === 'distressed') {
+      list.push({
+        id: 'distressed',
+        severity: 'danger',
+        message: t('overview.alertDistressed'),
+        actionLabel: t('overview.actionViewFinance'),
+        onAction: jump('reports'),
+      });
+    }
+    if (world.player.fleetCount === 0 && plannedFleetCount === 0) {
+      list.push({
+        id: 'no-fleet',
+        severity: 'warning',
+        message: t('overview.alertNoFleet'),
+        actionLabel: t('overview.actionBuyAircraft'),
+        onAction: jump('aircraft'),
+      });
+    }
+    if (world.player.activeServiceCount === 0 && plannedServicesCount === 0) {
+      list.push({
+        id: 'no-routes',
+        severity: 'warning',
+        message: t('overview.alertNoRoutes'),
+        actionLabel: t('overview.actionPlanRoute'),
+        onAction: jump('schedule'),
+      });
+    }
+    if (lossMakingRouteCount > 0) {
+      list.push({
+        id: 'loss-routes',
+        severity: 'danger',
+        message: t('overview.alertLossMakingRoutes', { count: lossMakingRouteCount }),
+        actionLabel: t('overview.actionInspectRoutes'),
+        onAction: jump('routes'),
+      });
+    }
+    if (idleAircraftCount > 0) {
+      list.push({
+        id: 'idle-aircraft',
+        severity: 'warning',
+        message: t('overview.alertIdleAircraft', { count: idleAircraftCount }),
+        actionLabel: t('overview.actionInspectFleet'),
+        onAction: jump('fleet'),
+      });
+    }
+    if (incomingOfferCount > 0) {
+      list.push({
+        id: 'incoming-offers',
+        severity: 'info',
+        message: t('overview.alertIncomingOffers', { count: incomingOfferCount }),
+        actionLabel: t('overview.actionInspectRivals'),
+        onAction: jump('rivals'),
+      });
+    }
+    if (pendingPlanCount > 0 && onOpenQueuedPlans) {
+      list.push({
+        id: 'queued-plans',
+        severity: 'info',
+        message: t('overview.alertQueuedPlans', { count: pendingPlanCount }),
+        actionLabel: t('overview.actionReviewQueue'),
+        onAction: onOpenQueuedPlans,
+      });
+    }
+    return list;
+  }, [
+    idleAircraftCount,
+    incomingOfferCount,
+    lossMakingRouteCount,
+    onOpenQueuedPlans,
+    pendingPlanCount,
+    plannedFleetCount,
+    plannedServicesCount,
+    setActiveScreen,
+    t,
+    world.player.activeServiceCount,
+    world.player.fleetCount,
+    world.player.status,
+  ]);
+
+  const trendChartOption: EChartsCoreOption = useMemo(() => {
+    const weeks = weeklySummaries.map((w) => `W${String(w.weekIndex + 1)}`);
+    return {
+      tooltip: { trigger: 'axis' },
+      legend: { textStyle: { color: '#C8C8C8', fontSize: 11 }, top: 4 },
+      grid: { left: 56, right: 56, top: 34, bottom: 26 },
+      xAxis: { type: 'category', data: weeks, axisLabel: { color: '#A1A1A1', fontSize: 11 } },
+      yAxis: [
+        {
+          type: 'value',
+          name: '$M',
+          nameTextStyle: { color: '#A1A1A1', fontSize: 10 },
+          axisLabel: { color: '#A1A1A1', fontSize: 10 },
+          splitLine: { lineStyle: { color: '#2A2A2A' } },
+        },
+        {
+          type: 'value',
+          name: '$M',
+          nameTextStyle: { color: '#A1A1A1', fontSize: 10 },
+          axisLabel: { color: '#A1A1A1', fontSize: 10 },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: t('overview.trendCashSeries'),
+          type: 'line',
+          smooth: true,
+          yAxisIndex: 0,
+          itemStyle: { color: '#C9A66B' },
+          data: weeklySummaries.map((w) =>
+            Number((Number(w.endingCashCents) / 100_000_000).toFixed(2)),
+          ),
+        },
+        {
+          name: t('overview.trendProfitSeries'),
+          type: 'bar',
+          yAxisIndex: 1,
+          itemStyle: { color: '#65B88A' },
+          data: weeklySummaries.map((w) =>
+            Number((Number(w.netProfitCents) / 100_000_000).toFixed(3)),
+          ),
+        },
+      ],
+    };
+  }, [t, weeklySummaries]);
 
   const playerRecentBatches = useMemo(
     () => world.recentBatches.filter((b) => b.airlineId === world.playerAirlineId),
     [world.playerAirlineId, world.recentBatches],
   );
-  const pendingPlanCount = planProjection?.pendingPlans.length ?? 0;
+
+  const lastNetProfitDisplay = latestSummary
+    ? formatDecimalCentsString(latestSummary.netProfitCents, locale)
+    : '—';
+  const lastLfDisplay = latestSummary ? formatBpsPercent(latestSummary.loadFactorBps, locale) : '—';
+  const lastRaskDisplay = latestSummary ? formatUnitRateFixed(latestSummary.raskFixed, locale) : '—';
+  const lastCaskDisplay = latestSummary ? formatUnitRateFixed(latestSummary.caskFixed, locale) : '—';
+
+  const wowDeltaText = useMemo(() => {
+    if (!wowDelta || !latestSummary) return null;
+    const sign = wowDelta.deltaCents > 0n ? '+' : '';
+    const formatted = `${sign}${formatDecimalCentsString(wowDelta.deltaCents, locale)}`;
+    return t('overview.wowDeltaLabel', {
+      delta: formatted,
+      prevWeek: latestSummary.weekIndex,
+    });
+  }, [latestSummary, locale, t, wowDelta]);
 
   return (
     <div className="space-y-4" data-testid="overview-screen">
+      {/* Compact Financial Headline + Operational Summary (Replaces Equal-Weight KPI Card Grid) */}
       <PanelCard
         title={`${world.player.name} — ${t('overview.title')}`}
         actions={
@@ -130,6 +315,14 @@ export function OverviewScreen({
               }
               label={t(`airlineStatus.${world.player.status}`)}
             />
+            <StatusBadge
+              tone="neutral"
+              label={
+                latestSummary
+                  ? t('overview.headlinePeriod', { week: latestSummary.weekIndex + 1 })
+                  : t('overview.headlineNoCompletedWeek')
+              }
+            />
             {pendingPlanCount > 0 && onOpenQueuedPlans && (
               <button
                 type="button"
@@ -143,120 +336,280 @@ export function OverviewScreen({
           </div>
         }
       >
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <MetricTile
-            label={t('overview.kpiCash')}
-            value={formatDecimalCentsString(world.player.cashCents, locale)}
-            subtext={
-              pendingPlanCount > 0 && planProjection
-                ? t('hud.projectedCashCue', {
-                    amount: formatDecimalCentsString(
-                      planProjection.projectedRemainingCashCents,
-                      locale,
-                    ),
-                  })
-                : t('finance.currencyNotice')
-            }
-            testId="overview-kpi-cash"
-          />
-          <MetricTile
-            label={t('overview.kpiEquity')}
-            value={formatDecimalCentsString(world.player.equityCents, locale)}
-            testId="overview-kpi-equity"
-          />
-          <MetricTile
-            label={t('overview.kpiNetProfit')}
-            value={lastNetProfit}
-            testId="overview-kpi-profit"
-          />
-          <MetricTile
-            label={t('overview.kpiLoadFactor')}
-            value={lastLf}
-            testId="overview-kpi-lf"
-          />
-          <MetricTile
-            label={t('overview.kpiRaskCask')}
-            value={`${lastRask} / ${lastCask}`}
-            testId="overview-kpi-rask-cask"
-          />
-          <MetricTile
-            label={t('overview.kpiFleetRoutes')}
-            value={`${String(world.player.fleetCount)} / ${String(world.player.activeServiceCount)}`}
-            testId="overview-kpi-fleet-routes"
-          />
-        </div>
-      </PanelCard>
+        <div className="grid gap-4 lg:grid-cols-12">
+          {/* Primary Financial Headline */}
+          <div className="flex flex-wrap items-baseline justify-between gap-4 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3.5 lg:col-span-7">
+            <div data-testid="overview-kpi-cash">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {t('overview.kpiCash')}
+              </div>
+              <div className="mt-0.5 font-mono text-2xl font-bold text-[var(--text-primary)] tabular-nums">
+                {formatDecimalCentsString(world.player.cashCents, locale)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
+                {pendingPlanCount > 0 && planProjection
+                  ? t('hud.projectedCashCue', {
+                      amount: formatDecimalCentsString(
+                        planProjection.projectedRemainingCashCents,
+                        locale,
+                      ),
+                    })
+                  : t('finance.currencyNotice')}
+              </div>
+            </div>
 
-      <PanelCard
-        title={t('overview.operatingBasesTitle', { count: ownedBaseIds.length })}
-        testId="overview-operating-bases"
-      >
-        <p className="mb-2.5 text-xs text-[var(--text-secondary)]">
-          {t('overview.operatingBasesHint', {
-            extraOverhead: formatDecimalCentsString(
-              world.settings.extraBaseWeeklyOverheadCents,
-              locale,
-            ),
-          })}
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          {ownedBaseIds.map((baseId) => {
-            const ap = airportById.get(baseId);
-            const iata = ap?.iataCode ?? baseId;
-            return (
-              <button
-                key={baseId}
-                type="button"
-                data-testid={`overview-base-badge-${iata}`}
-                onClick={() => {
-                  setSelectedAirportId(baseId);
-                  setActiveScreen('airports');
-                }}
-                className="at-accent-outline inline-flex items-center gap-1.5 rounded-[4px] border px-2.5 py-1 text-xs font-medium transition hover:bg-[var(--bg-surface-hover)]"
+            <div data-testid="overview-kpi-profit">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {t('overview.kpiNetProfit')}
+              </div>
+              <div
+                className={`mt-0.5 font-mono text-xl font-bold tabular-nums ${
+                  !latestSummary
+                    ? 'text-[var(--text-secondary)]'
+                    : latestSummary.netProfitCents > 0n
+                      ? 'text-[var(--status-positive)]'
+                      : latestSummary.netProfitCents < 0n
+                        ? 'text-[var(--status-negative)]'
+                        : 'text-[var(--text-primary)]'
+                }`}
               >
-                <span className="font-mono font-semibold text-[var(--accent)]">{iata}</span>
-                {ap && <span className="text-[var(--text-primary)]">{ap.name}</span>}
-              </button>
-            );
-          })}
-          {world.pendingBaseChanges.map((change) => {
-            const ap = airportById.get(change.airportId);
-            const iata = ap?.iataCode ?? change.airportId;
-            return (
-              <span
-                key={`${change.batchId}-${change.airportId}-${change.kind}`}
-                data-testid={`overview-pending-base-${iata}`}
-              >
-                <StatusBadge
-                  tone={change.kind === 'EstablishBase' ? 'info' : 'warning'}
-                  label={
-                    change.kind === 'EstablishBase'
-                      ? t('overview.pendingOpenBaseBadge', { iata })
-                      : t('overview.pendingCloseBaseBadge', { iata })
-                  }
-                />
-              </span>
-            );
-          })}
-        </div>
-      </PanelCard>
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <PanelCard title={t('overview.alertsTitle')}>
-          {alerts.length === 0 ? (
-            <p className="text-sm text-[var(--text-secondary)]">{t('overview.noAlerts')}</p>
-          ) : (
-            <ul className="space-y-2 text-xs text-[#EDD49F]">
-              {alerts.map((msg) => (
-                <li
-                  key={msg}
-                  className="rounded-[4px] border border-[var(--status-warning)]/50 bg-[var(--status-warning)]/10 px-3 py-2"
+                {lastNetProfitDisplay}
+              </div>
+              {wowDeltaText && (
+                <div
+                  data-testid="overview-profit-wow-delta"
+                  className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+                    wowDelta && wowDelta.deltaCents >= 0n
+                      ? 'text-[var(--status-positive)]'
+                      : 'text-[var(--status-negative)]'
+                  }`}
                 >
-                  ▲ {msg}
-                </li>
-              ))}
-            </ul>
-          )}
+                  {wowDeltaText}
+                </div>
+              )}
+            </div>
+
+            <div data-testid="overview-kpi-equity">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {t('overview.kpiEquity')}
+              </div>
+              <div className="mt-0.5 font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
+                {formatDecimalCentsString(world.player.equityCents, locale)}
+              </div>
+            </div>
+          </div>
+
+          {/* Secondary Operational Snapshot */}
+          <div className="grid grid-cols-3 gap-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3 lg:col-span-5">
+            <div data-testid="overview-kpi-fleet-routes">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('overview.kpiFleetRoutes')}
+              </div>
+              <div className="mt-1 font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
+                {String(world.player.fleetCount)} / {String(world.player.activeServiceCount)}
+              </div>
+            </div>
+            <div data-testid="overview-kpi-lf">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('overview.kpiLoadFactor')}
+              </div>
+              <div className="mt-1 font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
+                {lastLfDisplay}
+              </div>
+            </div>
+            <div data-testid="overview-kpi-rask-cask">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('overview.kpiRaskCask')}
+              </div>
+              <div className="mt-1 font-mono text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                {lastRaskDisplay} / {lastCaskDisplay}
+              </div>
+            </div>
+          </div>
+        </div>
+      </PanelCard>
+
+      {/* Multi-Week Trend Chart + Prioritized Actionable Alerts */}
+      <div className="grid gap-4 lg:grid-cols-12">
+        <div className="lg:col-span-7">
+          <PanelCard
+            title={t('overview.trendChartTitle')}
+            testId="overview-trend-panel"
+            actions={
+              weeklySummaries.length > 0 ? (
+                <div className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] text-[11px]">
+                  <button
+                    type="button"
+                    data-testid="overview-trend-view-chart"
+                    aria-pressed={trendView === 'chart'}
+                    onClick={() => {
+                      setTrendView('chart');
+                    }}
+                    className={`px-2 py-0.5 font-medium ${
+                      trendView === 'chart'
+                        ? 'at-accent-btn font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {t('overview.chartViewChart')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="overview-trend-view-table"
+                    aria-pressed={trendView === 'table'}
+                    onClick={() => {
+                      setTrendView('table');
+                    }}
+                    className={`border-l border-[var(--border-subtle)] px-2 py-0.5 font-medium ${
+                      trendView === 'table'
+                        ? 'at-accent-btn font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {t('overview.chartViewTable')}
+                  </button>
+                </div>
+              ) : undefined
+            }
+          >
+            {weeklySummaries.length === 0 ? (
+              <p className="py-6 text-center text-xs text-[var(--text-secondary)]">
+                {t('overview.trendChartEmpty')}
+              </p>
+            ) : trendView === 'chart' ? (
+              <EChartPanel
+                option={trendChartOption}
+                heightPx={220}
+                ariaLabel={t('overview.trendChartTitle')}
+                testId="overview-trend-chart"
+              />
+            ) : (
+              <div className="max-h-56 overflow-auto">
+                <table className="w-full text-left text-xs" data-testid="overview-trend-table">
+                  <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="py-1.5 pr-3">{t('reports.colWeek')}</th>
+                      <th className="py-1.5 pr-3">{t('reports.cashAccount')}</th>
+                      <th className="py-1.5 pr-3">{t('reports.colNetProfit')}</th>
+                      <th className="py-1.5">{t('reports.colLf')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]/60 font-mono tabular-nums">
+                    {weeklySummaries.map((w) => (
+                      <tr key={w.weekIndex}>
+                        <td className="py-1.5 pr-3 text-[var(--text-primary)]">
+                          W{w.weekIndex + 1}
+                        </td>
+                        <td className="py-1.5 pr-3 text-[var(--text-primary)]">
+                          {formatDecimalCentsString(w.endingCashCents, locale)}
+                        </td>
+                        <td className="py-1.5 pr-3 text-[var(--text-primary)]">
+                          {formatDecimalCentsString(w.netProfitCents, locale)}
+                        </td>
+                        <td className="py-1.5 text-[var(--text-secondary)]">
+                          {formatBpsPercent(w.loadFactorBps, locale)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </PanelCard>
+        </div>
+
+        <div className="lg:col-span-5">
+          <PanelCard title={t('overview.alertsTitle')} testId="overview-alerts-panel">
+            {alerts.length === 0 ? (
+              <p className="text-sm text-[var(--text-secondary)]">{t('overview.noAlerts')}</p>
+            ) : (
+              <ul className="space-y-2 text-xs">
+                {alerts.map((alert) => (
+                  <li
+                    key={alert.id}
+                    data-testid={`overview-alert-${alert.id}`}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3 py-2 ${
+                      alert.severity === 'danger'
+                        ? 'border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 text-[#F4B6B6]'
+                        : alert.severity === 'warning'
+                          ? 'border-[var(--status-warning)]/50 bg-[var(--status-warning)]/10 text-[#EDD49F]'
+                          : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1">
+                      {alert.severity === 'danger' ? '✕' : alert.severity === 'warning' ? '▲' : '◆'}{' '}
+                      {alert.message}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`overview-alert-action-${alert.id}`}
+                      onClick={alert.onAction}
+                      className="shrink-0 rounded-[4px] border border-current/40 bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                    >
+                      {alert.actionLabel}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PanelCard>
+        </div>
+      </div>
+
+      {/* Operating Bases & Recent Activity */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <PanelCard
+          title={t('overview.operatingBasesTitle', { count: ownedBaseIds.length })}
+          testId="overview-operating-bases"
+        >
+          <p className="mb-2.5 text-xs text-[var(--text-secondary)]">
+            {t('overview.operatingBasesHint', {
+              extraOverhead: formatDecimalCentsString(
+                world.settings.extraBaseWeeklyOverheadCents,
+                locale,
+              ),
+            })}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {ownedBaseIds.map((baseId) => {
+              const ap = airportById.get(baseId);
+              const iata = ap?.iataCode ?? baseId;
+              return (
+                <button
+                  key={baseId}
+                  type="button"
+                  data-testid={`overview-base-badge-${iata}`}
+                  onClick={() => {
+                    setSelectedAirportId(baseId);
+                    setActiveScreen('airports');
+                  }}
+                  className="at-accent-outline inline-flex items-center gap-1.5 rounded-[4px] border px-2.5 py-1 text-xs font-medium transition hover:bg-[var(--bg-surface-hover)]"
+                >
+                  <span className="font-mono font-semibold text-[var(--accent)]">{iata}</span>
+                  {ap && <span className="text-[var(--text-primary)]">{ap.name}</span>}
+                </button>
+              );
+            })}
+            {world.pendingBaseChanges.map((change) => {
+              const ap = airportById.get(change.airportId);
+              const iata = ap?.iataCode ?? change.airportId;
+              return (
+                <span
+                  key={`${change.batchId}-${change.airportId}-${change.kind}`}
+                  data-testid={`overview-pending-base-${iata}`}
+                >
+                  <StatusBadge
+                    tone={change.kind === 'EstablishBase' ? 'info' : 'warning'}
+                    label={
+                      change.kind === 'EstablishBase'
+                        ? t('overview.pendingOpenBaseBadge', { iata })
+                        : t('overview.pendingCloseBaseBadge', { iata })
+                    }
+                  />
+                </span>
+              );
+            })}
+          </div>
         </PanelCard>
 
         <PanelCard

@@ -784,23 +784,134 @@ export function compileAtomicMultiStopBatch(params: {
   };
 }
 
+export type GanttBarKind = 'leg' | 'turnaround' | 'maintenance' | 'idle' | 'frozen' | 'pending';
+export type GanttBarSource = 'draft' | 'planned' | 'frozen' | 'pending';
+
 export interface GanttBarSegment {
   readonly id: string;
   readonly rotationId: string;
-  readonly dayIndex: number; // 0=Mon..6=Sun (UTC week grid)
+  readonly dayIndex: number; // 0=Mon..6=Sun in active display timezone
   readonly startMinOfDay: number; // 0..1440
   readonly endMinOfDay: number; // 0..1440
-  readonly kind: 'leg' | 'turnaround';
+  readonly startWeekMin: number; // 0..10080 in active display timezone
+  readonly endWeekMin: number; // 0..10080 in active display timezone
+  readonly kind: GanttBarKind;
+  readonly source: GanttBarSource;
   readonly label: string;
   readonly wrapsWeekBoundary: boolean;
+  readonly legId?: string;
+  readonly serviceId?: string;
+  readonly isThroughGroup?: boolean;
+  readonly blockMinutes?: number;
+  readonly dwellMinutes?: number;
+  readonly utcStartWeekMin?: number;
+  readonly utcEndWeekMin?: number;
+}
+
+export interface ContinuousGanttSegment {
+  readonly id: string;
+  readonly rotationId: string;
+  readonly startWeekMin: number; // 0..10080 in active display timezone
+  readonly endWeekMin: number; // 0..10080 in active display timezone
+  readonly kind: GanttBarKind;
+  readonly source: GanttBarSource;
+  readonly label: string;
+  readonly wrapsWeekBoundary: boolean;
+  readonly legId?: string;
+  readonly serviceId?: string;
+  readonly isThroughGroup?: boolean;
+  readonly blockMinutes?: number;
+  readonly dwellMinutes?: number;
+  readonly utcStartWeekMin?: number;
+  readonly utcEndWeekMin?: number;
+}
+
+export interface GanttFrozenOccurrenceInput {
+  readonly id: string;
+  readonly rotationId: string;
+  readonly serviceId: string;
+  readonly departureMinute: number;
+  readonly arrivalMinute: number;
+  readonly label?: string;
 }
 
 export interface GanttLayoutResult {
   readonly bars: readonly GanttBarSegment[];
+  readonly continuousBars: readonly ContinuousGanttSegment[];
+  readonly displayOffsetMinutes: number;
   readonly maxBaseMaintenanceGapMinutes: number;
+  readonly maintenanceReserveMinutes: number;
   readonly meetsMaintenanceRequirement: boolean;
   readonly hasOverlap: boolean;
   readonly totalBlockMinutes: number;
+  readonly totalTurnaroundMinutes: number;
+  readonly utilizationBps: number;
+}
+
+export interface NudgedLocalTime {
+  readonly hour: number;
+  readonly minute: number;
+  readonly dayShift: -1 | 0 | 1;
+}
+
+/**
+ * Pure draft-only local time nudge helper (`-60`, `-15`, `+15`, `+60` minutes).
+ * Wraps cleanly across 00:00..23:59 without mutating authoritative state.
+ */
+export function nudgeLocalTime(
+  hour: number,
+  minute: number,
+  deltaMinutes: number,
+): NudgedLocalTime {
+  const safeHour = Math.max(0, Math.min(23, Math.trunc(hour)));
+  const safeMinute = Math.max(0, Math.min(59, Math.trunc(minute)));
+  const raw = safeHour * 60 + safeMinute + Math.trunc(deltaMinutes);
+  const dayShift: -1 | 0 | 1 = raw < 0 ? -1 : raw >= MINUTES_PER_DAY ? 1 : 0;
+  const wrapped = floorMod(raw, MINUTES_PER_DAY);
+  return {
+    hour: Math.floor(wrapped / 60),
+    minute: wrapped % 60,
+    dayShift,
+  };
+}
+
+export interface AircraftScheduledUtilization {
+  readonly blockMinutes: number;
+  readonly turnaroundMinutes: number;
+  readonly totalOccupiedMinutes: number;
+  readonly utilizationBps: number;
+}
+
+/**
+ * Computes weekly scheduled aircraft utilization (block + turnaround minutes out of 10,080m week).
+ */
+export function computeAircraftScheduledUtilization(params: {
+  readonly rotations: readonly RotationTemplate[];
+  readonly blockMinutesByServiceId: ReadonlyMap<string, number>;
+  readonly fallbackBlockMinutes: number;
+  readonly minTurnaroundMinutes: number;
+}): AircraftScheduledUtilization {
+  let blockMinutes = 0;
+  let turnaroundMinutes = 0;
+  for (const rot of params.rotations) {
+    for (const leg of rot.legs) {
+      const blk = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
+      const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
+      blockMinutes += blk;
+      turnaroundMinutes += dwell;
+    }
+  }
+  const totalOccupiedMinutes = Math.min(MINUTES_PER_WEEK, blockMinutes + turnaroundMinutes);
+  const utilizationBps = Math.min(
+    10_000,
+    Math.round((totalOccupiedMinutes * 10_000) / MINUTES_PER_WEEK),
+  );
+  return {
+    blockMinutes,
+    turnaroundMinutes,
+    totalOccupiedMinutes,
+    utilizationBps,
+  };
 }
 
 interface RingInterval {
@@ -809,54 +920,110 @@ interface RingInterval {
 }
 
 function splitWrappedInterval(start: number, end: number): readonly RingInterval[] {
-  if (end <= MINUTES_PER_WEEK) {
-    return [{ start, end }];
+  const duration = end - start;
+  if (duration <= 0) {
+    return [];
+  }
+  if (duration >= MINUTES_PER_WEEK) {
+    return [{ start: 0, end: MINUTES_PER_WEEK }];
+  }
+  const normStart = floorMod(start, MINUTES_PER_WEEK);
+  const normEnd = normStart + duration;
+  if (normEnd <= MINUTES_PER_WEEK) {
+    return [{ start: normStart, end: normEnd }];
   }
   return [
-    { start, end: MINUTES_PER_WEEK },
-    { start: 0, end: end - MINUTES_PER_WEEK },
+    { start: normStart, end: MINUTES_PER_WEEK },
+    { start: 0, end: normEnd - MINUTES_PER_WEEK },
   ];
 }
 
-function splitIntoDaySegments(params: {
+function splitIntoDisplaySegments(params: {
   readonly idPrefix: string;
   readonly rotationId: string;
   readonly startWeekMin: number;
   readonly endWeekMin: number;
-  readonly kind: 'leg' | 'turnaround';
+  readonly displayOffsetMinutes: number;
+  readonly kind: GanttBarKind;
+  readonly source: GanttBarSource;
   readonly label: string;
-  readonly wrapsWeekBoundary: boolean;
-}): readonly GanttBarSegment[] {
-  const result: GanttBarSegment[] = [];
-  const wrapped = splitWrappedInterval(params.startWeekMin, params.endWeekMin);
-  let partIdx = 0;
+  readonly legId?: string;
+  readonly serviceId?: string;
+  readonly isThroughGroup?: boolean;
+  readonly blockMinutes?: number;
+  readonly dwellMinutes?: number;
+}): {
+  readonly dayBars: readonly GanttBarSegment[];
+  readonly continuousBars: readonly ContinuousGanttSegment[];
+} {
+  const dayBars: GanttBarSegment[] = [];
+  const continuousBars: ContinuousGanttSegment[] = [];
+  const duration = params.endWeekMin - params.startWeekMin;
+  if (duration <= 0) {
+    return { dayBars, continuousBars };
+  }
+  const shiftedStart = floorMod(params.startWeekMin + params.displayOffsetMinutes, MINUTES_PER_WEEK);
+  const shiftedEnd = shiftedStart + duration;
+  const wrapsDisplayWeek = shiftedEnd > MINUTES_PER_WEEK;
+  const wrapped = splitWrappedInterval(shiftedStart, shiftedEnd);
+  let dayPartIdx = 0;
 
-  for (const seg of wrapped) {
+  const extraMeta = {
+    ...(params.legId !== undefined ? { legId: params.legId } : {}),
+    ...(params.serviceId !== undefined ? { serviceId: params.serviceId } : {}),
+    ...(params.isThroughGroup !== undefined ? { isThroughGroup: params.isThroughGroup } : {}),
+    ...(params.blockMinutes !== undefined ? { blockMinutes: params.blockMinutes } : {}),
+    ...(params.dwellMinutes !== undefined ? { dwellMinutes: params.dwellMinutes } : {}),
+    utcStartWeekMin: floorMod(params.startWeekMin, MINUTES_PER_WEEK),
+    utcEndWeekMin: floorMod(params.endWeekMin, MINUTES_PER_WEEK),
+  };
+
+  for (let cIdx = 0; cIdx < wrapped.length; cIdx += 1) {
+    const seg = wrapped[cIdx];
+    if (!seg) continue;
+    continuousBars.push({
+      id: `${params.idPrefix}-c${String(cIdx)}`,
+      rotationId: params.rotationId,
+      startWeekMin: seg.start,
+      endWeekMin: seg.end,
+      kind: params.kind,
+      source: params.source,
+      label: params.label,
+      wrapsWeekBoundary: wrapsDisplayWeek,
+      ...extraMeta,
+    });
+
     let cursor = seg.start;
     while (cursor < seg.end) {
       const dayIndex = Math.floor(cursor / MINUTES_PER_DAY);
       const dayEnd = (dayIndex + 1) * MINUTES_PER_DAY;
       const sliceEnd = Math.min(seg.end, dayEnd);
-      result.push({
-        id: `${params.idPrefix}-${String(partIdx)}`,
+      dayBars.push({
+        id: `${params.idPrefix}-${String(dayPartIdx)}`,
         rotationId: params.rotationId,
         dayIndex,
         startMinOfDay: cursor - dayIndex * MINUTES_PER_DAY,
         endMinOfDay: sliceEnd - dayIndex * MINUTES_PER_DAY,
+        startWeekMin: cursor,
+        endWeekMin: sliceEnd,
         kind: params.kind,
+        source: params.source,
         label: params.label,
-        wrapsWeekBoundary: params.wrapsWeekBoundary,
+        wrapsWeekBoundary: wrapsDisplayWeek,
+        ...extraMeta,
       });
-      partIdx += 1;
+      dayPartIdx += 1;
       cursor = sliceEnd;
     }
   }
-  return result;
+  return { dayBars, continuousBars };
 }
 
 /**
- * Computes weekly 10,080-minute Gantt bars (handling midnight and Sun->Mon wrap splits),
- * overlap checks, and contiguous base maintenance gap compliance (>= 420 minutes).
+ * Computes weekly 10,080-minute Gantt bars (handling midnight and Sun->Mon wrap splits,
+ * fixed single-timezone display offset, continuous weekly bars, base maintenance & idle windows,
+ * frozen commitments, and pending/planned overlays), overlap checks, and contiguous base
+ * maintenance gap compliance (>= 420 minutes).
  */
 export function computeGanttLayout(params: {
   readonly rotations: readonly RotationTemplate[];
@@ -866,8 +1033,16 @@ export function computeGanttLayout(params: {
   readonly minTurnaroundMinutes: number;
   readonly maintenanceBaseId?: string;
   readonly destinationByServiceId?: ReadonlyMap<string, string>;
+  readonly displayOffsetMinutes?: number;
+  readonly throughLegServiceIds?: ReadonlySet<string>;
+  readonly isPlanned?: boolean;
+  readonly frozenOccurrences?: readonly GanttFrozenOccurrenceInput[];
+  readonly pendingRotations?: readonly RotationTemplate[];
 }): GanttLayoutResult {
+  const displayOffset = params.displayOffsetMinutes ?? 0;
+  const primarySource: GanttBarSource = params.isPlanned ? 'planned' : 'draft';
   const bars: GanttBarSegment[] = [];
+  const continuousBars: ContinuousGanttSegment[] = [];
   const occupiedIntervals: RingInterval[] = [];
   const rotationSpans: {
     readonly start: number;
@@ -876,6 +1051,15 @@ export function computeGanttLayout(params: {
   }[] = [];
   let maxIntermediateBaseIdle = 0;
   let totalBlockMinutes = 0;
+  let totalTurnaroundMinutes = 0;
+
+  const pushSegments = (segs: {
+    readonly dayBars: readonly GanttBarSegment[];
+    readonly continuousBars: readonly ContinuousGanttSegment[];
+  }) => {
+    bars.push(...segs.dayBars);
+    continuousBars.push(...segs.continuousBars);
+  };
 
   for (const rot of params.rotations) {
     let cursor = rot.departureMinuteOfWeek;
@@ -886,10 +1070,11 @@ export function computeGanttLayout(params: {
       const block = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
       const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
       totalBlockMinutes += block;
+      totalTurnaroundMinutes += dwell;
 
       const legEnd = cursor + block;
       const dwellEnd = legEnd + dwell;
-      const wraps = dwellEnd > MINUTES_PER_WEEK;
+      const isThroughGroup = params.throughLegServiceIds?.has(leg.serviceId) ?? false;
 
       const destAirportId = params.destinationByServiceId?.get(leg.serviceId);
       lastDestAirportId = destAirportId;
@@ -904,26 +1089,38 @@ export function computeGanttLayout(params: {
         }
       }
 
-      bars.push(
-        ...splitIntoDaySegments({
+      pushSegments(
+        splitIntoDisplaySegments({
           idPrefix: `${rot.rotationId}-${leg.legId}-leg`,
           rotationId: rot.rotationId,
           startWeekMin: cursor,
           endWeekMin: legEnd,
+          displayOffsetMinutes: displayOffset,
           kind: 'leg',
+          source: primarySource,
           label: params.labelByServiceId.get(leg.serviceId) ?? leg.serviceId,
-          wrapsWeekBoundary: wraps,
+          legId: leg.legId,
+          serviceId: leg.serviceId,
+          isThroughGroup,
+          blockMinutes: block,
+          dwellMinutes: dwell,
         }),
       );
-      bars.push(
-        ...splitIntoDaySegments({
+      pushSegments(
+        splitIntoDisplaySegments({
           idPrefix: `${rot.rotationId}-${leg.legId}-dwell`,
           rotationId: rot.rotationId,
           startWeekMin: legEnd,
           endWeekMin: dwellEnd,
+          displayOffsetMinutes: displayOffset,
           kind: 'turnaround',
+          source: primarySource,
           label: `${String(dwell)}m`,
-          wrapsWeekBoundary: wraps,
+          legId: leg.legId,
+          serviceId: leg.serviceId,
+          isThroughGroup,
+          blockMinutes: block,
+          dwellMinutes: dwell,
         }),
       );
 
@@ -960,6 +1157,9 @@ export function computeGanttLayout(params: {
   }
 
   let maxGap = MINUTES_PER_WEEK;
+  let bestMaintWindow: { readonly start: number; readonly end: number } | null = null;
+  const idleWindows: { readonly start: number; readonly end: number }[] = [];
+
   if (occupiedIntervals.length > 0) {
     if (params.maintenanceBaseId && params.destinationByServiceId) {
       const sortedSpans = [...rotationSpans].sort((a, b) => a.start - b.start || a.end - b.end);
@@ -968,13 +1168,17 @@ export function computeGanttLayout(params: {
         const curr = sortedSpans[i];
         const next = sortedSpans[(i + 1) % sortedSpans.length];
         if (!curr || !next) continue;
-        if (curr.endAirportId !== params.maintenanceBaseId) continue;
         const gap =
           i + 1 < sortedSpans.length
             ? next.start - curr.end
             : MINUTES_PER_WEEK - curr.end + next.start;
-        if (gap > maxGap) {
-          maxGap = gap;
+        if (gap > 0) {
+          const gapEnd = curr.end + gap;
+          if (curr.endAirportId === params.maintenanceBaseId && gap > maxGap) {
+            maxGap = gap;
+            bestMaintWindow = { start: curr.end, end: gapEnd };
+          }
+          idleWindows.push({ start: curr.end, end: gapEnd });
         }
       }
     } else {
@@ -996,19 +1200,135 @@ export function computeGanttLayout(params: {
           i + 1 < merged.length
             ? next.start - curr.end
             : MINUTES_PER_WEEK - curr.end + next.start;
-        if (gap > maxGap) {
-          maxGap = gap;
+        if (gap > 0) {
+          const gapEnd = curr.end + gap;
+          if (gap > maxGap) {
+            maxGap = gap;
+            bestMaintWindow = { start: curr.end, end: gapEnd };
+          }
+          idleWindows.push({ start: curr.end, end: gapEnd });
         }
       }
     }
   }
 
+  // Emit distinct base maintenance window and idle gap bars (when non-overlapping)
+  if (!hasOverlap && bestMaintWindow && bestMaintWindow.end - bestMaintWindow.start > 0) {
+    const maintDur = bestMaintWindow.end - bestMaintWindow.start;
+    pushSegments(
+      splitIntoDisplaySegments({
+        idPrefix: 'maint-window',
+        rotationId: 'MAINTENANCE',
+        startWeekMin: bestMaintWindow.start,
+        endWeekMin: bestMaintWindow.end,
+        displayOffsetMinutes: displayOffset,
+        kind: 'maintenance',
+        source: primarySource,
+        label: `MAINT ${String(maintDur)}m`,
+        dwellMinutes: maintDur,
+      }),
+    );
+  }
+  if (!hasOverlap) {
+    let idleIdx = 0;
+    for (const win of idleWindows) {
+      if (
+        bestMaintWindow &&
+        win.start === bestMaintWindow.start &&
+        win.end === bestMaintWindow.end
+      ) {
+        continue;
+      }
+      const dur = win.end - win.start;
+      if (dur < 30) continue;
+      idleIdx += 1;
+      pushSegments(
+        splitIntoDisplaySegments({
+          idPrefix: `idle-gap-${String(idleIdx)}`,
+          rotationId: `IDLE_${String(idleIdx)}`,
+          startWeekMin: win.start,
+          endWeekMin: win.end,
+          displayOffsetMinutes: displayOffset,
+          kind: 'idle',
+          source: primarySource,
+          label: `${String(dur)}m`,
+          dwellMinutes: dur,
+        }),
+      );
+    }
+  }
+
+  // Optional frozen commitment overlay bars (from existing aircraft's frozen/booked occurrences)
+  if (params.frozenOccurrences && params.frozenOccurrences.length > 0) {
+    for (let i = 0; i < params.frozenOccurrences.length; i += 1) {
+      const occ = params.frozenOccurrences[i];
+      if (!occ) continue;
+      const dur = Math.max(1, occ.arrivalMinute - occ.departureMinute);
+      const startWk = floorMod(occ.departureMinute, MINUTES_PER_WEEK);
+      pushSegments(
+        splitIntoDisplaySegments({
+          idPrefix: `frozen-${occ.id}-${String(i)}`,
+          rotationId: occ.rotationId,
+          startWeekMin: startWk,
+          endWeekMin: startWk + dur,
+          displayOffsetMinutes: displayOffset,
+          kind: 'frozen',
+          source: 'frozen',
+          label: occ.label ?? params.labelByServiceId.get(occ.serviceId) ?? occ.serviceId,
+          serviceId: occ.serviceId,
+          blockMinutes: dur,
+        }),
+      );
+    }
+  }
+
+  // Optional pending future-revision overlay bars
+  if (params.pendingRotations && params.pendingRotations.length > 0) {
+    for (let rIdx = 0; rIdx < params.pendingRotations.length; rIdx += 1) {
+      const rot = params.pendingRotations[rIdx];
+      if (!rot) continue;
+      let cursor = rot.departureMinuteOfWeek;
+      for (const leg of rot.legs) {
+        const blk = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
+        const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
+        pushSegments(
+          splitIntoDisplaySegments({
+            idPrefix: `pending-${rot.rotationId}-${leg.legId}-${String(rIdx)}`,
+            rotationId: rot.rotationId,
+            startWeekMin: cursor,
+            endWeekMin: cursor + blk,
+            displayOffsetMinutes: displayOffset,
+            kind: 'pending',
+            source: 'pending',
+            label: params.labelByServiceId.get(leg.serviceId) ?? leg.serviceId,
+            legId: leg.legId,
+            serviceId: leg.serviceId,
+            blockMinutes: blk,
+            dwellMinutes: dwell,
+          }),
+        );
+        cursor += blk + dwell;
+      }
+    }
+  }
+
+  const totalOccupied = Math.min(MINUTES_PER_WEEK, totalBlockMinutes + totalTurnaroundMinutes);
+  const utilizationBps = Math.min(
+    10_000,
+    Math.round((totalOccupied * 10_000) / MINUTES_PER_WEEK),
+  );
+
   return {
     bars,
+    continuousBars,
+    displayOffsetMinutes: displayOffset,
     maxBaseMaintenanceGapMinutes: maxGap,
+    maintenanceReserveMinutes: maxGap - MIN_MAINTENANCE_WINDOW_MINUTES,
     meetsMaintenanceRequirement: !hasOverlap && maxGap >= MIN_MAINTENANCE_WINDOW_MINUTES,
     hasOverlap,
     totalBlockMinutes,
+    totalTurnaroundMinutes,
+    utilizationBps,
   };
 }
 

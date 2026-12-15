@@ -42,7 +42,9 @@ import {
   formatBpsPercent,
   formatDecimalCentsString,
   formatDistanceKm,
+  formatFixedUtcOffset,
   formatIntegerCount,
+  formatWeekNumber,
   translateApiError,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
@@ -76,9 +78,13 @@ import {
   deriveThroughOffersForLegs,
   expandCustomLegs,
   expandStopChainToLegs,
+  nudgeLocalTime,
   proposeAutoSpacedMultiLegSchedule,
   resolveActiveDaysOfWeek,
   type AutoSpaceProposal,
+  type GanttBarKind,
+  type GanttBarSegment,
+  type GanttFrozenOccurrenceInput,
 } from './scheduleHelpers.js';
 
 export interface RouteEditorScreenProps {
@@ -103,6 +109,36 @@ function createCustomLegId(): string {
   return `cleg-${String(n)}`;
 }
 
+function ganttBarToneClass(
+  kind: GanttBarKind,
+  source: GanttBarSegment['source'],
+  isThroughGroup: boolean | undefined,
+  isSelected: boolean,
+): string {
+  const ring = isSelected ? 'ring-2 ring-white z-20' : '';
+  if (kind === 'maintenance') {
+    return `bg-[#65B88A]/18 border border-dashed border-[#65B88A]/70 text-[#A7DFBF] z-0 ${ring}`;
+  }
+  if (kind === 'idle') {
+    return `bg-[var(--bg-surface-elevated)]/65 text-[var(--text-secondary)] z-0 ${ring}`;
+  }
+  if (kind === 'frozen') {
+    return `bg-[#DF7474]/30 border border-[#DF7474] text-[#F7C6C6] z-20 ${ring}`;
+  }
+  if (kind === 'pending') {
+    return `bg-[#80B5E0]/25 border border-dashed border-[#80B5E0] text-[#CBE2F6] z-10 ${ring}`;
+  }
+  if (kind === 'turnaround') {
+    return `bg-[var(--status-warning)]/75 text-[#141414] z-10 ${ring}`;
+  }
+  // Flight leg
+  const plannedBorder = source === 'planned' ? 'border border-dashed border-white/80' : '';
+  const throughStyle = isThroughGroup
+    ? 'border-b-2 border-[#65B88A]'
+    : '';
+  return `bg-[var(--accent)] text-[var(--on-accent)] z-10 ${plannedBorder} ${throughStyle} ${ring}`;
+}
+
 export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const { t } = useTranslation(['common', 'errors']);
   const draft = useAppStore((s) => s.routeEditorDraft);
@@ -114,10 +150,15 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
   const startMapPick = useAppStore((s) => s.startMapPick);
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
+  const timetableTimezoneMode = useAppStore((s) => s.timetableTimezoneMode);
+  const setTimetableTimezoneMode = useAppStore((s) => s.setTimetableTimezoneMode);
+  const timetableAxisMode = useAppStore((s) => s.timetableAxisMode);
+  const setTimetableAxisMode = useAppStore((s) => s.setTimetableAxisMode);
 
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
   const [proposal, setProposal] = useState<AutoSpaceProposal | null>(null);
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
+  const [selectedGanttBlockId, setSelectedGanttBlockId] = useState<string | null>(null);
   const [aircraftPickerOpen, setAircraftPickerOpen] = useState(false);
   const [cabinModalMode, setCabinModalMode] = useState<'planned' | 'buy_draft' | null>(null);
   const [cabinServerError, setCabinServerError] = useState<string | null>(null);
@@ -434,6 +475,33 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     resolvedServices,
   ]);
 
+  const effectiveBaseAirport = useMemo(
+    () => airportById.get(effectiveBaseAirportId) ?? null,
+    [airportById, effectiveBaseAirportId],
+  );
+
+  const timetableDisplayOffsetMinutes =
+    timetableTimezoneMode === 'base_local' && effectiveBaseAirport
+      ? effectiveBaseAirport.utcOffsetMinutes
+      : 0;
+
+  const timetableActiveZoneLabel =
+    timetableTimezoneMode === 'base_local' && effectiveBaseAirport
+      ? `${effectiveBaseAirport.iataCode} UTC${formatFixedUtcOffset(asUtcOffsetMinutes(effectiveBaseAirport.utcOffsetMinutes))}`
+      : 'UTC+00:00';
+
+  const throughLegServiceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const offer of resolvedThroughOffers) {
+      if (offer.enabled && offer.detourValid && !offer.dwellExceedsMax) {
+        for (const svcId of offer.legServiceIds) {
+          set.add(svcId);
+        }
+      }
+    }
+    return set;
+  }, [resolvedThroughOffers]);
+
   const ganttLayout = useMemo(() => {
     const blockMap = new Map<string, number>();
     const labelMap = new Map<string, string>();
@@ -443,6 +511,27 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       labelMap.set(s.serviceId, `${s.originIata}→${s.destinationIata}`);
       destinationMap.set(s.serviceId, s.destinationId);
     }
+    const frozenOccurrences: GanttFrozenOccurrenceInput[] = [];
+    if (draft.assignmentMode === 'existing' && selectedAircraft) {
+      for (const occ of selectedAircraft.nextOccurrences) {
+        if (occ.frozen || (occ.reservedSeats ?? 0) > 0) {
+          const origIata = airportById.get(occ.originId)?.iataCode ?? occ.originId;
+          const destIata = airportById.get(occ.destinationId)?.iataCode ?? occ.destinationId;
+          frozenOccurrences.push({
+            id: occ.id,
+            rotationId: occ.rotationId,
+            serviceId: occ.serviceId,
+            departureMinute: occ.departureMinute,
+            arrivalMinute: occ.arrivalMinute,
+            label: `${origIata}→${destIata}`,
+          });
+        }
+      }
+    }
+    const pendingRotations =
+      draft.assignmentMode === 'existing' && selectedAircraft
+        ? selectedAircraft.pendingRevisions.flatMap((rev) => rev.rotations)
+        : [];
     return computeGanttLayout({
       rotations: draftRotations,
       blockMinutesByServiceId: blockMap,
@@ -451,14 +540,55 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       minTurnaroundMinutes: minTurnaround,
       maintenanceBaseId: effectiveBaseAirportId,
       destinationByServiceId: destinationMap,
+      displayOffsetMinutes: timetableDisplayOffsetMinutes,
+      throughLegServiceIds,
+      isPlanned:
+        draft.assignmentMode === 'buy_and_schedule' || selectedPlannedAircraft !== null,
+      frozenOccurrences,
+      pendingRotations,
     });
   }, [
+    airportById,
+    draft.assignmentMode,
     draftRotations,
     effectiveBaseAirportId,
     firstLegService?.blockMinutes,
     minTurnaround,
     resolvedServices,
+    selectedAircraft,
+    selectedPlannedAircraft,
+    throughLegServiceIds,
+    timetableDisplayOffsetMinutes,
   ]);
+
+  const selectedGanttBar: GanttBarSegment | null = useMemo(() => {
+    if (!selectedGanttBlockId) return null;
+    const direct = ganttLayout.bars.find((b) => b.id === selectedGanttBlockId);
+    if (direct) return direct;
+    const byContinuous = ganttLayout.continuousBars.find((b) => b.id === selectedGanttBlockId);
+    if (byContinuous) {
+      return (
+        ganttLayout.bars.find(
+          (b) =>
+            b.rotationId === byContinuous.rotationId &&
+            b.legId === byContinuous.legId &&
+            b.kind === byContinuous.kind,
+        ) ?? null
+      );
+    }
+    return null;
+  }, [ganttLayout.bars, ganttLayout.continuousBars, selectedGanttBlockId]);
+
+  const handleDraftTimeNudge = useCallback(
+    (deltaMinutes: -60 | -15 | 15 | 60) => {
+      const nudged = nudgeLocalTime(draft.lockedLocalHour, draft.lockedLocalMinute, deltaMinutes);
+      patchDraft({
+        lockedLocalHour: nudged.hour,
+        lockedLocalMinute: nudged.minute,
+      });
+    },
+    [draft.lockedLocalHour, draft.lockedLocalMinute, patchDraft],
+  );
 
   const derivedSampleTimes = useMemo(() => {
     if (!firstLegOrigin || !firstLegDest || expandedLegs.length === 0) return null;
@@ -1545,7 +1675,17 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             title={t('common:routes.ganttTitle')}
             testId="aircraft-gantt-panel"
             actions={
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <StatusBadge
+                  tone="info"
+                  label={t('common:routes.timetableUtilBadge', {
+                    hours: (
+                      (ganttLayout.totalBlockMinutes + ganttLayout.totalTurnaroundMinutes) /
+                      60
+                    ).toFixed(1),
+                    pct: formatBpsPercent(ganttLayout.utilizationBps, locale),
+                  })}
+                />
                 <StatusBadge
                   tone={ganttLayout.meetsMaintenanceRequirement ? 'success' : 'danger'}
                   label={
@@ -1554,25 +1694,139 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                       : t('common:routes.ganttMaintFail', { minutes: ganttLayout.maxBaseMaintenanceGapMinutes })
                   }
                 />
+                <StatusBadge
+                  tone={ganttLayout.maintenanceReserveMinutes >= 0 ? 'success' : 'danger'}
+                  label={
+                    ganttLayout.maintenanceReserveMinutes >= 0
+                      ? t('common:routes.timetableMaintReserve', {
+                          minutes: ganttLayout.maintenanceReserveMinutes,
+                        })
+                      : t('common:routes.timetableMaintDeficit', {
+                          minutes: Math.abs(ganttLayout.maintenanceReserveMinutes),
+                        })
+                  }
+                />
                 {ganttLayout.bars.some((b) => b.wrapsWeekBoundary) && (
                   <StatusBadge tone="info" label={t('common:routes.ganttWrapBadge')} />
                 )}
               </div>
             }
           >
+            {/* Timetable Display Controls: Explicit Single Timezone Toggle & Axis Mode Toggle */}
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  {t('common:routes.timetableTzLabel')}:
+                </span>
+                <div
+                  role="group"
+                  aria-label={t('common:routes.timetableTzLabel')}
+                  className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+                >
+                  <button
+                    type="button"
+                    data-testid="timetable-tz-utc"
+                    aria-pressed={timetableTimezoneMode === 'utc'}
+                    onClick={() => {
+                      setTimetableTimezoneMode('utc');
+                    }}
+                    className={`px-2 py-1 text-[11px] font-medium transition ${
+                      timetableTimezoneMode === 'utc'
+                        ? 'at-accent-btn font-semibold'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {t('common:routes.timetableTzUtc')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="timetable-tz-base"
+                    aria-pressed={timetableTimezoneMode === 'base_local'}
+                    disabled={!effectiveBaseAirport}
+                    onClick={() => {
+                      setTimetableTimezoneMode('base_local');
+                    }}
+                    className={`border-l border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium transition disabled:opacity-45 ${
+                      timetableTimezoneMode === 'base_local'
+                        ? 'at-accent-btn font-semibold'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {t('common:routes.timetableTzBaseLocal', {
+                      iata: effectiveBaseAirport?.iataCode ?? effectiveBaseAirportId,
+                      offset: effectiveBaseAirport
+                        ? `UTC${formatFixedUtcOffset(asUtcOffsetMinutes(effectiveBaseAirport.utcOffsetMinutes))}`
+                        : 'UTC+00:00',
+                    })}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  {t('common:routes.timetableAxisLabel')}:
+                </span>
+                <div
+                  role="group"
+                  aria-label={t('common:routes.timetableAxisLabel')}
+                  className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+                >
+                  <button
+                    type="button"
+                    data-testid="timetable-axis-days"
+                    aria-pressed={timetableAxisMode === 'days'}
+                    onClick={() => {
+                      setTimetableAxisMode('days');
+                    }}
+                    className={`px-2 py-1 text-[11px] font-medium transition ${
+                      timetableAxisMode === 'days'
+                        ? 'at-accent-btn font-semibold'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {t('common:routes.timetableAxisDays')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="timetable-axis-continuous"
+                    aria-pressed={timetableAxisMode === 'continuous'}
+                    onClick={() => {
+                      setTimetableAxisMode('continuous');
+                    }}
+                    className={`border-l border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium transition ${
+                      timetableAxisMode === 'continuous'
+                        ? 'at-accent-btn font-semibold'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {t('common:routes.timetableAxisContinuous')}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <p
+              data-testid="timetable-active-zone-note"
+              className="mb-2 text-[11px] text-[var(--text-secondary)]"
+            >
+              {t('common:routes.timetableActiveZoneNote', { zone: timetableActiveZoneLabel })}
+            </p>
+
             {ganttLayout.bars.length === 0 ? (
               <p className="text-sm text-[var(--text-secondary)]">{t('common:routes.ganttEmpty')}</p>
-            ) : (
+            ) : timetableAxisMode === 'days' ? (
               <div className="space-y-1.5 overflow-x-auto" data-testid="aircraft-gantt-grid">
                 <div className="min-w-[540px]">
                   <div className="mb-1 flex items-center text-[10px] text-[var(--text-secondary)]">
-                    <div className="w-12 shrink-0" />
+                    <div className="w-12 shrink-0 font-mono text-[10px] text-[var(--accent)]">
+                      {timetableTimezoneMode === 'utc' ? 'UTC' : (effectiveBaseAirport?.iataCode ?? 'LOC')}
+                    </div>
                     <div className="flex flex-1 justify-between px-1 font-mono tabular-nums">
-                      <span>00:00Z</span>
-                      <span>06:00Z</span>
-                      <span>12:00Z</span>
-                      <span>18:00Z</span>
-                      <span>24:00Z</span>
+                      <span>{timetableTimezoneMode === 'utc' ? '00:00Z' : '00:00'}</span>
+                      <span>{timetableTimezoneMode === 'utc' ? '06:00Z' : '06:00'}</span>
+                      <span>{timetableTimezoneMode === 'utc' ? '12:00Z' : '12:00'}</span>
+                      <span>{timetableTimezoneMode === 'utc' ? '18:00Z' : '18:00'}</span>
+                      <span>{timetableTimezoneMode === 'utc' ? '24:00Z' : '24:00'}</span>
                     </div>
                   </div>
                   {DAY_KEYS.map((dayKey, dayIdx) => {
@@ -1582,42 +1836,240 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                         <div className="w-10 shrink-0 text-xs font-medium text-[var(--text-secondary)]">
                           {t(`common:time.daysShort.${dayKey}`)}
                         </div>
-                        <div className="relative h-7 flex-1 overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
+                        <div className="relative h-8 flex-1 overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
                           {dayBars.map((bar) => {
                             const leftPct = (bar.startMinOfDay / 1440) * 100;
-                            const widthPct = Math.max(0.8, ((bar.endMinOfDay - bar.startMinOfDay) / 1440) * 100);
+                            const widthPct = Math.max(0.9, ((bar.endMinOfDay - bar.startMinOfDay) / 1440) * 100);
+                            const isInteractive =
+                              bar.kind === 'leg' ||
+                              bar.kind === 'turnaround' ||
+                              bar.kind === 'frozen' ||
+                              bar.kind === 'pending';
+                            const isSelected =
+                              selectedGanttBar !== null &&
+                              (selectedGanttBar.id === bar.id ||
+                                (selectedGanttBar.rotationId === bar.rotationId &&
+                                  (bar.kind === 'leg' || bar.kind === 'turnaround')));
+
+                            if (!isInteractive) {
+                              return (
+                                <div
+                                  key={bar.id}
+                                  data-testid={`gantt-bg-${bar.kind}-${bar.id}`}
+                                  title={`${bar.label} (${bar.rotationId})`}
+                                  className={`pointer-events-none absolute top-0.5 bottom-0.5 flex items-center overflow-hidden rounded-[3px] px-1 text-[9px] font-medium whitespace-nowrap ${ganttBarToneClass(
+                                    bar.kind,
+                                    bar.source,
+                                    bar.isThroughGroup,
+                                    false,
+                                  )}`}
+                                  style={{ left: `${leftPct.toFixed(2)}%`, width: `${widthPct.toFixed(2)}%` }}
+                                >
+                                  <span className="truncate opacity-80">{bar.label}</span>
+                                </div>
+                              );
+                            }
+
                             return (
-                              <div
+                              <button
                                 key={bar.id}
+                                type="button"
+                                data-testid={`gantt-block-${bar.id}`}
+                                aria-pressed={isSelected}
                                 title={`${bar.label} (${bar.rotationId})`}
-                                className={`absolute top-0.5 bottom-0.5 flex items-center overflow-hidden rounded-[3px] px-1 text-[10px] font-semibold whitespace-nowrap ${
-                                  bar.kind === 'leg'
-                                    ? 'bg-[var(--accent)] text-[var(--accent-on)]'
-                                    : 'bg-[var(--status-warning)]/70 text-[#121212]'
-                                }`}
+                                onClick={() => {
+                                  setSelectedGanttBlockId((curr) =>
+                                    curr === bar.id ? null : bar.id,
+                                  );
+                                }}
+                                className={`absolute top-0.5 bottom-0.5 flex cursor-pointer items-center overflow-hidden rounded-[3px] px-1 text-left text-[10px] font-semibold whitespace-nowrap transition focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${ganttBarToneClass(
+                                  bar.kind,
+                                  bar.source,
+                                  bar.isThroughGroup,
+                                  isSelected,
+                                )}`}
                                 style={{ left: `${leftPct.toFixed(2)}%`, width: `${widthPct.toFixed(2)}%` }}
                               >
                                 <span className="truncate">{bar.label}</span>
-                              </div>
+                              </button>
                             );
                           })}
                         </div>
                       </div>
                     );
                   })}
-                  <div className="mt-2 flex items-center gap-4 text-[11px] text-[var(--text-secondary)]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--accent)]" />
-                      {t('common:routes.ganttLegendLeg')}
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--status-warning)]/80" />
-                      {t('common:routes.ganttLegendTurn')}
-                    </span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 overflow-x-auto" data-testid="aircraft-gantt-continuous">
+                <div className="min-w-[680px]">
+                  <div className="mb-1 grid grid-cols-7 text-[10px] font-medium text-[var(--text-secondary)]">
+                    {DAY_KEYS.map((dayKey) => (
+                      <div key={dayKey} className="border-l border-[var(--border-subtle)]/70 pl-1">
+                        {t(`common:time.daysShort.${dayKey}`)} 00:00
+                      </div>
+                    ))}
+                  </div>
+                  <div className="relative h-12 w-full overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
+                    {[1, 2, 3, 4, 5, 6].map((d) => (
+                      <div
+                        key={d}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute top-0 bottom-0 border-l border-[var(--border-subtle)]/50"
+                        style={{ left: `${((d / 7) * 100).toFixed(4)}%` }}
+                      />
+                    ))}
+                    {ganttLayout.continuousBars.map((bar) => {
+                      const leftPct = (bar.startWeekMin / 10_080) * 100;
+                      const widthPct = Math.max(0.35, ((bar.endWeekMin - bar.startWeekMin) / 10_080) * 100);
+                      const isInteractive =
+                        bar.kind === 'leg' ||
+                        bar.kind === 'turnaround' ||
+                        bar.kind === 'frozen' ||
+                        bar.kind === 'pending';
+                      const isSelected =
+                        selectedGanttBar !== null &&
+                        selectedGanttBar.rotationId === bar.rotationId &&
+                        (bar.kind === 'leg' || bar.kind === 'turnaround');
+
+                      if (!isInteractive) {
+                        return (
+                          <div
+                            key={bar.id}
+                            title={`${bar.label} (${bar.rotationId})`}
+                            className={`pointer-events-none absolute top-1 bottom-1 flex items-center overflow-hidden rounded-[3px] px-1 text-[9px] font-medium whitespace-nowrap ${ganttBarToneClass(
+                              bar.kind,
+                              bar.source,
+                              bar.isThroughGroup,
+                              false,
+                            )}`}
+                            style={{ left: `${leftPct.toFixed(3)}%`, width: `${widthPct.toFixed(3)}%` }}
+                          >
+                            <span className="truncate opacity-80">{bar.label}</span>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <button
+                          key={bar.id}
+                          type="button"
+                          data-testid={`gantt-continuous-block-${bar.id}`}
+                          aria-pressed={isSelected}
+                          title={`${bar.label} (${bar.rotationId})`}
+                          onClick={() => {
+                            setSelectedGanttBlockId((curr) => (curr === bar.id ? null : bar.id));
+                          }}
+                          className={`absolute top-1 bottom-1 flex cursor-pointer items-center overflow-hidden rounded-[3px] px-1 text-left text-[10px] font-semibold whitespace-nowrap transition focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${ganttBarToneClass(
+                            bar.kind,
+                            bar.source,
+                            bar.isThroughGroup,
+                            isSelected,
+                          )}`}
+                          style={{ left: `${leftPct.toFixed(3)}%`, width: `${widthPct.toFixed(3)}%` }}
+                        >
+                          <span className="truncate">{bar.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
             )}
+
+            {/* Block Legend */}
+            {ganttLayout.bars.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--accent)]" />
+                  {t('common:routes.ganttLegendLeg')}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] border-b-2 border-[#65B88A] bg-[var(--accent)]" />
+                  {t('common:routes.timetableLegendThrough')}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--status-warning)]/80" />
+                  {t('common:routes.ganttLegendTurn')}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] border border-dashed border-[#65B88A] bg-[#65B88A]/20" />
+                  {t('common:routes.timetableLegendMaint')}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] bg-[var(--bg-surface-elevated)]" />
+                  {t('common:routes.timetableLegendIdle')}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] border border-[#DF7474] bg-[#DF7474]/30" />
+                  {t('common:routes.timetableLegendFrozen')}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-3 rounded-[2px] border border-dashed border-[#80B5E0] bg-[#80B5E0]/25" />
+                  {t('common:routes.timetableLegendPending')}
+                </span>
+              </div>
+            )}
+
+            {/* Selected Block Inspector & Draft-Only Time Nudges (-60 / -15 / +15 / +60 min) */}
+            <div
+              data-testid="timetable-nudge-bar"
+              className="mt-3 space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  {selectedGanttBar ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        data-testid="timetable-selected-block-label"
+                        className="font-semibold text-[var(--text-primary)]"
+                      >
+                        {t('common:routes.timetableSelectedBlockTitle', {
+                          label: selectedGanttBar.label,
+                          rotationId: selectedGanttBar.rotationId,
+                        })}
+                      </span>
+                      {selectedGanttBar.isThroughGroup && (
+                        <StatusBadge tone="success" label={t('common:routes.timetableThroughBadge')} />
+                      )}
+                      <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                        {t('common:routes.timetableBlockMeta', {
+                          block: selectedGanttBar.blockMinutes ?? 0,
+                          dwell: selectedGanttBar.dwellMinutes ?? 0,
+                          source: selectedGanttBar.source,
+                        })}
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      {t('common:routes.timetableSelectBlockHint')}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    {t('common:routes.timetableDraftNudgeLabel')}
+                  </span>
+                  {([-60, -15, 15, 60] as const).map((delta) => (
+                    <button
+                      key={delta}
+                      type="button"
+                      data-testid={`timetable-nudge-${delta > 0 ? `+${String(delta)}` : String(delta)}`}
+                      onClick={() => {
+                        handleDraftTimeNudge(delta);
+                      }}
+                      className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
+                    >
+                      {delta > 0 ? `+${String(delta)}m` : `${String(delta)}m`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                {t('common:routes.timetableNudgeDraftNote')}
+              </p>
+            </div>
 
             {/* Auto-Space Proposal Review Card (never silently applies!) */}
             {proposal && (
@@ -2501,6 +2953,26 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 {t('common:routes.derivedTimesSummary', derivedSampleTimes)}
               </p>
             )}
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span data-testid="timetable-requested-week">
+                <StatusBadge
+                  tone={resolvedEffectiveMinute < defaultSafeEffective ? 'warning' : 'info'}
+                  label={t('common:routes.timetableRequestedWeek', {
+                    week: formatWeekNumber(resolvedEffectiveMinute),
+                    minute: resolvedEffectiveMinute,
+                  })}
+                />
+              </span>
+              <span data-testid="timetable-earliest-safe-week">
+                <StatusBadge
+                  tone="success"
+                  label={t('common:routes.timetableEarliestSafeWeek', {
+                    week: formatWeekNumber(defaultSafeEffective),
+                    minute: defaultSafeEffective,
+                  })}
+                />
+              </span>
+            </div>
             <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
               {t('common:routes.effectiveDefaultHint', {
                 minute: defaultSafeEffective,

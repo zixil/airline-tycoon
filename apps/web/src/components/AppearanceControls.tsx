@@ -156,6 +156,41 @@ export function AppearanceControls({ locale, onChangeLocale }: AppearanceControl
           </div>
         </div>
 
+        {/* Live Density & Surface Preview */}
+        <div
+          data-testid="appearance-density-preview"
+          className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-xs"
+        >
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+            <span className="font-medium">{t('appearance.densityPreviewTitle')}</span>
+            <span className="font-mono text-[var(--accent)]">
+              {t('appearance.densityPreviewActive', {
+                density: t(`appearance.densities.${density}`),
+              })}
+            </span>
+          </div>
+          <div className="divide-y divide-[var(--border-subtle)]/60 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] font-mono text-[11px]">
+            <div
+              className={`flex items-center justify-between px-2.5 ${
+                density === 'compact' ? 'py-1.5' : 'py-2.5'
+              }`}
+            >
+              <span className="text-[var(--text-primary)]">{t('appearance.densityPreviewRowA')}</span>
+              <span className="text-[var(--status-positive)] tabular-nums">+$14,250.00</span>
+            </div>
+            <div
+              className={`flex items-center justify-between px-2.5 ${
+                density === 'compact' ? 'py-1.5' : 'py-2.5'
+              }`}
+            >
+              <span className="text-[var(--text-secondary)]">{t('appearance.densityPreviewRowB')}</span>
+              <span className="rounded-[3px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                {t('appearance.themeGraphiteBadge')}
+              </span>
+            </div>
+          </div>
+        </div>
+
         <p className="text-xs text-[var(--text-secondary)]">{t('settings.languageHint')}</p>
       </div>
     </PanelCard>

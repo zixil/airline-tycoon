@@ -6,7 +6,7 @@ import {
   type OfferId,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useMemo, useRef, useState } from 'react';
+import { Fragment, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -43,6 +43,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
     return map;
   }, [airportsQuery.data?.airports]);
   const [notice, setNotice] = useState<string | null>(null);
+  const [expandedRivalId, setExpandedRivalId] = useState<string | null>(null);
   const batchSeqRef = useRef(0);
 
   const airlineNameById = useMemo(() => {
@@ -58,17 +59,33 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
     const map = new Map<
       string,
       {
+        readonly weekIndex: number;
         readonly completedOdTrips: string;
         readonly marketShareBps: number | null;
+        readonly marketShareByOdBps: Readonly<Record<string, number>>;
         readonly flightsCompleted: number;
+        readonly serviceTraffic: readonly {
+          readonly serviceId: string;
+          readonly originId: string;
+          readonly destinationId: string;
+          readonly departures: number;
+          readonly offeredSeats: string;
+          readonly boardedPassengers: string;
+          readonly loadFactorBps: number | null;
+        }[];
       }
     >();
     const list = reportsQuery.data?.rivalPublicReports ?? [];
     for (const r of list) {
+      const prev = map.get(r.airlineId);
+      if (prev && prev.weekIndex > r.weekIndex) continue;
       map.set(r.airlineId, {
+        weekIndex: r.weekIndex,
         completedOdTrips: r.completedOdTrips,
         marketShareBps: r.marketShareBps,
+        marketShareByOdBps: r.marketShareByOdBps,
         flightsCompleted: r.flightsCompleted,
+        serviceTraffic: r.serviceTraffic ?? [],
       });
     }
     return map;
@@ -229,11 +246,14 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                             })}
                           </span>
                           {p.effectiveUntilMinute !== null && (
-                            <span className="text-[#EDD49F]">
-                              {t('rivals.endingAtLabel', {
-                                week: formatWeekNumber(p.effectiveUntilMinute),
-                              })}
-                            </span>
+                            <>
+                              <span className="text-[#EDD49F]">
+                                {t('rivals.endingAtLabel', {
+                                  week: formatWeekNumber(p.effectiveUntilMinute),
+                                })}
+                              </span>
+                              <StatusBadge tone="info" label={t('rivals.grandfatheringBadge')} />
+                            </>
                           )}
                         </div>
                       </div>
@@ -384,11 +404,30 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                   const incoming = incomingOfferByFromId.get(rival.id);
                   const outgoing = outgoingOfferByToId.get(rival.id);
                   const rivalAtCap = effectiveCap <= 0 || rival.activePartnerCount >= effectiveCap;
+                  const isExpanded = expandedRivalId === rival.id;
+                  const topOdShares = pub
+                    ? Object.entries(pub.marketShareByOdBps)
+                        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                        .slice(0, 6)
+                    : [];
 
                   return (
-                    <tr key={rival.id} data-testid={`rival-row-${rival.id}`}>
+                    <Fragment key={rival.id}>
+                    <tr data-testid={`rival-row-${rival.id}`}>
                       <td className="py-2 pr-3 font-medium text-[var(--text-primary)]">
-                        {rival.name}
+                        <div>{rival.name}</div>
+                        <button
+                          type="button"
+                          data-testid={`rival-toggle-traffic-${rival.id}`}
+                          onClick={() => {
+                            setExpandedRivalId((curr) => (curr === rival.id ? null : rival.id));
+                          }}
+                          className="mt-0.5 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                        >
+                          {isExpanded
+                            ? t('rivals.publicTrafficHideAction')
+                            : t('rivals.publicTrafficExpandAction')}
+                        </button>
                       </td>
                       <td className="py-2 pr-3" data-testid={`rival-bases-${rival.id}`}>
                         <div className="flex flex-wrap gap-1">
@@ -426,13 +465,13 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                         {rival.activePartnerCount} / {effectiveCap}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
-                        {pub ? formatIntegerCount(pub.completedOdTrips, locale) : '0'}
+                        {pub ? formatIntegerCount(pub.completedOdTrips, locale) : '—'}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {pub ? formatBpsPercent(pub.marketShareBps, locale) : '—'}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
-                        {pub?.flightsCompleted ?? 0}
+                        {pub ? pub.flightsCompleted : '—'}
                       </td>
                       <td className="py-2">
                         {existingPartner ? (
@@ -479,6 +518,88 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                         )}
                       </td>
                     </tr>
+                    {isExpanded && (
+                      <tr data-testid={`rival-public-detail-${rival.id}`}>
+                        <td
+                          colSpan={10}
+                          className="bg-[var(--bg-workspace)] px-3 py-3 text-xs"
+                        >
+                          <div className="space-y-3">
+                            <div>
+                              <div className="mb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                                {t('rivals.publicTopOdSharesLabel')}
+                              </div>
+                              {topOdShares.length === 0 ? (
+                                <p className="text-[11px] text-[var(--text-secondary)]">
+                                  {t('rivals.noOdSharesYet')}
+                                </p>
+                              ) : (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {topOdShares.map(([odKey, shareBps]) => {
+                                    const [oId, dId] = odKey.split(':');
+                                    const oCode = (oId && airportCodeById.get(oId)) ?? oId ?? '';
+                                    const dCode = (dId && airportCodeById.get(dId)) ?? dId ?? '';
+                                    return (
+                                      <span
+                                        key={odKey}
+                                        className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] tabular-nums"
+                                      >
+                                        {oCode}→{dCode}: {formatBpsPercent(shareBps, locale)}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            <div>
+                              <div className="mb-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                                {t('rivals.publicTrafficTitle')}
+                              </div>
+                              {!pub || pub.serviceTraffic.length === 0 ? (
+                                <p className="text-[11px] text-[var(--text-secondary)]">
+                                  {t('rivals.publicTrafficEmpty')}
+                                </p>
+                              ) : (
+                                <div className="max-h-48 overflow-auto">
+                                  <table className="w-full text-left text-[11px]">
+                                    <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                                      <tr>
+                                        <th className="py-1 pr-3">{t('rivals.colTrafficRoute')}</th>
+                                        <th className="py-1 pr-3">{t('rivals.colTrafficDepartures')}</th>
+                                        <th className="py-1 pr-3">{t('rivals.colTrafficPax')}</th>
+                                        <th className="py-1">{t('rivals.colTrafficLf')}</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[var(--border-subtle)]/50 font-mono tabular-nums">
+                                      {pub.serviceTraffic.map((st) => (
+                                        <tr key={st.serviceId}>
+                                          <td className="py-1 pr-3 text-[var(--text-primary)]">
+                                            {airportCodeById.get(st.originId) ?? st.originId} →{' '}
+                                            {airportCodeById.get(st.destinationId) ?? st.destinationId}
+                                          </td>
+                                          <td className="py-1 pr-3 text-[var(--text-secondary)]">
+                                            {st.departures}
+                                          </td>
+                                          <td className="py-1 pr-3 text-[var(--text-primary)]">
+                                            {formatIntegerCount(st.boardedPassengers, locale)} /{' '}
+                                            {formatIntegerCount(st.offeredSeats, locale)}
+                                          </td>
+                                          <td className="py-1 text-[var(--text-primary)]">
+                                            {formatBpsPercent(st.loadFactorBps, locale)}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })}
               </tbody>

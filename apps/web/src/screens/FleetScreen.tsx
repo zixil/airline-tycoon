@@ -24,6 +24,7 @@ import {
   useAmendCommandBatchMutation,
   useFleetQuery,
   usePlanProjectionQuery,
+  useRoutesQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
 import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
@@ -35,7 +36,9 @@ import { isAirportOperationalForBase } from '../components/airportSearch.js';
 import { CabinConfiguratorModal } from '../components/CabinConfiguratorModal.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
+  formatBpsPercent,
   formatDecimalCentsString,
+  formatDistanceKm,
   formatIntegerCount,
   formatWeekNumber,
   parseDecimalBigInt,
@@ -48,6 +51,15 @@ import {
   compilePendingAircraftBatchAmendment,
   computeEligibleBaseIdsForPlan,
 } from './pendingPlanCompiler.js';
+import {
+  computeAircraftScheduledUtilization,
+  estimateBlockMinutes,
+  estimateDistanceMeters,
+} from './scheduleHelpers.js';
+import {
+  evaluateAircraftOperationalEligibility,
+  type AircraftActionBlockerCode,
+} from './workspaceMetrics.js';
 
 export interface FleetScreenProps {
   readonly world: WorldSummaryResponse;
@@ -87,6 +99,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   const [baseAirportId, setBaseAirportId] = useState<string>(
     ownedBaseIds[0] ?? world.player.homeAirportId,
   );
+  const [inspectedTypeId, setInspectedTypeId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
@@ -198,6 +211,27 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   );
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
 
+  const inspectedAircraft = useMemo(() => {
+    if (inspectedTypeId) {
+      const found = aircraftTypes.find((ac) => ac.id === inspectedTypeId);
+      if (found) return found;
+    }
+    return aircraftTypes[0] ?? null;
+  }, [aircraftTypes, inspectedTypeId]);
+
+  const deliveryBaseAirport = useMemo(
+    () => airports.find((ap) => ap.id === effectiveDeliveryBaseId) ?? null,
+    [airports, effectiveDeliveryBaseId],
+  );
+
+  const handleInspectAircraft = useCallback((acType: AircraftTypeFixture) => {
+    setInspectedTypeId(acType.id);
+  }, []);
+
+  const availableCashCents = parseDecimalBigInt(
+    planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents,
+  );
+
   const deliveryEligibilityResults = useMemo<{
     readonly eligible: AirportEligibilityResult;
     readonly zeroCapacity: AirportEligibilityResult;
@@ -249,6 +283,226 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
         >
           {notice}
         </div>
+      )}
+
+      {inspectedAircraft && (
+        <PanelCard
+          title={t('common:fleet.inspectorTitle')}
+          testId="aircraft-inspector-panel"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {inspectedAircraft.icaoTypeCode && (
+                <StatusBadge tone="info" label={inspectedAircraft.icaoTypeCode} />
+              )}
+              {inspectedAircraft.highPlateauCertified && (
+                <StatusBadge tone="info" label={t('common:fleet.highPlateauCertifiedShort')} />
+              )}
+              <button
+                type="button"
+                data-testid="aircraft-inspector-buy-btn"
+                disabled={submitMutation.isPending}
+                onClick={() => {
+                  handleBuyAircraft(inspectedAircraft);
+                }}
+                className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold disabled:opacity-50"
+              >
+                {submitMutation.isPending
+                  ? t('common:fleet.buying')
+                  : t('common:fleet.buyAction')}
+              </button>
+            </div>
+          }
+        >
+          {(() => {
+            const realAc = hasRealAircraftPhysics(inspectedAircraft) ? inspectedAircraft : null;
+            const purchaseCents = parseDecimalBigInt(inspectedAircraft.purchasePriceCents);
+            const cashRemainingCents = availableCashCents - purchaseCents;
+            const hourlyTotal =
+              inspectedAircraft.crewCentsPerBlockHour +
+              inspectedAircraft.maintenanceCentsPerBlockHour;
+            const baseCompat = deliveryBaseAirport
+              ? checkBaseAirportAircraftCompatibility(deliveryBaseAirport, inspectedAircraft)
+              : null;
+
+            return (
+              <div className="space-y-3 text-xs">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div>
+                    <span
+                      data-testid="aircraft-inspector-name"
+                      className="text-sm font-semibold text-[var(--text-primary)]"
+                    >
+                      {inspectedAircraft.name}
+                    </span>
+                    <span className="ml-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                      {inspectedAircraft.manufacturer}
+                      {inspectedAircraft.family ? ` · ${inspectedAircraft.family}` : ''} ·{' '}
+                      {inspectedAircraft.modelCode}
+                      {inspectedAircraft.introYear ? ` · ${String(inspectedAircraft.introYear)}` : ''}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    {t('common:fleet.inspectorHint')}
+                  </span>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-3">
+                  {/* Cabin & Structural Mass */}
+                  <div className="space-y-1 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      {t('common:fleet.inspectorCabinMassTitle')}
+                    </div>
+                    {realAc ? (
+                      <>
+                        <div className="font-mono text-[var(--text-primary)] tabular-nums">
+                          {t('common:fleet.inspectorSeatsDefaultMax', {
+                            defaultSeats: formatIntegerCount(realAc.economySeats, locale),
+                            maxExit: formatIntegerCount(realAc.maxExitSeats, locale),
+                          })}
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                          {t('common:fleet.inspectorCabinDims', {
+                            lengthCm: formatIntegerCount(realAc.cabinLengthCm, locale),
+                            widthCm: formatIntegerCount(realAc.cabinWidthCm, locale),
+                            aisles: realAc.aisleCount,
+                            abreast: realAc.standardEconomyAbreast,
+                          })}
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--text-primary)] tabular-nums">
+                          {t('common:fleet.inspectorMassSpec', {
+                            oew: formatIntegerCount(realAc.operatingEmptyWeightKg, locale),
+                            mzfw: formatIntegerCount(realAc.maxZeroFuelWeightKg, locale),
+                            mtow: formatIntegerCount(realAc.maxTakeoffWeightKg, locale),
+                          })}
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                          {t('common:fleet.inspectorMaxFuel', {
+                            fuel: formatIntegerCount(realAc.maxFuelCapacityKg, locale),
+                          })}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="font-mono text-[var(--text-primary)] tabular-nums">
+                          {t('common:fleet.configuredSeatsSummary', {
+                            seats: formatIntegerCount(inspectedAircraft.economySeats, locale),
+                          })}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">
+                          {t('common:fleet.inspectorNoDataLegacy')}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Range & Sea-Level Airfield Specs */}
+                  <div className="space-y-1 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      {t('common:fleet.inspectorAirfieldRangeTitle')}
+                    </div>
+                    <div className="font-mono text-[var(--text-primary)] tabular-nums">
+                      {formatDistanceKm(inspectedAircraft.rangeMeters, locale)}
+                      {inspectedAircraft.maxFuelRangeMeters !== undefined
+                        ? ` · ${t('common:fleet.maxFuelRangeShort', {
+                            range: formatDistanceKm(inspectedAircraft.maxFuelRangeMeters, locale),
+                          })}`
+                        : ''}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--text-primary)] tabular-nums">
+                      {inspectedAircraft.takeoffRunwayMtowSlMeters !== undefined &&
+                      inspectedAircraft.landingRunwayMlwSlMeters !== undefined
+                        ? t('common:fleet.inspectorRunwaysSl', {
+                            to: formatIntegerCount(
+                              inspectedAircraft.takeoffRunwayMtowSlMeters,
+                              locale,
+                            ),
+                            ldg: formatIntegerCount(
+                              inspectedAircraft.landingRunwayMlwSlMeters,
+                              locale,
+                            ),
+                          })
+                        : t('common:fleet.inspectorMinRunway', {
+                            meters: formatIntegerCount(
+                              inspectedAircraft.minRunwayLengthMeters,
+                              locale,
+                            ),
+                          })}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-secondary)]">
+                      {inspectedAircraft.highPlateauCertified
+                        ? t('common:fleet.inspectorPlateauNoteCertified')
+                        : t('common:fleet.inspectorPlateauNoteUncertified')}
+                    </div>
+                    {deliveryBaseAirport && baseCompat && (
+                      <div
+                        className={`text-[11px] font-medium ${
+                          baseCompat.compatible
+                            ? 'text-[var(--status-positive)]'
+                            : 'text-[var(--status-warning)]'
+                        }`}
+                      >
+                        {baseCompat.compatible
+                          ? t('common:fleet.inspectorBaseCompatOk', {
+                              iata: deliveryBaseAirport.iataCode,
+                              runway: formatIntegerCount(
+                                deliveryBaseAirport.longestRunwayMeters,
+                                locale,
+                              ),
+                            })
+                          : t('common:fleet.inspectorBaseCompatWarn', {
+                              iata: deliveryBaseAirport.iataCode,
+                              runway: formatIntegerCount(
+                                deliveryBaseAirport.longestRunwayMeters,
+                                locale,
+                              ),
+                            })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Acquisition & Operating Cost */}
+                  <div className="space-y-1 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      {t('common:fleet.inspectorEconomicsTitle')}
+                    </div>
+                    <div className="font-mono text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                      {formatDecimalCentsString(inspectedAircraft.purchasePriceCents, locale)}
+                    </div>
+                    <div
+                      data-testid="aircraft-inspector-cash-after"
+                      className={`font-mono text-[11px] font-medium tabular-nums ${
+                        cashRemainingCents >= 0n
+                          ? 'text-[var(--status-positive)]'
+                          : 'text-[var(--status-negative)]'
+                      }`}
+                    >
+                      {t('common:fleet.inspectorCashAfterPurchase', {
+                        amount: formatDecimalCentsString(cashRemainingCents, locale),
+                      })}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--text-primary)] tabular-nums">
+                      {formatDecimalCentsString(hourlyTotal, locale)} / hr (
+                      {t('common:fleet.inspectorHourlyBreakdown', {
+                        crew: formatDecimalCentsString(
+                          inspectedAircraft.crewCentsPerBlockHour,
+                          locale,
+                        ),
+                        maint: formatDecimalCentsString(
+                          inspectedAircraft.maintenanceCentsPerBlockHour,
+                          locale,
+                        ),
+                      })}
+                      )
+                    </div>
+                    <div className="text-[10px] text-[var(--text-secondary)]">
+                      {t('common:fleet.inspectorCatalogEstimateNote')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+        </PanelCard>
       )}
 
       <PanelCard
@@ -328,8 +582,10 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
             aircraftTypes={aircraftTypes}
             locale={locale}
             actionMode="buy"
+            inspectedTypeId={inspectedAircraft?.id ?? null}
             actionPending={submitMutation.isPending}
             onAction={handleBuyAircraft}
+            onInspect={handleInspectAircraft}
           />
         )}
       </PanelCard>
@@ -380,6 +636,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
+  const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
     world.worldId,
     world.stateVersion,
@@ -819,6 +1076,69 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     }
     return map;
   }, [airports]);
+
+  const ownServiceById = useMemo(() => {
+    const map = new Map<string, { readonly originId: string; readonly destinationId: string }>();
+    for (const svc of routesQuery.data?.services ?? []) {
+      map.set(svc.id, { originId: svc.originId, destinationId: svc.destinationId });
+    }
+    for (const svc of planProjectionQuery.data?.plannedServices ?? []) {
+      if (!map.has(svc.id)) {
+        map.set(svc.id, { originId: svc.originId, destinationId: svc.destinationId });
+      }
+    }
+    return map;
+  }, [planProjectionQuery.data?.plannedServices, routesQuery.data?.services]);
+
+  const computeBlockMapForType = useCallback(
+    (acType: AircraftTypeFixture | undefined): ReadonlyMap<string, number> => {
+      const cruiseKmh = acType?.cruiseKmh ?? 820;
+      const map = new Map<string, number>();
+      for (const [svcId, pair] of ownServiceById.entries()) {
+        const orig = airportById.get(pair.originId);
+        const dest = airportById.get(pair.destinationId);
+        if (orig && dest) {
+          map.set(svcId, estimateBlockMinutes(estimateDistanceMeters(orig, dest), cruiseKmh));
+        }
+      }
+      return map;
+    },
+    [airportById, ownServiceById],
+  );
+
+  const translateSellBlocker = (
+    code: AircraftActionBlockerCode,
+    retirementEffectiveMinute: number | null,
+  ): string => {
+    switch (code) {
+      case 'retiring':
+        return t('common:fleet.blockerSellRetiring', {
+          week: formatWeekNumber(retirementEffectiveMinute ?? world.simMinute),
+        });
+      case 'airborne':
+        return t('common:fleet.blockerSellAirborne');
+      case 'pending_rebase':
+        return t('common:fleet.blockerSellPendingRebase');
+      case 'frozen_or_booked':
+        return t('common:fleet.blockerSellCommitments');
+      case 'assigned_schedule':
+        return t('common:fleet.blockerSellSchedule');
+    }
+  };
+
+  const translateReconfigBlocker = (code: AircraftActionBlockerCode): string => {
+    switch (code) {
+      case 'retiring':
+        return t('common:fleet.blockerReconfigRetiring');
+      case 'airborne':
+        return t('common:fleet.blockerReconfigAirborne');
+      case 'assigned_schedule':
+        return t('common:fleet.blockerReconfigSchedule');
+      case 'frozen_or_booked':
+      case 'pending_rebase':
+        return t('common:fleet.blockerReconfigCommitments');
+    }
+  };
 
   const plannedFleet = useMemo(
     () => planProjectionQuery.data?.plannedFleet ?? [],
@@ -1325,6 +1645,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                   <th className="py-2 pr-3">{t('common:fleet.colModel')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colCabin')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colBase')}</th>
+                  <th className="py-2 pr-3">{t('common:fleet.colUtilization')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colAge')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colLifecycle')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colSafeTransition')}</th>
@@ -1349,36 +1670,21 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                       : null;
 
                   const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
-                  const orderedRevs = [
-                    ...(ac.activeRevision ? [ac.activeRevision] : []),
-                    ...ac.pendingRevisions,
-                  ].sort((a, b) => a.effectiveFromMinute - b.effectiveFromMinute);
-                  let governingAtBoundary: (typeof orderedRevs)[number] | null = null;
-                  let hasFutureRotations = false;
-                  for (const rev of orderedRevs) {
-                    if (rev.effectiveFromMinute <= nextBoundary) {
-                      governingAtBoundary = rev;
-                    } else if (rev.rotations.length > 0) {
-                      hasFutureRotations = true;
-                    }
-                  }
-                  const hasAssignedRotations =
-                    Boolean(governingAtBoundary && governingAtBoundary.rotations.length > 0) ||
-                    hasFutureRotations;
-                  const hasAirborne = ac.inFlightOccurrenceId !== null;
-                  const hasGroundBlock = ac.groundOccupancyUntilMinute > nextBoundary;
-                  const hasFrozenOrBookedOcc = ac.nextOccurrences.some(
-                    (o) =>
-                      (o.departureMinute < nextBoundary && o.arrivalMinute > nextBoundary) ||
-                      ((o.frozen || (o.reservedSeats ?? 0) > 0) &&
-                        (o.departureMinute >= nextBoundary || o.arrivalMinute >= nextBoundary)),
-                  );
-                  const earliestSafe = ac.earliestUnfrozenTransitionMinute ?? nextBoundary;
-                  const canClearAtBoundary =
-                    earliestSafe <= nextBoundary &&
-                    !hasAirborne &&
-                    !hasGroundBlock &&
-                    !hasFrozenOrBookedOcc;
+                  const opEligibility = evaluateAircraftOperationalEligibility(ac, nextBoundary);
+                  const {
+                    hasAssignedRotations,
+                    hasAirborne,
+                    hasGroundBlock,
+                    hasFrozenOrBookedOcc,
+                    canClearAtBoundary,
+                  } = opEligibility;
+                  const blockMap = computeBlockMapForType(acType);
+                  const scheduledUtil = computeAircraftScheduledUtilization({
+                    rotations: ac.activeRevision?.rotations ?? [],
+                    blockMinutesByServiceId: blockMap,
+                    fallbackBlockMinutes: 90,
+                    minTurnaroundMinutes: acType?.turnaroundMinutes ?? 45,
+                  });
 
                   const pendingRebaseTargetAirport = ac.pendingRebase
                     ? airportById.get(ac.pendingRebase.newBaseId)
@@ -1508,14 +1814,25 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                         )}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)]">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <StatusBadge
-                            tone="info"
-                            label={baseAirport ? baseAirport.iataCode : ac.maintenanceBaseId}
-                          />
-                          <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                            / {currentAirport ? currentAirport.iataCode : ac.currentAirportId}
-                          </span>
+                        <div className="space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] text-[var(--text-secondary)]">
+                              {t('common:fleet.maintenanceBaseLabel')}:
+                            </span>
+                            <StatusBadge
+                              tone="info"
+                              label={baseAirport ? baseAirport.iataCode : ac.maintenanceBaseId}
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <span>{t('common:fleet.currentLocationLabel')}:</span>
+                            <span className="text-[var(--text-primary)]">
+                              {currentAirport ? currentAirport.iataCode : ac.currentAirportId}
+                            </span>
+                            {hasAirborne && (
+                              <StatusBadge tone="warning" label={t('common:fleet.inFlightTag')} />
+                            )}
+                          </div>
                         </div>
                         {ac.pendingRebase && (
                           <div className="mt-1" data-testid={`pending-rebase-badge-${ac.id}`}>
@@ -1528,6 +1845,33 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                               })}
                             />
                           </div>
+                        )}
+                      </td>
+                      <td
+                        className="py-2 pr-3 font-mono text-[var(--text-primary)] tabular-nums"
+                        data-testid={`fleet-utilization-${ac.id}`}
+                      >
+                        {scheduledUtil.totalOccupiedMinutes > 0 ? (
+                          <div className="space-y-1">
+                            <div>
+                              {t('common:fleet.utilizationSummary', {
+                                hours: (scheduledUtil.totalOccupiedMinutes / 60).toFixed(1),
+                                pct: formatBpsPercent(scheduledUtil.utilizationBps, locale),
+                              })}
+                            </div>
+                            <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[var(--bg-surface-elevated)]">
+                              <div
+                                className="h-full bg-[var(--accent)]"
+                                style={{
+                                  width: `${Math.min(100, scheduledUtil.utilizationBps / 100).toFixed(1)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-[var(--text-secondary)]">
+                            {t('common:fleet.utilizationIdle')}
+                          </span>
                         )}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
@@ -1544,6 +1888,13 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                           }
                           label={t(`common:lifecycle.${ac.lifecycle}`)}
                         />
+                        {ac.lifecycle === 'retiring' && ac.retirementEffectiveMinute !== null && (
+                          <div className="mt-1 font-mono text-[11px] text-[#EDD49F] tabular-nums">
+                            {t('common:fleet.retiringEffectiveWeek', {
+                              week: formatWeekNumber(ac.retirementEffectiveMinute),
+                            })}
+                          </div>
+                        )}
                         {ac.pendingRevisions.length > 0 && (
                           <div className="mt-1 text-[11px] text-[var(--accent)]">
                             {t('common:fleet.pendingRevisionsCount', {
@@ -1613,6 +1964,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                               )}
                               <button
                                 type="button"
+                                data-testid={`sell-aircraft-${ac.id}`}
                                 onClick={() => {
                                   void handleSellAircraft(ac);
                                 }}
@@ -1622,6 +1974,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                               </button>
                               <button
                                 type="button"
+                                data-testid={`retire-aircraft-${ac.id}`}
                                 onClick={() => {
                                   void handleRetireAircraft(ac);
                                 }}
@@ -1632,6 +1985,30 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                             </>
                           )}
                         </div>
+                        {(opEligibility.sellBlocker !== null ||
+                          (realType && opEligibility.reconfigureBlocker !== null)) && (
+                          <div
+                            data-testid={`fleet-eligibility-hints-${ac.id}`}
+                            className="mt-1 space-y-0.5 text-[11px] text-[#EDD49F]"
+                          >
+                            {opEligibility.sellBlocker && (
+                              <div>
+                                ▲{' '}
+                                {translateSellBlocker(
+                                  opEligibility.sellBlocker,
+                                  ac.retirementEffectiveMinute,
+                                )}
+                              </div>
+                            )}
+                            {realType &&
+                              opEligibility.reconfigureBlocker &&
+                              opEligibility.reconfigureBlocker !== opEligibility.sellBlocker && (
+                                <div>
+                                  ▲ {translateReconfigBlocker(opEligibility.reconfigureBlocker)}
+                                </div>
+                              )}
+                          </div>
+                        )}
                         {ownedBaseIds.length >= 2 && ac.lifecycle !== 'sold' && (
                           <div
                             className="mt-1.5 flex flex-wrap items-center gap-1.5"

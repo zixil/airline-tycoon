@@ -22,8 +22,10 @@ export interface AircraftMarketPickerProps {
   readonly locale: SupportedLocale;
   readonly actionMode: 'buy' | 'select';
   readonly selectedTypeId?: string | null;
+  readonly inspectedTypeId?: string | null;
   readonly actionPending?: boolean;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
+  readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
   readonly maxHeightClassName?: string;
 }
 
@@ -53,9 +55,11 @@ interface AircraftCatalogRowProps {
   readonly locale: SupportedLocale;
   readonly actionMode: 'buy' | 'select';
   readonly isSelected: boolean;
+  readonly isInspected: boolean;
   readonly actionPending: boolean;
   readonly labels: AircraftRowStaticLabels;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
+  readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
 }
 
 const AircraftCatalogRow = memo(function AircraftCatalogRow({
@@ -64,17 +68,30 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
   locale,
   actionMode,
   isSelected,
+  isInspected,
   actionPending,
   labels,
   onAction,
+  onInspect,
 }: AircraftCatalogRowProps) {
   const { t } = labels;
   const hourlyTotal = acType.crewCentsPerBlockHour + acType.maintenanceCentsPerBlockHour;
+  const highlighted = isSelected || isInspected;
 
   return (
     <tr
       data-testid={`aircraft-catalog-row-${acType.id}`}
-      className={isSelected ? 'h-14 bg-[var(--accent-soft)]' : 'h-14'}
+      data-inspected={isInspected ? 'true' : undefined}
+      onClick={
+        onInspect
+          ? () => {
+              onInspect(acType);
+            }
+          : undefined
+      }
+      className={`h-14 transition ${onInspect ? 'cursor-pointer hover:bg-[var(--bg-surface-hover)]' : ''} ${
+        highlighted ? 'bg-[var(--accent-soft)]' : ''
+      }`}
     >
       <td className="py-2 pr-3">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -191,7 +208,8 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
             type="button"
             data-testid={`buy-aircraft-${acType.id}`}
             disabled={actionPending}
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               onAction(acType);
             }}
             className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition disabled:opacity-50"
@@ -202,7 +220,8 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
           <button
             type="button"
             data-testid={`select-aircraft-${acType.id}`}
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               onAction(acType);
             }}
             className={`rounded-[4px] px-3 py-1 text-xs font-semibold transition ${
@@ -224,8 +243,10 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
   locale,
   actionMode,
   selectedTypeId,
+  inspectedTypeId,
   actionPending = false,
   onAction,
+  onInspect,
   maxHeightClassName = 'max-h-[540px]',
 }: AircraftMarketPickerProps) {
   const { t } = useTranslation('common');
@@ -508,9 +529,11 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
                   locale={locale}
                   actionMode={actionMode}
                   isSelected={selectedTypeId === acType.id}
+                  isInspected={inspectedTypeId === acType.id}
                   actionPending={actionPending}
                   labels={rowLabels}
                   onAction={onAction}
+                  {...(onInspect ? { onInspect } : {})}
                 />
               ))}
               {bottomSpacerHeight > 0 && (
