@@ -163,6 +163,16 @@ export type MapRouteFilter = 'all' | 'own' | 'rivals';
 
 export type TimeLockMode = 'departure' | 'arrival';
 export type DayPatternKind = 'daily' | 'weekday' | 'custom';
+export type WaveReferenceTimezone = 'origin_local' | 'utc';
+export type WeekdayFlags = readonly [
+  boolean,
+  boolean,
+  boolean,
+  boolean,
+  boolean,
+  boolean,
+  boolean,
+];
 export type RouteStructureMode = 'chain' | 'custom';
 export type RouteLoopPattern = 'out_and_back' | 'circular';
 export type TimetableTimezoneMode = 'utc' | 'base_local';
@@ -215,6 +225,76 @@ export interface ThroughDraftOverride {
   readonly fareDollars?: string;
 }
 
+export interface RotationWaveDraft {
+  readonly waveId: string;
+  readonly structureMode: RouteStructureMode;
+  readonly loopPattern: RouteLoopPattern;
+  readonly stopAirportIds: readonly string[];
+  readonly customLegs: readonly CustomDraftLeg[];
+  /** Per-leg post-arrival dwell minutes aligned with expanded physical legs (`0..M-1`). */
+  readonly legDwells: readonly number[];
+  readonly lockMode: TimeLockMode;
+  readonly referenceTimezone: WaveReferenceTimezone;
+  readonly lockedLocalHour: number;
+  readonly lockedLocalMinute: number;
+  /** Arbitrary 7-day weekday selection in `referenceTimezone` (0=Mon..6=Sun). */
+  readonly operatingDays: WeekdayFlags;
+  /** When true, editing Stop i dwell shifts downstream legs i+1..M; when false, absorbs slack at Stop i+1. */
+  readonly cascadeDwellChanges: boolean;
+}
+
+export type ScheduleHandoffSource =
+  | 'single_pair'
+  | 'routes_row'
+  | 'routes_header'
+  | 'aircraft_chip'
+  | 'create_service'
+  | 'airport_market'
+  | 'fleet_aircraft'
+  | 'fleet_planned'
+  | 'queued_plan';
+
+export interface ScheduleHandoffPair {
+  readonly airportAId: string;
+  readonly airportBId: string;
+  readonly directionFilter?: 'both' | 'A_TO_B' | 'B_TO_A';
+}
+
+export interface ScheduleHandoffIntent {
+  readonly handoffNonce: number;
+  readonly source: ScheduleHandoffSource;
+  readonly assignmentMode?: 'existing' | 'buy_and_schedule';
+  readonly aircraftId?: string;
+  readonly buyTypeId?: string;
+  readonly plannedBaseOverrideId?: string | null;
+  readonly serviceId?: string;
+  readonly preferredServiceIds?: readonly string[];
+  readonly pair?: ScheduleHandoffPair;
+  readonly stopAirportIds?: readonly string[];
+  readonly preferredBaseId?: string;
+  readonly loopPattern?: RouteLoopPattern;
+  readonly serviceOverrides?: Readonly<Record<string, ServiceDraftOverride>>;
+  readonly throughOverrides?: Readonly<Record<string, ThroughDraftOverride>>;
+}
+
+export interface SavedCorridorDraft {
+  readonly corridorId: string;
+  readonly stopAirportIds: readonly AirportId[];
+  readonly loopPattern: RouteLoopPattern;
+  readonly serviceOverrides: Readonly<Record<string, ServiceDraftOverride>>;
+  readonly throughOverrides: Readonly<Record<string, ThroughDraftOverride>>;
+}
+
+export interface MultiAircraftModalTarget {
+  readonly stopAirportIds: readonly AirportId[];
+  readonly loopPattern: RouteLoopPattern;
+  readonly serviceOverrides?: Readonly<Record<string, ServiceDraftOverride>>;
+  readonly throughOverrides?: Readonly<Record<string, ThroughDraftOverride>>;
+  readonly initialTargetDays?: WeekdayFlags;
+  readonly initialLocalHour?: number;
+  readonly initialLocalMinute?: number;
+}
+
 export interface RouteEditorDraftState {
   readonly assignmentMode: 'existing' | 'buy_and_schedule';
   readonly aircraftId: string;
@@ -224,6 +304,11 @@ export interface RouteEditorDraftState {
   readonly bundleEstablishBase: boolean;
   /** Optional pending-aircraft base override when editing a planned fleet member in Schedule. */
   readonly plannedBaseOverrideId: string | null;
+  /** Multi-rotation waves configured on the currently edited aircraft. */
+  readonly waves: readonly RotationWaveDraft[];
+  readonly activeWaveId: string;
+  /** Key of the aircraft whose existing schedule was last decompiled into `waves`. */
+  readonly hydratedAircraftKey: string;
   readonly structureMode: RouteStructureMode;
   readonly loopPattern: RouteLoopPattern;
   /** Ordered sequence of 2..5 stops starting from the aircraft base (in chain mode). */
@@ -238,7 +323,7 @@ export interface RouteEditorDraftState {
   readonly lockedLocalHour: number;
   readonly lockedLocalMinute: number;
   readonly dayPattern: DayPatternKind;
-  readonly customDays: readonly [boolean, boolean, boolean, boolean, boolean, boolean, boolean];
+  readonly customDays: WeekdayFlags;
   readonly dwellMinutes: number;
   readonly effectiveFromMinute: string;
 }
@@ -289,6 +374,9 @@ export interface AppUiState {
   readonly airportModalAirportId: AirportId | null;
   readonly routePairModalTarget: RoutePairModalTarget | null;
   readonly createServiceModalTarget: CreateServiceModalTarget | null;
+  readonly multiAircraftModalTarget: MultiAircraftModalTarget | null;
+  readonly pendingScheduleHandoff: ScheduleHandoffIntent | null;
+  readonly corridorDraftsByWorldId: Readonly<Record<string, readonly SavedCorridorDraft[]>>;
   readonly hoveredRoutePairKey: string | null;
   readonly theme: UiThemeId;
   readonly accentPreset: AccentPresetId;
@@ -327,6 +415,11 @@ export interface AppUiState {
   closeRoutePairModal: () => void;
   openCreateServiceModal: (target?: Partial<CreateServiceModalTarget>) => void;
   closeCreateServiceModal: () => void;
+  openMultiAircraftModal: (target: MultiAircraftModalTarget) => void;
+  closeMultiAircraftModal: () => void;
+  openScheduleWithIntent: (input: Omit<ScheduleHandoffIntent, 'handoffNonce'>) => void;
+  consumeScheduleHandoff: (handoffNonce: number) => void;
+  upsertWorldCorridorDraft: (worldId: WorldId, draft: SavedCorridorDraft) => void;
   setHoveredRoutePairKey: (pairKey: string | null) => void;
   setTheme: (theme: UiThemeId) => void;
   setAccentPreset: (preset: AccentPresetId) => void;
@@ -366,6 +459,37 @@ const DEFAULT_SETUP_DRAFT: SetupDraftState = {
   maxPartnersPerAirline: 3,
 };
 
+export const ALL_WEEKDAYS_ACTIVE: WeekdayFlags = [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+];
+
+export function createDefaultWaveDraft(
+  waveId = 'wave-1',
+  stopAirportIds: readonly string[] = [],
+  defaultDwellMinutes = 45,
+): RotationWaveDraft {
+  return {
+    waveId,
+    structureMode: 'chain',
+    loopPattern: 'out_and_back',
+    stopAirportIds: [...stopAirportIds],
+    customLegs: [],
+    legDwells: [defaultDwellMinutes, defaultDwellMinutes],
+    lockMode: 'departure',
+    referenceTimezone: 'origin_local',
+    lockedLocalHour: 8,
+    lockedLocalMinute: 0,
+    operatingDays: ALL_WEEKDAYS_ACTIVE,
+    cascadeDwellChanges: true,
+  };
+}
+
 const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   assignmentMode: 'existing',
   aircraftId: '',
@@ -374,6 +498,9 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   buyCabinConfig: null,
   bundleEstablishBase: false,
   plannedBaseOverrideId: null,
+  waves: [createDefaultWaveDraft('wave-1')],
+  activeWaveId: 'wave-1',
+  hydratedAircraftKey: '',
   structureMode: 'chain',
   loopPattern: 'out_and_back',
   stopAirportIds: [],
@@ -384,7 +511,7 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   lockedLocalHour: 8,
   lockedLocalMinute: 0,
   dayPattern: 'daily',
-  customDays: [true, true, true, true, true, true, true],
+  customDays: ALL_WEEKDAYS_ACTIVE,
   dwellMinutes: 45,
   effectiveFromMinute: '',
 };
@@ -398,7 +525,40 @@ const DEFAULT_AIRPORT_MARKET_FILTERS: AirportMarketFilterState = {
 };
 
 let mapPickSessionSeq = 1;
+let scheduleHandoffNonceSeq = 1;
 const MAX_RECENT_AIRPORTS = 10;
+
+function derivePatternFromOperatingDays(days: WeekdayFlags): DayPatternKind {
+  if (days.every(Boolean)) return 'daily';
+  if (
+    days[0] &&
+    days[1] &&
+    days[2] &&
+    days[3] &&
+    days[4] &&
+    !days[5] &&
+    !days[6]
+  ) {
+    return 'weekday';
+  }
+  return 'custom';
+}
+
+function resolveOperatingDaysFromLegacyPatch(
+  prevWave: RotationWaveDraft,
+  patch: Partial<RouteEditorDraftState>,
+): WeekdayFlags {
+  if (patch.customDays !== undefined) {
+    return patch.customDays;
+  }
+  if (patch.dayPattern === 'daily') {
+    return ALL_WEEKDAYS_ACTIVE;
+  }
+  if (patch.dayPattern === 'weekday') {
+    return [true, true, true, true, true, false, false];
+  }
+  return prevWave.operatingDays;
+}
 
 function appendRecentAirports(
   existing: readonly AirportId[],
@@ -446,6 +606,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   airportModalAirportId: null,
   routePairModalTarget: null,
   createServiceModalTarget: null,
+  multiAircraftModalTarget: null,
+  pendingScheduleHandoff: null,
+  corridorDraftsByWorldId: {},
   hoveredRoutePairKey: null,
   theme: readPersistedTheme(),
   accentPreset: readPersistedAccentPreset(),
@@ -483,10 +646,13 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       airportModalAirportId: null,
       routePairModalTarget: null,
       createServiceModalTarget: null,
+      multiAircraftModalTarget: null,
+      pendingScheduleHandoff: null,
       hoveredRoutePairKey: null,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
+      routeEditorDraft: DEFAULT_ROUTE_DRAFT,
     });
   },
   setSwitchingWorld: (isSwitchingWorld) => {
@@ -505,10 +671,14 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       airportModalAirportId: null,
       routePairModalTarget: null,
       createServiceModalTarget: null,
+      multiAircraftModalTarget: null,
+      pendingScheduleHandoff: null,
+      corridorDraftsByWorldId: {},
       hoveredRoutePairKey: null,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
+      routeEditorDraft: DEFAULT_ROUTE_DRAFT,
     });
   },
   setSelectedAirportId: (selectedAirportId) => {
@@ -565,6 +735,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       airportModalAirportId: airportId,
       routePairModalTarget: null,
       createServiceModalTarget: null,
+      multiAircraftModalTarget: null,
     });
   },
   closeAirportModal: () => {
@@ -576,6 +747,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     set({
       airportModalAirportId: null,
       createServiceModalTarget: null,
+      multiAircraftModalTarget: null,
       hoveredRoutePairKey: null,
       routePairModalTarget: {
         pairKey: buildGeographicPairKey(normA, normB),
@@ -591,6 +763,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     set({
       airportModalAirportId: null,
       routePairModalTarget: null,
+      multiAircraftModalTarget: null,
       createServiceModalTarget: {
         originId: target?.originId ?? null,
         destinationId: target?.destinationId ?? null,
@@ -599,6 +772,69 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   },
   closeCreateServiceModal: () => {
     set({ createServiceModalTarget: null });
+  },
+  openMultiAircraftModal: (target) => {
+    set({
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+      multiAircraftModalTarget: target,
+    });
+  },
+  closeMultiAircraftModal: () => {
+    set({ multiAircraftModalTarget: null });
+  },
+  openScheduleWithIntent: (input) => {
+    const nonce = scheduleHandoffNonceSeq++;
+    set((state) => ({
+      activeScreen: 'schedule',
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      createServiceModalTarget: null,
+      multiAircraftModalTarget: null,
+      pendingScheduleHandoff: {
+        ...input,
+        handoffNonce: nonce,
+      },
+      routeEditorDraft: {
+        ...state.routeEditorDraft,
+        ...(input.serviceOverrides !== undefined
+          ? {
+              serviceOverrides: {
+                ...state.routeEditorDraft.serviceOverrides,
+                ...input.serviceOverrides,
+              },
+            }
+          : {}),
+        ...(input.throughOverrides !== undefined
+          ? {
+              throughOverrides: {
+                ...state.routeEditorDraft.throughOverrides,
+                ...input.throughOverrides,
+              },
+            }
+          : {}),
+      },
+    }));
+  },
+  consumeScheduleHandoff: (handoffNonce) => {
+    set((state) =>
+      state.pendingScheduleHandoff?.handoffNonce === handoffNonce
+        ? { pendingScheduleHandoff: null }
+        : state,
+    );
+  },
+  upsertWorldCorridorDraft: (worldId, draft) => {
+    set((state) => {
+      const prev = state.corridorDraftsByWorldId[worldId] ?? [];
+      const filtered = prev.filter((item) => item.corridorId !== draft.corridorId);
+      return {
+        corridorDraftsByWorldId: {
+          ...state.corridorDraftsByWorldId,
+          [worldId]: [...filtered, draft],
+        },
+      };
+    });
   },
   setHoveredRoutePairKey: (hoveredRoutePairKey) => {
     set({ hoveredRoutePairKey });
@@ -795,10 +1031,89 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     set((state) => ({ setupDraft: { ...state.setupDraft, ...patch } }));
   },
   patchRouteEditorDraft: (patch) => {
-    set((state) => ({
-      routeEditorDraft: { ...state.routeEditorDraft, ...patch },
-      routeEditorDirty: true,
-    }));
+    set((state) => {
+      const prev = state.routeEditorDraft;
+      let nextWaves = patch.waves ?? prev.waves;
+      const nextActiveWaveId =
+        patch.activeWaveId ??
+        (nextWaves.some((w) => w.waveId === prev.activeWaveId)
+          ? prev.activeWaveId
+          : (nextWaves[0]?.waveId ?? 'wave-1'));
+
+      if (patch.waves === undefined) {
+        const hasLegacyWaveField =
+          patch.structureMode !== undefined ||
+          patch.loopPattern !== undefined ||
+          patch.stopAirportIds !== undefined ||
+          patch.customLegs !== undefined ||
+          patch.lockMode !== undefined ||
+          patch.lockedLocalHour !== undefined ||
+          patch.lockedLocalMinute !== undefined ||
+          patch.dayPattern !== undefined ||
+          patch.customDays !== undefined ||
+          patch.dwellMinutes !== undefined;
+
+        if (hasLegacyWaveField) {
+          const baseList =
+            nextWaves.length > 0 ? [...nextWaves] : [createDefaultWaveDraft(nextActiveWaveId)];
+          nextWaves = baseList.map((w) => {
+            if (w.waveId !== nextActiveWaveId) return w;
+            const operatingDays = resolveOperatingDaysFromLegacyPatch(w, patch);
+            const requestedDwell = patch.dwellMinutes;
+            const nextLegDwells =
+              requestedDwell !== undefined
+                ? w.legDwells.map(() => requestedDwell)
+                : w.legDwells;
+            return {
+              ...w,
+              ...(patch.structureMode !== undefined ? { structureMode: patch.structureMode } : {}),
+              ...(patch.loopPattern !== undefined ? { loopPattern: patch.loopPattern } : {}),
+              ...(patch.stopAirportIds !== undefined
+                ? { stopAirportIds: patch.stopAirportIds }
+                : {}),
+              ...(patch.customLegs !== undefined ? { customLegs: patch.customLegs } : {}),
+              ...(patch.lockMode !== undefined ? { lockMode: patch.lockMode } : {}),
+              ...(patch.lockedLocalHour !== undefined
+                ? { lockedLocalHour: patch.lockedLocalHour }
+                : {}),
+              ...(patch.lockedLocalMinute !== undefined
+                ? { lockedLocalMinute: patch.lockedLocalMinute }
+                : {}),
+              operatingDays,
+              legDwells: nextLegDwells,
+            };
+          });
+        }
+      }
+
+      const activeWave =
+        nextWaves.find((w) => w.waveId === nextActiveWaveId) ?? nextWaves[0];
+      const mirroredLegacy: Partial<RouteEditorDraftState> = activeWave
+        ? {
+            structureMode: activeWave.structureMode,
+            loopPattern: activeWave.loopPattern,
+            stopAirportIds: activeWave.stopAirportIds,
+            customLegs: activeWave.customLegs,
+            lockMode: activeWave.lockMode,
+            lockedLocalHour: activeWave.lockedLocalHour,
+            lockedLocalMinute: activeWave.lockedLocalMinute,
+            dayPattern: derivePatternFromOperatingDays(activeWave.operatingDays),
+            customDays: activeWave.operatingDays,
+            dwellMinutes: activeWave.legDwells[0] ?? prev.dwellMinutes,
+          }
+        : {};
+
+      return {
+        routeEditorDraft: {
+          ...prev,
+          ...patch,
+          ...mirroredLegacy,
+          waves: nextWaves,
+          activeWaveId: nextActiveWaveId,
+        },
+        routeEditorDirty: true,
+      };
+    });
   },
   markRouteEditorSubmitted: () => {
     set({ routeEditorDirty: false });
@@ -815,71 +1130,93 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     set({ timetableAxisMode });
   },
   resetForNewWorld: (worldId, homeAirportId) => {
-    set((state) => ({
-      activeWorldId: worldId,
-      isSwitchingWorld: false,
-      mainMenuView: 'home',
-      activeScreen: 'map',
-      selectedAirportId: homeAirportId,
-      selectedAircraftId: null,
-      activeJobId: null,
-      suspendedForMapPick: false,
-      mapPickSession: null,
-      mapPickFeedback: null,
-      airportModalAirportId: null,
-      routePairModalTarget: null,
-      createServiceModalTarget: null,
-      hoveredRoutePairKey: null,
-      recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
-      lastError: null,
-      staleNoticeVersion: null,
-      routeEditorDirty: false,
-      airportMarketFilters: {
-        ...DEFAULT_AIRPORT_MARKET_FILTERS,
-        referenceBaseId: homeAirportId,
-      },
-      routeEditorDraft: {
-        ...state.routeEditorDraft,
-        aircraftId: '',
-        buyCabinConfig: null,
-        bundleEstablishBase: false,
-        plannedBaseOverrideId: null,
-        stopAirportIds: [homeAirportId],
-        customLegs: [],
-        serviceOverrides: {},
-        throughOverrides: {},
-        effectiveFromMinute: '',
-      },
-    }));
+    const initialWave = createDefaultWaveDraft('wave-1', [homeAirportId]);
+    set((state) => {
+      const nextCorridors: Record<string, readonly SavedCorridorDraft[]> = {};
+      for (const [k, v] of Object.entries(state.corridorDraftsByWorldId)) {
+        if (k !== worldId) {
+          nextCorridors[k] = v;
+        }
+      }
+      return {
+        activeWorldId: worldId,
+        isSwitchingWorld: false,
+        mainMenuView: 'home',
+        activeScreen: 'map',
+        selectedAirportId: homeAirportId,
+        selectedAircraftId: null,
+        activeJobId: null,
+        suspendedForMapPick: false,
+        mapPickSession: null,
+        mapPickFeedback: null,
+        airportModalAirportId: null,
+        routePairModalTarget: null,
+        createServiceModalTarget: null,
+        multiAircraftModalTarget: null,
+        pendingScheduleHandoff: null,
+        corridorDraftsByWorldId: nextCorridors,
+        hoveredRoutePairKey: null,
+        recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
+        lastError: null,
+        staleNoticeVersion: null,
+        routeEditorDirty: false,
+        airportMarketFilters: {
+          ...DEFAULT_AIRPORT_MARKET_FILTERS,
+          referenceBaseId: homeAirportId,
+        },
+        routeEditorDraft: {
+          ...DEFAULT_ROUTE_DRAFT,
+          waves: [initialWave],
+          activeWaveId: initialWave.waveId,
+          hydratedAircraftKey: '',
+          stopAirportIds: [homeAirportId],
+        },
+      };
+    });
   },
   resetForLoadedWorld: (worldId, homeAirportId) => {
-    set((state) => ({
-      activeWorldId: worldId,
-      isSwitchingWorld: false,
-      mainMenuView: 'home',
-      activeScreen: 'map',
-      selectedAirportId: homeAirportId,
-      selectedAircraftId: null,
-      activeJobId: null,
-      suspendedForMapPick: false,
-      mapPickSession: null,
-      mapPickFeedback: null,
-      airportModalAirportId: null,
-      routePairModalTarget: null,
-      createServiceModalTarget: null,
-      hoveredRoutePairKey: null,
-      recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
-      lastError: null,
-      staleNoticeVersion: null,
-      routeEditorDirty: false,
-      airportMarketFilters: {
-        ...DEFAULT_AIRPORT_MARKET_FILTERS,
-        referenceBaseId: homeAirportId,
-      },
-      routeEditorDraft: {
-        ...DEFAULT_ROUTE_DRAFT,
-        stopAirportIds: [homeAirportId],
-      },
-    }));
+    const initialWave = createDefaultWaveDraft('wave-1', [homeAirportId]);
+    set((state) => {
+      const nextCorridors: Record<string, readonly SavedCorridorDraft[]> = {};
+      for (const [k, v] of Object.entries(state.corridorDraftsByWorldId)) {
+        if (k !== worldId) {
+          nextCorridors[k] = v;
+        }
+      }
+      return {
+        activeWorldId: worldId,
+        isSwitchingWorld: false,
+        mainMenuView: 'home',
+        activeScreen: 'map',
+        selectedAirportId: homeAirportId,
+        selectedAircraftId: null,
+        activeJobId: null,
+        suspendedForMapPick: false,
+        mapPickSession: null,
+        mapPickFeedback: null,
+        airportModalAirportId: null,
+        routePairModalTarget: null,
+        createServiceModalTarget: null,
+        multiAircraftModalTarget: null,
+        pendingScheduleHandoff: null,
+        corridorDraftsByWorldId: nextCorridors,
+        hoveredRoutePairKey: null,
+        recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
+        lastError: null,
+        staleNoticeVersion: null,
+        routeEditorDirty: false,
+        airportMarketFilters: {
+          ...DEFAULT_AIRPORT_MARKET_FILTERS,
+          referenceBaseId: homeAirportId,
+        },
+        routeEditorDraft: {
+          ...DEFAULT_ROUTE_DRAFT,
+          waves: [initialWave],
+          activeWaveId: initialWave.waveId,
+          hydratedAircraftKey: '',
+          stopAirportIds: [homeAirportId],
+        },
+      };
+    });
   },
 }));

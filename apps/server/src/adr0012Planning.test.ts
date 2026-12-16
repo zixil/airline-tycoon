@@ -1485,4 +1485,435 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
     },
     45_000,
   );
+
+  it(
+    'supports P1-1.5 joint multi-plan POST /forecast (amendBatches + trailing batch) for shared OD recapture, combined 15m slot limits, queue_order service dependencies, and actor/duplicate guards',
+    async () => {
+      const mvp = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      // Construct a tight-slot test airport copy (movementsPer15Minutes = 2) on home hub so 3 simultaneous departures collide jointly
+      const origHub = mvp.bundle.airports.find((a) => a.id === 'APT_WST') ?? mvp.bundle.airports[0];
+      const destApt = mvp.bundle.airports.find((a) => a.id === 'APT_PAC') ?? mvp.bundle.airports[1];
+      const acType =
+        mvp.bundle.aircraftTypes.find((t) => t.id === 'AC_NB_180') ?? mvp.bundle.aircraftTypes[0];
+      if (!origHub || !destApt || !acType) {
+        throw new Error('Expected APT_WST, APT_PAC, and AC_NB_180 in MVP-100 catalog');
+      }
+
+      const tightBundle: CatalogBundle = {
+        ...mvp.bundle,
+        catalogId: asCatalogId('cat-mvp-100-tight-slot-v1'),
+        airports: mvp.bundle.airports.map((a) =>
+          a.id === origHub.id
+            ? { ...a, movementsPerHour: 8, movementsPer15Minutes: 2 }
+            : a,
+        ),
+      };
+      const tightCatalog: LoadedCatalogFixture = {
+        bundle: tightBundle,
+        contentHash: sha256Hex(JSON.stringify(tightBundle)),
+      };
+
+      const persistence = await createPersistence({
+        driver: 'pglite',
+        pgliteDataDir: 'memory://',
+      });
+      await persistence.migrate();
+      const app = buildServerApp({
+        persistence,
+        defaultCatalog: tightCatalog,
+      });
+
+      try {
+        const createRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds',
+          payload: {
+            seed: 'p115-multiplan-forecast-01',
+            name: 'Multi-Plan Forecast World',
+            airlineName: 'Stagger Air',
+            homeAirportId: origHub.id,
+            difficulty: 'easy',
+            startingCashCents: '50000000000',
+            autosaveEnabled: false,
+          },
+        });
+        expect(createRes.statusCode).toBe(201);
+        const created = WorldSummaryResponseSchema.parse(createRes.json());
+        const worldId = created.worldId;
+
+        // Buy 1 committed aircraft and advance to Week 1 so we have 1 committed tail + 2 pending BuyAircraft plans
+        const buyCommittedRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            batch: {
+              id: asBatchId('buy-committed-w0'),
+              commands: [
+                {
+                  id: asCommandId('cmd-buy-committed-w0'),
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: created.stateVersion,
+                  command: {
+                    kind: 'BuyAircraft',
+                    ref: 'committed-ref',
+                    typeId: acType.id,
+                    baseId: origHub.id,
+                  },
+                },
+              ],
+            },
+          },
+        });
+        expect(buyCommittedRes.statusCode).toBe(202);
+
+        const adv0 = AdvanceWorldResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/v1/worlds/${worldId}/advance`,
+              payload: {
+                expectedVersion: created.stateVersion,
+                idempotencyKey: 'p115-adv-w0',
+              },
+            })
+          ).json(),
+        );
+        expect((await pollJobUntilDone(app, worldId, adv0.jobId)).status).toBe('SUCCEEDED');
+
+        const fleetW1 = GetFleetResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}/fleet` })).json(),
+        );
+        const committedTail = fleetW1.fleet[0];
+        if (!committedTail) throw new Error('Expected committed tail after Week 1 advance');
+        const v = fleetW1.stateVersion;
+        const nextBoundary = fleetW1.nextBoundaryMinute;
+
+        // Queue two separate pending BuyAircraft plans in Week 1 (queueOrder 0 and 1)
+        const plan1Id = asBatchId('pending-buy-plan-1');
+        const plan2Id = asBatchId('pending-buy-plan-2');
+        for (const [bId, ref] of [
+          [plan1Id, 'buy-1'],
+          [plan2Id, 'buy-2'],
+        ] as const) {
+          const r = await app.inject({
+            method: 'POST',
+            url: `/api/v1/worlds/${worldId}/commands`,
+            payload: {
+              batch: {
+                id: bId,
+                commands: [
+                  {
+                    id: asCommandId(`cmd-${ref}`),
+                    worldId,
+                    airlineId: PLAYER_AIRLINE_ID,
+                    expectedVersion: v,
+                    command: {
+                      kind: 'BuyAircraft',
+                      ref,
+                      typeId: acType.id,
+                      baseId: origHub.id,
+                    },
+                  },
+                ],
+              },
+            },
+          });
+          expect(r.statusCode).toBe(202);
+        }
+
+        // Also enqueue a rival pending batch to verify actor isolation on amendBatches
+        const rival = created.rivals[0];
+        if (!rival) throw new Error('Expected at least 1 rival');
+        const rivalBatchId = asBatchId('rival-hidden-pending');
+        await persistence.worlds.enqueueCommandBatch({
+          id: rivalBatchId,
+          commands: [
+            {
+              id: asCommandId('cmd-rival-hidden'),
+              worldId,
+              airlineId: rival.id,
+              expectedVersion: v,
+              command: {
+                kind: 'UpsertService',
+                serviceId: asServiceId('SVC_RIVAL_PRIV'),
+                originId: rival.homeAirportId,
+                destinationId: destApt.id,
+                fareCents: 15_000,
+              },
+            },
+          ],
+        });
+
+        // 1. Validation & security guards on POST /forecast
+        const emptyFc = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/forecast`,
+          payload: {},
+        });
+        expect(emptyFc.statusCode).toBe(400);
+
+        const dupFc = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/forecast`,
+          payload: {
+            amendBatches: [
+              {
+                batchId: plan1Id,
+                batch: {
+                  id: plan1Id,
+                  commands: [
+                    {
+                      id: asCommandId('cmd-buy-1'),
+                      worldId,
+                      airlineId: PLAYER_AIRLINE_ID,
+                      expectedVersion: v,
+                      command: { kind: 'BuyAircraft', ref: 'buy-1', typeId: acType.id, baseId: origHub.id },
+                    },
+                  ],
+                },
+              },
+              {
+                batchId: plan1Id,
+                batch: {
+                  id: plan1Id,
+                  commands: [
+                    {
+                      id: asCommandId('cmd-buy-1b'),
+                      worldId,
+                      airlineId: PLAYER_AIRLINE_ID,
+                      expectedVersion: v,
+                      command: { kind: 'BuyAircraft', ref: 'buy-1', typeId: acType.id, baseId: origHub.id },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        });
+        expect(dupFc.statusCode).toBe(400);
+
+        const rivalTargetFc = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/forecast`,
+          payload: {
+            amendBatches: [
+              {
+                batchId: rivalBatchId,
+                batch: {
+                  id: rivalBatchId,
+                  commands: [
+                    {
+                      id: asCommandId('cmd-probe-rival'),
+                      worldId,
+                      airlineId: PLAYER_AIRLINE_ID,
+                      expectedVersion: v,
+                      command: {
+                        kind: 'UpsertService',
+                        serviceId: asServiceId('SVC_PROBE'),
+                        originId: origHub.id,
+                        destinationId: destApt.id,
+                        fareCents: 15_000,
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        });
+        expect(rivalTargetFc.statusCode).toBe(404);
+
+        const makeServiceCmds = (tag: string) => [
+          {
+            id: asCommandId(`cmd-${tag}-svc-out`),
+            worldId,
+            airlineId: PLAYER_AIRLINE_ID,
+            expectedVersion: v,
+            command: {
+              kind: 'UpsertService' as const,
+              serviceId: asServiceId('SVC_WST_PAC'),
+              originId: origHub.id,
+              destinationId: destApt.id,
+              fareCents: 18_000,
+            },
+          },
+          {
+            id: asCommandId(`cmd-${tag}-svc-ret`),
+            worldId,
+            airlineId: PLAYER_AIRLINE_ID,
+            expectedVersion: v,
+            command: {
+              kind: 'UpsertService' as const,
+              serviceId: asServiceId('SVC_PAC_WST'),
+              originId: destApt.id,
+              destinationId: origHub.id,
+              fareCents: 18_000,
+            },
+          },
+        ];
+
+        const makePendingPlanSchedule = (
+          bId: ReturnType<typeof asBatchId>,
+          ref: string,
+          depMin: number,
+          includeServices: boolean,
+        ): CommandBatch => ({
+          id: bId,
+          commands: [
+            {
+              id: asCommandId(`cmd-${ref}`),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'BuyAircraft',
+                ref,
+                typeId: acType.id,
+                baseId: origHub.id,
+              },
+            },
+            ...(includeServices ? makeServiceCmds(ref) : []),
+            {
+              id: asCommandId(`cmd-sched-${ref}`),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'SetAircraftSchedule',
+                aircraft: { batchRef: ref },
+                revision: {
+                  revisionId: asRevisionId(`rev-${ref}`),
+                  effectiveFromMinute: nextBoundary,
+                  rotations: [
+                    {
+                      rotationId: asRotationId(`rot-${ref}-d1`),
+                      aircraft: { batchRef: ref },
+                      departureMinuteOfWeek: depMin,
+                      legs: [
+                        {
+                          legId: 'L1',
+                          serviceId: asServiceId('SVC_WST_PAC'),
+                          dwellAfterArrivalMinutes: acType.turnaroundMinutes,
+                        },
+                        {
+                          legId: 'L2',
+                          serviceId: asServiceId('SVC_PAC_WST'),
+                          dwellAfterArrivalMinutes: acType.turnaroundMinutes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        });
+
+        const makeCommittedScheduleBatch = (depMin: number): CommandBatch => ({
+          id: asBatchId('trailing-committed-sched'),
+          commands: [
+            ...makeServiceCmds('committed'),
+            {
+              id: asCommandId('cmd-sched-committed'),
+              worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: v,
+              command: {
+                kind: 'SetAircraftSchedule',
+                aircraft: { aircraftId: committedTail.id },
+                revision: {
+                  revisionId: asRevisionId('rev-committed-1'),
+                  effectiveFromMinute: nextBoundary,
+                  rotations: [
+                    {
+                      rotationId: asRotationId('rot-committed-d1'),
+                      aircraft: { aircraftId: committedTail.id },
+                      departureMinuteOfWeek: depMin,
+                      legs: [
+                        {
+                          legId: 'L1',
+                          serviceId: asServiceId('SVC_WST_PAC'),
+                          dwellAfterArrivalMinutes: acType.turnaroundMinutes,
+                        },
+                        {
+                          legId: 'L2',
+                          serviceId: asServiceId('SVC_PAC_WST'),
+                          dwellAfterArrivalMinutes: acType.turnaroundMinutes,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        });
+
+        // 2. Missing UpsertService in early queue_order plan_1 fails cleanly with UNKNOWN_SERVICE
+        const missingSvcFc = ForecastResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/v1/worlds/${worldId}/forecast`,
+              payload: {
+                amendBatches: [
+                  { batchId: plan1Id, batch: makePendingPlanSchedule(plan1Id, 'buy-1', 480, false) },
+                ],
+                batch: makeCommittedScheduleBatch(1920),
+              },
+            })
+          ).json(),
+        );
+        expect(missingSvcFc.valid).toBe(false);
+        expect(missingSvcFc.conflicts[0]?.details?.reason).toBe('UNKNOWN_SERVICE');
+
+        // 3. Combined 15-minute slot collision across 3 planes departing at minute 480 (movementsPer15Minutes = 2)
+        const slotCollisionFc = ForecastResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/v1/worlds/${worldId}/forecast`,
+              payload: {
+                amendBatches: [
+                  { batchId: plan1Id, batch: makePendingPlanSchedule(plan1Id, 'buy-1', 480, true) },
+                  { batchId: plan2Id, batch: makePendingPlanSchedule(plan2Id, 'buy-2', 485, true) },
+                ],
+                batch: makeCommittedScheduleBatch(490),
+              },
+            })
+          ).json(),
+        );
+        expect(slotCollisionFc.valid).toBe(false);
+        expect(slotCollisionFc.conflicts[0]?.code).toBe('SLOT_LIMIT');
+
+        // 4. Staggered days (Mon 480, Wed 3360, Fri 6240) pass jointly and return all 6 occurrences across the 3 planes
+        const staggeredJointFc = ForecastResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/v1/worlds/${worldId}/forecast`,
+              payload: {
+                amendBatches: [
+                  { batchId: plan1Id, batch: makePendingPlanSchedule(plan1Id, 'buy-1', 480, true) },
+                  { batchId: plan2Id, batch: makePendingPlanSchedule(plan2Id, 'buy-2', 3360, true) },
+                ],
+                batch: makeCommittedScheduleBatch(6240),
+              },
+            })
+          ).json(),
+        );
+        expect(staggeredJointFc.valid).toBe(true);
+        expect(staggeredJointFc.occurrences).toHaveLength(6);
+        const distinctForecastAircraft = new Set(
+          staggeredJointFc.occurrences.map((o) => o.aircraftId),
+        );
+        expect(distinctForecastAircraft.size).toBe(3);
+      } finally {
+        await app.close();
+        await persistence.close();
+      }
+    },
+    45_000,
+  );
 });

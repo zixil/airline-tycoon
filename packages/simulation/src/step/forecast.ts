@@ -11,6 +11,7 @@ import {
   type AirportId,
   type BatchId,
   type CommandBatch,
+  type ForecastBatchAmendmentItem,
   type ForecastResponse,
   type OccurrenceId,
   type ServiceId,
@@ -502,10 +503,11 @@ export function forecastCommandBatch(params: {
   readonly state: WorldState;
   readonly catalog: CatalogIndex;
   readonly airlineId: AirlineId;
-  readonly batch: CommandBatch;
+  readonly batch?: CommandBatch | undefined;
   readonly nextBoundaryMinute: SimMinute;
-  readonly ownPendingBatches?: readonly CommandBatch[];
-  readonly replaceBatchId?: BatchId;
+  readonly ownPendingBatches?: readonly CommandBatch[] | undefined;
+  readonly replaceBatchId?: BatchId | undefined;
+  readonly amendBatches?: readonly ForecastBatchAmendmentItem[] | undefined;
 }): ForecastResponse {
   const {
     state,
@@ -515,17 +517,75 @@ export function forecastCommandBatch(params: {
     nextBoundaryMinute,
     ownPendingBatches,
     replaceBatchId,
+    amendBatches,
   } = params;
 
   const pendingList = ownPendingBatches ?? [];
-  const replaceIdx =
-    replaceBatchId !== undefined ? pendingList.findIndex((b) => b.id === replaceBatchId) : -1;
-  const prefixBatches = replaceIdx >= 0 ? pendingList.slice(0, replaceIdx) : pendingList;
-  const suffixBatches = replaceIdx >= 0 ? pendingList.slice(replaceIdx + 1) : [];
+  const pendingIdSet = new Set<string>(pendingList.map((b) => b.id));
 
-  // 1. Build isolated baseline state with rival hidden future revisions stripped and prefix queued batches applied.
+  const amendMap = new Map<BatchId, CommandBatch>();
+  const trailingBatches: CommandBatch[] = [];
+
+  if (amendBatches !== undefined) {
+    for (const item of amendBatches) {
+      if (pendingIdSet.has(item.batchId)) {
+        amendMap.set(item.batchId, item.batch);
+      } else {
+        trailingBatches.push(item.batch);
+      }
+    }
+  }
+
+  if (batch !== undefined) {
+    if (replaceBatchId !== undefined && pendingIdSet.has(replaceBatchId)) {
+      amendMap.set(replaceBatchId, batch);
+    } else {
+      trailingBatches.push(batch);
+    }
+  }
+
+  const previewBatches: CommandBatch[] = [...amendMap.values(), ...trailingBatches];
+  if (previewBatches.length === 0) {
+    return {
+      stateVersion: state.currentVersion,
+      nextBoundaryMinute: Number(nextBoundaryMinute),
+      isEstimate: true,
+      valid: false,
+      conflicts: [
+        {
+          code: 'INVALID_INPUT',
+          message: 'ForecastRequest requires batch and/or non-empty amendBatches',
+          details: { reason: 'EMPTY_FORECAST_REQUEST' },
+        },
+      ],
+      earliestSafeTransitions: [],
+      occurrences: [],
+      totals: {
+        estimatedPassengers: 0,
+        estimatedRevenueCents: '0',
+        estimatedOperatingCostCents: '0',
+        estimatedContributionCents: '0',
+      },
+      local24hDemandCurves: [],
+      airportSlotCurves: [],
+    };
+  }
+
+  let firstAmendIdx = -1;
+  for (let i = 0; i < pendingList.length; i += 1) {
+    const p = pendingList[i];
+    if (p && amendMap.has(p.id)) {
+      firstAmendIdx = i;
+      break;
+    }
+  }
+  const prefixEndIdx = firstAmendIdx >= 0 ? firstAmendIdx : pendingList.length;
+
+  // 1. Build isolated baseline state with rival hidden future revisions stripped and unamended prefix queued batches applied.
   let baseState = stripHiddenRivalPendingRevisions(state, airlineId);
-  for (const pending of prefixBatches) {
+  for (let i = 0; i < prefixEndIdx; i += 1) {
+    const pending = pendingList[i];
+    if (!pending) continue;
     const normalizedPending: CommandBatch = {
       id: pending.id,
       commands: pending.commands.map((env) => ({
@@ -545,170 +605,235 @@ export function forecastCommandBatch(params: {
     }
   }
 
-  // 2. Collect referenced existing aircraft, OD pairs, and airports for transition info & 24h curves.
+  // 2. Collect referenced existing aircraft, OD pairs, and airports across all previewed batches for transition info & 24h curves.
   const referencedAircraftIds = new Set<AircraftId>();
+  const referencedAircraftByBatchId = new Map<BatchId, Set<AircraftId>>();
   const touchedServiceIds = new Set<ServiceId>();
   const touchedOdKeys = new Set<string>();
   const touchedAirportIds = new Set<AirportId>();
   let earliestProposedRevisionMinute: number | null = null;
 
-  for (const env of batch.commands) {
-    const cmd = env.command;
-    switch (cmd.kind) {
-      case 'BuyAircraft':
-        if (catalog.airports.has(cmd.baseId)) {
-          touchedAirportIds.add(cmd.baseId);
-        }
-        break;
-      case 'SellAircraft':
-        referencedAircraftIds.add(cmd.aircraftId);
-        break;
-      case 'RetireAircraft':
-        referencedAircraftIds.add(cmd.aircraftId);
-        break;
-      case 'ReconfigureAircraftCabin':
-        if ('aircraftId' in cmd.aircraft) {
-          referencedAircraftIds.add(cmd.aircraft.aircraftId);
-        }
-        break;
-      case 'UpsertService':
-        touchedServiceIds.add(cmd.serviceId);
-        if (catalog.airports.has(cmd.originId)) touchedAirportIds.add(cmd.originId);
-        if (catalog.airports.has(cmd.destinationId)) touchedAirportIds.add(cmd.destinationId);
-        if (cmd.originId !== cmd.destinationId) {
-          touchedOdKeys.add(`${cmd.originId}:${cmd.destinationId}`);
-        }
-        break;
-      case 'UpsertThroughService':
-        for (const legSvcId of cmd.legServiceIds) {
-          touchedServiceIds.add(legSvcId);
-        }
-        break;
-      case 'SetAircraftSchedule':
-        if ('aircraftId' in cmd.aircraft) {
-          referencedAircraftIds.add(cmd.aircraft.aircraftId);
-        }
-        if (
-          earliestProposedRevisionMinute === null ||
-          cmd.revision.effectiveFromMinute < earliestProposedRevisionMinute
-        ) {
-          earliestProposedRevisionMinute = cmd.revision.effectiveFromMinute;
-        }
-        for (const rot of cmd.revision.rotations) {
-          for (const leg of rot.legs) {
-            touchedServiceIds.add(leg.serviceId);
+  for (const pBatch of previewBatches) {
+    const batchAcSet = new Set<AircraftId>();
+    referencedAircraftByBatchId.set(pBatch.id, batchAcSet);
+    for (const env of pBatch.commands) {
+      const cmd = env.command;
+      switch (cmd.kind) {
+        case 'BuyAircraft':
+          if (catalog.airports.has(cmd.baseId)) {
+            touchedAirportIds.add(cmd.baseId);
           }
-        }
-        break;
-      case 'CancelService':
-        touchedServiceIds.add(cmd.serviceId);
-        break;
-      case 'CancelThroughService':
-      case 'OfferPartnership':
-      case 'AcceptPartnership':
-      case 'EndPartnership':
-      case 'SetPartnerLimit':
-        break;
-      case 'EstablishBase':
-      case 'CloseBase':
-        if (catalog.airports.has(cmd.airportId)) {
-          touchedAirportIds.add(cmd.airportId);
-        }
-        break;
-      case 'RebaseAircraft':
-        referencedAircraftIds.add(cmd.aircraftId);
-        if (catalog.airports.has(cmd.newBaseId)) {
-          touchedAirportIds.add(cmd.newBaseId);
-        }
-        break;
+          break;
+        case 'SellAircraft':
+          referencedAircraftIds.add(cmd.aircraftId);
+          batchAcSet.add(cmd.aircraftId);
+          break;
+        case 'RetireAircraft':
+          referencedAircraftIds.add(cmd.aircraftId);
+          batchAcSet.add(cmd.aircraftId);
+          break;
+        case 'ReconfigureAircraftCabin':
+          if ('aircraftId' in cmd.aircraft) {
+            referencedAircraftIds.add(cmd.aircraft.aircraftId);
+            batchAcSet.add(cmd.aircraft.aircraftId);
+          }
+          break;
+        case 'UpsertService':
+          touchedServiceIds.add(cmd.serviceId);
+          if (catalog.airports.has(cmd.originId)) touchedAirportIds.add(cmd.originId);
+          if (catalog.airports.has(cmd.destinationId)) touchedAirportIds.add(cmd.destinationId);
+          if (cmd.originId !== cmd.destinationId) {
+            touchedOdKeys.add(`${cmd.originId}:${cmd.destinationId}`);
+          }
+          break;
+        case 'UpsertThroughService':
+          for (const legSvcId of cmd.legServiceIds) {
+            touchedServiceIds.add(legSvcId);
+          }
+          break;
+        case 'SetAircraftSchedule':
+          if ('aircraftId' in cmd.aircraft) {
+            referencedAircraftIds.add(cmd.aircraft.aircraftId);
+            batchAcSet.add(cmd.aircraft.aircraftId);
+          }
+          if (
+            earliestProposedRevisionMinute === null ||
+            cmd.revision.effectiveFromMinute < earliestProposedRevisionMinute
+          ) {
+            earliestProposedRevisionMinute = cmd.revision.effectiveFromMinute;
+          }
+          for (const rot of cmd.revision.rotations) {
+            for (const leg of rot.legs) {
+              touchedServiceIds.add(leg.serviceId);
+            }
+          }
+          break;
+        case 'CancelService':
+          touchedServiceIds.add(cmd.serviceId);
+          break;
+        case 'CancelThroughService':
+        case 'OfferPartnership':
+        case 'AcceptPartnership':
+        case 'EndPartnership':
+        case 'SetPartnerLimit':
+          break;
+        case 'EstablishBase':
+        case 'CloseBase':
+          if (catalog.airports.has(cmd.airportId)) {
+            touchedAirportIds.add(cmd.airportId);
+          }
+          break;
+        case 'RebaseAircraft':
+          referencedAircraftIds.add(cmd.aircraftId);
+          batchAcSet.add(cmd.aircraftId);
+          if (catalog.airports.has(cmd.newBaseId)) {
+            touchedAirportIds.add(cmd.newBaseId);
+          }
+          break;
+      }
     }
   }
 
-  // Compute earliestUnfrozenTransitionMinute for all referenced existing owned aircraft (even if batch fails!).
-  const earliestSafeTransitions: ForecastResponse['earliestSafeTransitions'] = [];
+  const safeTransitionByAircraft = new Map<
+    AircraftId,
+    ForecastResponse['earliestSafeTransitions'][number]
+  >();
   const safeMinuteByAircraft = new Map<AircraftId, number>();
 
-  for (const acId of [...referencedAircraftIds].sort(compareCodepoint)) {
-    const ac = baseState.fleet[acId];
+  const recordSafeTransitionForAircraft = (st: WorldState, acId: AircraftId): void => {
+    if (safeTransitionByAircraft.has(acId)) return;
+    const ac = st.fleet[acId];
     if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') {
-      continue;
+      return;
     }
     const info = computeEarliestUnfrozenTransitionMinute({
-      state: baseState,
+      state: st,
       aircraftId: acId,
       nextBoundaryMinute,
       catalog,
     });
-    safeMinuteByAircraft.set(acId, Number(info.earliestEffectiveMinute));
-    earliestSafeTransitions.push({
+    const safeMin = Number(info.earliestEffectiveMinute);
+    safeMinuteByAircraft.set(acId, safeMin);
+    safeTransitionByAircraft.set(acId, {
       aircraftId: acId,
-      earliestUnfrozenTransitionMinute: Number(info.earliestEffectiveMinute),
+      earliestUnfrozenTransitionMinute: safeMin,
       effectiveBaseAirportId: info.airportAtEarliestMinute,
     });
     if (catalog.airports.has(ac.maintenanceBaseId)) {
       touchedAirportIds.add(ac.maintenanceBaseId);
     }
-  }
-
-  // 3. Evaluate atomic batch feasibility on isolated baseline state (normalize expectedVersion to baseState.currentVersion for preview).
-  const previewBatch: CommandBatch = {
-    id: batch.id,
-    commands: batch.commands.map((env) => ({
-      ...env,
-      expectedVersion: baseState.currentVersion,
-    })),
   };
 
-  const batchResult = applyCommandBatch({
-    state: baseState,
-    batch: previewBatch,
-    catalog,
-    nextBoundaryMinute,
-    materializeOccurrences: true,
-  });
+  // 3. Replay remaining queue entries (substituting `amendMap` entries in-place at their exact `queue_order`)
+  //    followed by any trailing append batches, validating downstream dependencies and collecting newly bought tails.
+  interface QueueReplayStep {
+    readonly batch: CommandBatch;
+    readonly isPreviewTarget: boolean;
+  }
+  const replaySteps: QueueReplayStep[] = [];
+  for (let i = prefixEndIdx; i < pendingList.length; i += 1) {
+    const existing = pendingList[i];
+    if (!existing) continue;
+    const amended = amendMap.get(existing.id);
+    if (amended !== undefined) {
+      replaySteps.push({ batch: amended, isPreviewTarget: true });
+    } else {
+      replaySteps.push({ batch: existing, isPreviewTarget: false });
+    }
+  }
+  for (const trailing of trailingBatches) {
+    replaySteps.push({ batch: trailing, isPreviewTarget: true });
+  }
 
-  // When forecasting an in-place amendment (`replaceBatchId`), re-validate all downstream queued plans
-  // so breaking a later dependent plan surfaces a structured conflict before submission.
-  let postQueueState: WorldState | null = batchResult.ok ? batchResult.state : null;
+  let workingState: WorldState | null = baseState;
+  let lastValidState: WorldState = baseState;
+  const newlyBoughtAircraftIds = new Set<AircraftId>();
+  let previewFailure: {
+    readonly failedBatchId: BatchId;
+    readonly error: DomainValidationError;
+    readonly failedCommandId?: CommandBatch['commands'][number]['id'];
+  } | null = null;
   let downstreamFailure: {
     readonly failedBatchId: BatchId;
     readonly error: DomainValidationError;
     readonly failedCommandId?: CommandBatch['commands'][number]['id'];
   } | null = null;
 
-  if (postQueueState !== null && suffixBatches.length > 0) {
-    for (const downstream of suffixBatches) {
-      const normalizedDownstream: CommandBatch = {
-        id: downstream.id,
-        commands: downstream.commands.map((env) => ({
-          ...env,
-          expectedVersion: postQueueState?.currentVersion ?? baseState.currentVersion,
-        })),
-      };
-      const downstreamRes = applyCommandBatch({
-        state: postQueueState,
-        batch: normalizedDownstream,
-        catalog,
-        nextBoundaryMinute,
-        materializeOccurrences: true,
-      });
-      if (!downstreamRes.ok) {
-        downstreamFailure = {
-          failedBatchId: downstream.id,
-          error: downstreamRes.error,
-          ...(downstreamRes.failedCommandId !== undefined
-            ? { failedCommandId: downstreamRes.failedCommandId }
+  for (const step of replaySteps) {
+    if (step.isPreviewTarget) {
+      const batchAcIds = referencedAircraftByBatchId.get(step.batch.id);
+      if (batchAcIds) {
+        for (const acId of [...batchAcIds].sort(compareCodepoint)) {
+          recordSafeTransitionForAircraft(workingState, acId);
+        }
+      }
+    }
+
+    const normalizedStepBatch: CommandBatch = {
+      id: step.batch.id,
+      commands: step.batch.commands.map((env) => ({
+        ...env,
+        expectedVersion: workingState?.currentVersion ?? baseState.currentVersion,
+      })),
+    };
+    const stepRes = applyCommandBatch({
+      state: workingState,
+      batch: normalizedStepBatch,
+      catalog,
+      nextBoundaryMinute,
+      materializeOccurrences: true,
+    });
+
+    if (!stepRes.ok) {
+      if (step.isPreviewTarget) {
+        previewFailure = {
+          failedBatchId: step.batch.id,
+          error: stepRes.error,
+          ...(stepRes.failedCommandId !== undefined
+            ? { failedCommandId: stepRes.failedCommandId }
             : {}),
         };
-        postQueueState = null;
-        break;
+      } else {
+        downstreamFailure = {
+          failedBatchId: step.batch.id,
+          error: stepRes.error,
+          ...(stepRes.failedCommandId !== undefined
+            ? { failedCommandId: stepRes.failedCommandId }
+            : {}),
+        };
       }
-      postQueueState = downstreamRes.state;
+      workingState = null;
+      break;
     }
+
+    if (step.isPreviewTarget) {
+      for (const acId of Object.keys(stepRes.state.fleet)) {
+        if (!workingState.fleet[acId]) {
+          newlyBoughtAircraftIds.add(acId as AircraftId);
+        }
+      }
+    }
+    workingState = stepRes.state;
+    lastValidState = stepRes.state;
   }
 
-  // Resolve OD pairs & airports from services present in candidate (or baseline if failed).
-  const lookupState = postQueueState ?? (batchResult.ok ? batchResult.state : baseState);
+  // Ensure all referenced existing owned aircraft have earliestUnfrozenTransitionMinute computed even if an earlier batch failed.
+  for (const acId of [...referencedAircraftIds].sort(compareCodepoint)) {
+    recordSafeTransitionForAircraft(baseState, acId);
+  }
+  const earliestSafeTransitions: ForecastResponse['earliestSafeTransitions'] = [
+    ...safeTransitionByAircraft.keys(),
+  ]
+    .sort(compareCodepoint)
+    .map((acId) => safeTransitionByAircraft.get(acId))
+    .filter(
+      (item): item is ForecastResponse['earliestSafeTransitions'][number] => item !== undefined,
+    );
+
+  const postQueueState: WorldState | null = workingState;
+
+  // Resolve OD pairs & airports from services present in candidate (or last valid state if failed).
+  const lookupState = postQueueState ?? lastValidState;
   for (const svcId of touchedServiceIds) {
     const svc = lookupState.services[svcId];
     if (svc) {
@@ -717,15 +842,17 @@ export function forecastCommandBatch(params: {
       touchedOdKeys.add(`${svc.originId}:${svc.destinationId}`);
     }
   }
-  for (const env of batch.commands) {
-    if (env.command.kind === 'UpsertThroughService') {
-      const firstSvc = lookupState.services[env.command.legServiceIds[0] ?? ''];
-      const lastSvc =
-        lookupState.services[
-          env.command.legServiceIds[env.command.legServiceIds.length - 1] ?? ''
-        ];
-      if (firstSvc && lastSvc && firstSvc.originId !== lastSvc.destinationId) {
-        touchedOdKeys.add(`${firstSvc.originId}:${lastSvc.destinationId}`);
+  for (const pBatch of previewBatches) {
+    for (const env of pBatch.commands) {
+      if (env.command.kind === 'UpsertThroughService') {
+        const firstSvc = lookupState.services[env.command.legServiceIds[0] ?? ''];
+        const lastSvc =
+          lookupState.services[
+            env.command.legServiceIds[env.command.legServiceIds.length - 1] ?? ''
+          ];
+        if (firstSvc && lastSvc && firstSvc.originId !== lastSvc.destinationId) {
+          touchedOdKeys.add(`${firstSvc.originId}:${lastSvc.destinationId}`);
+        }
       }
     }
   }
@@ -753,27 +880,27 @@ export function forecastCommandBatch(params: {
   );
 
   // Compute global 24h airport slot occupancy/capacity curves.
-  // When replacing an existing batch, baseline ring movements include downstream queued plans without the old replaced batch.
+  // When replacing existing batch(es), baseline ring movements include unamended queued plans without the old replaced batch(es).
   let baselineForSlots = baseState;
-  if (suffixBatches.length > 0) {
-    for (const downstream of suffixBatches) {
-      const normalizedDownstream: CommandBatch = {
-        id: downstream.id,
-        commands: downstream.commands.map((env) => ({
-          ...env,
-          expectedVersion: baselineForSlots.currentVersion,
-        })),
-      };
-      const appliedDownstream = applyCommandBatch({
-        state: baselineForSlots,
-        batch: normalizedDownstream,
-        catalog,
-        nextBoundaryMinute,
-        materializeOccurrences: true,
-      });
-      if (appliedDownstream.ok) {
-        baselineForSlots = appliedDownstream.state;
-      }
+  for (let i = prefixEndIdx; i < pendingList.length; i += 1) {
+    const existing = pendingList[i];
+    if (!existing || amendMap.has(existing.id)) continue;
+    const normalizedUnamended: CommandBatch = {
+      id: existing.id,
+      commands: existing.commands.map((env) => ({
+        ...env,
+        expectedVersion: baselineForSlots.currentVersion,
+      })),
+    };
+    const appliedUnamended = applyCommandBatch({
+      state: baselineForSlots,
+      batch: normalizedUnamended,
+      catalog,
+      nextBoundaryMinute,
+      materializeOccurrences: true,
+    });
+    if (appliedUnamended.ok) {
+      baselineForSlots = appliedUnamended.state;
     }
   }
 
@@ -804,16 +931,18 @@ export function forecastCommandBatch(params: {
       }),
     );
 
-  if (!batchResult.ok || downstreamFailure !== null || postQueueState === null) {
-    const activeError = !batchResult.ok
-      ? batchResult.error
-      : (downstreamFailure?.error ?? {
-          code: 'INVALID_INPUT',
-          message: 'Forecast queue validation failed',
-        });
-    const activeFailedCommandId = !batchResult.ok
-      ? batchResult.failedCommandId
-      : downstreamFailure?.failedCommandId;
+  if (previewFailure !== null || downstreamFailure !== null || postQueueState === null) {
+    const activeError =
+      previewFailure !== null
+        ? previewFailure.error
+        : (downstreamFailure?.error ?? {
+            code: 'INVALID_INPUT',
+            message: 'Forecast queue validation failed',
+          });
+    const activeFailedCommandId =
+      previewFailure !== null
+        ? previewFailure.failedCommandId
+        : downstreamFailure?.failedCommandId;
     const errAcId =
       typeof activeError.details?.aircraftId === 'string'
         ? (activeError.details.aircraftId as AircraftId)
@@ -824,6 +953,9 @@ export function forecastCommandBatch(params: {
       if (safeMin !== undefined) {
         extraDetails.earliestSafeMinute = safeMin;
       }
+    }
+    if (previewFailure !== null && previewBatches.length > 1) {
+      extraDetails.failedBatchId = previewFailure.failedBatchId;
     }
     if (downstreamFailure !== null) {
       extraDetails.downstreamFailedBatchId = downstreamFailure.failedBatchId;
@@ -859,7 +991,7 @@ export function forecastCommandBatch(params: {
     };
   }
 
-  // 4. Valid batch: run isolated booking allocation at forecastEpochMinute to estimate per-occurrence load & contribution.
+  // 4. Valid batch(es): run isolated booking allocation at forecastEpochMinute to estimate per-occurrence load & contribution.
   const candidateForAlloc: WorldState = {
     ...postQueueState,
     cohortGenerationWatermarkMinute:
@@ -886,13 +1018,6 @@ export function forecastCommandBatch(params: {
     }
   }
 
-  // Identify newly bought or schedule-touched aircraft for filtering (or all airline occurrences in the week).
-  const newlyBoughtAircraftIds = new Set<AircraftId>();
-  for (const acId of Object.keys(batchResult.state.fleet)) {
-    if (!baseState.fleet[acId]) {
-      newlyBoughtAircraftIds.add(acId as AircraftId);
-    }
-  }
   const affectedAircraftIds = new Set<AircraftId>([
     ...referencedAircraftIds,
     ...newlyBoughtAircraftIds,

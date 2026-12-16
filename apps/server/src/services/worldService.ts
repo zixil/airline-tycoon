@@ -33,6 +33,7 @@ import {
   type DeleteWorldSaveResponse,
   type ErrorCode,
   type FleetQuery,
+  type ForecastBatchAmendmentItem,
   type ForecastResponse,
   type GetFleetResponse,
   type GetJobResponse,
@@ -2034,6 +2035,7 @@ export class WorldService {
               }).earliestEffectiveMinute,
             );
 
+      const minTurn = acType?.turnaroundMinutes ?? 0;
       const nextLegs =
         ac.lifecycle === 'sold'
           ? []
@@ -2059,7 +2061,42 @@ export class WorldService {
               reservedSeats: leg.reservedSeats,
               aircraftId: leg.aircraftId,
               frozen: leg.frozen,
+              dwellAfterArrivalMinutes: Math.max(minTurn, leg.reservedDwellAfterArrivalMinutes),
             }));
+
+      const airborneRaw =
+        ac.lifecycle === 'sold'
+          ? null
+          : ac.inFlightOccurrenceId
+            ? (state.occurrences[ac.inFlightOccurrenceId] ?? null)
+            : (Object.values(state.occurrences).find(
+                (occ) =>
+                  occ.aircraftId === ac.id &&
+                  Number(occ.departureMinute) < fromMin &&
+                  Number(occ.arrivalMinute) > fromMin,
+              ) ?? null);
+      const inFlightOccurrence =
+        airborneRaw && Number(airborneRaw.arrivalMinute) > fromMin
+          ? {
+              id: airborneRaw.id,
+              rotationId: airborneRaw.rotationId,
+              serviceId: airborneRaw.serviceId,
+              operatingAirlineId: airborneRaw.operatingAirlineId,
+              originId: airborneRaw.originId,
+              destinationId: airborneRaw.destinationId,
+              departureMinute: Number(airborneRaw.departureMinute),
+              arrivalMinute: Number(airborneRaw.arrivalMinute),
+              capacity: airborneRaw.capacity,
+              aircraftTypeId: ac.typeId,
+              reservedSeats: airborneRaw.reservedSeats,
+              aircraftId: airborneRaw.aircraftId,
+              frozen: true,
+              dwellAfterArrivalMinutes: Math.max(
+                minTurn,
+                airborneRaw.reservedDwellAfterArrivalMinutes,
+              ),
+            }
+          : null;
 
       return {
         id: ac.id,
@@ -2076,6 +2113,7 @@ export class WorldService {
           ac.retirementEffectiveMinute !== null ? Number(ac.retirementEffectiveMinute) : null,
         ageWeeks: ac.ageWeeks ?? 0,
         inFlightOccurrenceId: ac.inFlightOccurrenceId ?? null,
+        inFlightOccurrence,
         ...(ac.cabinConfig !== undefined ? { cabinConfig: ac.cabinConfig } : {}),
         ...(acType !== undefined
           ? { configuredSeats: getAircraftConfiguredSeats(acType, ac.cabinConfig) }
@@ -2225,14 +2263,62 @@ export class WorldService {
 
   public async forecastBatch(
     worldId: WorldId,
-    batch: CommandBatch,
+    batch: CommandBatch | undefined,
     options?: {
       readonly replaceBatchId?: BatchId;
+      readonly amendBatches?: readonly ForecastBatchAmendmentItem[];
       readonly expectedQueueRevision?: number;
     },
   ): Promise<ForecastResponse> {
     const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
-    this.assertBatchBelongsToActor(batch, worldId, playerAirline.id);
+    const amendBatches = options?.amendBatches;
+    const hasBatch = batch !== undefined;
+    const hasAmend = amendBatches !== undefined && amendBatches.length > 0;
+
+    if (!hasBatch && !hasAmend) {
+      throw new ApiHttpError({
+        statusCode: 400,
+        code: 'INVALID_INPUT',
+        message: 'ForecastRequest requires batch and/or non-empty amendBatches',
+        details: { worldId, reason: 'EMPTY_FORECAST_REQUEST' },
+      });
+    }
+    if (options?.replaceBatchId !== undefined && !hasBatch) {
+      throw new ApiHttpError({
+        statusCode: 400,
+        code: 'INVALID_INPUT',
+        message: 'replaceBatchId requires batch to be provided',
+        details: { worldId, reason: 'MISSING_REPLACEMENT_BATCH', batchId: options.replaceBatchId },
+      });
+    }
+
+    const seenTargetBatchIds = new Set<string>();
+    if (options?.replaceBatchId !== undefined) {
+      seenTargetBatchIds.add(options.replaceBatchId);
+    }
+    for (const item of amendBatches ?? []) {
+      if (item.batch.id !== item.batchId) {
+        throw new ApiHttpError({
+          statusCode: 400,
+          code: 'INVALID_INPUT',
+          message: `Forecast amendBatches entry "${item.batchId}" disagrees with batch.id "${item.batch.id}"`,
+          details: { worldId, batchId: item.batchId, payloadBatchId: item.batch.id },
+        });
+      }
+      if (seenTargetBatchIds.has(item.batchId)) {
+        throw new ApiHttpError({
+          statusCode: 400,
+          code: 'INVALID_INPUT',
+          message: `Duplicate batchId "${item.batchId}" across replaceBatchId and amendBatches`,
+          details: { worldId, reason: 'DUPLICATE_BATCH_ID', batchId: item.batchId },
+        });
+      }
+      seenTargetBatchIds.add(item.batchId);
+      this.assertBatchBelongsToActor(item.batch, worldId, playerAirline.id);
+    }
+    if (batch !== undefined) {
+      this.assertBatchBelongsToActor(batch, worldId, playerAirline.id);
+    }
 
     if (
       options?.expectedQueueRevision !== undefined &&
@@ -2254,30 +2340,36 @@ export class WorldService {
       Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
     );
 
-    const ownPending = (
-      await this.persistence.worlds.listPendingCommandBatches(worldId, world.currentVersion)
-    ).filter((b) => b.commands[0]?.airlineId === playerAirline.id);
+    const pendingAtCurrentVersion = await this.persistence.worlds.listPendingPlans(
+      worldId,
+      world.currentVersion,
+    );
+    const ownPendingPlans = pendingAtCurrentVersion.filter(
+      (p) => p.airlineId === playerAirline.id,
+    );
+    const ownPendingIds = new Set<string>(ownPendingPlans.map((p) => p.batchId));
+    const ownPending = ownPendingPlans.map((p) => p.batch);
 
-    if (
-      options?.replaceBatchId !== undefined &&
-      !ownPending.some((b) => b.id === options.replaceBatchId)
-    ) {
-      throw new ApiHttpError({
-        statusCode: 404,
-        code: 'NOT_FOUND',
-        message: `Pending plan "${options.replaceBatchId}" not found on world "${worldId}"`,
-        details: { worldId, batchId: options.replaceBatchId },
-      });
+    for (const targetId of seenTargetBatchIds) {
+      if (!ownPendingIds.has(targetId)) {
+        throw new ApiHttpError({
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          message: `Pending plan "${targetId}" not found on world "${worldId}"`,
+          details: { worldId, batchId: targetId },
+        });
+      }
     }
 
     const result = forecastCommandBatch({
       state,
       catalog,
       airlineId: playerAirline.id,
-      batch,
+      ...(batch !== undefined ? { batch } : {}),
       nextBoundaryMinute,
       ownPendingBatches: ownPending,
       ...(options?.replaceBatchId !== undefined ? { replaceBatchId: options.replaceBatchId } : {}),
+      ...(amendBatches !== undefined ? { amendBatches } : {}),
     });
 
     return {

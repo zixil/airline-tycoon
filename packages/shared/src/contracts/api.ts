@@ -274,6 +274,8 @@ export const PublicScheduledLegViewSchema = z.object({
   reservedSeats: z.number().int().min(0).optional(),
   aircraftId: AircraftIdSchema.optional(),
   frozen: z.boolean().optional(),
+  /** Only populated for the player's own fleet read projection; omitted for rival/partner public routes. */
+  dwellAfterArrivalMinutes: z.number().int().min(0).optional(),
 });
 export type PublicScheduledLegView = z.infer<typeof PublicScheduledLegViewSchema>;
 
@@ -344,6 +346,8 @@ export const OwnAircraftViewSchema = z.object({
   retirementEffectiveMinute: z.number().int().min(0).nullable(),
   ageWeeks: z.number().int().min(0),
   inFlightOccurrenceId: OccurrenceIdSchema.nullable(),
+  /** Active airborne leg crossing current simMinute (`departureMinute < simMinute < arrivalMinute`), if any. */
+  inFlightOccurrence: PublicScheduledLegViewSchema.nullable().optional(),
   cabinConfig: AircraftCabinConfigSchema.optional(),
   configuredSeats: z.number().int().min(1).optional(),
   activeRevision: ScheduleRevisionSchema.nullable(),
@@ -373,11 +377,62 @@ export type GetFleetResponse = z.infer<typeof GetFleetResponseSchema>;
 // POST /api/v1/worlds/:id/forecast
 // ---------------------------------------------------------------------------
 
-export const ForecastRequestSchema = z.object({
+export const ForecastBatchAmendmentItemSchema = z.object({
+  batchId: BatchIdSchema,
   batch: CommandBatchSchema,
-  replaceBatchId: BatchIdSchema.optional(),
-  expectedQueueRevision: z.number().int().min(0).optional(),
 });
+export type ForecastBatchAmendmentItem = z.infer<typeof ForecastBatchAmendmentItemSchema>;
+
+export const ForecastRequestSchema = z
+  .object({
+    batch: CommandBatchSchema.optional(),
+    replaceBatchId: BatchIdSchema.optional(),
+    amendBatches: z.array(ForecastBatchAmendmentItemSchema).max(64).optional(),
+    expectedQueueRevision: z.number().int().min(0).optional(),
+  })
+  .superRefine((val, ctx) => {
+    const hasBatch = val.batch !== undefined;
+    const hasAmend = val.amendBatches !== undefined && val.amendBatches.length > 0;
+    if (!hasBatch && !hasAmend) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'ForecastRequest requires batch and/or non-empty amendBatches',
+        path: ['batch'],
+      });
+    }
+    if (val.replaceBatchId !== undefined && !hasBatch) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'replaceBatchId requires batch to be provided',
+        path: ['replaceBatchId'],
+      });
+    }
+    const seenIds = new Set<string>();
+    if (val.replaceBatchId !== undefined) {
+      seenIds.add(val.replaceBatchId);
+    }
+    if (val.amendBatches) {
+      for (let i = 0; i < val.amendBatches.length; i += 1) {
+        const item = val.amendBatches[i];
+        if (!item) continue;
+        if (item.batch.id !== item.batchId) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `amendBatches[${String(i)}].batch.id ("${item.batch.id}") must match batchId ("${item.batchId}")`,
+            path: ['amendBatches', i, 'batch', 'id'],
+          });
+        }
+        if (seenIds.has(item.batchId)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Duplicate batchId "${item.batchId}" across replaceBatchId and amendBatches`,
+            path: ['amendBatches', i, 'batchId'],
+          });
+        }
+        seenIds.add(item.batchId);
+      }
+    }
+  });
 export type ForecastRequest = z.infer<typeof ForecastRequestSchema>;
 
 export const ForecastConflictSchema = z.object({

@@ -1,14 +1,26 @@
 import {
   asAirportId,
+  asBatchId,
+  asCommandId,
+  asServiceId,
+  asThroughServiceId,
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
   type AirportId,
+  type CommandEnvelope,
   type PublicAirportView,
+  type RotationTemplate,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useFleetQuery, usePlanProjectionQuery } from '../api/index.js';
+import {
+  ApiClientError,
+  useFleetQuery,
+  usePlanProjectionQuery,
+  useRoutesQuery,
+  useSubmitCommandBatchMutation,
+} from '../api/index.js';
 import { formatDistanceKm, formatIntegerCount } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { greatCircleDistanceKm } from '../map/airportLabels.js';
@@ -16,7 +28,22 @@ import {
   evaluateLegDispatchTelemetry,
   findMaxLegalBoardedPassengers,
 } from '../screens/aircraftPhysicsUi.js';
-import { useAppStore, type RouteLoopPattern } from '../state/useAppStore.js';
+import {
+  findPendingSchedulePlanForCommittedTail,
+  hasMatchingThroughLegChainInRotations,
+  resolveEffectiveOwnServicesFromPlans,
+} from '../screens/pendingPlanCompiler.js';
+import {
+  MAX_THROUGH_DWELL_MINUTES,
+  derivePhysicalServicesForLegs,
+  deriveThroughOffersForLegs,
+  expandStopChainToLegs,
+} from '../screens/scheduleHelpers.js';
+import {
+  useAppStore,
+  type RouteLoopPattern,
+  type ServiceDraftOverride,
+} from '../state/useAppStore.js';
 import { AirportPicker, type AirportEligibilityResult } from './AirportPicker.js';
 import { getAirportByIdMap, isAirportOperationalForBase } from './airportSearch.js';
 import { GameDialog } from './GameDialog.js';
@@ -53,14 +80,20 @@ function CreateServiceModalInner({
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
   const startMapPick = useAppStore((s) => s.startMapPick);
-  const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
+  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
+  const openMultiAircraftModal = useAppStore((s) => s.openMultiAircraftModal);
+  const upsertWorldCorridorDraft = useAppStore((s) => s.upsertWorldCorridorDraft);
+  const setLastError = useAppStore((s) => s.setLastError);
 
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
+  const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
     world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
+  const submitMutation = useSubmitCommandBatchMutation(world.worldId);
+  const seqRef = useRef(1);
 
   const airportById = useMemo(() => getAirportByIdMap(airports), [airports]);
   const ownedBaseIds = useMemo(
@@ -106,6 +139,9 @@ function CreateServiceModalInner({
   });
   const [loopPattern, setLoopPattern] = useState<RouteLoopPattern>('out_and_back');
   const [fareDollars, setFareDollars] = useState<string>('240');
+  const [legOverrides, setLegOverrides] = useState<
+    Readonly<Record<string, ServiceDraftOverride>>
+  >({});
   const [selectedAircraftChoice, setSelectedAircraftChoice] = useState<string>('');
 
   const originId = stops[0] ?? '';
@@ -116,10 +152,13 @@ function CreateServiceModalInner({
     if (ownedFleet[0]) return ownedFleet[0].id;
     if (plannedFleet[0]) return `${PLANNED_PREFIX}${plannedFleet[0].planningKey}`;
     if (aircraftTypes[0]) return `type:${aircraftTypes[0].id}`;
-    return '';
+    return 'none';
   }, [aircraftTypes, ownedFleet, plannedFleet, selectedAircraftChoice]);
 
   const activeAircraftSpec = useMemo(() => {
+    if (effectiveAircraftSelection === 'none') {
+      return null;
+    }
     if (effectiveAircraftSelection.startsWith(PLANNED_PREFIX)) {
       const key = effectiveAircraftSelection.slice(PLANNED_PREFIX.length);
       const pf = plannedFleet.find((item) => item.planningKey === key);
@@ -139,6 +178,100 @@ function CreateServiceModalInner({
     const fallbackType = aircraftTypes[0];
     return fallbackType ? { acType: fallbackType, cabinConfig: undefined, isPlanned: false } : null;
   }, [aircraftTypeById, aircraftTypes, effectiveAircraftSelection, ownedFleet, plannedFleet]);
+
+  const effectiveOwnNetwork = useMemo(
+    () =>
+      resolveEffectiveOwnServicesFromPlans({
+        committedServices: routesQuery.data?.services ?? [],
+        committedThroughServices: routesQuery.data?.throughServices ?? [],
+        pendingPlans: planProjectionQuery.data?.pendingPlans ?? [],
+        airlineId: world.playerAirlineId,
+      }),
+    [
+      planProjectionQuery.data?.pendingPlans,
+      routesQuery.data?.services,
+      routesQuery.data?.throughServices,
+      world.playerAirlineId,
+    ],
+  );
+
+  const expandedChainLegs = useMemo(
+    () => expandStopChainToLegs(stops, loopPattern, 45),
+    [loopPattern, stops],
+  );
+
+  const effectiveServiceOverrides = useMemo(() => {
+    const merged: Record<string, ServiceDraftOverride> = {};
+    for (const leg of expandedChainLegs) {
+      const custom = legOverrides[leg.pairKey];
+      merged[leg.pairKey] = {
+        ...(custom?.serviceId !== undefined ? { serviceId: custom.serviceId } : {}),
+        fareDollars:
+          custom?.fareDollars !== undefined && custom.fareDollars.trim().length > 0
+            ? custom.fareDollars
+            : fareDollars,
+        ...(custom?.maxBoardedPassengers !== undefined
+          ? { maxBoardedPassengers: custom.maxBoardedPassengers }
+          : {}),
+      };
+    }
+    return merged;
+  }, [expandedChainLegs, fareDollars, legOverrides]);
+
+  const resolvedServices = useMemo(
+    () =>
+      derivePhysicalServicesForLegs({
+        legs: expandedChainLegs,
+        existingOwnServices: effectiveOwnNetwork.services,
+        airportById,
+        aircraftType: activeAircraftSpec?.acType ?? null,
+        aircraftCabinConfig: activeAircraftSpec?.cabinConfig,
+        overrides: effectiveServiceOverrides,
+      }),
+    [
+      activeAircraftSpec?.acType,
+      activeAircraftSpec?.cabinConfig,
+      airportById,
+      effectiveOwnNetwork.services,
+      effectiveServiceOverrides,
+      expandedChainLegs,
+    ],
+  );
+
+  const throughOffers = useMemo(
+    () =>
+      deriveThroughOffersForLegs({
+        legs: expandedChainLegs,
+        resolvedServices,
+        existingThroughServices: effectiveOwnNetwork.throughServices,
+        airportById,
+        overrides: {},
+      }),
+    [airportById, effectiveOwnNetwork.throughServices, expandedChainLegs, resolvedServices],
+  );
+
+  const activeAndQueuedRotations = useMemo<readonly RotationTemplate[]>(() => {
+    const pendingPlans = planProjectionQuery.data?.pendingPlans ?? [];
+    const list: RotationTemplate[] = [];
+    for (const ac of ownedFleet) {
+      const pendingMatch = findPendingSchedulePlanForCommittedTail(ac.id, pendingPlans);
+      if (pendingMatch) {
+        list.push(...pendingMatch.rotations);
+      } else {
+        const latestRev =
+          ac.pendingRevisions[ac.pendingRevisions.length - 1] ?? ac.activeRevision;
+        if (latestRev) {
+          list.push(...latestRev.rotations);
+        }
+      }
+    }
+    for (const pf of plannedFleet) {
+      if (pf.plannedScheduleRevision) {
+        list.push(...pf.plannedScheduleRevision.rotations);
+      }
+    }
+    return list;
+  }, [ownedFleet, planProjectionQuery.data?.pendingPlans, plannedFleet]);
 
   // Hoisted eligibility strings (P0-3.2: never call t() inside per-airport loops).
   const zeroCapReason = t('airports.establishDisabledZeroCap');
@@ -292,45 +425,135 @@ function CreateServiceModalInner({
     });
   };
 
-  const handleHandoffToSchedule = () => {
+  const persistCorridorDraft = () => {
     if (stops.length < 2) return;
-    const serviceOverrides: Record<string, { readonly fareDollars: string }> = {};
-    for (let i = 0; i + 1 < stops.length; i += 1) {
-      const a = stops[i];
-      const b = stops[i + 1];
-      if (a && b && a !== b) {
-        serviceOverrides[`${a}->${b}`] = { fareDollars };
-        if (loopPattern === 'out_and_back') {
-          serviceOverrides[`${b}->${a}`] = { fareDollars };
-        }
-      }
-    }
-    if (loopPattern === 'circular' && stops.length >= 3) {
-      const last = stops[stops.length - 1];
-      const first = stops[0];
-      if (last && first && last !== first) {
-        serviceOverrides[`${last}->${first}`] = { fareDollars };
-      }
+    upsertWorldCorridorDraft(world.worldId, {
+      corridorId: `${loopPattern}:${stops.join('->')}`,
+      stopAirportIds: [...stops],
+      loopPattern,
+      serviceOverrides: effectiveServiceOverrides,
+      throughOverrides: {},
+    });
+  };
+
+  const handleSaveToRouteBookOnly = async () => {
+    if (stops.length < 2 || resolvedServices.length === 0) return;
+    setLastError(null);
+    const seq = seqRef.current;
+    seqRef.current += 1;
+    const tag = `routebook-${String(world.stateVersion)}-${String(seq)}`;
+
+    const commands: CommandEnvelope[] = [];
+    for (let i = 0; i < resolvedServices.length; i += 1) {
+      const svc = resolvedServices[i];
+      if (!svc) continue;
+      commands.push({
+        id: asCommandId(`cmd-${tag}-svc-${String(i + 1)}`),
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        command: {
+          kind: 'UpsertService',
+          serviceId: asServiceId(svc.serviceId),
+          originId: svc.originId as AirportId,
+          destinationId: svc.destinationId as AirportId,
+          fareCents: svc.fareCents,
+          ...(svc.maxBoardedPassengers !== null
+            ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+            : svc.clearsExistingCap
+              ? { maxBoardedPassengers: null }
+              : {}),
+        },
+      });
     }
 
+    // Only emit UpsertThroughService immediately if an active/queued schedule already matches <= 180m
+    const matchedThrough = throughOffers.filter(
+      (offer) =>
+        offer.enabled &&
+        offer.detourValid &&
+        hasMatchingThroughLegChainInRotations(
+          offer.legServiceIds,
+          activeAndQueuedRotations,
+          MAX_THROUGH_DWELL_MINUTES,
+        ),
+    );
+    for (let i = 0; i < matchedThrough.length; i += 1) {
+      const offer = matchedThrough[i];
+      if (!offer) continue;
+      commands.push({
+        id: asCommandId(`cmd-${tag}-thru-${String(i + 1)}`),
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        command: {
+          kind: 'UpsertThroughService',
+          throughServiceId: asThroughServiceId(offer.throughServiceId),
+          legServiceIds: offer.legServiceIds.map((id) => asServiceId(id)),
+          fareCents: offer.fareCents,
+        },
+      });
+    }
+
+    try {
+      await submitMutation.mutateAsync({
+        batch: {
+          id: asBatchId(`batch-${tag}`),
+          commands,
+        },
+        expectedQueueRevision: world.planQueueRevision ?? 0,
+      });
+      persistCorridorDraft();
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const handleSaveAndAssignAircraft = () => {
+    if (stops.length < 2) return;
+    persistCorridorDraft();
+    openMultiAircraftModal({
+      stopAirportIds: [...stops],
+      loopPattern,
+      serviceOverrides: effectiveServiceOverrides,
+    });
+  };
+
+  const handleHandoffToSchedule = () => {
+    if (stops.length < 2) return;
+    persistCorridorDraft();
     const isBuyNew = effectiveAircraftSelection.startsWith('type:');
-    patchRouteEditorDraft({
-      assignmentMode: isBuyNew ? 'buy_and_schedule' : 'existing',
+    const hasSpecificExisting =
+      !isBuyNew &&
+      effectiveAircraftSelection !== 'none' &&
+      effectiveAircraftSelection.length > 0;
+    openScheduleWithIntent({
+      source: 'create_service',
       ...(isBuyNew
-        ? { buyTypeId: effectiveAircraftSelection.slice('type:'.length) }
-        : effectiveAircraftSelection
-          ? { aircraftId: effectiveAircraftSelection }
+        ? {
+            assignmentMode: 'buy_and_schedule' as const,
+            buyTypeId: effectiveAircraftSelection.slice('type:'.length),
+          }
+        : hasSpecificExisting
+          ? {
+              assignmentMode: 'existing' as const,
+              aircraftId: effectiveAircraftSelection,
+            }
           : {}),
-      structureMode: 'chain',
       loopPattern,
       stopAirportIds: [...stops],
-      serviceOverrides,
+      serviceOverrides: effectiveServiceOverrides,
     });
     onClose();
     onOpenInSchedule();
   };
 
-  const canProceed = stops.length >= 2 && stops[0] !== stops[1];
+  const canProceed = stops.length >= 2 && stops[0] !== stops[1] && resolvedServices.length > 0;
 
   return (
     <GameDialog
@@ -477,6 +700,7 @@ function CreateServiceModalInner({
                   ))}
                 </optgroup>
               )}
+              <option value="none">{t('createService.noAircraftOption')}</option>
             </select>
           </div>
 
@@ -527,6 +751,109 @@ function CreateServiceModalInner({
             </button>
           ))}
         </div>
+
+        {/* Directional Commercial Legs & Optional Boarding Cap */}
+        {resolvedServices.length > 0 && (
+          <div
+            data-testid="create-service-directional-pricing"
+            className="space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">
+                {t('createService.directionalPricingTitle')}
+              </span>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                {t('createService.zeroAircraftHint')}
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {resolvedServices.map((svc) => {
+                const capOverride = legOverrides[svc.pairKey]?.maxBoardedPassengers;
+                const capText =
+                  capOverride !== undefined
+                    ? capOverride === null
+                      ? ''
+                      : String(capOverride)
+                    : svc.maxBoardedPassengers !== null
+                      ? String(svc.maxBoardedPassengers)
+                      : '';
+                return (
+                  <div
+                    key={svc.pairKey}
+                    className="grid grid-cols-12 items-center gap-2 text-[11px]"
+                  >
+                    <div className="col-span-4 font-mono font-semibold text-[var(--text-primary)]">
+                      <span className="text-[var(--accent)]">{svc.originIata}</span> →{' '}
+                      <span>{svc.destinationIata}</span>
+                      <span className="ml-1.5 text-[10px] font-normal text-[var(--text-secondary)]">
+                        {svc.serviceId}
+                      </span>
+                    </div>
+                    <div className="col-span-4">
+                      <label className="sr-only" htmlFor={`create-svc-fare-${svc.pairKey}`}>
+                        {t('routesPortfolio.colFare')}
+                      </label>
+                      <input
+                        id={`create-svc-fare-${svc.pairKey}`}
+                        data-testid={`create-service-leg-fare-${svc.pairKey}`}
+                        type="text"
+                        inputMode="decimal"
+                        value={svc.fareDollars}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setLegOverrides((prev) => ({
+                            ...prev,
+                            [svc.pairKey]: {
+                              ...prev[svc.pairKey],
+                              fareDollars: val,
+                            },
+                          }));
+                        }}
+                        placeholder={t('routesPortfolio.colFare')}
+                        className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] tabular-nums"
+                      />
+                    </div>
+                    <div className="col-span-4">
+                      <label className="sr-only" htmlFor={`create-svc-cap-${svc.pairKey}`}>
+                        {t('createService.boardingCapPlaceholder')}
+                      </label>
+                      <input
+                        id={`create-svc-cap-${svc.pairKey}`}
+                        data-testid={`create-service-leg-cap-${svc.pairKey}`}
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={capText}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const parsed = raw.length === 0 ? null : Math.max(1, Math.trunc(Number(raw)));
+                          setLegOverrides((prev) => ({
+                            ...prev,
+                            [svc.pairKey]: {
+                              ...prev[svc.pairKey],
+                              maxBoardedPassengers:
+                                parsed !== null && Number.isFinite(parsed) ? parsed : null,
+                            },
+                          }));
+                        }}
+                        placeholder={t('createService.boardingCapPlaceholder')}
+                        className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] tabular-nums placeholder:text-[var(--text-muted)]"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {stops.length >= 3 && (
+              <p
+                data-testid="create-service-through-corridor-note"
+                className="border-t border-[var(--border-subtle)]/70 pt-1.5 text-[11px] text-[var(--text-secondary)]"
+              >
+                {t('createService.throughDeferredUntilScheduleNote')}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Live aircraftEnvelope Dispatch Preview */}
         {legPreviews.length > 0 && (
@@ -580,7 +907,7 @@ function CreateServiceModalInner({
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
         <button
           type="button"
           onClick={onClose}
@@ -589,15 +916,39 @@ function CreateServiceModalInner({
           {t('saves.cancelAction')}
         </button>
 
-        <button
-          type="button"
-          data-testid="create-service-open-schedule-btn"
-          disabled={!canProceed}
-          onClick={handleHandoffToSchedule}
-          className="at-accent-btn rounded-[5px] px-4 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {t('createService.openInScheduleAction')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="create-service-save-book-btn"
+            disabled={!canProceed || submitMutation.isPending}
+            onClick={() => {
+              void handleSaveToRouteBookOnly();
+            }}
+            className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t('createService.saveRouteBookOnlyAction')}
+          </button>
+
+          <button
+            type="button"
+            data-testid="create-service-assign-aircraft-btn"
+            disabled={!canProceed || submitMutation.isPending}
+            onClick={handleSaveAndAssignAircraft}
+            className="at-accent-outline rounded-[5px] border px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t('createService.saveAndAssignAircraftAction')}
+          </button>
+
+          <button
+            type="button"
+            data-testid="create-service-open-schedule-btn"
+            disabled={!canProceed || submitMutation.isPending}
+            onClick={handleHandoffToSchedule}
+            className="at-accent-btn rounded-[5px] px-4 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {t('createService.openInScheduleAction')}
+          </button>
+        </div>
       </div>
     </GameDialog>
   );

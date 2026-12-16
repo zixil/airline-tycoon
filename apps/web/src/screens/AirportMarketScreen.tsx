@@ -204,8 +204,7 @@ const AirportDetailPanel = memo(({
   const [prevAirportId, setPrevAirportId] = useState(activeAirport.id);
   const setLastError = useAppStore((s) => s.setLastError);
   const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
-  const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
-  const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
 
   if (prevAirportId !== activeAirport.id) {
     setPrevAirportId(activeAirport.id);
@@ -325,12 +324,22 @@ const AirportDetailPanel = memo(({
 
   const handleOpenInSchedule = () => {
     if (planDestId && planDestId !== planOriginId) {
-      patchRouteEditorDraft({
-        structureMode: 'chain',
-        stopAirportIds: [planOriginId, planDestId],
+      openScheduleWithIntent({
+        source: 'airport_market',
+        pair: {
+          airportAId: planOriginId,
+          airportBId: planDestId,
+          directionFilter: 'A_TO_B',
+        },
+        preferredBaseId: planOriginId,
+        loopPattern: 'out_and_back',
       });
+      return;
     }
-    setActiveScreen('schedule');
+    openScheduleWithIntent({
+      source: 'airport_market',
+      preferredBaseId: planOriginId,
+    });
   };
 
   return (

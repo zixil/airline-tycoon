@@ -41,6 +41,7 @@ import {
   type DefaultCatalogResponse,
   type DeleteWorldSaveResponse,
   type ErrorCode,
+  type ForecastBatchAmendmentItem,
   type ForecastResponse,
   type GetFleetResponse,
   type GetJobResponse,
@@ -238,17 +239,19 @@ export async function getPlanProjection(worldId: WorldId): Promise<PlanProjectio
 
 export async function forecastBatch(
   worldId: WorldId,
-  batch: CommandBatch,
+  batch: CommandBatch | undefined,
   options?: {
     readonly replaceBatchId?: BatchId;
+    readonly amendBatches?: readonly ForecastBatchAmendmentItem[];
     readonly expectedQueueRevision?: number;
   },
 ): Promise<ForecastResponse> {
   return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/forecast`, ForecastResponseSchema, {
     method: 'POST',
     body: JSON.stringify({
-      batch,
+      ...(batch !== undefined ? { batch } : {}),
       ...(options?.replaceBatchId !== undefined ? { replaceBatchId: options.replaceBatchId } : {}),
+      ...(options?.amendBatches !== undefined ? { amendBatches: options.amendBatches } : {}),
       ...(options?.expectedQueueRevision !== undefined
         ? { expectedQueueRevision: options.expectedQueueRevision }
         : {}),

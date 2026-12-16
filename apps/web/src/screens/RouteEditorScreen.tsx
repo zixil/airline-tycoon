@@ -1,21 +1,31 @@
 import {
   asAirportId,
+  asCommandId,
+  asServiceId,
   asSimMinute,
+  asThroughServiceId,
   asUtcOffsetMinutes,
+  floorMod,
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
+  MINUTES_PER_DAY,
+  MINUTES_PER_WEEK,
   type AircraftCabinConfig,
   type AircraftRef,
   type AircraftTypeFixture,
   type AirportId,
+  type BatchId,
   type CommandBatch,
+  type CommandEnvelope,
   type ForecastResponse,
+  type OwnAircraftView,
   type PlannedAircraftView,
   type PublicAirportView,
+  type RotationTemplate,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import type { EChartsCoreOption } from 'echarts';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
@@ -49,13 +59,15 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
+  createDefaultWaveDraft,
   useAppStore,
   type CustomDraftLeg,
-  type DayPatternKind,
+  type RotationWaveDraft,
   type RouteLoopPattern,
   type RouteStructureMode,
   type ServiceDraftOverride,
   type TimeLockMode,
+  type WaveReferenceTimezone,
 } from '../state/useAppStore.js';
 import {
   checkBaseAirportAircraftCompatibility,
@@ -66,25 +78,55 @@ import {
 } from './aircraftPhysicsUi.js';
 import {
   compilePendingAircraftBatchAmendment,
+  compilePlanScheduleAmendment,
   computeEligibleBaseIdsForPlan,
+  findPendingSchedulePlanForCommittedTail,
+  hasMatchingThroughLegChainInRotations,
+  resolveEffectiveOwnServicesFromPlans,
 } from './pendingPlanCompiler.js';
 import {
   MAX_THROUGH_DWELL_MINUTES,
-  buildMultiLegRotations,
+  WEEKDAY_PRESETS,
+  applyWaveLegDwellEdit,
+  applyWaveLegLocalDepartureEdit,
+  chooseDefaultCadenceForWave,
   compileAtomicMultiStopBatch,
+  compileWaveToRotations,
   computeGanttLayout,
-  computeUtcDepartureMinuteFromLock,
+  computeWaveLegTimings,
+  computeWaveUtcDepartureMinute,
+  countActiveWeekdays,
+  decompileScheduleToWaves,
   derivePhysicalServicesForLegs,
   deriveThroughOffersForLegs,
-  expandCustomLegs,
+  estimateBlockMinutes,
+  estimateDistanceMeters,
   expandStopChainToLegs,
+  expandWaveDraftLegs,
+  formatClockHhMm,
+  formatUtcOffsetLabel,
+  indicesToWeekdayFlags,
+  makeAirportPairKey,
   nudgeLocalTime,
+  parseClockHhMm,
+  pickDefaultDestinationForBase,
+  projectUtcDepartureToWaveLock,
   proposeAutoSpacedMultiLegSchedule,
-  resolveActiveDaysOfWeek,
+  resetWaveDwellsToMinTurnaround,
+  resolveScheduleHandoff,
+  syncWaveLegDwells,
+  validateWaveDayOccupancy,
+  weekdayFlagsEqual,
+  weekdayFlagsToIndices,
   type AutoSpaceProposal,
+  type ExpandedRotationLeg,
   type GanttBarKind,
   type GanttBarSegment,
   type GanttFrozenOccurrenceInput,
+  type ResolvedDraftService,
+  type ResolvedDraftThroughOffer,
+  type ScheduleHandoffAircraftCandidate,
+  type WeekdayPresetId,
 } from './scheduleHelpers.js';
 
 export interface RouteEditorScreenProps {
@@ -109,13 +151,30 @@ function createCustomLegId(): string {
   return `cleg-${String(n)}`;
 }
 
+let waveDraftSeq = 10;
+function createNextWaveId(): string {
+  const n = waveDraftSeq;
+  waveDraftSeq += 1;
+  return `wave-${String(n)}`;
+}
+
+function formatDurationHoursMinutes(totalMinutes: number): string {
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  return `${String(h)}h ${String(m).padStart(2, '0')}m`;
+}
+
 function ganttBarToneClass(
   kind: GanttBarKind,
   source: GanttBarSegment['source'],
   isThroughGroup: boolean | undefined,
   isSelected: boolean,
+  isActiveWave?: boolean,
+  isLockedTurnaround?: boolean,
+  isInFlight?: boolean,
 ): string {
   const ring = isSelected ? 'ring-2 ring-white z-20' : '';
+  const siblingDim = isActiveWave === false ? 'opacity-70 border border-white/35' : '';
   if (kind === 'maintenance') {
     return `bg-[#65B88A]/18 border border-dashed border-[#65B88A]/70 text-[#A7DFBF] z-0 ${ring}`;
   }
@@ -123,20 +182,25 @@ function ganttBarToneClass(
     return `bg-[var(--bg-surface-elevated)]/65 text-[var(--text-secondary)] z-0 ${ring}`;
   }
   if (kind === 'frozen') {
-    return `bg-[#DF7474]/30 border border-[#DF7474] text-[#F7C6C6] z-20 ${ring}`;
+    if (isLockedTurnaround) {
+      return `bg-[#DF7474]/20 border border-dashed border-[#DF7474]/85 text-[#F7C6C6] z-20 ${ring}`;
+    }
+    return isInFlight
+      ? `bg-[#DF7474]/42 border border-[#F08A8A] text-[#FDE4E4] z-20 ${ring}`
+      : `bg-[#DF7474]/30 border border-[#DF7474] text-[#F7C6C6] z-20 ${ring}`;
   }
   if (kind === 'pending') {
     return `bg-[#80B5E0]/25 border border-dashed border-[#80B5E0] text-[#CBE2F6] z-10 ${ring}`;
   }
   if (kind === 'turnaround') {
-    return `bg-[var(--status-warning)]/75 text-[#141414] z-10 ${ring}`;
+    return `bg-[var(--status-warning)]/75 text-[#141414] z-10 ${siblingDim} ${ring}`;
   }
   // Flight leg
   const plannedBorder = source === 'planned' ? 'border border-dashed border-white/80' : '';
   const throughStyle = isThroughGroup
     ? 'border-b-2 border-[#65B88A]'
     : '';
-  return `bg-[var(--accent)] text-[var(--on-accent)] z-10 ${plannedBorder} ${throughStyle} ${ring}`;
+  return `bg-[var(--accent)] text-[var(--on-accent)] z-10 ${plannedBorder} ${throughStyle} ${siblingDim} ${ring}`;
 }
 
 export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
@@ -154,6 +218,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const setTimetableTimezoneMode = useAppStore((s) => s.setTimetableTimezoneMode);
   const timetableAxisMode = useAppStore((s) => s.timetableAxisMode);
   const setTimetableAxisMode = useAppStore((s) => s.setTimetableAxisMode);
+  const openMultiAircraftModal = useAppStore((s) => s.openMultiAircraftModal);
+  const pendingScheduleHandoff = useAppStore((s) => s.pendingScheduleHandoff);
+  const consumeScheduleHandoff = useAppStore((s) => s.consumeScheduleHandoff);
+  const corridorDraftsByWorldId = useAppStore((s) => s.corridorDraftsByWorldId);
 
   const [forecast, setForecast] = useState<ForecastResponse | null>(null);
   const [proposal, setProposal] = useState<AutoSpaceProposal | null>(null);
@@ -165,6 +233,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const [autoCapImpossibleByPair, setAutoCapImpossibleByPair] = useState<
     Readonly<Record<string, DispatchBottleneckReason>>
   >({});
+  const [routeBookSearch, setRouteBookSearch] = useState('');
+  const [legDepInputDrafts, setLegDepInputDrafts] = useState<Readonly<Record<string, string>>>({});
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
@@ -199,11 +269,23 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     () => planProjectionQuery.data?.pendingPlans ?? [],
     [planProjectionQuery.data?.pendingPlans],
   );
-  const ownServices = useMemo(() => routesQuery.data?.services ?? [], [routesQuery.data?.services]);
-  const ownThrough = useMemo(
-    () => routesQuery.data?.throughServices ?? [],
-    [routesQuery.data?.throughServices],
+  const effectiveOwnNetwork = useMemo(
+    () =>
+      resolveEffectiveOwnServicesFromPlans({
+        committedServices: routesQuery.data?.services ?? [],
+        committedThroughServices: routesQuery.data?.throughServices ?? [],
+        pendingPlans,
+        airlineId: world.playerAirlineId,
+      }),
+    [
+      pendingPlans,
+      routesQuery.data?.services,
+      routesQuery.data?.throughServices,
+      world.playerAirlineId,
+    ],
   );
+  const ownServices = effectiveOwnNetwork.services;
+  const ownThrough = effectiveOwnNetwork.throughServices;
 
   const selectedPlannedAircraft: PlannedAircraftView | null = useMemo(() => {
     if (draft.assignmentMode !== 'existing') return null;
@@ -236,7 +318,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   }, [aircraftTypes, draft.assignmentMode, draft.buyTypeId, selectedAircraft, selectedPlannedAircraft]);
 
   const minTurnaround = effectiveAircraftType?.turnaroundMinutes ?? 45;
-  const effectiveDwell = Math.max(minTurnaround, draft.dwellMinutes);
 
   const committedOwnedBaseIds = useMemo(
     () =>
@@ -309,7 +390,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       }
       if (selectedAircraft) return selectedAircraft.maintenanceBaseId;
     }
-    const candidate = draft.stopAirportIds[0];
+    const candidate = draft.waves[0]?.stopAirportIds[0] ?? draft.stopAirportIds[0];
     if (candidate && ownedBaseSet.has(candidate)) {
       return candidate;
     }
@@ -318,6 +399,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     draft.assignmentMode,
     draft.plannedBaseOverrideId,
     draft.stopAirportIds,
+    draft.waves,
     ownedBaseIds,
     ownedBaseSet,
     plannedBaseSet,
@@ -326,28 +408,384 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     world.player.homeAirportId,
   ]);
 
-  const effectiveStopIds = useMemo(() => {
-    const raw =
-      draft.stopAirportIds.length >= 2
-        ? [...draft.stopAirportIds]
-        : [effectiveBaseAirportId, airports.find((a) => a.id !== effectiveBaseAirportId)?.id ?? ''];
-    raw[0] = effectiveBaseAirportId;
-    if (!raw[1] || raw[1] === raw[0] || (airportById.size > 0 && !airportById.has(raw[1]))) {
-      const alt = airports.find((a) => a.id !== raw[0])?.id ?? raw[1] ?? '';
-      raw[1] = alt;
+  const activeAircraftIdentityKey = useMemo(() => {
+    if (draft.assignmentMode === 'buy_and_schedule') {
+      return `buy:${draft.buyBatchRef.trim() || 'new-ac-1'}:${effectiveBaseAirportId}`;
     }
-    return raw.slice(0, 5);
-  }, [airportById, airports, draft.stopAirportIds, effectiveBaseAirportId]);
+    if (selectedPlannedAircraft) {
+      return `planned:${selectedPlannedAircraft.planningKey}`;
+    }
+    if (selectedAircraft) {
+      return `committed:${selectedAircraft.id}`;
+    }
+    return 'none';
+  }, [
+    draft.assignmentMode,
+    draft.buyBatchRef,
+    effectiveBaseAirportId,
+    selectedAircraft,
+    selectedPlannedAircraft,
+  ]);
 
-  const expandedLegs = useMemo(() => {
-    if (draft.structureMode === 'custom') {
-      return expandCustomLegs(draft.customLegs, minTurnaround);
+  const committedPendingScheduleMatch = useMemo(
+    () =>
+      draft.assignmentMode === 'existing' && selectedAircraft
+        ? findPendingSchedulePlanForCommittedTail(selectedAircraft.id, pendingPlans)
+        : null,
+    [draft.assignmentMode, pendingPlans, selectedAircraft],
+  );
+
+  const persistedRotationsForSelectedAircraft = useMemo<readonly RotationTemplate[]>(() => {
+    if (draft.assignmentMode !== 'existing') return [];
+    if (selectedPlannedAircraft) {
+      return selectedPlannedAircraft.plannedScheduleRevision?.rotations ?? [];
     }
-    return expandStopChainToLegs(effectiveStopIds, draft.loopPattern, effectiveDwell);
-  }, [draft.customLegs, draft.loopPattern, draft.structureMode, effectiveDwell, effectiveStopIds, minTurnaround]);
+    if (selectedAircraft) {
+      if (committedPendingScheduleMatch) {
+        return committedPendingScheduleMatch.rotations;
+      }
+      const latestRev =
+        selectedAircraft.pendingRevisions[selectedAircraft.pendingRevisions.length - 1] ??
+        selectedAircraft.activeRevision;
+      return latestRev?.rotations ?? [];
+    }
+    return [];
+  }, [
+    committedPendingScheduleMatch,
+    draft.assignmentMode,
+    selectedAircraft,
+    selectedPlannedAircraft,
+  ]);
+
+  const serviceEndpointsById = useMemo(() => {
+    const map = new Map<string, { readonly originId: string; readonly destinationId: string }>();
+    for (const svc of ownServices) {
+      map.set(svc.id, { originId: svc.originId, destinationId: svc.destinationId });
+    }
+    return map;
+  }, [ownServices]);
+
+  const activeAircraftCabinConfig =
+    draft.assignmentMode === 'existing'
+      ? (selectedPlannedAircraft?.cabinConfig ?? selectedAircraft?.cabinConfig)
+      : (draft.buyCabinConfig ?? undefined);
+
+  const normalizeWaveStopsForBase = useCallback(
+    (rawStops: readonly string[], baseId: string): readonly string[] => {
+      const baseAp = airportById.get(baseId);
+      const fallbackDest =
+        pickDefaultDestinationForBase(
+          baseAp,
+          airports,
+          effectiveAircraftType,
+          undefined,
+          activeAircraftCabinConfig,
+        )?.id ?? '';
+      if (rawStops.length < 2) {
+        return fallbackDest ? [baseId, fallbackDest] : [baseId];
+      }
+      const next = [...rawStops];
+      if (next.length === 2 && next[1] === baseId && next[0] && next[0] !== baseId) {
+        return [baseId, next[0]];
+      }
+      next[0] = baseId;
+      if (!next[1] || next[1] === baseId || (airportById.size > 0 && !airportById.has(next[1]))) {
+        next[1] = fallbackDest;
+      }
+      return next.slice(0, 5);
+    },
+    [activeAircraftCabinConfig, airportById, airports, effectiveAircraftType],
+  );
+
+  const buildAutoDowngradedWaveIfNeeded = useCallback(
+    (
+      candidateWave: RotationWaveDraft,
+      otherRotations: readonly RotationTemplate[],
+      baseId: string,
+    ): RotationWaveDraft => {
+      const syncedDwells = syncWaveLegDwells(candidateWave, minTurnaround);
+      const waveWithDwells: RotationWaveDraft = { ...candidateWave, legDwells: syncedDwells };
+      const legs = expandWaveDraftLegs(waveWithDwells, minTurnaround);
+      if (legs.length === 0 || airportById.size === 0) return waveWithDwells;
+      const svcs = derivePhysicalServicesForLegs({
+        legs,
+        existingOwnServices: ownServices,
+        airportById,
+        aircraftType: effectiveAircraftType,
+        aircraftCabinConfig: activeAircraftCabinConfig,
+        overrides: draft.serviceOverrides,
+      });
+      const blkMap = new Map<string, number>();
+      const dstMap = new Map<string, string>();
+      for (const s of ownServices) {
+        const orig = airportById.get(s.originId);
+        const dest = airportById.get(s.destinationId);
+        if (orig && dest) {
+          blkMap.set(
+            s.id,
+            estimateBlockMinutes(
+              estimateDistanceMeters(orig, dest),
+              effectiveAircraftType?.cruiseKmh ?? 830,
+            ),
+          );
+          dstMap.set(s.id, s.destinationId);
+        }
+      }
+      for (const s of svcs) {
+        blkMap.set(s.serviceId, s.blockMinutes);
+        dstMap.set(s.serviceId, s.destinationId);
+      }
+      const occ = validateWaveDayOccupancy({
+        wave: waveWithDwells,
+        otherWavesRotations: otherRotations,
+        airportById,
+        resolvedServices: svcs,
+        blockMinutesByServiceId: blkMap,
+        destinationByServiceId: dstMap,
+        minTurnaroundMinutes: minTurnaround,
+        maintenanceBaseId: baseId,
+      });
+      if (occ.currentSelectionValid) {
+        return waveWithDwells;
+      }
+      const fallbackDays = chooseDefaultCadenceForWave({
+        wave: waveWithDwells,
+        otherWavesRotations: otherRotations,
+        airportById,
+        resolvedServices: svcs,
+        blockMinutesByServiceId: blkMap,
+        destinationByServiceId: dstMap,
+        minTurnaroundMinutes: minTurnaround,
+        maintenanceBaseId: baseId,
+      });
+      return {
+        ...waveWithDwells,
+        operatingDays:
+          countActiveWeekdays(fallbackDays) > 0 ? fallbackDays : waveWithDwells.operatingDays,
+      };
+    },
+    [
+      activeAircraftCabinConfig,
+      airportById,
+      draft.serviceOverrides,
+      effectiveAircraftType,
+      minTurnaround,
+      ownServices,
+    ],
+  );
+
+  const handoffCandidates = useMemo<readonly ScheduleHandoffAircraftCandidate[]>(() => {
+    const typeById = new Map<string, AircraftTypeFixture>(
+      aircraftTypes.map((at) => [at.id, at] as const),
+    );
+    const list: ScheduleHandoffAircraftCandidate[] = [];
+    for (const ac of ownedFleet) {
+      const pendingMatch = findPendingSchedulePlanForCommittedTail(ac.id, pendingPlans);
+      const latestRev =
+        ac.pendingRevisions[ac.pendingRevisions.length - 1] ?? ac.activeRevision;
+      list.push({
+        aircraftSelectKey: ac.id,
+        identityKey: `committed:${ac.id}`,
+        kind: 'committed',
+        aircraftRef: { aircraftId: ac.id },
+        baseId: ac.maintenanceBaseId,
+        aircraftType: typeById.get(ac.typeId) ?? null,
+        ...(ac.cabinConfig !== undefined ? { cabinConfig: ac.cabinConfig } : {}),
+        rotations: pendingMatch ? pendingMatch.rotations : (latestRev?.rotations ?? []),
+      });
+    }
+    for (const pf of plannedFleet) {
+      list.push({
+        aircraftSelectKey: `${PLANNED_AIRCRAFT_PREFIX}${pf.planningKey}`,
+        identityKey: `planned:${pf.planningKey}`,
+        kind: 'planned',
+        aircraftRef: { batchRef: pf.batchRef },
+        baseId: pf.plannedBaseId,
+        aircraftType: typeById.get(pf.typeId) ?? null,
+        ...(pf.cabinConfig !== undefined ? { cabinConfig: pf.cabinConfig } : {}),
+        rotations: pf.plannedScheduleRevision?.rotations ?? [],
+      });
+    }
+    return list;
+  }, [aircraftTypes, ownedFleet, pendingPlans, plannedFleet]);
+
+  const areScheduleQueriesReady =
+    airports.length > 0 &&
+    !fleetQuery.isLoading &&
+    !routesQuery.isLoading &&
+    !planProjectionQuery.isLoading;
+
+  // Hydrate / decompile aircraft waves when switching aircraft or receiving an external schedule handoff intent
+  useEffect(() => {
+    if (!areScheduleQueriesReady) return;
+
+    if (pendingScheduleHandoff !== null) {
+      const resolved = resolveScheduleHandoff({
+        intent: pendingScheduleHandoff,
+        candidates: handoffCandidates,
+        ownServices,
+        ownedBaseIds: committedOwnedBaseIds,
+        plannedEligibleBaseIds: ownedBaseIds,
+        homeAirportId: world.player.homeAirportId,
+        airports,
+        airportById,
+        aircraftTypes,
+        defaultBuyTypeId: draft.buyTypeId || aircraftTypes[0]?.id || '',
+        buyBatchRef: draft.buyBatchRef,
+        currentServiceOverrides: draft.serviceOverrides,
+        createWaveId: createNextWaveId,
+      });
+
+      consumeScheduleHandoff(pendingScheduleHandoff.handoffNonce);
+      patchDraft({
+        assignmentMode: resolved.assignmentMode,
+        aircraftId: resolved.aircraftId,
+        ...(resolved.buyTypeId !== undefined ? { buyTypeId: resolved.buyTypeId } : {}),
+        plannedBaseOverrideId: resolved.plannedBaseOverrideId,
+        waves: resolved.waves,
+        activeWaveId: resolved.activeWaveId,
+        hydratedAircraftKey: resolved.hydratedAircraftKey,
+        serviceOverrides: resolved.serviceOverrides,
+        effectiveFromMinute: '',
+      });
+      return;
+    }
+
+    if (activeAircraftIdentityKey === 'none') return;
+
+    if (draft.hydratedAircraftKey !== activeAircraftIdentityKey) {
+      if (persistedRotationsForSelectedAircraft.length > 0) {
+        const decompiled = decompileScheduleToWaves({
+          rotations: persistedRotationsForSelectedAircraft,
+          serviceEndpointsById,
+          airportById,
+          minTurnaroundMinutes: minTurnaround,
+        });
+        const firstDecompiled = decompiled[0];
+        if (firstDecompiled) {
+          patchDraft({
+            waves: decompiled,
+            activeWaveId: firstDecompiled.waveId,
+            hydratedAircraftKey: activeAircraftIdentityKey,
+          });
+          return;
+        }
+      }
+
+      const seedStops = normalizeWaveStopsForBase(
+        draft.waves[0]?.stopAirportIds.length
+          ? draft.waves[0].stopAirportIds
+          : draft.stopAirportIds,
+        effectiveBaseAirportId,
+      );
+      const baseWave = draft.waves[0]
+        ? {
+            ...draft.waves[0],
+            stopAirportIds: seedStops,
+          }
+        : createDefaultWaveDraft('wave-1', seedStops, minTurnaround);
+      const safeWave = buildAutoDowngradedWaveIfNeeded(
+        baseWave,
+        [],
+        effectiveBaseAirportId,
+      );
+      patchDraft({
+        waves: [safeWave],
+        activeWaveId: safeWave.waveId,
+        hydratedAircraftKey: activeAircraftIdentityKey,
+      });
+    }
+  }, [
+    activeAircraftIdentityKey,
+    aircraftTypes,
+    airportById,
+    airports,
+    areScheduleQueriesReady,
+    buildAutoDowngradedWaveIfNeeded,
+    committedOwnedBaseIds,
+    consumeScheduleHandoff,
+    draft.buyBatchRef,
+    draft.buyTypeId,
+    draft.hydratedAircraftKey,
+    draft.serviceOverrides,
+    draft.stopAirportIds,
+    draft.waves,
+    effectiveBaseAirportId,
+    handoffCandidates,
+    minTurnaround,
+    normalizeWaveStopsForBase,
+    ownServices,
+    ownedBaseIds,
+    patchDraft,
+    pendingScheduleHandoff,
+    persistedRotationsForSelectedAircraft,
+    serviceEndpointsById,
+    world.player.homeAirportId,
+  ]);
+
+  const effectiveWaves = useMemo<readonly RotationWaveDraft[]>(() => {
+    const rawWaves =
+      draft.waves.length > 0
+        ? draft.waves
+        : [createDefaultWaveDraft('wave-1', draft.stopAirportIds, minTurnaround)];
+    return rawWaves.map((w) => {
+      const normalizedStops = normalizeWaveStopsForBase(
+        w.stopAirportIds,
+        effectiveBaseAirportId,
+      );
+      const nextWave: RotationWaveDraft = {
+        ...w,
+        stopAirportIds: normalizedStops,
+      };
+      return {
+        ...nextWave,
+        legDwells: syncWaveLegDwells(nextWave, minTurnaround),
+      };
+    });
+  }, [draft.stopAirportIds, draft.waves, effectiveBaseAirportId, minTurnaround, normalizeWaveStopsForBase]);
+
+  const activeWaveIndex = useMemo(() => {
+    const idx = effectiveWaves.findIndex((w) => w.waveId === draft.activeWaveId);
+    return idx >= 0 ? idx : 0;
+  }, [draft.activeWaveId, effectiveWaves]);
+
+  const activeWave =
+    effectiveWaves[activeWaveIndex] ??
+    effectiveWaves[0] ??
+    createDefaultWaveDraft('wave-1', draft.stopAirportIds, minTurnaround);
+
+  const updateActiveWave = useCallback(
+    (updater: (prev: RotationWaveDraft) => RotationWaveDraft) => {
+      const nextWaves = effectiveWaves.map((w) =>
+        w.waveId === activeWave.waveId ? updater(w) : w,
+      );
+      patchDraft({
+        waves: nextWaves,
+        activeWaveId: activeWave.waveId,
+      });
+    },
+    [activeWave.waveId, effectiveWaves, patchDraft],
+  );
+
+  const effectiveStopIds = activeWave.stopAirportIds;
+  const expandedLegs = useMemo(
+    () => expandWaveDraftLegs(activeWave, minTurnaround),
+    [activeWave, minTurnaround],
+  );
+
+  const allWavesExpandedLegs = useMemo(() => {
+    const byWave = new Map<string, readonly ExpandedRotationLeg[]>();
+    const combined: ExpandedRotationLeg[] = [];
+    for (const w of effectiveWaves) {
+      const legs = expandWaveDraftLegs(w, minTurnaround);
+      byWave.set(w.waveId, legs);
+      combined.push(...legs);
+    }
+    return { byWave, combined };
+  }, [effectiveWaves, minTurnaround]);
 
   const customLoopBroken = useMemo(() => {
-    if (draft.structureMode !== 'custom' || expandedLegs.length === 0) return false;
+    if (activeWave.structureMode !== 'custom' || expandedLegs.length === 0) return false;
     const first = expandedLegs[0];
     const last = expandedLegs[expandedLegs.length - 1];
     if (!first || !last) return false;
@@ -360,7 +798,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       }
     }
     return false;
-  }, [draft.structureMode, effectiveBaseAirportId, expandedLegs]);
+  }, [activeWave.structureMode, effectiveBaseAirportId, expandedLegs]);
 
   const anyIntermediateDwellTooLong = useMemo(() => {
     if (expandedLegs.length < 2) return false;
@@ -369,15 +807,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       .some((leg) => leg.dwellAfterArrivalMinutes > MAX_THROUGH_DWELL_MINUTES);
   }, [expandedLegs]);
 
-  const activeAircraftCabinConfig =
-    draft.assignmentMode === 'existing'
-      ? (selectedPlannedAircraft?.cabinConfig ?? selectedAircraft?.cabinConfig)
-      : (draft.buyCabinConfig ?? undefined);
-
   const resolvedServices = useMemo(
     () =>
       derivePhysicalServicesForLegs({
-        legs: expandedLegs,
+        legs: allWavesExpandedLegs.combined,
         existingOwnServices: ownServices,
         airportById,
         aircraftType: effectiveAircraftType,
@@ -387,27 +820,43 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     [
       activeAircraftCabinConfig,
       airportById,
+      allWavesExpandedLegs.combined,
       draft.serviceOverrides,
       effectiveAircraftType,
-      expandedLegs,
       ownServices,
     ],
   );
 
-  const resolvedThroughOffers = useMemo(
-    () =>
-      deriveThroughOffersForLegs({
-        legs: expandedLegs,
+  const resolvedThroughOffers = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: ResolvedDraftThroughOffer[] = [];
+    for (const w of effectiveWaves) {
+      const wLegs = allWavesExpandedLegs.byWave.get(w.waveId) ?? [];
+      const offers = deriveThroughOffersForLegs({
+        legs: wLegs,
         resolvedServices,
         existingThroughServices: ownThrough,
         airportById,
         overrides: draft.throughOverrides,
-      }),
-    [airportById, draft.throughOverrides, expandedLegs, ownThrough, resolvedServices],
-  );
+      });
+      for (const offer of offers) {
+        if (seen.has(offer.chainKey)) continue;
+        seen.add(offer.chainKey);
+        merged.push(offer);
+      }
+    }
+    return merged;
+  }, [
+    airportById,
+    allWavesExpandedLegs.byWave,
+    draft.throughOverrides,
+    effectiveWaves,
+    ownThrough,
+    resolvedServices,
+  ]);
 
   const serviceByPair = useMemo(() => {
-    const map = new Map<string, (typeof resolvedServices)[number]>();
+    const map = new Map<string, ResolvedDraftService>();
     for (const s of resolvedServices) map.set(s.pairKey, s);
     return map;
   }, [resolvedServices]);
@@ -424,8 +873,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       : defaultSafeEffective;
 
   const activeDays = useMemo(
-    () => resolveActiveDaysOfWeek(draft.dayPattern, draft.customDays),
-    [draft.customDays, draft.dayPattern],
+    () => weekdayFlagsToIndices(activeWave.operatingDays),
+    [activeWave.operatingDays],
   );
 
   const aircraftRef: AircraftRef = useMemo(() => {
@@ -445,35 +894,244 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const firstLegDest = firstLeg ? airportById.get(firstLeg.destinationId) ?? null : null;
   const firstLegService = firstLeg ? serviceByPair.get(firstLeg.pairKey) ?? null : null;
 
-  const draftRotations = useMemo(() => {
-    if (!firstLegOrigin || !firstLegDest || expandedLegs.length === 0) return [];
+  const compiledMultiWave = useMemo(() => {
     const serviceIdByPair = new Map<string, string>();
     for (const s of resolvedServices) serviceIdByPair.set(s.pairKey, s.serviceId);
-    return buildMultiLegRotations({
-      aircraftRef,
-      legs: expandedLegs,
-      serviceIdByPair,
-      daysOfWeek: activeDays,
-      lockedLocalHour: draft.lockedLocalHour,
-      lockedLocalMinute: draft.lockedLocalMinute,
-      lockMode: draft.lockMode,
-      firstLegOriginUtcOffsetMinutes: firstLegOrigin.utcOffsetMinutes,
-      firstLegDestUtcOffsetMinutes: firstLegDest.utcOffsetMinutes,
-      firstLegBlockMinutes: firstLegService?.blockMinutes ?? 90,
-      rotationPrefix: 'ROT',
-    });
+    const rotationsByWaveId = new Map<string, readonly RotationTemplate[]>();
+    const waveIdByRotationId = new Map<string, string>();
+    const allRotations: RotationTemplate[] = [];
+
+    for (let idx = 0; idx < effectiveWaves.length; idx += 1) {
+      const w = effectiveWaves[idx];
+      if (!w) continue;
+      const wLegs = allWavesExpandedLegs.byWave.get(w.waveId) ?? [];
+      const wFirst = wLegs[0];
+      if (!wFirst) {
+        rotationsByWaveId.set(w.waveId, []);
+        continue;
+      }
+      const wOrig = airportById.get(wFirst.originId);
+      const wDest = airportById.get(wFirst.destinationId);
+      if (!wOrig || !wDest) {
+        rotationsByWaveId.set(w.waveId, []);
+        continue;
+      }
+      const wFirstSvc = serviceByPair.get(wFirst.pairKey);
+      const rots = compileWaveToRotations({
+        wave: w,
+        waveIndex: idx,
+        aircraftRef,
+        minTurnaroundMinutes: minTurnaround,
+        serviceIdByPair,
+        originUtcOffsetMinutes: wOrig.utcOffsetMinutes,
+        destinationUtcOffsetMinutes: wDest.utcOffsetMinutes,
+        firstLegBlockMinutes: wFirstSvc?.blockMinutes ?? 90,
+        rotationPrefix: effectiveWaves.length === 1 ? 'ROT' : `ROT_W${String(idx + 1)}`,
+      });
+      rotationsByWaveId.set(w.waveId, rots);
+      for (const r of rots) {
+        waveIdByRotationId.set(r.rotationId, w.waveId);
+        allRotations.push(r);
+      }
+    }
+
+    allRotations.sort((a, b) => a.departureMinuteOfWeek - b.departureMinuteOfWeek);
+    return {
+      rotations: allRotations,
+      rotationsByWaveId,
+      waveIdByRotationId,
+    };
   }, [
-    activeDays,
     aircraftRef,
-    draft.lockMode,
-    draft.lockedLocalHour,
-    draft.lockedLocalMinute,
-    expandedLegs,
-    firstLegDest,
-    firstLegOrigin,
-    firstLegService?.blockMinutes,
+    airportById,
+    allWavesExpandedLegs.byWave,
+    effectiveWaves,
+    minTurnaround,
     resolvedServices,
+    serviceByPair,
   ]);
+
+  const draftRotations = compiledMultiWave.rotations;
+
+  const otherWavesRotations = useMemo(() => {
+    const list: RotationTemplate[] = [];
+    for (const w of effectiveWaves) {
+      if (w.waveId === activeWave.waveId) continue;
+      list.push(...(compiledMultiWave.rotationsByWaveId.get(w.waveId) ?? []));
+    }
+    return list;
+  }, [activeWave.waveId, compiledMultiWave.rotationsByWaveId, effectiveWaves]);
+
+  const allBlockAndDestMaps = useMemo(() => {
+    const blockMap = new Map<string, number>();
+    const labelMap = new Map<string, string>();
+    const destinationMap = new Map<string, string>();
+    for (const s of ownServices) {
+      const orig = airportById.get(s.originId);
+      const dest = airportById.get(s.destinationId);
+      if (orig && dest) {
+        blockMap.set(
+          s.id,
+          estimateBlockMinutes(
+            estimateDistanceMeters(orig, dest),
+            effectiveAircraftType?.cruiseKmh ?? 830,
+          ),
+        );
+        labelMap.set(s.id, `${orig.iataCode}→${dest.iataCode}`);
+        destinationMap.set(s.id, s.destinationId);
+      }
+    }
+    for (const s of resolvedServices) {
+      blockMap.set(s.serviceId, s.blockMinutes);
+      labelMap.set(s.serviceId, `${s.originIata}→${s.destinationIata}`);
+      destinationMap.set(s.serviceId, s.destinationId);
+    }
+    return { blockMap, labelMap, destinationMap };
+  }, [airportById, effectiveAircraftType?.cruiseKmh, ownServices, resolvedServices]);
+
+  const activeWaveLegTimings = useMemo(
+    () =>
+      computeWaveLegTimings({
+        wave: activeWave,
+        airportById,
+        resolvedServices,
+        minTurnaroundMinutes: minTurnaround,
+        maintenanceBaseId: effectiveBaseAirportId,
+      }),
+    [activeWave, airportById, effectiveBaseAirportId, minTurnaround, resolvedServices],
+  );
+
+  const frozenWeekIntervalsUtc = useMemo(() => {
+    if (draft.assignmentMode !== 'existing' || !selectedAircraft) return [];
+    const intervals: { readonly startWeekMin: number; readonly durationMinutes: number }[] = [];
+    if (resolvedEffectiveMinute < earliestUnfrozen) {
+      const dur = Math.min(MINUTES_PER_WEEK, earliestUnfrozen - resolvedEffectiveMinute);
+      intervals.push({
+        startWeekMin: floorMod(resolvedEffectiveMinute, MINUTES_PER_WEEK),
+        durationMinutes: dur,
+      });
+    }
+    for (const occ of selectedAircraft.nextOccurrences) {
+      if (!occ.frozen && (occ.reservedSeats ?? 0) === 0) continue;
+      const safeEnd = occ.arrivalMinute + minTurnaround;
+      if (safeEnd > resolvedEffectiveMinute && occ.departureMinute < resolvedEffectiveMinute + MINUTES_PER_WEEK) {
+        intervals.push({
+          startWeekMin: floorMod(occ.departureMinute, MINUTES_PER_WEEK),
+          durationMinutes: Math.max(1, safeEnd - occ.departureMinute),
+        });
+      }
+    }
+    return intervals;
+  }, [
+    draft.assignmentMode,
+    earliestUnfrozen,
+    minTurnaround,
+    resolvedEffectiveMinute,
+    selectedAircraft,
+  ]);
+
+  const activeWaveOccupancy = useMemo(
+    () =>
+      validateWaveDayOccupancy({
+        wave: activeWave,
+        otherWavesRotations,
+        airportById,
+        resolvedServices,
+        blockMinutesByServiceId: allBlockAndDestMaps.blockMap,
+        destinationByServiceId: allBlockAndDestMaps.destinationMap,
+        minTurnaroundMinutes: minTurnaround,
+        maintenanceBaseId: effectiveBaseAirportId,
+        frozenWeekIntervalsUtc,
+      }),
+    [
+      activeWave,
+      airportById,
+      allBlockAndDestMaps.blockMap,
+      allBlockAndDestMaps.destinationMap,
+      effectiveBaseAirportId,
+      frozenWeekIntervalsUtc,
+      minTurnaround,
+      otherWavesRotations,
+      resolvedServices,
+    ],
+  );
+
+  // Route Book picker items starting at effectiveBaseAirportId (corridor drafts + active/queued services)
+  const routeBookItems = useMemo(() => {
+    interface RouteBookOption {
+      readonly key: string;
+      readonly label: string;
+      readonly stopAirportIds: readonly string[];
+      readonly loopPattern: RouteLoopPattern;
+      readonly serviceOverrides: Readonly<Record<string, ServiceDraftOverride>>;
+      readonly isQueuedOnly: boolean;
+    }
+    const items: RouteBookOption[] = [];
+    const seenKeys = new Set<string>();
+
+    const worldCorridors = corridorDraftsByWorldId[world.worldId] ?? [];
+    for (const corr of worldCorridors) {
+      if (corr.stopAirportIds[0] !== effectiveBaseAirportId || corr.stopAirportIds.length < 2) {
+        continue;
+      }
+      const key = `${corr.loopPattern}:${corr.stopAirportIds.join('->')}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const stopCodes = corr.stopAirportIds
+        .map((id) => airportById.get(id)?.iataCode ?? id)
+        .join(corr.loopPattern === 'circular' ? ' → ' : ' ↔ ');
+      items.push({
+        key,
+        label: stopCodes,
+        stopAirportIds: corr.stopAirportIds,
+        loopPattern: corr.loopPattern,
+        serviceOverrides: corr.serviceOverrides,
+        isQueuedOnly: false,
+      });
+    }
+
+    const activeByPair = new Map<string, (typeof ownServices)[number]>();
+    for (const svc of ownServices) {
+      if (svc.lifecycle !== 'active') continue;
+      activeByPair.set(makeAirportPairKey(svc.originId, svc.destinationId), svc);
+    }
+
+    for (const svc of ownServices) {
+      if (svc.lifecycle !== 'active' || svc.originId !== effectiveBaseAirportId) continue;
+      const key = `out_and_back:${svc.originId}->${svc.destinationId}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const origIata = airportById.get(svc.originId)?.iataCode ?? svc.originId;
+      const destIata = airportById.get(svc.destinationId)?.iataCode ?? svc.destinationId;
+      const retSvc = activeByPair.get(makeAirportPairKey(svc.destinationId, svc.originId));
+      const overrides: Record<string, ServiceDraftOverride> = {
+        [makeAirportPairKey(svc.originId, svc.destinationId)]: {
+          serviceId: svc.id,
+          fareDollars: String(Math.max(1, Math.round(Number(svc.fareCents) / 100))),
+          maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
+        },
+      };
+      if (retSvc) {
+        overrides[makeAirportPairKey(retSvc.originId, retSvc.destinationId)] = {
+          serviceId: retSvc.id,
+          fareDollars: String(Math.max(1, Math.round(Number(retSvc.fareCents) / 100))),
+          maxBoardedPassengers: retSvc.maxBoardedPassengers ?? null,
+        };
+      }
+      items.push({
+        key,
+        label: `${origIata} ↔ ${destIata} (${svc.id})`,
+        stopAirportIds: [svc.originId, svc.destinationId],
+        loopPattern: 'out_and_back',
+        serviceOverrides: overrides,
+        isQueuedOnly: svc.isQueuedOnly,
+      });
+    }
+
+    const q = routeBookSearch.trim().toLowerCase();
+    if (q.length === 0) return items;
+    return items.filter((it) => it.label.toLowerCase().includes(q));
+  }, [airportById, corridorDraftsByWorldId, effectiveBaseAirportId, ownServices, routeBookSearch, world.worldId]);
 
   const effectiveBaseAirport = useMemo(
     () => airportById.get(effectiveBaseAirportId) ?? null,
@@ -503,28 +1161,49 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   }, [resolvedThroughOffers]);
 
   const ganttLayout = useMemo(() => {
-    const blockMap = new Map<string, number>();
-    const labelMap = new Map<string, string>();
-    const destinationMap = new Map<string, string>();
-    for (const s of resolvedServices) {
-      blockMap.set(s.serviceId, s.blockMinutes);
-      labelMap.set(s.serviceId, `${s.originIata}→${s.destinationIata}`);
-      destinationMap.set(s.serviceId, s.destinationId);
-    }
     const frozenOccurrences: GanttFrozenOccurrenceInput[] = [];
     if (draft.assignmentMode === 'existing' && selectedAircraft) {
+      const seenFrozenIds = new Set<string>();
+      const pushFrozenOcc = (
+        occ: OwnAircraftView['nextOccurrences'][number],
+        forceInFlight: boolean,
+      ) => {
+        if (seenFrozenIds.has(occ.id)) return;
+        seenFrozenIds.add(occ.id);
+        const origIata = airportById.get(occ.originId)?.iataCode ?? occ.originId;
+        const destIata = airportById.get(occ.destinationId)?.iataCode ?? occ.destinationId;
+        const isInFlight =
+          forceInFlight ||
+          occ.id === selectedAircraft.inFlightOccurrenceId ||
+          (occ.departureMinute < world.simMinute && occ.arrivalMinute > world.simMinute);
+        frozenOccurrences.push({
+          id: occ.id,
+          rotationId: occ.rotationId,
+          serviceId: occ.serviceId,
+          departureMinute: occ.departureMinute,
+          arrivalMinute: occ.arrivalMinute,
+          label: `${origIata}→${destIata}`,
+          ...(occ.reservedSeats !== undefined ? { reservedSeats: occ.reservedSeats } : {}),
+          ...(occ.dwellAfterArrivalMinutes !== undefined
+            ? { dwellAfterArrivalMinutes: occ.dwellAfterArrivalMinutes }
+            : {}),
+          isInFlight,
+        });
+      };
+
+      if (
+        selectedAircraft.inFlightOccurrence &&
+        selectedAircraft.inFlightOccurrence.arrivalMinute > world.simMinute
+      ) {
+        pushFrozenOcc(selectedAircraft.inFlightOccurrence, true);
+      }
+
       for (const occ of selectedAircraft.nextOccurrences) {
-        if (occ.frozen || (occ.reservedSeats ?? 0) > 0) {
-          const origIata = airportById.get(occ.originId)?.iataCode ?? occ.originId;
-          const destIata = airportById.get(occ.destinationId)?.iataCode ?? occ.destinationId;
-          frozenOccurrences.push({
-            id: occ.id,
-            rotationId: occ.rotationId,
-            serviceId: occ.serviceId,
-            departureMinute: occ.departureMinute,
-            arrivalMinute: occ.arrivalMinute,
-            label: `${origIata}→${destIata}`,
-          });
+        const isInFlight =
+          occ.id === selectedAircraft.inFlightOccurrenceId ||
+          (occ.departureMinute < world.simMinute && occ.arrivalMinute > world.simMinute);
+        if (isInFlight || occ.frozen || (occ.reservedSeats ?? 0) > 0) {
+          pushFrozenOcc(occ, isInFlight);
         }
       }
     }
@@ -534,31 +1213,45 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         : [];
     return computeGanttLayout({
       rotations: draftRotations,
-      blockMinutesByServiceId: blockMap,
-      labelByServiceId: labelMap,
+      blockMinutesByServiceId: allBlockAndDestMaps.blockMap,
+      labelByServiceId: allBlockAndDestMaps.labelMap,
       fallbackBlockMinutes: firstLegService?.blockMinutes ?? 90,
       minTurnaroundMinutes: minTurnaround,
       maintenanceBaseId: effectiveBaseAirportId,
-      destinationByServiceId: destinationMap,
+      destinationByServiceId: allBlockAndDestMaps.destinationMap,
       displayOffsetMinutes: timetableDisplayOffsetMinutes,
       throughLegServiceIds,
       isPlanned:
         draft.assignmentMode === 'buy_and_schedule' || selectedPlannedAircraft !== null,
       frozenOccurrences,
       pendingRotations,
+      waveIdByRotationId: compiledMultiWave.waveIdByRotationId,
+      activeWaveId: activeWave.waveId,
+      ...(draft.assignmentMode === 'existing' && selectedAircraft
+        ? {
+            currentSimMinute: world.simMinute,
+            earliestUnfrozenTransitionMinute: selectedAircraft.earliestUnfrozenTransitionMinute,
+            groundOccupancyUntilMinute: selectedAircraft.groundOccupancyUntilMinute,
+          }
+        : {}),
     });
   }, [
+    activeWave.waveId,
     airportById,
+    allBlockAndDestMaps.blockMap,
+    allBlockAndDestMaps.destinationMap,
+    allBlockAndDestMaps.labelMap,
+    compiledMultiWave.waveIdByRotationId,
     draft.assignmentMode,
     draftRotations,
     effectiveBaseAirportId,
     firstLegService?.blockMinutes,
     minTurnaround,
-    resolvedServices,
     selectedAircraft,
     selectedPlannedAircraft,
     throughLegServiceIds,
     timetableDisplayOffsetMinutes,
+    world.simMinute,
   ]);
 
   const selectedGanttBar: GanttBarSegment | null = useMemo(() => {
@@ -571,37 +1264,109 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         ganttLayout.bars.find(
           (b) =>
             b.rotationId === byContinuous.rotationId &&
+            b.kind === byContinuous.kind &&
+            b.startWeekMin === byContinuous.startWeekMin &&
+            b.legId === byContinuous.legId,
+        ) ??
+        ganttLayout.bars.find(
+          (b) =>
+            b.rotationId === byContinuous.rotationId &&
             b.legId === byContinuous.legId &&
             b.kind === byContinuous.kind,
-        ) ?? null
+        ) ??
+        null
       );
     }
     return null;
   }, [ganttLayout.bars, ganttLayout.continuousBars, selectedGanttBlockId]);
 
+  const formatDayClockInDisplayZone = useCallback(
+    (absMinute: number): string => {
+      const shifted = floorMod(absMinute + timetableDisplayOffsetMinutes, MINUTES_PER_WEEK);
+      const dIdx = Math.floor(shifted / MINUTES_PER_DAY);
+      const minOfDay = shifted % MINUTES_PER_DAY;
+      const dayKey = DAY_KEYS[dIdx] ?? 'mon';
+      return `${t(`common:time.daysShort.${dayKey}`)} ${formatClockHhMm(Math.floor(minOfDay / 60), minOfDay % 60)}`;
+    },
+    [t, timetableDisplayOffsetMinutes],
+  );
+
+  const selectedBlockSourceLabel = useMemo(() => {
+    if (!selectedGanttBar) return '';
+    if (selectedGanttBar.kind === 'frozen' && selectedGanttBar.lockReason === 'in_flight') {
+      return t('common:routes.blockSource.inFlight');
+    }
+    if (selectedGanttBar.source === 'frozen') {
+      return t('common:routes.blockSource.frozen');
+    }
+    if (selectedGanttBar.source === 'planned') {
+      return t('common:routes.blockSource.planned');
+    }
+    if (selectedGanttBar.source === 'pending') {
+      return t('common:routes.blockSource.pending');
+    }
+    return t('common:routes.blockSource.draft');
+  }, [selectedGanttBar, t]);
+
+  const selectedBlockLockExplanation = useMemo(() => {
+    if (!selectedGanttBar || selectedGanttBar.kind !== 'frozen') return null;
+    const earliestSafeText = formatDayClockInDisplayZone(defaultSafeEffective);
+    if (selectedGanttBar.lockReason === 'in_flight') {
+      const landingText =
+        selectedGanttBar.absoluteArrivalMinute !== undefined
+          ? formatDayClockInDisplayZone(selectedGanttBar.absoluteArrivalMinute)
+          : earliestSafeText;
+      return t('common:routes.lockReasonInFlight', {
+        landingTime: landingText,
+        zone: timetableActiveZoneLabel,
+        earliestSafe: earliestSafeText,
+      });
+    }
+    if (selectedGanttBar.lockReason === 'booked') {
+      return t('common:routes.lockReasonBooked', {
+        seats: formatIntegerCount(selectedGanttBar.reservedSeats ?? 1, locale),
+        earliestSafe: earliestSafeText,
+      });
+    }
+    return t('common:routes.lockReasonDispatchFreeze', {
+      earliestSafe: earliestSafeText,
+    });
+  }, [
+    defaultSafeEffective,
+    formatDayClockInDisplayZone,
+    locale,
+    selectedGanttBar,
+    t,
+    timetableActiveZoneLabel,
+  ]);
+
   const handleDraftTimeNudge = useCallback(
     (deltaMinutes: -60 | -15 | 15 | 60) => {
-      const nudged = nudgeLocalTime(draft.lockedLocalHour, draft.lockedLocalMinute, deltaMinutes);
-      patchDraft({
-        lockedLocalHour: nudged.hour,
-        lockedLocalMinute: nudged.minute,
+      updateActiveWave((w) => {
+        const nudged = nudgeLocalTime(w.lockedLocalHour, w.lockedLocalMinute, deltaMinutes);
+        return {
+          ...w,
+          lockedLocalHour: nudged.hour,
+          lockedLocalMinute: nudged.minute,
+        };
       });
     },
-    [draft.lockedLocalHour, draft.lockedLocalMinute, patchDraft],
+    [updateActiveWave],
   );
 
   const derivedSampleTimes = useMemo(() => {
     if (!firstLegOrigin || !firstLegDest || expandedLegs.length === 0) return null;
     const firstDay = activeDays[0] ?? 0;
     const firstBlock = firstLegService?.blockMinutes ?? 90;
-    const depUtc = computeUtcDepartureMinuteFromLock({
-      localDayIndex: firstDay,
-      lockedLocalHour: draft.lockedLocalHour,
-      lockedLocalMinute: draft.lockedLocalMinute,
-      lockMode: draft.lockMode,
+    const depUtc = computeWaveUtcDepartureMinute({
+      dayIndex: firstDay,
+      lockedLocalHour: activeWave.lockedLocalHour,
+      lockedLocalMinute: activeWave.lockedLocalMinute,
+      lockMode: activeWave.lockMode,
+      referenceTimezone: activeWave.referenceTimezone,
       originUtcOffsetMinutes: firstLegOrigin.utcOffsetMinutes,
       destinationUtcOffsetMinutes: firstLegDest.utcOffsetMinutes,
-      blockMinutes: firstBlock,
+      firstLegBlockMinutes: firstBlock,
     });
     const arrUtc = depUtc + firstBlock;
 
@@ -643,10 +1408,11 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     };
   }, [
     activeDays,
+    activeWave.lockMode,
+    activeWave.lockedLocalHour,
+    activeWave.lockedLocalMinute,
+    activeWave.referenceTimezone,
     airportById,
-    draft.lockMode,
-    draft.lockedLocalHour,
-    draft.lockedLocalMinute,
     expandedLegs,
     firstLegDest,
     firstLegOrigin,
@@ -660,16 +1426,66 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     const next = [...effectiveStopIds];
     next[stopIndex] = airportId;
     if (stopIndex === 0 && draft.assignmentMode === 'existing' && selectedPlannedAircraft) {
+      const fallbackStop1 =
+        pickDefaultDestinationForBase(
+          airportById.get(airportId),
+          airports,
+          effectiveAircraftType,
+          undefined,
+          activeAircraftCabinConfig,
+        )?.id ?? airportId;
       if (next[1] === airportId) {
-        const alt = airports.find((a) => a.id !== airportId)?.id ?? next[1];
-        next[1] = alt;
+        next[1] = fallbackStop1;
       }
+      const nextWaves = effectiveWaves.map((w) => {
+        const wStops = [...w.stopAirportIds];
+        wStops[0] = airportId;
+        if (wStops[1] === airportId) wStops[1] = next[1] ?? fallbackStop1;
+        return w.waveId === activeWave.waveId
+          ? buildAutoDowngradedWaveIfNeeded(
+              { ...w, stopAirportIds: next },
+              otherWavesRotations,
+              airportId,
+            )
+          : { ...w, stopAirportIds: wStops };
+      });
       patchDraft({
         plannedBaseOverrideId: airportId,
-        stopAirportIds: next,
+        waves: nextWaves,
       });
+    } else if (stopIndex === 0 && draft.assignmentMode === 'buy_and_schedule') {
+      const fallbackStop1 =
+        pickDefaultDestinationForBase(
+          airportById.get(airportId),
+          airports,
+          effectiveAircraftType,
+          undefined,
+          activeAircraftCabinConfig,
+        )?.id ?? airportId;
+      if (next[1] === airportId) {
+        next[1] = fallbackStop1;
+      }
+      const nextWaves = effectiveWaves.map((w) => {
+        const wStops = [...w.stopAirportIds];
+        wStops[0] = airportId;
+        if (wStops[1] === airportId) wStops[1] = next[1] ?? fallbackStop1;
+        return w.waveId === activeWave.waveId
+          ? buildAutoDowngradedWaveIfNeeded(
+              { ...w, stopAirportIds: next },
+              otherWavesRotations,
+              airportId,
+            )
+          : { ...w, stopAirportIds: wStops };
+      });
+      patchDraft({ waves: nextWaves });
     } else {
-      patchDraft({ stopAirportIds: next });
+      updateActiveWave((w) =>
+        buildAutoDowngradedWaveIfNeeded(
+          { ...w, stopAirportIds: next },
+          otherWavesRotations,
+          effectiveBaseAirportId,
+        ),
+      );
     }
     recordRecentAirport(asAirportId(airportId));
   };
@@ -866,15 +1682,46 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
   const handleAddStop = () => {
     if (effectiveStopIds.length >= 5) return;
     const used = new Set(effectiveStopIds);
-    const candidate = airports.find((a) => !used.has(a.id))?.id ?? airports[0]?.id ?? '';
+    const lastStopId = effectiveStopIds[effectiveStopIds.length - 1] ?? effectiveBaseAirportId;
+    const candidate =
+      pickDefaultDestinationForBase(
+        airportById.get(lastStopId),
+        airports,
+        effectiveAircraftType,
+        used,
+        activeAircraftCabinConfig,
+      )?.id ?? '';
     if (!candidate) return;
-    patchDraft({ stopAirportIds: [...effectiveStopIds, candidate] });
+    updateActiveWave((w) => {
+      const nextStops = [...effectiveStopIds, candidate];
+      const nextLegs = expandStopChainToLegs(nextStops, w.loopPattern, minTurnaround);
+      return buildAutoDowngradedWaveIfNeeded(
+        {
+          ...w,
+          stopAirportIds: nextStops,
+          legDwells: nextLegs.map((_, idx) => w.legDwells[idx] ?? minTurnaround),
+        },
+        otherWavesRotations,
+        effectiveBaseAirportId,
+      );
+    });
   };
 
   const handleRemoveStop = (stopIndex: number) => {
     if (effectiveStopIds.length <= 2 || stopIndex === 0) return;
     const next = effectiveStopIds.filter((_, idx) => idx !== stopIndex);
-    patchDraft({ stopAirportIds: next });
+    updateActiveWave((w) => {
+      const nextLegs = expandStopChainToLegs(next, w.loopPattern, minTurnaround);
+      return buildAutoDowngradedWaveIfNeeded(
+        {
+          ...w,
+          stopAirportIds: next,
+          legDwells: nextLegs.map((_, idx) => w.legDwells[idx] ?? minTurnaround),
+        },
+        otherWavesRotations,
+        effectiveBaseAirportId,
+      );
+    });
   };
 
   const handleSwitchToCustomLegs = () => {
@@ -884,42 +1731,270 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       destinationId: leg.destinationId,
       dwellMinutes: leg.dwellAfterArrivalMinutes,
     }));
-    patchDraft({
+    updateActiveWave((w) => ({
+      ...w,
       structureMode: 'custom',
       customLegs: seeded,
-    });
+      legDwells: seeded.map((c) => c.dwellMinutes),
+    }));
   };
 
   const handleAddCustomLeg = () => {
-    const prev = draft.customLegs[draft.customLegs.length - 1];
+    const prev = activeWave.customLegs[activeWave.customLegs.length - 1];
     const nextOrigin = prev ? prev.destinationId : effectiveBaseAirportId;
     const nextDest =
       nextOrigin !== effectiveBaseAirportId
         ? effectiveBaseAirportId
-        : (airports.find((a) => a.id !== nextOrigin)?.id ?? nextOrigin);
-    patchDraft({
-      customLegs: [
-        ...draft.customLegs,
+        : (pickDefaultDestinationForBase(
+            airportById.get(nextOrigin),
+            airports,
+            effectiveAircraftType,
+            undefined,
+            activeAircraftCabinConfig,
+          )?.id ?? nextOrigin);
+    updateActiveWave((w) => {
+      const nextCustom = [
+        ...w.customLegs,
         {
           id: createCustomLegId(),
           originId: nextOrigin,
           destinationId: nextDest,
-          dwellMinutes: Math.min(MAX_THROUGH_DWELL_MINUTES, effectiveDwell),
+          dwellMinutes: Math.min(MAX_THROUGH_DWELL_MINUTES, minTurnaround),
         },
-      ],
+      ];
+      return buildAutoDowngradedWaveIfNeeded(
+        {
+          ...w,
+          customLegs: nextCustom,
+          legDwells: nextCustom.map((c) => c.dwellMinutes),
+        },
+        otherWavesRotations,
+        effectiveBaseAirportId,
+      );
     });
   };
 
   const handleUpdateCustomLeg = (legId: string, patch: Partial<CustomDraftLeg>) => {
-    patchDraft({
-      customLegs: draft.customLegs.map((leg) => (leg.id === legId ? { ...leg, ...patch } : leg)),
+    updateActiveWave((w) => {
+      const nextCustom = w.customLegs.map((leg) =>
+        leg.id === legId ? { ...leg, ...patch } : leg,
+      );
+      return buildAutoDowngradedWaveIfNeeded(
+        {
+          ...w,
+          customLegs: nextCustom,
+          legDwells: nextCustom.map((c) => c.dwellMinutes),
+        },
+        otherWavesRotations,
+        effectiveBaseAirportId,
+      );
     });
   };
 
   const handleRemoveCustomLeg = (legId: string) => {
-    patchDraft({
-      customLegs: draft.customLegs.filter((leg) => leg.id !== legId),
+    updateActiveWave((w) => {
+      const nextCustom = w.customLegs.filter((leg) => leg.id !== legId);
+      return {
+        ...w,
+        customLegs: nextCustom,
+        legDwells: nextCustom.map((c) => c.dwellMinutes),
+      };
     });
+  };
+
+  const handleAddRotationWave = () => {
+    const excludeCurrent = activeWave.stopAirportIds[1]
+      ? new Set<string>([activeWave.stopAirportIds[1]])
+      : undefined;
+    const altDest =
+      pickDefaultDestinationForBase(
+        airportById.get(effectiveBaseAirportId),
+        airports,
+        effectiveAircraftType,
+        excludeCurrent,
+        activeAircraftCabinConfig,
+      )?.id ??
+      activeWave.stopAirportIds[1] ??
+      '';
+    const newId = createNextWaveId();
+    const seedWave = createDefaultWaveDraft(
+      newId,
+      [effectiveBaseAirportId, altDest],
+      minTurnaround,
+    );
+    const legs = expandWaveDraftLegs(seedWave, minTurnaround);
+    const svcs = derivePhysicalServicesForLegs({
+      legs,
+      existingOwnServices: ownServices,
+      airportById,
+      aircraftType: effectiveAircraftType,
+      aircraftCabinConfig: activeAircraftCabinConfig,
+      overrides: draft.serviceOverrides,
+    });
+    const origAp = legs[0] ? airportById.get(legs[0].originId) : undefined;
+    const destAp = legs[0] ? airportById.get(legs[0].destinationId) : undefined;
+
+    let candidateWave = buildAutoDowngradedWaveIfNeeded(
+      seedWave,
+      draftRotations,
+      effectiveBaseAirportId,
+    );
+    if (origAp && destAp && countActiveWeekdays(candidateWave.operatingDays) === 0) {
+      const prop = proposeAutoSpacedMultiLegSchedule({
+        existingRotations: draftRotations,
+        aircraftRef,
+        minTurnaroundMinutes: minTurnaround,
+        legs,
+        resolvedServices: svcs,
+        firstLegOriginUtcOffsetMinutes: origAp.utcOffsetMinutes,
+        firstLegDestUtcOffsetMinutes: destAp.utcOffsetMinutes,
+        existingBlockMinutesByServiceId: allBlockAndDestMaps.blockMap,
+      });
+      if (prop.meetsMaintenanceRequirement) {
+        candidateWave = {
+          ...seedWave,
+          lockedLocalHour: prop.proposedLocalHour,
+          lockedLocalMinute: prop.proposedLocalMinute,
+          operatingDays: prop.proposedCustomDays,
+        };
+      }
+    }
+    patchDraft({
+      waves: [...effectiveWaves, candidateWave],
+      activeWaveId: candidateWave.waveId,
+    });
+  };
+
+  const handleDuplicateActiveWave = () => {
+    const newId = createNextWaveId();
+    // First check if free weekdays remain at the same clock-face time (e.g. Mon-Sat -> duplicate picks Sun)
+    const remainingFreeDays: number[] = [];
+    for (let d = 0; d < 7; d += 1) {
+      if (!activeWave.operatingDays[d] && activeWaveOccupancy.dayStatuses[d]?.canEnable) {
+        remainingFreeDays.push(d);
+      }
+    }
+    let duplicated: RotationWaveDraft = {
+      ...activeWave,
+      waveId: newId,
+    };
+
+    if (remainingFreeDays.length > 0) {
+      duplicated = buildAutoDowngradedWaveIfNeeded(
+        {
+          ...duplicated,
+          operatingDays: indicesToWeekdayFlags(remainingFreeDays),
+        },
+        draftRotations,
+        effectiveBaseAirportId,
+      );
+    } else {
+      // Otherwise stagger clock-face departure time via non-destructive Auto-Space against all current rotations
+      const legs = expandWaveDraftLegs(duplicated, minTurnaround);
+      const origAp = legs[0] ? airportById.get(legs[0].originId) : undefined;
+      const destAp = legs[0] ? airportById.get(legs[0].destinationId) : undefined;
+      if (origAp && destAp) {
+        const prop = proposeAutoSpacedMultiLegSchedule({
+          existingRotations: draftRotations,
+          aircraftRef,
+          minTurnaroundMinutes: minTurnaround,
+          legs,
+          resolvedServices,
+          firstLegOriginUtcOffsetMinutes: origAp.utcOffsetMinutes,
+          firstLegDestUtcOffsetMinutes: destAp.utcOffsetMinutes,
+          existingBlockMinutesByServiceId: allBlockAndDestMaps.blockMap,
+        });
+        if (prop.meetsMaintenanceRequirement) {
+          duplicated = {
+            ...duplicated,
+            lockMode: 'departure',
+            lockedLocalHour: prop.proposedLocalHour,
+            lockedLocalMinute: prop.proposedLocalMinute,
+            operatingDays: prop.proposedCustomDays,
+          };
+        } else {
+          const nudged = nudgeLocalTime(duplicated.lockedLocalHour, duplicated.lockedLocalMinute, 360);
+          duplicated = buildAutoDowngradedWaveIfNeeded(
+            {
+              ...duplicated,
+              lockedLocalHour: nudged.hour,
+              lockedLocalMinute: nudged.minute,
+            },
+            draftRotations,
+            effectiveBaseAirportId,
+          );
+        }
+      }
+    }
+
+    patchDraft({
+      waves: [...effectiveWaves, duplicated],
+      activeWaveId: duplicated.waveId,
+    });
+  };
+
+  const handleDeleteWave = (waveIdToRemove: string) => {
+    if (effectiveWaves.length <= 1) return;
+    const remaining = effectiveWaves.filter((w) => w.waveId !== waveIdToRemove);
+    const nextActive =
+      draft.activeWaveId === waveIdToRemove
+        ? (remaining[0]?.waveId ?? 'wave-1')
+        : draft.activeWaveId;
+    patchDraft({
+      waves: remaining,
+      activeWaveId: nextActive,
+    });
+  };
+
+  const handleSwitchWaveReferenceTimezone = (nextTz: WaveReferenceTimezone) => {
+    if (nextTz === activeWave.referenceTimezone) return;
+    if (!firstLegOrigin || !firstLegDest) {
+      updateActiveWave((w) => ({ ...w, referenceTimezone: nextTz }));
+      return;
+    }
+    const firstBlock = firstLegService?.blockMinutes ?? 90;
+    const activeIndices = weekdayFlagsToIndices(activeWave.operatingDays);
+    if (activeIndices.length === 0) {
+      updateActiveWave((w) => ({ ...w, referenceTimezone: nextTz }));
+      return;
+    }
+    const projectedDays: number[] = [];
+    let nextHour = activeWave.lockedLocalHour;
+    let nextMinute = activeWave.lockedLocalMinute;
+    for (let i = 0; i < activeIndices.length; i += 1) {
+      const d = activeIndices[i];
+      if (d === undefined) continue;
+      const depUtc = computeWaveUtcDepartureMinute({
+        dayIndex: d,
+        lockedLocalHour: activeWave.lockedLocalHour,
+        lockedLocalMinute: activeWave.lockedLocalMinute,
+        lockMode: activeWave.lockMode,
+        referenceTimezone: activeWave.referenceTimezone,
+        originUtcOffsetMinutes: firstLegOrigin.utcOffsetMinutes,
+        destinationUtcOffsetMinutes: firstLegDest.utcOffsetMinutes,
+        firstLegBlockMinutes: firstBlock,
+      });
+      const proj = projectUtcDepartureToWaveLock({
+        departureMinuteOfWeekUtc: depUtc,
+        lockMode: activeWave.lockMode,
+        referenceTimezone: nextTz,
+        originUtcOffsetMinutes: firstLegOrigin.utcOffsetMinutes,
+        destinationUtcOffsetMinutes: firstLegDest.utcOffsetMinutes,
+        firstLegBlockMinutes: firstBlock,
+      });
+      projectedDays.push(proj.dayIndex);
+      if (i === 0) {
+        nextHour = proj.lockedLocalHour;
+        nextMinute = proj.lockedLocalMinute;
+      }
+    }
+    updateActiveWave((w) => ({
+      ...w,
+      referenceTimezone: nextTz,
+      lockedLocalHour: nextHour,
+      lockedLocalMinute: nextMinute,
+      operatingDays: indicesToWeekdayFlags(projectedDays),
+    }));
   };
 
   const handleServiceOverride = (pairKey: string, patch: Partial<ServiceDraftOverride>) => {
@@ -988,16 +2063,33 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
     | {
         readonly mode: 'amend';
         readonly batch: CommandBatch;
-        readonly targetPlanId: PlannedAircraftView['planId'];
+        readonly targetPlanId: BatchId;
         readonly expectedPlanRevision: number;
         readonly expectedQueueRevision: number;
         readonly label: string | null;
       }
     | null => {
-    if (expandedLegs.length === 0 || resolvedServices.length === 0) {
+    if (
+      allWavesExpandedLegs.combined.length === 0 ||
+      resolvedServices.length === 0 ||
+      draftRotations.length === 0
+    ) {
       setLastError({ code: 'INVALID_INPUT', message: t('common:routes.ganttEmpty') });
       return null;
     }
+
+    // Filter out through-service offers whose intermediate dwell > 180m or lack a matching rotation sequence
+    const validThroughOffers = resolvedThroughOffers.filter(
+      (offer) =>
+        offer.enabled &&
+        offer.detourValid &&
+        !offer.dwellExceedsMax &&
+        hasMatchingThroughLegChainInRotations(
+          offer.legServiceIds,
+          draftRotations,
+          MAX_THROUGH_DWELL_MINUTES,
+        ),
+    );
 
     if (draft.assignmentMode === 'existing' && selectedPlannedAircraft) {
       const parentPlan = pendingPlans.find((p) => p.batchId === selectedPlannedAircraft.planId);
@@ -1012,7 +2104,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
         expectedVersion: world.stateVersion,
         aircraftRef: { batchRef: selectedPlannedAircraft.batchRef },
         resolvedServices,
-        throughOffers: resolvedThroughOffers,
+        throughOffers: validThroughOffers,
         rotations: draftRotations,
         effectiveFromMinute: resolvedEffectiveMinute,
       });
@@ -1050,6 +2142,74 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
       return null;
     }
 
+    // If this committed aircraft ALREADY has an unclaimed PENDING schedule plan this turn,
+    // amend that PENDING plan in-place via PUT instead of double-queuing a second schedule batch!
+    if (
+      draft.assignmentMode === 'existing' &&
+      selectedAircraft &&
+      committedPendingScheduleMatch
+    ) {
+      const parentPlan = committedPendingScheduleMatch.plan;
+      const serviceEnvelopes: CommandEnvelope[] = resolvedServices.map((svc, idx) => ({
+        id: asCommandId(`cmd-${tag}-svc-${String(idx + 1)}`),
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        command: {
+          kind: 'UpsertService',
+          serviceId: asServiceId(svc.serviceId),
+          originId: svc.originId as AirportId,
+          destinationId: svc.destinationId as AirportId,
+          fareCents: svc.fareCents,
+          ...(svc.maxBoardedPassengers !== null
+            ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+            : svc.clearsExistingCap
+              ? { maxBoardedPassengers: null }
+              : {}),
+        },
+      }));
+      const throughEnvelopes: CommandEnvelope[] = validThroughOffers.map((offer, idx) => ({
+        id: asCommandId(`cmd-${tag}-thru-${String(idx + 1)}`),
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        command: {
+          kind: 'UpsertThroughService',
+          throughServiceId: asThroughServiceId(offer.throughServiceId),
+          legServiceIds: offer.legServiceIds.map((id) => asServiceId(id)),
+          fareCents: offer.fareCents,
+        },
+      }));
+
+      const amendedBatch = compilePlanScheduleAmendment({
+        parentPlan,
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion: world.stateVersion,
+        commandTag: tag,
+        replacements: [
+          {
+            aircraftRef: { aircraftId: selectedAircraft.id },
+            rotations: draftRotations,
+            effectiveFromMinute: resolvedEffectiveMinute,
+            revisionTag: tag,
+          },
+        ],
+        serviceEnvelopes,
+        throughServiceEnvelopes: throughEnvelopes,
+      });
+
+      return {
+        mode: 'amend',
+        targetPlanId: parentPlan.batchId,
+        expectedPlanRevision: parentPlan.planRevision,
+        expectedQueueRevision:
+          planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+        label: parentPlan.label,
+        batch: amendedBatch,
+      };
+    }
+
     return {
       mode: 'submit',
       batch: compileAtomicMultiStopBatch({
@@ -1070,7 +2230,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             }
           : {}),
         resolvedServices,
-        throughOffers: resolvedThroughOffers,
+        throughOffers: validThroughOffers,
         rotations: draftRotations,
         effectiveFromMinute: resolvedEffectiveMinute,
       }),
@@ -1079,30 +2239,30 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
 
   const handleProposeAutoSpace = () => {
     if (!firstLegOrigin || !firstLegDest || expandedLegs.length === 0) return;
+    // Propose a non-overlapping slot for the ACTIVE wave against sibling waves on this aircraft!
     const prop = proposeAutoSpacedMultiLegSchedule({
-      existingRotations:
-        selectedPlannedAircraft?.plannedScheduleRevision?.rotations ??
-        selectedAircraft?.activeRevision?.rotations ??
-        [],
+      existingRotations: otherWavesRotations,
       aircraftRef,
       minTurnaroundMinutes: minTurnaround,
       legs: expandedLegs,
       resolvedServices,
       firstLegOriginUtcOffsetMinutes: firstLegOrigin.utcOffsetMinutes,
       firstLegDestUtcOffsetMinutes: firstLegDest.utcOffsetMinutes,
+      existingBlockMinutesByServiceId: allBlockAndDestMaps.blockMap,
     });
     setProposal(prop);
   };
 
   const handleApplyProposal = () => {
     if (!proposal) return;
-    patchDraft({
-      dayPattern: proposal.proposedDayPattern,
-      customDays: proposal.proposedCustomDays,
+    updateActiveWave((w) => ({
+      ...w,
+      operatingDays: proposal.proposedCustomDays,
       lockMode: 'departure',
+      referenceTimezone: 'origin_local',
       lockedLocalHour: proposal.proposedLocalHour,
       lockedLocalMinute: proposal.proposedLocalMinute,
-    });
+    }));
     setProposal(null);
   };
 
@@ -1121,11 +2281,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             })
           : await forecastMutation.mutateAsync(plan.batch);
       setForecast(res);
-      const firstTransition = res.earliestSafeTransitions[0];
-      if (firstTransition && draft.effectiveFromMinute.trim().length === 0) {
-        const safeMin = Math.max(res.nextBoundaryMinute, firstTransition.earliestUnfrozenTransitionMinute);
-        patchDraft({ effectiveFromMinute: String(safeMin) });
-      }
     } catch (err) {
       if (err instanceof ApiClientError) {
         setLastError(err.toEnvelopeError());
@@ -1295,6 +2450,25 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             </button>
             <button
               type="button"
+              data-testid="route-open-multi-assign-btn"
+              disabled={effectiveStopIds.length < 2}
+              onClick={() => {
+                openMultiAircraftModal({
+                  stopAirportIds: effectiveStopIds.map((id) => asAirportId(id)),
+                  loopPattern: activeWave.loopPattern,
+                  serviceOverrides: draft.serviceOverrides,
+                  throughOverrides: draft.throughOverrides,
+                  initialTargetDays: activeWave.operatingDays,
+                  initialLocalHour: activeWave.lockedLocalHour,
+                  initialLocalMinute: activeWave.lockedLocalMinute,
+                });
+              }}
+              className="rounded-[4px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:brightness-110 disabled:opacity-45"
+            >
+              {t('common:routes.assignMultipleAircraftAction')}
+            </button>
+            <button
+              type="button"
               data-testid="route-autospace-btn"
               onClick={handleProposeAutoSpace}
               className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
@@ -1369,6 +2543,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     aircraftId: val,
                     plannedBaseOverrideId: null,
                     stopAirportIds: nextStops,
+                    effectiveFromMinute: '',
                   });
                 }}
                 className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
@@ -1649,13 +2824,13 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
             <select
               id="route-structure-mode"
               data-testid="route-structure-mode"
-              value={draft.structureMode}
+              value={activeWave.structureMode}
               onChange={(e) => {
                 const nextMode = e.target.value as RouteStructureMode;
-                if (nextMode === 'custom' && draft.customLegs.length === 0) {
+                if (nextMode === 'custom' && activeWave.customLegs.length === 0) {
                   handleSwitchToCustomLegs();
                 } else {
-                  patchDraft({ structureMode: nextMode });
+                  updateActiveWave((w) => ({ ...w, structureMode: nextMode }));
                 }
               }}
               className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
@@ -1812,6 +2987,21 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               {t('common:routes.timetableActiveZoneNote', { zone: timetableActiveZoneLabel })}
             </p>
 
+            {ganttLayout.freezeHorizon && (
+              <div
+                data-testid="timetable-freeze-horizon-banner"
+                className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-[#DF7474]/45 bg-[#DF7474]/10 px-2.5 py-1.5 text-[11px] text-[#F7C6C6]"
+              >
+                <span>
+                  {t('common:routes.timetableFreezeHorizonBanner', {
+                    start: formatDayClockInDisplayZone(ganttLayout.freezeHorizon.startAbsoluteMinute),
+                    end: formatDayClockInDisplayZone(ganttLayout.freezeHorizon.endAbsoluteMinute),
+                    zone: timetableActiveZoneLabel,
+                  })}
+                </span>
+              </div>
+            )}
+
             {ganttLayout.bars.length === 0 ? (
               <p className="text-sm text-[var(--text-secondary)]">{t('common:routes.ganttEmpty')}</p>
             ) : timetableAxisMode === 'days' ? (
@@ -1831,12 +3021,53 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   </div>
                   {DAY_KEYS.map((dayKey, dayIdx) => {
                     const dayBars = ganttLayout.bars.filter((b) => b.dayIndex === dayIdx);
+                    const freezeHorizon = ganttLayout.freezeHorizon;
+                    const dayFreezeBands =
+                      freezeHorizon?.dayBands.filter((band) => band.dayIndex === dayIdx) ?? [];
                     return (
                       <div key={dayKey} className="mb-1 flex items-center gap-2">
                         <div className="w-10 shrink-0 text-xs font-medium text-[var(--text-secondary)]">
                           {t(`common:time.daysShort.${dayKey}`)}
                         </div>
                         <div className="relative h-8 flex-1 overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
+                          {dayFreezeBands.map((band, bIdx) => (
+                            <div
+                              key={`freeze-band-${String(dayIdx)}-${String(bIdx)}`}
+                              data-testid={`gantt-freeze-band-day-${String(dayIdx)}`}
+                              aria-hidden="true"
+                              className="pointer-events-none absolute top-0 bottom-0 z-0 border-x border-[#DF7474]/35 bg-[#DF7474]/10"
+                              style={{
+                                left: `${((band.startMinOfDay / 1440) * 100).toFixed(2)}%`,
+                                width: `${Math.max(0.5, ((band.endMinOfDay - band.startMinOfDay) / 1440) * 100).toFixed(2)}%`,
+                              }}
+                            />
+                          ))}
+                          {freezeHorizon && freezeHorizon.nowDayIndex === dayIdx && (
+                            <div
+                              data-testid="gantt-freeze-now-marker"
+                              title={t('common:routes.timetableFreezeNowTag', {
+                                time: formatDayClockInDisplayZone(freezeHorizon.startAbsoluteMinute),
+                              })}
+                              aria-hidden="true"
+                              className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-[#80B5E0]"
+                              style={{
+                                left: `${((freezeHorizon.nowMinOfDay / 1440) * 100).toFixed(2)}%`,
+                              }}
+                            />
+                          )}
+                          {freezeHorizon && freezeHorizon.cutoffDayIndex === dayIdx && (
+                            <div
+                              data-testid="gantt-freeze-cutoff-marker"
+                              title={t('common:routes.timetableFreezeCutoffTag', {
+                                time: formatDayClockInDisplayZone(freezeHorizon.endAbsoluteMinute),
+                              })}
+                              aria-hidden="true"
+                              className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-[#F08A8A]"
+                              style={{
+                                left: `${((freezeHorizon.cutoffMinOfDay / 1440) * 100).toFixed(2)}%`,
+                              }}
+                            />
+                          )}
                           {dayBars.map((bar) => {
                             const leftPct = (bar.startMinOfDay / 1440) * 100;
                             const widthPct = Math.max(0.9, ((bar.endMinOfDay - bar.startMinOfDay) / 1440) * 100);
@@ -1849,6 +3080,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                               selectedGanttBar !== null &&
                               (selectedGanttBar.id === bar.id ||
                                 (selectedGanttBar.rotationId === bar.rotationId &&
+                                  selectedGanttBar.kind !== 'frozen' &&
                                   (bar.kind === 'leg' || bar.kind === 'turnaround')));
 
                             if (!isInteractive) {
@@ -1881,12 +3113,18 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                                   setSelectedGanttBlockId((curr) =>
                                     curr === bar.id ? null : bar.id,
                                   );
+                                  if (bar.waveId && bar.waveId !== activeWave.waveId) {
+                                    patchDraft({ activeWaveId: bar.waveId });
+                                  }
                                 }}
                                 className={`absolute top-0.5 bottom-0.5 flex cursor-pointer items-center overflow-hidden rounded-[3px] px-1 text-left text-[10px] font-semibold whitespace-nowrap transition focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${ganttBarToneClass(
                                   bar.kind,
                                   bar.source,
                                   bar.isThroughGroup,
                                   isSelected,
+                                  bar.isActiveWave,
+                                  bar.isLockedTurnaround,
+                                  bar.isInFlight,
                                 )}`}
                                 style={{ left: `${leftPct.toFixed(2)}%`, width: `${widthPct.toFixed(2)}%` }}
                               >
@@ -1919,6 +3157,36 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                         style={{ left: `${((d / 7) * 100).toFixed(4)}%` }}
                       />
                     ))}
+                    {ganttLayout.freezeHorizon?.continuousBands.map((band, bIdx) => (
+                      <div
+                        key={`cont-freeze-band-${String(bIdx)}`}
+                        data-testid={`gantt-continuous-freeze-band-${String(bIdx)}`}
+                        aria-hidden="true"
+                        className="pointer-events-none absolute top-0 bottom-0 z-0 border-x border-[#DF7474]/35 bg-[#DF7474]/10"
+                        style={{
+                          left: `${((band.startWeekMin / 10_080) * 100).toFixed(3)}%`,
+                          width: `${Math.max(0.4, ((band.endWeekMin - band.startWeekMin) / 10_080) * 100).toFixed(3)}%`,
+                        }}
+                      />
+                    ))}
+                    {ganttLayout.freezeHorizon && (
+                      <>
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-[#80B5E0]"
+                          style={{
+                            left: `${((ganttLayout.freezeHorizon.nowWeekMinDisplay / 10_080) * 100).toFixed(3)}%`,
+                          }}
+                        />
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-0 bottom-0 z-30 w-0.5 bg-[#F08A8A]"
+                          style={{
+                            left: `${((ganttLayout.freezeHorizon.cutoffWeekMinDisplay / 10_080) * 100).toFixed(3)}%`,
+                          }}
+                        />
+                      </>
+                    )}
                     {ganttLayout.continuousBars.map((bar) => {
                       const leftPct = (bar.startWeekMin / 10_080) * 100;
                       const widthPct = Math.max(0.35, ((bar.endWeekMin - bar.startWeekMin) / 10_080) * 100);
@@ -1929,8 +3197,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                         bar.kind === 'pending';
                       const isSelected =
                         selectedGanttBar !== null &&
-                        selectedGanttBar.rotationId === bar.rotationId &&
-                        (bar.kind === 'leg' || bar.kind === 'turnaround');
+                        (selectedGanttBar.id === bar.id ||
+                          (selectedGanttBar.rotationId === bar.rotationId &&
+                            selectedGanttBar.kind !== 'frozen' &&
+                            (bar.kind === 'leg' || bar.kind === 'turnaround')));
 
                       if (!isInteractive) {
                         return (
@@ -1959,12 +3229,18 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                           title={`${bar.label} (${bar.rotationId})`}
                           onClick={() => {
                             setSelectedGanttBlockId((curr) => (curr === bar.id ? null : bar.id));
+                            if (bar.waveId && bar.waveId !== activeWave.waveId) {
+                              patchDraft({ activeWaveId: bar.waveId });
+                            }
                           }}
                           className={`absolute top-1 bottom-1 flex cursor-pointer items-center overflow-hidden rounded-[3px] px-1 text-left text-[10px] font-semibold whitespace-nowrap transition focus:outline-none focus-visible:ring-2 focus-visible:ring-white ${ganttBarToneClass(
                             bar.kind,
                             bar.source,
                             bar.isThroughGroup,
                             isSelected,
+                            bar.isActiveWave,
+                            bar.isLockedTurnaround,
+                            bar.isInFlight,
                           )}`}
                           style={{ left: `${leftPct.toFixed(3)}%`, width: `${widthPct.toFixed(3)}%` }}
                         >
@@ -2004,6 +3280,12 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                   <span className="inline-block h-2.5 w-3 rounded-[2px] border border-[#DF7474] bg-[#DF7474]/30" />
                   {t('common:routes.timetableLegendFrozen')}
                 </span>
+                {ganttLayout.freezeHorizon && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block h-2.5 w-3 rounded-[2px] border border-[#DF7474]/45 bg-[#DF7474]/12" />
+                    {t('common:routes.timetableLegendFreezeWindow')}
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-1.5">
                   <span className="inline-block h-2.5 w-3 rounded-[2px] border border-dashed border-[#80B5E0] bg-[#80B5E0]/25" />
                   {t('common:routes.timetableLegendPending')}
@@ -2019,26 +3301,39 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   {selectedGanttBar ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        data-testid="timetable-selected-block-label"
-                        className="font-semibold text-[var(--text-primary)]"
-                      >
-                        {t('common:routes.timetableSelectedBlockTitle', {
-                          label: selectedGanttBar.label,
-                          rotationId: selectedGanttBar.rotationId,
-                        })}
-                      </span>
-                      {selectedGanttBar.isThroughGroup && (
-                        <StatusBadge tone="success" label={t('common:routes.timetableThroughBadge')} />
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          data-testid="timetable-selected-block-label"
+                          className="font-semibold text-[var(--text-primary)]"
+                        >
+                          {t('common:routes.timetableSelectedBlockTitle', {
+                            label: selectedGanttBar.label,
+                            rotationId: selectedGanttBar.rotationId,
+                          })}
+                        </span>
+                        {selectedGanttBar.isThroughGroup && (
+                          <StatusBadge tone="success" label={t('common:routes.timetableThroughBadge')} />
+                        )}
+                        <span
+                          data-testid="timetable-selected-block-meta"
+                          className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums"
+                        >
+                          {t('common:routes.timetableBlockMeta', {
+                            block: selectedGanttBar.blockMinutes ?? 0,
+                            dwell: selectedGanttBar.dwellMinutes ?? minTurnaround,
+                            source: selectedBlockSourceLabel,
+                          })}
+                        </span>
+                      </div>
+                      {selectedBlockLockExplanation && (
+                        <p
+                          data-testid="timetable-selected-block-lock-reason"
+                          className="text-[11px] text-[#F7C6C6]"
+                        >
+                          {selectedBlockLockExplanation}
+                        </p>
                       )}
-                      <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
-                        {t('common:routes.timetableBlockMeta', {
-                          block: selectedGanttBar.blockMinutes ?? 0,
-                          dwell: selectedGanttBar.dwellMinutes ?? 0,
-                          source: selectedGanttBar.source,
-                        })}
-                      </span>
                     </div>
                   ) : (
                     <span className="text-[11px] text-[var(--text-secondary)]">
@@ -2453,17 +3748,17 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
           </PanelCard>
         </div>
 
-        {/* Right Side Inspector: Stop-Chain / Time-Lock / Flight Envelope */}
+        {/* Right Side Inspector: Multi-Rotation Wave Tabs + Route Book Picker + Per-Leg Timing + Weekday Pills */}
         <div className="space-y-4 xl:col-span-5">
           <PanelCard
             title={
-              draft.structureMode === 'chain'
+              activeWave.structureMode === 'chain'
                 ? t('common:routes.stopChainTitle')
                 : t('common:routes.customLegsTitle')
             }
             testId="route-inspector-panel"
             actions={
-              draft.structureMode === 'chain' ? (
+              activeWave.structureMode === 'chain' ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
@@ -2480,12 +3775,18 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                         minCount: 2,
                         maxCount: 5,
                         lockFirstStop: true,
-                        loopPattern: draft.loopPattern,
+                        loopPattern: activeWave.loopPattern,
                         eligibleAirportIds: operationalAirportIdSet,
                         defaultIneligibleReason: t('common:airportPicker.ineligibleZeroCapacity'),
                         onConfirm: (pickedIds: readonly AirportId[]) => {
                           if (pickedIds.length >= 2) {
-                            patchDraft({ stopAirportIds: [...pickedIds] });
+                            updateActiveWave((w) =>
+                              buildAutoDowngradedWaveIfNeeded(
+                                { ...w, stopAirportIds: [...pickedIds] },
+                                otherWavesRotations,
+                                effectiveBaseAirportId,
+                              ),
+                            );
                           }
                         },
                       });
@@ -2498,9 +3799,16 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     id="route-loop-pattern"
                     data-testid="route-loop-pattern"
                     aria-label={t('common:routes.loopPatternLabel')}
-                    value={draft.loopPattern}
+                    value={activeWave.loopPattern}
                     onChange={(e) => {
-                      patchDraft({ loopPattern: e.target.value as RouteLoopPattern });
+                      const nextPattern = e.target.value as RouteLoopPattern;
+                      updateActiveWave((w) =>
+                        buildAutoDowngradedWaveIfNeeded(
+                          { ...w, loopPattern: nextPattern },
+                          otherWavesRotations,
+                          effectiveBaseAirportId,
+                        ),
+                      );
                     }}
                     className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
                   >
@@ -2528,7 +3836,150 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               )
             }
           >
-            {draft.structureMode === 'chain' ? (
+            {/* Multi-Rotation Wave Tabs Header (+ Add Rotation & Duplicate Wave) */}
+            <div
+              data-testid="wave-tabs-bar"
+              className="mb-3 space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                  {t('common:routes.waveTabsTitle', { count: effectiveWaves.length })}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="wave-duplicate-btn"
+                    onClick={handleDuplicateActiveWave}
+                    className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    {t('common:routes.waveDuplicateAction')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="wave-add-btn"
+                    onClick={handleAddRotationWave}
+                    className="at-accent-outline rounded-[4px] border px-2 py-1 text-[11px] font-semibold"
+                  >
+                    + {t('common:routes.waveAddAction')}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5" role="tablist" aria-label={t('common:routes.waveTabsTitle', { count: effectiveWaves.length })}>
+                {effectiveWaves.map((w, idx) => {
+                  const isCurrent = w.waveId === activeWave.waveId;
+                  const wStopsText =
+                    w.structureMode === 'chain'
+                      ? w.stopAirportIds
+                          .map((id) => airportById.get(id)?.iataCode ?? id)
+                          .join(w.loopPattern === 'circular' ? '→' : '↔')
+                      : w.customLegs
+                          .map((cl) => airportById.get(cl.originId)?.iataCode ?? cl.originId)
+                          .join('→');
+                  const wDaysCount = countActiveWeekdays(w.operatingDays);
+                  const wTime = formatClockHhMm(w.lockedLocalHour, w.lockedLocalMinute);
+
+                  return (
+                    <div
+                      key={w.waveId}
+                      className={`inline-flex items-center overflow-hidden rounded-[4px] border text-[11px] transition ${
+                        isCurrent
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isCurrent}
+                        data-testid={`wave-tab-${String(idx)}`}
+                        onClick={() => {
+                          patchDraft({ activeWaveId: w.waveId });
+                        }}
+                        className="px-2 py-1 text-left font-mono"
+                      >
+                        W{idx + 1}: {wStopsText || '—'} · {wDaysCount}× {wTime}
+                      </button>
+                      {effectiveWaves.length > 1 && (
+                        <button
+                          type="button"
+                          data-testid={`wave-delete-btn-${String(idx)}`}
+                          aria-label={t('common:routes.waveDeleteAria', { index: idx + 1 })}
+                          onClick={() => {
+                            handleDeleteWave(w.waveId);
+                          }}
+                          className="border-l border-[var(--border-subtle)]/70 px-1.5 py-1 text-[10px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/20"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Searchable Route Book Quick-Picker */}
+              {routeBookItems.length > 0 || routeBookSearch.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)]/70 pt-2">
+                  <input
+                    type="search"
+                    data-testid="wave-routebook-search"
+                    value={routeBookSearch}
+                    onChange={(e) => {
+                      setRouteBookSearch(e.target.value);
+                    }}
+                    placeholder={t('common:routes.routeBookSearchPlaceholder')}
+                    className="w-36 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                  />
+                  <select
+                    data-testid="wave-routebook-picker"
+                    aria-label={t('common:routes.pickFromRouteBookLabel')}
+                    value=""
+                    onChange={(e) => {
+                      const chosenKey = e.target.value;
+                      const chosen = routeBookItems.find((it) => it.key === chosenKey);
+                      if (!chosen) return;
+                      const nextWaves = effectiveWaves.map((w) =>
+                        w.waveId === activeWave.waveId
+                          ? buildAutoDowngradedWaveIfNeeded(
+                              {
+                                ...w,
+                                structureMode: 'chain',
+                                loopPattern: chosen.loopPattern,
+                                stopAirportIds: [...chosen.stopAirportIds],
+                              },
+                              otherWavesRotations,
+                              effectiveBaseAirportId,
+                            )
+                          : w,
+                      );
+                      patchDraft({
+                        waves: nextWaves,
+                        serviceOverrides: {
+                          ...draft.serviceOverrides,
+                          ...chosen.serviceOverrides,
+                        },
+                      });
+                    }}
+                    className="min-w-0 flex-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+                  >
+                    <option value="">
+                      {t('common:routes.pickFromRouteBookPlaceholder', {
+                        count: routeBookItems.length,
+                      })}
+                    </option>
+                    {routeBookItems.map((it) => (
+                      <option key={it.key} value={it.key}>
+                        {it.label}
+                        {it.isQueuedOnly ? ` (${t('common:routesPortfolio.statusQueued')})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+            </div>
+
+            {activeWave.structureMode === 'chain' ? (
               <div className="space-y-2" data-testid="stop-chain-builder">
                 <div className="grid gap-2 sm:grid-cols-2">
                   {effectiveStopIds.map((stopId, idx) => (
@@ -2684,7 +4135,7 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border-subtle)]/60">
-                      {draft.customLegs.map((leg, idx) => (
+                      {activeWave.customLegs.map((leg, idx) => (
                         <tr key={leg.id}>
                           <td className="py-1.5 pr-2 font-mono text-[var(--text-secondary)]">L{idx + 1}</td>
                           <td className="py-1.5 pr-2">
@@ -2798,8 +4249,8 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               </div>
             )}
 
-            {/* Local Time Lock + Day Pattern + Dwell + Effective Minute */}
-            <div className="mt-4 grid gap-2.5 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2">
+            {/* Wave Clock-Face Time Lock + Reference Timezone + Effective Minute */}
+            <div className="mt-4 grid gap-2.5 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-3">
               <div>
                 <label htmlFor="route-lock-mode" className="block text-xs text-[var(--text-secondary)]">
                   {t('common:routes.lockModeLabel')}
@@ -2807,9 +4258,10 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                 <select
                   id="route-lock-mode"
                   data-testid="route-lock-mode"
-                  value={draft.lockMode}
+                  value={activeWave.lockMode}
                   onChange={(e) => {
-                    patchDraft({ lockMode: e.target.value as TimeLockMode });
+                    const nextLock = e.target.value as TimeLockMode;
+                    updateActiveWave((w) => ({ ...w, lockMode: nextLock }));
                   }}
                   className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                 >
@@ -2829,24 +4281,25 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
                     type="number"
                     min={0}
                     max={23}
-                    value={draft.lockedLocalHour}
+                    value={activeWave.lockedLocalHour}
                     onChange={(e) => {
                       const h = Math.max(0, Math.min(23, Number(e.target.value) || 0));
-                      patchDraft({ lockedLocalHour: h });
+                      updateActiveWave((w) => ({ ...w, lockedLocalHour: h }));
                     }}
                     className="w-1/2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
                   />
                   <input
                     id="route-locked-minute"
+                    data-testid="route-locked-minute"
                     aria-label="Locked local minute"
                     type="number"
                     min={0}
-                    max={55}
+                    max={59}
                     step={5}
-                    value={draft.lockedLocalMinute}
+                    value={activeWave.lockedLocalMinute}
                     onChange={(e) => {
                       const m = Math.max(0, Math.min(59, Number(e.target.value) || 0));
-                      patchDraft({ lockedLocalMinute: m });
+                      updateActiveWave((w) => ({ ...w, lockedLocalMinute: m }));
                     }}
                     className="w-1/2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
                   />
@@ -2854,63 +4307,441 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               </div>
 
               <div>
-                <label htmlFor="route-day-pattern" className="block text-xs text-[var(--text-secondary)]">
-                  {t('common:routes.dayPatternLabel')}
+                <label htmlFor="route-effective-min" className="block text-xs text-[var(--text-secondary)]">
+                  {t('common:routes.effectiveFromLabel')}
                 </label>
-                <select
-                  id="route-day-pattern"
-                  data-testid="route-day-pattern"
-                  value={draft.dayPattern}
+                <input
+                  id="route-effective-min"
+                  data-testid="route-effective-min"
+                  type="number"
+                  min={0}
+                  placeholder={String(defaultSafeEffective)}
+                  value={draft.effectiveFromMinute}
                   onChange={(e) => {
-                    patchDraft({ dayPattern: e.target.value as DayPatternKind });
+                    patchDraft({ effectiveFromMinute: e.target.value });
                   }}
-                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="daily">{t('common:routes.patternDaily')}</option>
-                  <option value="weekday">{t('common:routes.patternWeekday')}</option>
-                  <option value="custom">{t('common:routes.patternCustom')}</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-1.5">
-                <div>
-                  <label htmlFor="route-dwell" className="block text-xs text-[var(--text-secondary)]">
-                    {t('common:routes.dwellMinutesLabel')}
-                  </label>
-                  <input
-                    id="route-dwell"
-                    data-testid="route-dwell"
-                    type="number"
-                    min={minTurnaround}
-                    max={360}
-                    value={draft.dwellMinutes}
-                    onChange={(e) => {
-                      patchDraft({
-                        dwellMinutes: Math.max(minTurnaround, Number(e.target.value) || minTurnaround),
-                      });
-                    }}
-                    className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="route-effective-min" className="block text-xs text-[var(--text-secondary)]">
-                    {t('common:routes.effectiveFromLabel')}
-                  </label>
-                  <input
-                    id="route-effective-min"
-                    data-testid="route-effective-min"
-                    type="number"
-                    min={0}
-                    placeholder={String(defaultSafeEffective)}
-                    value={draft.effectiveFromMinute}
-                    onChange={(e) => {
-                      patchDraft({ effectiveFromMinute: e.target.value });
-                    }}
-                    className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
-                  />
-                </div>
+                  className="mt-1 w-full rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1.5 text-xs text-[var(--text-primary)] tabular-nums"
+                />
               </div>
             </div>
+
+            {/* Arbitrary Non-Daily Weekday Pills (Mon..Sun), Quick Presets & > 24h Circular Overlap Guard */}
+            {(() => {
+              const refAirport =
+                activeWave.lockMode === 'departure' ? firstLegOrigin : firstLegDest;
+              const activeTzLabel =
+                activeWave.referenceTimezone === 'utc'
+                  ? 'UTC+00:00'
+                  : refAirport
+                    ? `${refAirport.iataCode} ${formatUtcOffsetLabel(refAirport.utcOffsetMinutes)}`
+                    : formatUtcOffsetLabel(0);
+
+              const describeConflict = (
+                status: (typeof activeWaveOccupancy.dayStatuses)[number],
+              ): string => {
+                if (!status.conflictKind) return '';
+                if (status.conflictKind === 'same_wave_overlap') {
+                  const otherDayKey =
+                    status.conflictingDayIndex !== undefined
+                      ? (DAY_KEYS[status.conflictingDayIndex] ?? 'mon')
+                      : 'mon';
+                  return t('common:routes.dayConflictSameWave', {
+                    day: t(`common:time.daysShort.${otherDayKey}`),
+                  });
+                }
+                if (status.conflictKind === 'other_wave_overlap') {
+                  return t('common:routes.dayConflictOtherWave', {
+                    rotation: status.conflictingRotationId ?? '',
+                  });
+                }
+                if (status.conflictKind === 'maintenance_window') {
+                  return t('common:routes.dayConflictMaintenance');
+                }
+                if (status.conflictKind === 'frozen_commitment') {
+                  return t('common:routes.dayConflictFrozen');
+                }
+                return t('common:routes.dayConflictExceedsWeek');
+              };
+
+              const presets: readonly { readonly id: WeekdayPresetId; readonly label: string }[] = [
+                { id: 'daily', label: t('common:routes.presetDaily7x') },
+                { id: 'weekdays', label: t('common:routes.presetWeekdays5x') },
+                { id: 'mwf', label: t('common:routes.presetMwf3x') },
+                { id: 'tts', label: t('common:routes.presetTts3x') },
+                { id: 'mon_thu', label: t('common:routes.presetMonThu2x') },
+                { id: 'weekend', label: t('common:routes.presetWeekend2x') },
+                { id: 'clear', label: t('common:routes.presetClear') },
+              ];
+
+              return (
+                <div
+                  data-testid="wave-weekday-section"
+                  className="mt-3 space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {t('common:routes.dayPatternLabel')}
+                      </span>
+                      <span
+                        data-testid="wave-weekday-tz-label"
+                        className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent)]"
+                      >
+                        {activeTzLabel}
+                      </span>
+                    </div>
+
+                    <div
+                      role="group"
+                      aria-label={t('common:routes.waveRefTzAria')}
+                      className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[10px]"
+                    >
+                      <button
+                        type="button"
+                        data-testid="wave-ref-tz-local"
+                        aria-pressed={activeWave.referenceTimezone === 'origin_local'}
+                        onClick={() => {
+                          handleSwitchWaveReferenceTimezone('origin_local');
+                        }}
+                        className={`px-2 py-0.5 font-medium ${
+                          activeWave.referenceTimezone === 'origin_local'
+                            ? 'at-accent-btn font-semibold'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {t('common:routes.waveRefTzLocal')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="wave-ref-tz-utc"
+                        aria-pressed={activeWave.referenceTimezone === 'utc'}
+                        onClick={() => {
+                          handleSwitchWaveReferenceTimezone('utc');
+                        }}
+                        className={`border-l border-[var(--border-subtle)] px-2 py-0.5 font-medium ${
+                          activeWave.referenceTimezone === 'utc'
+                            ? 'at-accent-btn font-semibold'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        UTC
+                      </button>
+                    </div>
+                  </div>
+
+                  {activeWaveOccupancy.exceeds24Hours && (
+                    <div
+                      data-testid="wave-cycle-over-24h-badge"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--status-warning)]/60 bg-[var(--status-warning)]/14 px-2.5 py-1.5 text-[11px] text-[#EDD49F]"
+                    >
+                      <span>
+                        ▲{' '}
+                        {t('common:routes.cycleExceeds24hBadge', {
+                          duration: formatDurationHoursMinutes(activeWaveOccupancy.cycleMinutes),
+                          maxFreq: activeWaveOccupancy.maxFixedTimeWeeklyFrequency,
+                        })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          openMultiAircraftModal({
+                            stopAirportIds: effectiveStopIds.map((id) => asAirportId(id)),
+                            loopPattern: activeWave.loopPattern,
+                            serviceOverrides: draft.serviceOverrides,
+                            throughOverrides: draft.throughOverrides,
+                            initialLocalHour: activeWave.lockedLocalHour,
+                            initialLocalMinute: activeWave.lockedLocalMinute,
+                          });
+                        }}
+                        className="underline font-semibold text-[var(--accent)]"
+                      >
+                        {t('common:routes.assignMultipleAircraftAction')}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 7 Interactive Mon..Sun Toggle Pills */}
+                  <div className="grid grid-cols-7 gap-1" role="group" aria-label={t('common:routes.dayPatternLabel')}>
+                    {DAY_KEYS.map((dayKey, dayIdx) => {
+                      const status = activeWaveOccupancy.dayStatuses[dayIdx];
+                      if (!status) return null;
+                      const dayShort = t(`common:time.daysShort.${dayKey}`);
+                      const isDisabled = !status.selected && !status.canEnable;
+                      const conflictReason = describeConflict(status);
+                      const hasActiveConflict = status.selected && status.conflictKind !== null;
+
+                      return (
+                        <button
+                          key={dayKey}
+                          type="button"
+                          data-testid={`wave-day-pill-${String(dayIdx)}`}
+                          data-conflict={status.conflictKind ?? ''}
+                          aria-pressed={status.selected}
+                          disabled={isDisabled}
+                          title={conflictReason || `${dayShort} (${activeTzLabel})`}
+                          onClick={() => {
+                            const nextFlags = [...activeWave.operatingDays] as [
+                              boolean,
+                              boolean,
+                              boolean,
+                              boolean,
+                              boolean,
+                              boolean,
+                              boolean,
+                            ];
+                            nextFlags[dayIdx] = !status.selected;
+                            updateActiveWave((w) => ({
+                              ...w,
+                              operatingDays: nextFlags,
+                            }));
+                          }}
+                          className={`flex flex-col items-center justify-center rounded-[4px] border px-1 py-1.5 text-[11px] font-semibold transition ${
+                            hasActiveConflict
+                              ? 'border-[var(--status-negative)] bg-[var(--status-negative)]/25 text-[#F4B6B6]'
+                              : status.selected
+                                ? 'at-accent-btn border-transparent'
+                                : isDisabled
+                                  ? 'cursor-not-allowed border-[var(--border-subtle)]/50 bg-[var(--bg-surface)]/40 text-[var(--text-muted)] line-through opacity-55'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-border)]'
+                          }`}
+                        >
+                          <span>{dayShort}</span>
+                          {status.conflictKind && !status.selected && (
+                            <span className="mt-0.5 text-[9px] leading-none text-[#EDD49F] no-underline">
+                              !
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Quick Preset Chips */}
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    {presets.map((preset) => {
+                      const avail = activeWaveOccupancy.presetAvailability[preset.id];
+                      const isMatch = weekdayFlagsEqual(
+                        activeWave.operatingDays,
+                        WEEKDAY_PRESETS[preset.id],
+                      );
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`wave-preset-${preset.id}`}
+                          disabled={!avail.valid}
+                          onClick={() => {
+                            updateActiveWave((w) => ({
+                              ...w,
+                              operatingDays: WEEKDAY_PRESETS[preset.id],
+                            }));
+                          }}
+                          className={`rounded-[3px] border px-2 py-0.5 text-[10px] font-medium transition ${
+                            isMatch
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                              : !avail.valid
+                                ? 'cursor-not-allowed border-[var(--border-subtle)]/50 bg-[var(--bg-surface)]/40 text-[var(--text-muted)] opacity-50'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {countActiveWeekdays(activeWave.operatingDays) === 0 && (
+                    <p
+                      data-testid="wave-no-days-warning"
+                      className="text-[11px] text-[#F4B6B6]"
+                    >
+                      {t('common:routes.selectAtLeastOneDayWarning')}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Per-Leg Dwell & Direct Local Departure Timing Table */}
+            {activeWaveLegTimings.rows.length > 0 && (
+              <div
+                data-testid="wave-per-leg-timing-table"
+                className="mt-3 space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {t('common:routes.perLegTimingTitle')}
+                    </span>
+                    <span className="ml-2 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                      {formatDurationHoursMinutes(activeWaveLegTimings.totalCycleMinutes)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                      <input
+                        type="checkbox"
+                        data-testid="wave-cascade-dwell-toggle"
+                        checked={activeWave.cascadeDwellChanges}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          updateActiveWave((w) => ({ ...w, cascadeDwellChanges: checked }));
+                        }}
+                      />
+                      <span>{t('common:routes.cascadeDownstreamLabel')}</span>
+                    </label>
+                    <button
+                      type="button"
+                      data-testid="wave-reset-dwells-btn"
+                      onClick={() => {
+                        setLegDepInputDrafts({});
+                        updateActiveWave((w) =>
+                          resetWaveDwellsToMinTurnaround(w, minTurnaround),
+                        );
+                      }}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                    >
+                      {t('common:routes.resetDwellsMinAction', { min: minTurnaround })}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="py-1 pr-2">{t('common:routes.colLegOrder')}</th>
+                        <th className="py-1 pr-2">{t('common:routes.colBlockMin')}</th>
+                        <th className="py-1 pr-2">{t('common:routes.colLocalDep')}</th>
+                        <th className="py-1 pr-2">{t('common:routes.colLocalArr')}</th>
+                        <th className="py-1">{t('common:routes.colPostArrDwell')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                      {activeWaveLegTimings.rows.map((row) => {
+                        const depDraftKey = `${activeWave.waveId}:${String(row.legIndex)}`;
+                        const formattedDep = formatClockHhMm(row.depLocalHour, row.depLocalMinute);
+                        const depVal = legDepInputDrafts[depDraftKey] ?? formattedDep;
+                        const depDeltaStr =
+                          row.depDayDelta > 0
+                            ? ` (+${String(row.depDayDelta)}d)`
+                            : row.depDayDelta < 0
+                              ? ` (${String(row.depDayDelta)}d)`
+                              : '';
+                        const arrDeltaStr =
+                          row.arrDayDelta > 0
+                            ? ` (+${String(row.arrDayDelta)}d)`
+                            : row.arrDayDelta < 0
+                              ? ` (${String(row.arrDayDelta)}d)`
+                              : '';
+
+                        return (
+                          <tr key={row.legId}>
+                            <td className="py-1.5 pr-2 font-mono font-semibold text-[var(--text-primary)]">
+                              {row.originIata}→{row.destinationIata}
+                            </td>
+                            <td className="py-1.5 pr-2 font-mono text-[var(--text-secondary)] tabular-nums">
+                              {row.blockMinutes}m
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  data-testid={`wave-leg-dep-${String(row.legIndex)}`}
+                                  aria-label={`Leg ${String(row.legIndex + 1)} local departure`}
+                                  value={depVal}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    setLegDepInputDrafts((prev) => ({
+                                      ...prev,
+                                      [depDraftKey]: raw,
+                                    }));
+                                    const parsed = parseClockHhMm(raw);
+                                    if (parsed) {
+                                      updateActiveWave((w) =>
+                                        applyWaveLegLocalDepartureEdit({
+                                          wave: w,
+                                          legIndex: row.legIndex,
+                                          newLocalHour: parsed.hour,
+                                          newLocalMinute: parsed.minute,
+                                          timingRows: activeWaveLegTimings.rows,
+                                          minTurnaroundMinutes: minTurnaround,
+                                        }),
+                                      );
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    setLegDepInputDrafts((prev) => {
+                                      if (!(depDraftKey in prev)) return prev;
+                                      return Object.fromEntries(
+                                        Object.entries(prev).filter(([k]) => k !== depDraftKey),
+                                      );
+                                    });
+                                  }}
+                                  className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] tabular-nums"
+                                />
+                                {depDeltaStr && (
+                                  <span className="font-mono text-[10px] text-[var(--accent)]">
+                                    {depDeltaStr}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-1.5 pr-2 font-mono text-[var(--text-primary)] tabular-nums">
+                              {formatClockHhMm(row.arrLocalHour, row.arrLocalMinute)}
+                              {arrDeltaStr && (
+                                <span className="ml-0.5 text-[10px] text-[var(--accent)]">
+                                  {arrDeltaStr}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-1.5">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  min={minTurnaround}
+                                  max={4320}
+                                  data-testid={
+                                    row.legIndex === 0
+                                      ? 'route-dwell'
+                                      : `wave-leg-dwell-${String(row.legIndex)}`
+                                  }
+                                  aria-label={`Stop ${String(row.legIndex + 1)} dwell minutes`}
+                                  value={row.dwellMinutes}
+                                  onChange={(e) => {
+                                    const nextVal = Number(e.target.value);
+                                    setLegDepInputDrafts({});
+                                    updateActiveWave((w) =>
+                                      applyWaveLegDwellEdit(
+                                        w,
+                                        row.legIndex,
+                                        Number.isFinite(nextVal) ? nextVal : minTurnaround,
+                                        minTurnaround,
+                                      ),
+                                    );
+                                  }}
+                                  className={`w-16 rounded border bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] tabular-nums ${
+                                    row.exceedsThroughDwellMax
+                                      ? 'border-[var(--status-warning)]'
+                                      : 'border-[var(--border-subtle)]'
+                                  }`}
+                                />
+                                <span className="text-[10px] text-[var(--text-secondary)]">
+                                  {row.isFinalLeg
+                                    ? t('common:routes.baseTurnTag')
+                                    : `≥${String(minTurnaround)}m`}
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {anyIntermediateDwellTooLong && (
               <p
@@ -2919,33 +4750,6 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               >
                 ▲ {t('common:routes.dwellThroughWarning')}
               </p>
-            )}
-
-            {draft.dayPattern === 'custom' && (
-              <div className="mt-2 flex flex-wrap gap-2">
-                {DAY_KEYS.map((key, idx) => (
-                  <label key={key} className="inline-flex items-center gap-1 text-xs text-[var(--text-primary)]">
-                    <input
-                      type="checkbox"
-                      checked={draft.customDays[idx] ?? false}
-                      onChange={(e) => {
-                        const next = [...draft.customDays] as [
-                          boolean,
-                          boolean,
-                          boolean,
-                          boolean,
-                          boolean,
-                          boolean,
-                          boolean,
-                        ];
-                        next[idx] = e.target.checked;
-                        patchDraft({ customDays: next });
-                      }}
-                    />
-                    <span>{t(`common:time.daysShort.${key}`)}</span>
-                  </label>
-                ))}
-              </div>
             )}
 
             {derivedSampleTimes && (
@@ -2980,6 +4784,17 @@ export function RouteEditorScreen({ world, locale }: RouteEditorScreenProps) {
               })}{' '}
               · {t('common:time.fixedStandardTimeBadge')}
             </p>
+            {ganttLayout.freezeHorizon && (
+              <p
+                data-testid="timetable-transition-scope-note"
+                className="mt-1 text-[11px] text-[#EDD49F]"
+              >
+                {t('common:routes.timetableTransitionScopeNote', {
+                  earliestSafe: formatDayClockInDisplayZone(defaultSafeEffective),
+                  zone: timetableActiveZoneLabel,
+                })}
+              </p>
+            )}
           </PanelCard>
 
           {/* Live Payload-Range Envelope, Airfield Constraints & Passenger Boarding Cap */}

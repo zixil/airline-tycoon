@@ -1,4 +1,5 @@
 import {
+  asAircraftId,
   asAircraftTypeId,
   asAirlineId,
   asAirportId,
@@ -7,17 +8,22 @@ import {
   asRevisionId,
   asRotationId,
   asServiceId,
+  asThroughServiceId,
   asWorldId,
   getDefaultAircraftCabinConfig,
   type AircraftCabinConfig,
   type AircraftTypeFixture,
+  type CommandEnvelope,
   type PendingPlanSummaryView,
+  type PlannedAircraftView,
   type RealPhysicsAircraftType,
 } from '@airline-tycoon/shared';
 import { describe, expect, it } from 'vitest';
 import {
+  compileMultiAircraftSubmissionPlan,
   compilePendingAircraftBatchAmendment,
   computeEligibleBaseIdsForPlan,
+  resolveEffectiveOwnServicesFromPlans,
 } from './pendingPlanCompiler.js';
 
 const WORLD_ID = asWorldId('w-test');
@@ -321,5 +327,182 @@ describe('pendingPlanCompiler', () => {
       targetPlanId: null,
     });
     expect(atTail.allEligibleBaseIds).toEqual([BASE_A, BASE_B, BASE_C]);
+  });
+
+  it('P1-1.5: compiles ADR-0012 queue_order-safe multi-aircraft submissions across plannedFleet, committed tails with PENDING plans, and fresh committed tails, while pruning orphaned >180m UpsertThroughServices', () => {
+    const plan1Buy = makeParentBuyPlan('batch-buy-1', 1);
+    const plan2CommittedPending: PendingPlanSummaryView = {
+      batchId: asBatchId('batch-ac1-sched'),
+      queueOrder: 2,
+      planRevision: 3,
+      expectedVersion: 0,
+      label: 'Existing AC_0001 plan',
+      estimatedOutflowCents: '0',
+      createdAircraftRefs: [],
+      touchedAirportIds: [BASE_A, BASE_B, BASE_C],
+      batch: {
+        id: asBatchId('batch-ac1-sched'),
+        commands: [
+          {
+            id: asCommandId('cmd-old-thru'),
+            worldId: WORLD_ID,
+            airlineId: AIRLINE_ID,
+            expectedVersion: 0,
+            command: {
+              kind: 'UpsertThroughService',
+              throughServiceId: asThroughServiceId('THRU_WST_PAC_TXH'),
+              legServiceIds: [asServiceId('SVC_WST_PAC'), asServiceId('SVC_PAC_TXH')],
+              fareCents: 31000,
+            },
+          },
+          {
+            id: asCommandId('cmd-old-ac1'),
+            worldId: WORLD_ID,
+            airlineId: AIRLINE_ID,
+            expectedVersion: 0,
+            command: {
+              kind: 'SetAircraftSchedule',
+              aircraft: { aircraftId: asAircraftId('AC_0001') },
+              revision: {
+                revisionId: asRevisionId('rev-ac1-old'),
+                effectiveFromMinute: 10080,
+                rotations: [],
+              },
+            },
+          },
+        ],
+      },
+    };
+
+    const plannedView: PlannedAircraftView = {
+      planId: plan1Buy.batchId,
+      batchRef: 'buy-1',
+      planningKey: `${plan1Buy.batchId}:buy-1`,
+      typeId: REAL_A320.id,
+      plannedBaseId: BASE_A,
+      configuredSeats: 174,
+      purchasePriceCents: '5500000000',
+      cabinRefitCostCents: '0',
+      plannedScheduleRevision: null,
+      effectiveFromMinute: 10080,
+      plannedOccurrences: [],
+    };
+
+    const svcOut: CommandEnvelope = {
+      id: asCommandId('cmd-svc-out'),
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 0,
+      command: {
+        kind: 'UpsertService',
+        serviceId: asServiceId('SVC_WST_PAC'),
+        originId: BASE_A,
+        destinationId: BASE_B,
+        fareCents: 19500,
+      },
+    };
+    const svcRet: CommandEnvelope = {
+      id: asCommandId('cmd-svc-ret'),
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 0,
+      command: {
+        kind: 'UpsertService',
+        serviceId: asServiceId('SVC_PAC_WST'),
+        originId: BASE_B,
+        destinationId: BASE_A,
+        fareCents: 19500,
+      },
+    };
+
+    const makeRot = (ref: { aircraftId: ReturnType<typeof asAircraftId> } | { batchRef: string }, dep: number) => ({
+      rotationId: asRotationId(`ROT_${String(dep)}`),
+      aircraft: ref,
+      departureMinuteOfWeek: dep,
+      legs: [
+        { legId: 'L1', serviceId: asServiceId('SVC_WST_PAC'), dwellAfterArrivalMinutes: 45 },
+        { legId: 'L2', serviceId: asServiceId('SVC_PAC_WST'), dwellAfterArrivalMinutes: 45 },
+      ],
+    });
+
+    const compiled = compileMultiAircraftSubmissionPlan({
+      targets: [
+        {
+          kind: 'committed',
+          aircraftId: asAircraftId('AC_0002'),
+          rotations: [makeRot({ aircraftId: asAircraftId('AC_0002') }, 960)],
+          effectiveFromMinute: 10080,
+        },
+        {
+          kind: 'committed',
+          aircraftId: asAircraftId('AC_0001'),
+          rotations: [makeRot({ aircraftId: asAircraftId('AC_0001') }, 480)],
+          effectiveFromMinute: 10080,
+        },
+        {
+          kind: 'planned',
+          plannedAircraft: plannedView,
+          rotations: [makeRot({ batchRef: 'buy-1' }, 1920)],
+          effectiveFromMinute: 10080,
+        },
+      ],
+      pendingPlans: [plan2CommittedPending, plan1Buy],
+      serviceEnvelopes: [svcOut, svcRet],
+      throughServiceEnvelopes: [],
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 0,
+      batchTag: 'ma-test',
+    });
+
+    // Sorted strictly by queueOrder ASC: plan 1 (buy-1) first, plan 2 (AC_0001) second!
+    expect(compiled.amendItems.map((a) => a.batchId)).toEqual([
+      'batch-buy-1',
+      'batch-ac1-sched',
+    ]);
+    // Plan 1 embeds UpsertService[] in canonical order BEFORE SetAircraftSchedule({ batchRef: 'buy-1' })!
+    expect(compiled.amendItems[0]?.batch.commands.map((c) => c.command.kind)).toEqual([
+      'BuyAircraft',
+      'UpsertService',
+      'UpsertService',
+      'SetAircraftSchedule',
+    ]);
+    // Plan 2 amends AC_0001 in-place and prunes orphaned UpsertThroughService('THRU_WST_PAC_TXH')!
+    expect(compiled.amendItems[1]?.batch.commands.map((c) => c.command.kind)).toEqual([
+      'UpsertService',
+      'UpsertService',
+      'SetAircraftSchedule',
+    ]);
+    // Trailing POST batch contains AC_0002
+    expect(compiled.trailingBatch?.commands.map((c) => c.command.kind)).toEqual([
+      'UpsertService',
+      'UpsertService',
+      'SetAircraftSchedule',
+    ]);
+
+    // Also verify 0-aircraft standalone commercial route projection
+    const projected = resolveEffectiveOwnServicesFromPlans({
+      committedServices: [],
+      committedThroughServices: [],
+      pendingPlans: [
+        {
+          batchId: asBatchId('batch-route-book'),
+          queueOrder: 3,
+          planRevision: 1,
+          expectedVersion: 0,
+          label: 'Route Book',
+          estimatedOutflowCents: '0',
+          createdAircraftRefs: [],
+          touchedAirportIds: [BASE_A, BASE_B],
+          batch: {
+            id: asBatchId('batch-route-book'),
+            commands: [svcOut, svcRet],
+          },
+        },
+      ],
+      airlineId: AIRLINE_ID,
+    });
+    expect(projected.services).toHaveLength(2);
+    expect(projected.services.every((s) => s.isQueuedOnly && s.lifecycle === 'active')).toBe(true);
   });
 });

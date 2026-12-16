@@ -22,6 +22,7 @@ import { FloatingToolbar } from './components/FloatingToolbar.js';
 import { GameDialog } from './components/GameDialog.js';
 import { GameHUD, type HudSaveStatusBadge } from './components/GameHUD.js';
 import { InGameMenuModal } from './components/InGameMenuModal.js';
+import { MultiAircraftAssignModal } from './components/MultiAircraftAssignModal.js';
 import { QueuedPlansModal } from './components/QueuedPlansModal.js';
 import { SaveLoadModal } from './components/SaveLoadModal.js';
 import { SinglePairModal } from './components/SinglePairModal.js';
@@ -101,8 +102,10 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const createServiceModalTarget = useAppStore((s) => s.createServiceModalTarget);
   const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
   const closeCreateServiceModal = useAppStore((s) => s.closeCreateServiceModal);
+  const multiAircraftModalTarget = useAppStore((s) => s.multiAircraftModalTarget);
+  const closeMultiAircraftModal = useAppStore((s) => s.closeMultiAircraftModal);
+  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
-  const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
   const routeEditorDirty = useAppStore((s) => s.routeEditorDirty);
   const lastError = useAppStore((s) => s.lastError);
   const setLastError = useAppStore((s) => s.setLastError);
@@ -137,6 +140,9 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     setSaveLoadOpen(false);
     setQueuedPlansOpen(false);
     setLeaveDialogMode(null);
+    if (multiAircraftModalTarget !== null) {
+      closeMultiAircraftModal();
+    }
   }
 
   const isMapPickActive = suspendedForMapPick || mapPickSession !== null;
@@ -160,7 +166,9 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const planProjection = planProjectionQuery.data ?? null;
 
   const modalNeedsAirports =
-    airportModalAirportId !== null || createServiceModalTarget !== null;
+    airportModalAirportId !== null ||
+    createServiceModalTarget !== null ||
+    multiAircraftModalTarget !== null;
   const shellAirportsQuery = useAirportsQuery(
     modalNeedsAirports && !isExiting ? activeWorldId : null,
     world?.stateVersion,
@@ -240,6 +248,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
       airportModalAirportId !== null ||
       routePairModalTarget !== null ||
       createServiceModalTarget !== null ||
+      multiAircraftModalTarget !== null ||
       leaveDialogMode !== null ||
       Boolean(world?.pausedForBankruptcy));
 
@@ -732,13 +741,21 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           onOpenCreateService={(originId, destinationId) => {
             openCreateServiceModal({ originId, destinationId });
           }}
-          onOpenInSchedule={(originId, destinationId) => {
-            patchRouteEditorDraft({
-              structureMode: 'chain',
-              stopAirportIds: [originId, destinationId],
+          onOpenInSchedule={(originId, destinationId, options) => {
+            openScheduleWithIntent({
+              source: 'single_pair',
+              pair: {
+                airportAId: originId,
+                airportBId: destinationId,
+                ...(options?.directionFilter !== undefined
+                  ? { directionFilter: options.directionFilter }
+                  : {}),
+              },
+              ...(options?.preferredServiceIds && options.preferredServiceIds.length > 0
+                ? { preferredServiceIds: options.preferredServiceIds }
+                : {}),
+              loopPattern: 'out_and_back',
             });
-            closeRoutePairModal();
-            setActiveScreen('schedule');
           }}
         />
       )}
@@ -756,6 +773,17 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           onOpenInSchedule={() => {
             setActiveScreen('schedule');
           }}
+        />
+      )}
+
+      {multiAircraftModalTarget !== null && world && (
+        <MultiAircraftAssignModal
+          open
+          target={multiAircraftModalTarget}
+          world={world}
+          airports={shellAirportsQuery.data?.airports ?? []}
+          locale={currentLocale}
+          onClose={closeMultiAircraftModal}
         />
       )}
 

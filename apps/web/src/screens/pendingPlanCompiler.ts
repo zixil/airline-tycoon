@@ -1,8 +1,12 @@
 import {
+  asBatchId,
   asCommandId,
+  asRevisionId,
   compareCodepoint,
   shouldEmitCabinReconfiguration,
   type AircraftCabinConfig,
+  type AircraftId,
+  type AircraftRef,
   type AircraftTypeFixture,
   type AirlineId,
   type AirportId,
@@ -10,8 +14,13 @@ import {
   type CommandBatch,
   type CommandEnvelope,
   type PendingPlanSummaryView,
+  type PlannedAircraftView,
+  type RotationTemplate,
+  type RouteServiceView,
+  type RouteThroughServiceView,
   type WorldId,
 } from '@airline-tycoon/shared';
+import { MAX_THROUGH_DWELL_MINUTES } from './scheduleHelpers.js';
 
 export interface EligibleBasesForPlanResult {
   readonly ownedBaseIds: readonly AirportId[];
@@ -237,8 +246,14 @@ export function compilePendingAircraftBatchAmendment(
     }
   }
 
+  // Prune any orphaned UpsertThroughService left over from parentPlan that is no longer
+  // matched by a contiguous <= 180m-dwell leg chain in this plan (or external active rotations).
+  const finalCommands = replacingRoute
+    ? pruneOrphanedThroughServiceEnvelopes(workingCommands, [])
+    : workingCommands;
+
   // Stable sort into canonical intra-batch execution order
-  const indexed = workingCommands.map((env, index) => ({
+  const indexed = finalCommands.map((env, index) => ({
     env,
     rank: getCanonicalCommandRank(env),
     index,
@@ -248,5 +263,551 @@ export function compilePendingAircraftBatchAmendment(
   return {
     id: parentPlan.batch.id,
     commands: indexed.map((entry) => entry.env),
+  };
+}
+
+/**
+ * Verifies whether `legServiceIds` appears as a contiguous sub-sequence inside any rotation in
+ * `rotations` with all intermediate dwells `<= maxThroughDwellMinutes` (default `180m`),
+ * matching authoritative `validateThroughServiceHasMatchingSchedule`.
+ */
+export function hasMatchingThroughLegChainInRotations(
+  legServiceIds: readonly string[],
+  rotations: readonly RotationTemplate[],
+  maxThroughDwellMinutes = MAX_THROUGH_DWELL_MINUTES,
+): boolean {
+  if (legServiceIds.length < 2) return false;
+  const k = legServiceIds.length;
+  for (const rot of rotations) {
+    if (rot.legs.length < k) continue;
+    for (let start = 0; start + k <= rot.legs.length; start += 1) {
+      let match = true;
+      for (let offset = 0; offset < k; offset += 1) {
+        const leg = rot.legs[start + offset];
+        if (!leg || leg.serviceId !== legServiceIds[offset]) {
+          match = false;
+          break;
+        }
+        if (offset + 1 < k && leg.dwellAfterArrivalMinutes > maxThroughDwellMinutes) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return true;
+    }
+  }
+  return false;
+}
+
+function pruneOrphanedThroughServiceEnvelopes(
+  commands: readonly CommandEnvelope[],
+  externalRotations: readonly RotationTemplate[],
+): CommandEnvelope[] {
+  const planRotations: RotationTemplate[] = [];
+  for (const env of commands) {
+    if (env.command.kind === 'SetAircraftSchedule') {
+      planRotations.push(...env.command.revision.rotations);
+    }
+  }
+  const availableRotations = [...externalRotations, ...planRotations];
+  return commands.filter((env) => {
+    if (env.command.kind !== 'UpsertThroughService') {
+      return true;
+    }
+    return hasMatchingThroughLegChainInRotations(
+      env.command.legServiceIds,
+      availableRotations,
+      MAX_THROUGH_DWELL_MINUTES,
+    );
+  });
+}
+
+export interface PendingCommittedScheduleMatch {
+  readonly plan: PendingPlanSummaryView;
+  readonly rotations: readonly RotationTemplate[];
+  readonly effectiveFromMinute: number;
+}
+
+/**
+ * Finds the latest unclaimed `PENDING` plan (in `(queueOrder ASC, batchId ASC)`) that sets a
+ * schedule on committed `aircraftId`.
+ */
+export function findPendingSchedulePlanForCommittedTail(
+  aircraftId: string,
+  pendingPlans: readonly PendingPlanSummaryView[],
+): PendingCommittedScheduleMatch | null {
+  const ordered = [...pendingPlans].sort((a, b) =>
+    a.queueOrder !== b.queueOrder
+      ? a.queueOrder - b.queueOrder
+      : compareCodepoint(a.batchId, b.batchId),
+  );
+  let latest: PendingCommittedScheduleMatch | null = null;
+  for (const plan of ordered) {
+    for (const env of plan.batch.commands) {
+      if (
+        env.command.kind === 'SetAircraftSchedule' &&
+        'aircraftId' in env.command.aircraft &&
+        env.command.aircraft.aircraftId === aircraftId
+      ) {
+        latest = {
+          plan,
+          rotations: env.command.revision.rotations,
+          effectiveFromMinute: env.command.revision.effectiveFromMinute,
+        };
+      }
+    }
+  }
+  return latest;
+}
+
+export interface EffectiveOwnServiceView extends RouteServiceView {
+  readonly isQueuedOnly: boolean;
+  readonly hasPendingUpdate: boolean;
+  readonly sourcePlanId: BatchId | null;
+}
+
+export interface EffectiveOwnThroughServiceView extends RouteThroughServiceView {
+  readonly isQueuedOnly: boolean;
+  readonly hasPendingUpdate: boolean;
+  readonly sourcePlanId: BatchId | null;
+}
+
+/**
+ * Projects committed own services & through-services forward across `pendingPlans`
+ * (`queueOrder ASC`) so routes saved via "Save to Route Book only" (`0` aircraft) or
+ * modified mid-turn appear immediately across `Routes`, `SinglePairModal`, and `Schedule`.
+ */
+export function resolveEffectiveOwnServicesFromPlans(params: {
+  readonly committedServices: readonly RouteServiceView[];
+  readonly committedThroughServices: readonly RouteThroughServiceView[];
+  readonly pendingPlans: readonly PendingPlanSummaryView[];
+  readonly airlineId: AirlineId;
+}): {
+  readonly services: readonly EffectiveOwnServiceView[];
+  readonly throughServices: readonly EffectiveOwnThroughServiceView[];
+} {
+  const serviceMap = new Map<string, EffectiveOwnServiceView>();
+  for (const svc of params.committedServices) {
+    serviceMap.set(svc.id, {
+      ...svc,
+      isQueuedOnly: false,
+      hasPendingUpdate: false,
+      sourcePlanId: null,
+    });
+  }
+
+  const throughMap = new Map<string, EffectiveOwnThroughServiceView>();
+  for (const ts of params.committedThroughServices) {
+    throughMap.set(ts.id, {
+      ...ts,
+      isQueuedOnly: false,
+      hasPendingUpdate: false,
+      sourcePlanId: null,
+    });
+  }
+
+  const orderedPlans = [...params.pendingPlans].sort((a, b) =>
+    a.queueOrder !== b.queueOrder
+      ? a.queueOrder - b.queueOrder
+      : compareCodepoint(a.batchId, b.batchId),
+  );
+
+  for (const plan of orderedPlans) {
+    for (const env of plan.batch.commands) {
+      const cmd = env.command;
+      if (cmd.kind === 'UpsertService') {
+        const prev = serviceMap.get(cmd.serviceId);
+        serviceMap.set(cmd.serviceId, {
+          id: cmd.serviceId,
+          airlineId: params.airlineId,
+          originId: cmd.originId,
+          destinationId: cmd.destinationId,
+          fareCents: String(cmd.fareCents),
+          maxBoardedPassengers:
+            cmd.maxBoardedPassengers !== undefined
+              ? cmd.maxBoardedPassengers
+              : (prev?.maxBoardedPassengers ?? null),
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          ...(prev?.fareHistory !== undefined ? { fareHistory: prev.fareHistory } : {}),
+          isQueuedOnly: prev ? prev.isQueuedOnly : true,
+          hasPendingUpdate: true,
+          sourcePlanId: plan.batchId,
+        });
+      } else if (cmd.kind === 'CancelService') {
+        const prev = serviceMap.get(cmd.serviceId);
+        if (prev) {
+          serviceMap.set(cmd.serviceId, {
+            ...prev,
+            lifecycle: 'discontinuing',
+            discontinueEffectiveMinute: cmd.effectiveFromMinute,
+            hasPendingUpdate: true,
+            sourcePlanId: plan.batchId,
+          });
+        }
+      } else if (cmd.kind === 'UpsertThroughService') {
+        const prev = throughMap.get(cmd.throughServiceId);
+        throughMap.set(cmd.throughServiceId, {
+          id: cmd.throughServiceId,
+          airlineId: params.airlineId,
+          legServiceIds: [...cmd.legServiceIds],
+          fareCents: String(cmd.fareCents),
+          maxBoardedPassengers: prev?.maxBoardedPassengers ?? null,
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          isQueuedOnly: prev ? prev.isQueuedOnly : true,
+          hasPendingUpdate: true,
+          sourcePlanId: plan.batchId,
+        });
+      } else if (cmd.kind === 'CancelThroughService') {
+        const prev = throughMap.get(cmd.throughServiceId);
+        if (prev) {
+          throughMap.set(cmd.throughServiceId, {
+            ...prev,
+            lifecycle: 'discontinuing',
+            discontinueEffectiveMinute: cmd.effectiveFromMinute,
+            hasPendingUpdate: true,
+            sourcePlanId: plan.batchId,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    services: [...serviceMap.values()],
+    throughServices: [...throughMap.values()],
+  };
+}
+
+function aircraftRefEquals(a: AircraftRef, b: AircraftRef): boolean {
+  if ('aircraftId' in a && 'aircraftId' in b) {
+    return a.aircraftId === b.aircraftId;
+  }
+  if ('batchRef' in a && 'batchRef' in b) {
+    return a.batchRef === b.batchRef;
+  }
+  return false;
+}
+
+export interface PlanScheduleAircraftReplacement {
+  readonly aircraftRef: AircraftRef;
+  readonly rotations: readonly RotationTemplate[];
+  readonly effectiveFromMinute: number;
+  readonly revisionTag: string;
+}
+
+/**
+ * Amends an existing `PendingPlanSummaryView` in-place (for `1+` committed tails and/or `batchRef`
+ * pending purchases belonging to `parentPlan`), embedding required `UpsertService[]` and
+ * schedule-matched `UpsertThroughService[]` in canonical intra-batch execution order and
+ * pruning orphaned `UpsertThroughService` commands.
+ */
+export function compilePlanScheduleAmendment(params: {
+  readonly parentPlan: PendingPlanSummaryView;
+  readonly worldId: WorldId;
+  readonly airlineId: AirlineId;
+  readonly expectedVersion: number;
+  readonly commandTag: string;
+  readonly replacements: readonly PlanScheduleAircraftReplacement[];
+  readonly serviceEnvelopes: readonly CommandEnvelope[];
+  readonly throughServiceEnvelopes: readonly CommandEnvelope[];
+  readonly externalActiveRotations?: readonly RotationTemplate[];
+}): CommandBatch {
+  const incomingServiceIds = new Set<string>();
+  for (const env of params.serviceEnvelopes) {
+    if (env.command.kind === 'UpsertService') {
+      incomingServiceIds.add(env.command.serviceId);
+    }
+  }
+  const incomingThroughIds = new Set<string>();
+  for (const env of params.throughServiceEnvelopes) {
+    if (env.command.kind === 'UpsertThroughService') {
+      incomingThroughIds.add(env.command.throughServiceId);
+    }
+  }
+
+  const working: CommandEnvelope[] = [];
+  for (const env of params.parentPlan.batch.commands) {
+    const cmd = env.command;
+    if (
+      cmd.kind === 'SetAircraftSchedule' &&
+      params.replacements.some((r) => aircraftRefEquals(r.aircraftRef, cmd.aircraft))
+    ) {
+      continue;
+    }
+    if (cmd.kind === 'UpsertService' && incomingServiceIds.has(cmd.serviceId)) {
+      continue;
+    }
+    if (cmd.kind === 'UpsertThroughService' && incomingThroughIds.has(cmd.throughServiceId)) {
+      continue;
+    }
+    working.push({
+      ...env,
+      expectedVersion: params.expectedVersion,
+    });
+  }
+
+  for (let i = 0; i < params.serviceEnvelopes.length; i += 1) {
+    const env = params.serviceEnvelopes[i];
+    if (!env) continue;
+    working.push({
+      ...env,
+      id: asCommandId(`cmd-${params.commandTag}-svc-${String(i + 1)}`),
+      expectedVersion: params.expectedVersion,
+    });
+  }
+
+  for (let i = 0; i < params.replacements.length; i += 1) {
+    const rep = params.replacements[i];
+    if (!rep) continue;
+    working.push({
+      id: asCommandId(`cmd-${params.commandTag}-sched-${String(i + 1)}`),
+      worldId: params.worldId,
+      airlineId: params.airlineId,
+      expectedVersion: params.expectedVersion,
+      command: {
+        kind: 'SetAircraftSchedule',
+        aircraft: rep.aircraftRef,
+        revision: {
+          revisionId: asRevisionId(`rev-${rep.revisionTag}`),
+          effectiveFromMinute: rep.effectiveFromMinute,
+          rotations: [...rep.rotations],
+        },
+      },
+    });
+  }
+
+  for (let i = 0; i < params.throughServiceEnvelopes.length; i += 1) {
+    const env = params.throughServiceEnvelopes[i];
+    if (!env) continue;
+    working.push({
+      ...env,
+      id: asCommandId(`cmd-${params.commandTag}-thru-${String(i + 1)}`),
+      expectedVersion: params.expectedVersion,
+    });
+  }
+
+  const pruned = pruneOrphanedThroughServiceEnvelopes(
+    working,
+    params.externalActiveRotations ?? [],
+  );
+
+  const indexed = pruned.map((env, index) => ({
+    env,
+    rank: getCanonicalCommandRank(env),
+    index,
+  }));
+  indexed.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index));
+
+  return {
+    id: params.parentPlan.batch.id,
+    commands: indexed.map((entry) => entry.env),
+  };
+}
+
+export interface MultiAircraftSubmissionTarget {
+  readonly kind: 'committed' | 'planned';
+  readonly aircraftId?: AircraftId;
+  readonly plannedAircraft?: PlannedAircraftView;
+  readonly rotations: readonly RotationTemplate[];
+  readonly effectiveFromMinute: number;
+}
+
+export interface CompiledPlanAmendmentItem {
+  readonly batchId: BatchId;
+  readonly queueOrder: number;
+  readonly expectedPlanRevision: number;
+  readonly label: string | null;
+  readonly batch: CommandBatch;
+}
+
+export interface CompiledMultiAircraftSubmissionPlan {
+  /** Amended existing PENDING plans sorted in `(queueOrder ASC, batchId ASC)` order. */
+  readonly amendItems: readonly CompiledPlanAmendmentItem[];
+  /** Single atomic trailing `POST /commands` batch for committed tails without a prior PENDING schedule plan. */
+  readonly trailingBatch: CommandBatch | null;
+}
+
+/**
+ * Compiles a Multi-Aircraft Assignment into `ADR 0012`-compliant `queueOrder ASC` plan amendments
+ * plus at most one atomic trailing `CommandBatch`:
+ * - Every amended `plannedFleet` or existing-`PENDING` schedule plan embeds required `UpsertService[]`
+ *   (and matched `UpsertThroughService[]`) in canonical intra-batch order so early `queue_order` plans
+ *   never fail with `UNKNOWN_SERVICE`.
+ * - Committed tails that already have an unclaimed `PENDING` schedule plan this turn amend that plan
+ *   in-place instead of double-queuing conflicting schedule batches.
+ * - Committed tails without a prior `PENDING` schedule plan are bundled into one atomic trailing batch.
+ */
+export function compileMultiAircraftSubmissionPlan(params: {
+  readonly targets: readonly MultiAircraftSubmissionTarget[];
+  readonly pendingPlans: readonly PendingPlanSummaryView[];
+  readonly serviceEnvelopes: readonly CommandEnvelope[];
+  readonly throughServiceEnvelopes: readonly CommandEnvelope[];
+  readonly externalActiveRotations?: readonly RotationTemplate[];
+  readonly worldId: WorldId;
+  readonly airlineId: AirlineId;
+  readonly expectedVersion: number;
+  readonly batchTag: string;
+}): CompiledMultiAircraftSubmissionPlan {
+  const planById = new Map<string, PendingPlanSummaryView>();
+  for (const plan of params.pendingPlans) {
+    planById.set(plan.batchId, plan);
+  }
+
+  const replacementsByPlanId = new Map<string, PlanScheduleAircraftReplacement[]>();
+  const trailingTargets: PlanScheduleAircraftReplacement[] = [];
+
+  for (let i = 0; i < params.targets.length; i += 1) {
+    const t = params.targets[i];
+    if (!t) continue;
+    if (t.kind === 'planned' && t.plannedAircraft) {
+      const parentPlan = planById.get(t.plannedAircraft.planId);
+      if (parentPlan) {
+        const list = replacementsByPlanId.get(parentPlan.batchId) ?? [];
+        list.push({
+          aircraftRef: { batchRef: t.plannedAircraft.batchRef },
+          rotations: t.rotations,
+          effectiveFromMinute: t.effectiveFromMinute,
+          revisionTag: `${params.batchTag}-p${String(i + 1)}`,
+        });
+        replacementsByPlanId.set(parentPlan.batchId, list);
+      }
+      continue;
+    }
+
+    if (t.kind === 'committed' && t.aircraftId) {
+      const existingPlanMatch = findPendingSchedulePlanForCommittedTail(
+        t.aircraftId,
+        params.pendingPlans,
+      );
+      if (existingPlanMatch) {
+        const list = replacementsByPlanId.get(existingPlanMatch.plan.batchId) ?? [];
+        list.push({
+          aircraftRef: { aircraftId: t.aircraftId },
+          rotations: t.rotations,
+          effectiveFromMinute: t.effectiveFromMinute,
+          revisionTag: `${params.batchTag}-c${String(i + 1)}`,
+        });
+        replacementsByPlanId.set(existingPlanMatch.plan.batchId, list);
+      } else {
+        trailingTargets.push({
+          aircraftRef: { aircraftId: t.aircraftId },
+          rotations: t.rotations,
+          effectiveFromMinute: t.effectiveFromMinute,
+          revisionTag: `${params.batchTag}-n${String(i + 1)}`,
+        });
+      }
+    }
+  }
+
+  // Sort amended plans strictly by (queueOrder ASC, batchId ASC) and accumulate prior rotations
+  const plansToAmend = [...replacementsByPlanId.keys()]
+    .flatMap((id) => {
+      const found = planById.get(id);
+      return found ? [found] : [];
+    })
+    .sort((a, b) =>
+      a.queueOrder !== b.queueOrder
+        ? a.queueOrder - b.queueOrder
+        : compareCodepoint(a.batchId, b.batchId),
+    );
+
+  const runningActiveRotations: RotationTemplate[] = [
+    ...(params.externalActiveRotations ?? []),
+  ];
+  const amendItems: CompiledPlanAmendmentItem[] = [];
+
+  for (let idx = 0; idx < plansToAmend.length; idx += 1) {
+    const parentPlan = plansToAmend[idx];
+    if (!parentPlan) continue;
+    const replacements = replacementsByPlanId.get(parentPlan.batchId) ?? [];
+    const amendedBatch = compilePlanScheduleAmendment({
+      parentPlan,
+      worldId: params.worldId,
+      airlineId: params.airlineId,
+      expectedVersion: params.expectedVersion,
+      commandTag: `${params.batchTag}-am${String(idx + 1)}`,
+      replacements,
+      serviceEnvelopes: params.serviceEnvelopes,
+      throughServiceEnvelopes: params.throughServiceEnvelopes,
+      externalActiveRotations: runningActiveRotations,
+    });
+    for (const rep of replacements) {
+      runningActiveRotations.push(...rep.rotations);
+    }
+    amendItems.push({
+      batchId: parentPlan.batchId,
+      queueOrder: parentPlan.queueOrder,
+      expectedPlanRevision: parentPlan.planRevision,
+      label: parentPlan.label,
+      batch: amendedBatch,
+    });
+  }
+
+  let trailingBatch: CommandBatch | null = null;
+  if (trailingTargets.length > 0) {
+    const trailingRotations = trailingTargets.flatMap((t) => t.rotations);
+    const availableForTrailing = [...runningActiveRotations, ...trailingRotations];
+    const commands: CommandEnvelope[] = [];
+
+    for (let i = 0; i < params.serviceEnvelopes.length; i += 1) {
+      const env = params.serviceEnvelopes[i];
+      if (!env) continue;
+      commands.push({
+        ...env,
+        id: asCommandId(`cmd-${params.batchTag}-tsvc-${String(i + 1)}`),
+        expectedVersion: params.expectedVersion,
+      });
+    }
+
+    for (let i = 0; i < params.throughServiceEnvelopes.length; i += 1) {
+      const env = params.throughServiceEnvelopes[i];
+      if (!env) continue;
+      if (
+        env.command.kind === 'UpsertThroughService' &&
+        hasMatchingThroughLegChainInRotations(
+          env.command.legServiceIds,
+          availableForTrailing,
+          MAX_THROUGH_DWELL_MINUTES,
+        )
+      ) {
+        commands.push({
+          ...env,
+          id: asCommandId(`cmd-${params.batchTag}-tthru-${String(i + 1)}`),
+          expectedVersion: params.expectedVersion,
+        });
+      }
+    }
+
+    for (let i = 0; i < trailingTargets.length; i += 1) {
+      const rep = trailingTargets[i];
+      if (!rep) continue;
+      commands.push({
+        id: asCommandId(`cmd-${params.batchTag}-tsched-${String(i + 1)}`),
+        worldId: params.worldId,
+        airlineId: params.airlineId,
+        expectedVersion: params.expectedVersion,
+        command: {
+          kind: 'SetAircraftSchedule',
+          aircraft: rep.aircraftRef,
+          revision: {
+            revisionId: asRevisionId(`rev-${rep.revisionTag}`),
+            effectiveFromMinute: rep.effectiveFromMinute,
+            rotations: [...rep.rotations],
+          },
+        },
+      });
+    }
+
+    trailingBatch = {
+      id: asBatchId(`batch-${params.batchTag}-multi`),
+      commands,
+    };
+  }
+
+  return {
+    amendItems,
+    trailingBatch,
   };
 }

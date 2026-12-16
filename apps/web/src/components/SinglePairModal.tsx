@@ -14,7 +14,9 @@ import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  useFleetQuery,
   useForecastBatchMutation,
+  usePlanProjectionQuery,
   useRoutePairDetailQuery,
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
@@ -29,9 +31,21 @@ import {
   translateApiError,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
+import { findPendingSchedulePlanForCommittedTail } from '../screens/pendingPlanCompiler.js';
+import {
+  computeServicesSevenDayCoverage,
+  estimateBlockMinutes,
+  type AircraftScheduleSnapshotForCoverage,
+  type ServiceAircraftAssignmentChip,
+  type ServiceSevenDayCoverage,
+} from '../screens/scheduleHelpers.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { resolveSearchAirportName } from './airportSearch.js';
 import { GameDialog } from './GameDialog.js';
+import {
+  AssignedAircraftChips,
+  RouteCoverageStrip,
+} from './RouteCoverageStrip.js';
 import { StatusBadge } from './UiPrimitives.js';
 
 export interface SinglePairModalProps {
@@ -42,7 +56,14 @@ export interface SinglePairModalProps {
   readonly locale: SupportedLocale;
   readonly onClose: () => void;
   readonly onOpenCreateService: (originId: AirportId, destinationId: AirportId) => void;
-  readonly onOpenInSchedule: (originId: AirportId, destinationId: AirportId) => void;
+  readonly onOpenInSchedule?: (
+    originId: AirportId,
+    destinationId: AirportId,
+    options?: {
+      readonly directionFilter?: 'both' | 'A_TO_B' | 'B_TO_A';
+      readonly preferredServiceIds?: readonly string[];
+    },
+  ) => void;
 }
 
 interface SinglePairModalInnerProps
@@ -86,6 +107,8 @@ function SinglePairModalInner({
   const setLastError = useAppStore((s) => s.setLastError);
   const highlightedRivalIds = useAppStore((s) => s.mapLayerPrefs.highlightedRivalIds);
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
+  const openMultiAircraftModal = useAppStore((s) => s.openMultiAircraftModal);
+  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
 
   const [activeTab, setActiveTab] = useState<PairTabId>('overview');
   const [directionFilter, setDirectionFilter] = useState<PairDirectionFilter>('both');
@@ -105,10 +128,99 @@ function SinglePairModalInner({
     airportBId,
     true,
   );
+  const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
+  const planProjectionQuery = usePlanProjectionQuery(
+    world.worldId,
+    world.stateVersion,
+    world.planQueueRevision ?? 0,
+  );
   const forecastMutation = useForecastBatchMutation(world.worldId);
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
 
   const detail = detailQuery.data ?? null;
+
+  const ownCoverageByServiceId = useMemo<ReadonlyMap<string, ServiceSevenDayCoverage>>(() => {
+    if (!detail) return new Map<string, ServiceSevenDayCoverage>();
+    const pairAirportMap = new Map([
+      [detail.airportA.id, detail.airportA],
+      [detail.airportB.id, detail.airportB],
+    ]);
+    const pendingPlans = planProjectionQuery.data?.pendingPlans ?? [];
+    const fleet = (fleetQuery.data?.fleet ?? []).filter((ac) => ac.lifecycle !== 'sold');
+    const plannedFleet = planProjectionQuery.data?.plannedFleet ?? [];
+    const snapshots: AircraftScheduleSnapshotForCoverage[] = [];
+
+    for (const ac of fleet) {
+      const pendingMatch = findPendingSchedulePlanForCommittedTail(ac.id, pendingPlans);
+      const latestRev =
+        ac.pendingRevisions[ac.pendingRevisions.length - 1] ?? ac.activeRevision;
+      snapshots.push({
+        chipKey: ac.id,
+        kind: 'committed',
+        aircraftId: ac.id,
+        label: ac.id,
+        isQueued: Boolean(pendingMatch),
+        rotations: pendingMatch ? pendingMatch.rotations : (latestRev?.rotations ?? []),
+      });
+    }
+    for (const pf of plannedFleet) {
+      snapshots.push({
+        chipKey: `planned:${pf.planningKey}`,
+        kind: 'planned',
+        planningKey: pf.planningKey,
+        batchRef: pf.batchRef,
+        label: pf.batchRef,
+        isQueued: true,
+        rotations: pf.plannedScheduleRevision?.rotations ?? [],
+      });
+    }
+
+    const estBlock = estimateBlockMinutes(detail.distanceMeters, 830);
+    const ownSvcs = detail.services.filter((s) => s.relationship === 'own');
+    const blockBySvc = new Map(ownSvcs.map((s) => [s.serviceId, estBlock] as const));
+
+    return computeServicesSevenDayCoverage({
+      services: ownSvcs.map((s) => ({
+        id: s.serviceId,
+        originId: s.originId,
+        destinationId: s.destinationId,
+      })),
+      aircraftSchedules: snapshots,
+      airportById: pairAirportMap,
+      blockMinutesByServiceId: blockBySvc,
+      fallbackBlockMinutes: estBlock,
+    });
+  }, [
+    detail,
+    fleetQuery.data?.fleet,
+    planProjectionQuery.data?.pendingPlans,
+    planProjectionQuery.data?.plannedFleet,
+  ]);
+
+  const handleSelectChip = (
+    chip: ServiceAircraftAssignmentChip,
+    svc: RoutePairServiceSummary,
+  ) => {
+    const targetId =
+      chip.kind === 'planned' && chip.planningKey
+        ? `planned:${chip.planningKey}`
+        : (chip.aircraftId ?? '');
+    if (!targetId) return;
+    openScheduleWithIntent({
+      source: 'aircraft_chip',
+      assignmentMode: 'existing',
+      aircraftId: targetId,
+      plannedBaseOverrideId: null,
+      serviceId: svc.serviceId,
+      pair: {
+        airportAId: svc.originId,
+        airportBId: svc.destinationId,
+        directionFilter: 'A_TO_B',
+      },
+      loopPattern: 'out_and_back',
+    });
+    onClose();
+  };
 
   const filteredPatterns = useMemo(() => {
     if (!detail) return [];
@@ -752,6 +864,7 @@ function SinglePairModalInner({
                       const draftVal =
                         fareDrafts[svc.serviceId] ?? (Number(svc.fareCents) / 100).toFixed(2);
                       const fc = fareForecastBySvc[svc.serviceId];
+                      const cov = ownCoverageByServiceId.get(svc.serviceId);
                       return (
                         <div
                           key={svc.serviceId}
@@ -759,7 +872,7 @@ function SinglePairModalInner({
                           className="space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="font-mono font-semibold text-[var(--accent)]">
                                 {origAp.iataCode} → {destAp.iataCode}
                               </span>
@@ -777,8 +890,21 @@ function SinglePairModalInner({
                               )}
                             </div>
 
-                            {!svc.isQueuedOnly && svc.lifecycle === 'active' && (
+                            {svc.lifecycle === 'active' && (
                               <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`pair-assign-aircraft-btn-${svc.serviceId}`}
+                                  onClick={() => {
+                                    openMultiAircraftModal({
+                                      stopAirportIds: [svc.originId, svc.destinationId],
+                                      loopPattern: 'out_and_back',
+                                    });
+                                  }}
+                                  className="at-accent-outline rounded border px-2 py-1 text-[11px] font-semibold"
+                                >
+                                  {t('common:routesPortfolio.assignAircraftAction')}
+                                </button>
                                 <label className="sr-only" htmlFor={`fare-input-${svc.serviceId}`}>
                                   {t('common:routesPortfolio.colFare')}
                                 </label>
@@ -818,19 +944,38 @@ function SinglePairModalInner({
                                 >
                                   {t('common:pairModal.queueFareAction')}
                                 </button>
-                                <button
-                                  type="button"
-                                  data-testid={`pair-discontinue-btn-${svc.serviceId}`}
-                                  disabled={submitMutation.isPending}
-                                  onClick={() => {
-                                    void handleDiscontinueService(svc);
-                                  }}
-                                  className="rounded border border-[var(--status-negative)]/60 bg-[var(--status-negative)]/12 px-2 py-1 text-[11px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/22"
-                                >
-                                  {t('common:routesPortfolio.discontinueAction')}
-                                </button>
+                                {!svc.isQueuedOnly && (
+                                  <button
+                                    type="button"
+                                    data-testid={`pair-discontinue-btn-${svc.serviceId}`}
+                                    disabled={submitMutation.isPending}
+                                    onClick={() => {
+                                      void handleDiscontinueService(svc);
+                                    }}
+                                    className="rounded border border-[var(--status-negative)]/60 bg-[var(--status-negative)]/12 px-2 py-1 text-[11px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/22"
+                                  >
+                                    {t('common:routesPortfolio.discontinueAction')}
+                                  </button>
+                                )}
                               </div>
                             )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/60 pt-2">
+                            <RouteCoverageStrip
+                              serviceId={svc.serviceId}
+                              dayCounts={cov?.dayCounts ?? [0, 0, 0, 0, 0, 0, 0]}
+                              totalWeeklyFrequency={cov?.totalWeeklyFrequency ?? svc.weeklyFrequency}
+                              originUtcOffsetMinutes={origAp.utcOffsetMinutes}
+                              testIdPrefix="pair-coverage"
+                            />
+                            <AssignedAircraftChips
+                              serviceId={svc.serviceId}
+                              chips={cov?.assignedAircraft ?? []}
+                              onSelectChip={(chip) => {
+                                handleSelectChip(chip, svc);
+                              }}
+                            />
                           </div>
 
                           {fc && (
@@ -905,7 +1050,25 @@ function SinglePairModalInner({
           type="button"
           data-testid="single-pair-open-schedule-btn"
           onClick={() => {
-            onOpenInSchedule(airportAId, airportBId);
+            const preferredServiceIds = ownServices.map((s) => s.serviceId);
+            if (onOpenInSchedule) {
+              onOpenInSchedule(airportAId, airportBId, {
+                directionFilter,
+                preferredServiceIds,
+              });
+            } else {
+              openScheduleWithIntent({
+                source: 'single_pair',
+                pair: {
+                  airportAId,
+                  airportBId,
+                  directionFilter,
+                },
+                ...(preferredServiceIds.length > 0 ? { preferredServiceIds } : {}),
+                loopPattern: 'out_and_back',
+              });
+              onClose();
+            }
           }}
           className="at-accent-btn rounded-[5px] px-4 py-1.5 text-xs font-semibold transition"
         >

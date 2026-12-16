@@ -47,10 +47,24 @@ interface DependencyConflictState {
   readonly message: string;
 }
 
+function extractScheduledAircraftKeyFromPlan(plan: PendingPlanSummaryView): string | null {
+  for (const env of plan.batch.commands) {
+    if (env.command.kind === 'SetAircraftSchedule') {
+      const ref = env.command.aircraft;
+      return 'aircraftId' in ref
+        ? ref.aircraftId
+        : `planned:${plan.batchId}:${ref.batchRef}`;
+    }
+  }
+  return null;
+}
+
 function resolveTargetWorkspaceForPlan(plan: PendingPlanSummaryView): AppScreenId {
   const kinds = new Set(plan.batch.commands.map((c) => c.command.kind));
+  if (kinds.has('SetAircraftSchedule')) {
+    return 'schedule';
+  }
   if (
-    kinds.has('SetAircraftSchedule') ||
     kinds.has('UpsertService') ||
     kinds.has('CancelService') ||
     kinds.has('UpsertThroughService') ||
@@ -123,6 +137,7 @@ export function QueuedPlansModal({
 }: QueuedPlansModalProps) {
   const { t } = useTranslation(['common', 'errors']);
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
+  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const cancelMutation = useCancelCommandBatchMutation(world.worldId);
@@ -598,6 +613,16 @@ export function QueuedPlansModal({
                           data-testid={`queued-plan-open-${plan.batchId}`}
                           onClick={() => {
                             onClose();
+                            if (targetScreen === 'schedule') {
+                              const scheduledAircraftId = extractScheduledAircraftKeyFromPlan(plan);
+                              openScheduleWithIntent({
+                                source: 'queued_plan',
+                                assignmentMode: 'existing',
+                                ...(scheduledAircraftId ? { aircraftId: scheduledAircraftId } : {}),
+                                plannedBaseOverrideId: null,
+                              });
+                              return;
+                            }
                             onJumpToWorkspace(targetScreen);
                           }}
                           className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"

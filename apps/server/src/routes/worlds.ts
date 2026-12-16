@@ -153,6 +153,7 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     const body = ForecastRequestSchema.parse(request.body);
     const result = await worldService.forecastBatch(worldId, body.batch, {
       ...(body.replaceBatchId !== undefined ? { replaceBatchId: body.replaceBatchId } : {}),
+      ...(body.amendBatches !== undefined ? { amendBatches: body.amendBatches } : {}),
       ...(body.expectedQueueRevision !== undefined
         ? { expectedQueueRevision: body.expectedQueueRevision }
         : {}),

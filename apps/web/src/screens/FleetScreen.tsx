@@ -602,8 +602,7 @@ interface OwnedFleetWorkspaceProps {
 function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWorkspaceProps) {
   const { t } = useTranslation(['common', 'errors']);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
-  const routeDraftStops = useAppStore((s) => s.routeEditorDraft.stopAirportIds);
-  const patchRouteEditorDraft = useAppStore((s) => s.patchRouteEditorDraft);
+  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
   const setLastError = useAppStore((s) => s.setLastError);
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
@@ -1190,21 +1189,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     pf: PlannedAircraftView,
     overrideBaseId?: AirportId,
   ) => {
-    const startBase = overrideBaseId ?? pf.plannedBaseId;
-    const nextStops = [...routeDraftStops];
-    nextStops[0] = startBase;
-    if (nextStops.length < 2 || nextStops[1] === startBase) {
-      const fallbackDest =
-        airports.find((ap) => ap.id !== startBase)?.id ?? startBase;
-      nextStops[1] = fallbackDest;
-    }
-    patchRouteEditorDraft({
+    openScheduleWithIntent({
+      source: 'fleet_planned',
       assignmentMode: 'existing',
       aircraftId: `planned:${pf.planningKey}`,
       plannedBaseOverrideId: overrideBaseId ?? null,
-      stopAirportIds: nextStops,
     });
-    setActiveScreen('schedule');
   };
 
   return (
@@ -1927,21 +1917,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                             type="button"
                             data-testid={`open-gantt-${ac.id}`}
                             onClick={() => {
-                              const nextStops = [...routeDraftStops];
-                              nextStops[0] = ac.maintenanceBaseId;
-                              if (nextStops.length < 2 || nextStops[1] === ac.maintenanceBaseId) {
-                                const fallbackDest =
-                                  airports.find((ap) => ap.id !== ac.maintenanceBaseId)?.id ??
-                                  ac.maintenanceBaseId;
-                                nextStops[1] = fallbackDest;
-                              }
-                              patchRouteEditorDraft({
+                              openScheduleWithIntent({
+                                source: 'fleet_aircraft',
                                 assignmentMode: 'existing',
                                 aircraftId: ac.id,
                                 plannedBaseOverrideId: null,
-                                stopAirportIds: nextStops,
                               });
-                              setActiveScreen('schedule');
                             }}
                             className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-medium"
                           >

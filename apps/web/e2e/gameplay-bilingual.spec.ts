@@ -2753,4 +2753,239 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('P1-1.5: standalone 0-aircraft Route Book (Unassigned 0/wk, zero 2b arc), non-daily Mon+Tue & >24h guard, multi-wave + Duplicate Wave + per-leg dwell, and Multi-Aircraft Stagger across 2 tails', async ({
+    page,
+  }) => {
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-airline-name').fill('Cascade Wave Air');
+      await page.getByTestId('setup-world-name').fill('P1-1.5 Route Book & Waves');
+      await page.getByTestId('setup-seed').fill('p1-15-waves-seed');
+      await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await waitForMapShell(page);
+
+      // 1. Standalone Commercial Route Creation (0 aircraft owned!) -> Unassigned (0/wk) & zero 2b map arc
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('routes-create-commercial-btn').click();
+      await expect(page.getByTestId('create-service-modal')).toBeVisible();
+      await selectAirportFromPicker(
+        page,
+        'create-service-destination-picker',
+        'PAC',
+        'APT_PAC',
+      );
+      await expect(page.getByTestId('create-service-directional-pricing')).toBeVisible();
+      await page.getByTestId('create-service-leg-fare-APT_WST->APT_PAC').fill('195');
+      await page.getByTestId('create-service-save-book-btn').click();
+      await expect(page.getByTestId('create-service-modal')).toHaveCount(0);
+
+      await expect(
+        page.getByTestId('portfolio-unassigned-badge-SVC_WST_PAC'),
+      ).toContainText('Unassigned (0/wk)');
+      await expect(
+        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
+      ).toHaveAttribute('data-weekly-frequency', '0');
+
+      // Close workspace-overlay before checking map shell & verifying zero 2b dashed arc for 0-flight service
+      await backToMap(page);
+      await waitForMapShell(page);
+      const preAdvanceSnap = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.() ?? null,
+      );
+      expect(preAdvanceSnap?.dashedPairKeys.includes('APT_PAC|APT_WST') ?? false).toBe(false);
+
+      // Buy 2 regional turboprops (2 x $23.5M = $47M) without scheduling any flights yet, then advance to Week 2
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
+      await page.getByTestId('buy-aircraft-AC_TP_78').click();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('2');
+      await page.getByTestId('buy-aircraft-AC_TP_78').click();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('3');
+
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+
+      // Committed 0-flight commercial route remains Unassigned (0/wk) and still draws zero map arc
+      await page.getByTestId('nav-routes').click();
+      await expect(
+        page.getByTestId('portfolio-unassigned-badge-SVC_WST_PAC'),
+      ).toContainText('Unassigned (0/wk)');
+      await backToMap(page);
+      await waitForMapShell(page);
+      const postCommitZeroFlightSnap = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.() ?? null,
+      );
+      expect(
+        postCommitZeroFlightSnap?.dashedPairKeys.includes('APT_PAC|APT_WST') ?? false,
+      ).toBe(false);
+
+      // 2. Schedule Multi-Wave Editor on AC_0001: Pick from Route Book, >24h overlap guard, per-leg dwell, Mon+Tue, + Add Rotation & Duplicate Wave
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await page
+        .getByTestId('wave-routebook-picker')
+        .selectOption('out_and_back:APT_WST->APT_PAC');
+      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+        'data-selected-value',
+        'APT_PAC',
+      );
+
+      // Trigger >24h circular cycle via per-leg dwell edit -> verify >24h badge & disabled Daily 7x preset -> Reset dwells
+      await page.getByTestId('route-dwell').fill('1400');
+      await expect(page.getByTestId('wave-cycle-over-24h-badge')).toBeVisible();
+      await expect(page.getByTestId('wave-preset-daily')).toBeDisabled();
+      await page.getByTestId('wave-reset-dwells-btn').click();
+      await expect(page.getByTestId('wave-cycle-over-24h-badge')).toHaveCount(0);
+
+      // Customize Stop 1 dwell to 55m (while final base dwell stays at minTurnaround 25m) & pick arbitrary non-daily Mon + Tue
+      await page.getByTestId('route-dwell').fill('55');
+      await expect(page.getByTestId('wave-leg-dwell-1')).toHaveValue('25');
+      await page.getByTestId('wave-preset-clear').click();
+      await page.getByTestId('wave-day-pill-0').click(); // Mon
+      await page.getByTestId('wave-day-pill-1').click(); // Tue
+
+      // Add Wave 2 (+ Add Rotation) on WST <-> CSN for Thu without overwriting Wave 1
+      await page.getByTestId('wave-add-btn').click();
+      await expect(page.getByTestId('wave-tab-1')).toBeVisible();
+      await selectAirportFromPicker(page, 'route-destination', 'CSN', 'APT_CSN');
+      await page.getByTestId('wave-preset-clear').click();
+      await page.getByTestId('wave-day-pill-3').click(); // Thu
+
+      // Duplicate Wave 2 into Wave 3 and set Sat only (preserving Wave 1 Mon+Tue and Wave 2 Thu)
+      await page.getByTestId('wave-duplicate-btn').click();
+      await expect(page.getByTestId('wave-tab-2')).toBeVisible();
+      await page.getByTestId('wave-preset-clear').click();
+      await page.getByTestId('wave-day-pill-5').click(); // Sat
+
+      // Forecast & submit multi-wave schedule on AC_0001
+      await page.getByTestId('route-forecast-btn').click();
+      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('route-submit-btn').click();
+      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+      // 3. Multi-Aircraft Stagger Assignment across AC_0001 & AC_0002 on non-daily Fri + Sun for WST <-> PAC
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await expect(
+        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
+      ).toHaveAttribute('data-weekly-frequency', '2');
+
+      await page.getByTestId('portfolio-assign-aircraft-btn-SVC_WST_PAC').click();
+      await expect(page.getByTestId('multi-aircraft-assign-modal')).toBeVisible();
+      await page.getByTestId('multi-assign-preset-clear').click();
+      await page.getByTestId('multi-assign-target-day-4').click(); // Fri
+      await page.getByTestId('multi-assign-target-day-6').click(); // Sun
+      await expect(page.getByTestId('multi-assign-coverage-summary')).toContainText(
+        'Covered 2 / 2 target days',
+      );
+      await page.getByTestId('multi-assign-forecast-btn').click();
+      await expect(page.getByTestId('multi-assign-forecast-panel')).toBeVisible({
+        timeout: 20_000,
+      });
+      await page.getByTestId('multi-assign-submit-btn').click();
+      await expect(page.getByTestId('multi-aircraft-assign-modal')).toHaveCount(0);
+
+      // Verify SVC_WST_PAC now aggregates 4x/wk across both tails (Mon, Tue, Fri, Sun) AND SVC_WST_CSN kept 2x/wk (Thu, Sat)!
+      await expect(
+        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
+      ).toHaveAttribute('data-weekly-frequency', '4');
+      await expect(
+        page.getByTestId('portfolio-coverage-SVC_WST_CSN'),
+      ).toHaveAttribute('data-weekly-frequency', '2');
+      await expect(
+        page.locator('[data-testid^="assigned-chip-SVC_WST_PAC-"]'),
+      ).toHaveCount(2);
+
+      // Advance 1 week (Week 2 -> Week 3) and verify both routes & multi-waves operate cleanly
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
+      await expect(
+        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
+      ).toHaveAttribute('data-weekly-frequency', '4');
+      await expect(
+        page.getByTestId('portfolio-coverage-SVC_WST_CSN'),
+      ).toHaveAttribute('data-weekly-frequency', '2');
+
+      // Click first aircraft chip to jump to Tail 1 in Schedule and verify waves decompiled without weekday drift
+      await page.locator('[data-testid^="assigned-chip-SVC_WST_PAC-"]').first().click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('wave-tab-0')).toBeVisible();
+      await expect(page.getByTestId('wave-tab-1')).toBeVisible();
+
+      // 4. Verify unified ScheduleHandoffIntent recovers cleanly from a stale buy_and_schedule draft
+      //    when clicking Open in Schedule from BOTH Routes (return leg PAC -> WST) AND SinglePairModal (canonical PAC <-> WST)!
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await expect(page.getByTestId('route-assign-mode')).toHaveValue('buy_and_schedule');
+
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('portfolio-open-schedule-btn-SVC_PAC_WST').click();
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('route-assign-mode')).toHaveValue('existing');
+      await expect(page.getByTestId('route-stop-0')).toHaveAttribute(
+        'data-selected-value',
+        'APT_WST',
+      );
+      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+        'data-selected-value',
+        'APT_PAC',
+      );
+      const operatingTailFromRoutes = await page
+        .getByTestId('route-aircraft-select')
+        .inputValue();
+      expect(operatingTailFromRoutes.length).toBeGreaterThan(0);
+
+      // Re-poison draft with buy_and_schedule, then open canonical PAC <-> WST SinglePairModal -> Open in Schedule
+      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
+      await backToMap(page);
+      await waitForMapShell(page);
+      await page.getByTestId('live-map-open-airport-modal-btn').click();
+      await expect(page.getByTestId('airport-modal')).toBeVisible();
+      await page.getByTestId('airport-modal-pair-chip-PAC').click();
+      await expect(page.getByTestId('single-pair-modal')).toBeVisible();
+      await page.getByTestId('single-pair-open-schedule-btn').click();
+      await expect(page.getByTestId('single-pair-modal')).toHaveCount(0);
+      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('route-assign-mode')).toHaveValue('existing');
+      await expect(page.getByTestId('route-aircraft-select')).toHaveValue(
+        operatingTailFromRoutes,
+      );
+      await expect(page.getByTestId('route-stop-0')).toHaveAttribute(
+        'data-selected-value',
+        'APT_WST',
+      );
+      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+        'data-selected-value',
+        'APT_PAC',
+      );
+
+      await backToMap(page);
+      await waitForMapShell(page);
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

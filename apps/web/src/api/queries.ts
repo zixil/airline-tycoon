@@ -9,6 +9,7 @@ import {
   type CommandBatch,
   type CreateWorldRequest,
   type CreateWorldSaveRequest,
+  type ForecastBatchAmendmentItem,
   type JobId,
   type SaveId,
   type SubmitCommandBatchRequest,
@@ -189,9 +190,35 @@ export function useRoutesQuery(
     queryKey: worldId
       ? queryKeys.routes(worldId, safeVersion, scope)
       : ['world', 'none', 0, 'routes', scope],
-    queryFn: () => {
+    queryFn: async () => {
       if (!worldId) throw new Error('No world selected');
-      return listRoutes(worldId, { scope, page: 1, pageSize: 200 });
+      const firstPage = await listRoutes(worldId, { scope, page: 1, pageSize: 200 });
+      if (scope !== 'own' || firstPage.services.length >= firstPage.total) {
+        return firstPage;
+      }
+      const allServices = [...firstPage.services];
+      const allOccurrences = [...firstPage.occurrences];
+      const occSeen = new Set(allOccurrences.map((o) => o.id));
+      let page = 2;
+      while (allServices.length < firstPage.total) {
+        const nextPage = await listRoutes(worldId, { scope, page, pageSize: 200 });
+        if (nextPage.services.length === 0) break;
+        allServices.push(...nextPage.services);
+        for (const occ of nextPage.occurrences) {
+          if (!occSeen.has(occ.id)) {
+            occSeen.add(occ.id);
+            allOccurrences.push(occ);
+          }
+        }
+        page += 1;
+      }
+      return {
+        ...firstPage,
+        page: 1,
+        pageSize: Math.max(1, allServices.length),
+        services: allServices,
+        occurrences: allOccurrences,
+      };
     },
     enabled: worldId !== null && version !== undefined,
     staleTime: VERSIONED_READ_STALE_TIME_MS,
@@ -412,8 +439,9 @@ export function useCancelCommandBatchMutation(worldId: WorldId | null) {
 export type ForecastMutationInput =
   | CommandBatch
   | {
-      readonly batch: CommandBatch;
+      readonly batch?: CommandBatch;
       readonly replaceBatchId?: BatchId;
+      readonly amendBatches?: readonly ForecastBatchAmendmentItem[];
       readonly expectedQueueRevision?: number;
     };
 
@@ -421,15 +449,16 @@ export function useForecastBatchMutation(worldId: WorldId | null) {
   return useMutation({
     mutationFn: (input: ForecastMutationInput) => {
       if (!worldId) throw new Error('No world selected');
-      if ('batch' in input) {
-        return forecastBatch(worldId, input.batch, {
-          ...(input.replaceBatchId !== undefined ? { replaceBatchId: input.replaceBatchId } : {}),
-          ...(input.expectedQueueRevision !== undefined
-            ? { expectedQueueRevision: input.expectedQueueRevision }
-            : {}),
-        });
+      if ('commands' in input) {
+        return forecastBatch(worldId, input);
       }
-      return forecastBatch(worldId, input);
+      return forecastBatch(worldId, input.batch, {
+        ...(input.replaceBatchId !== undefined ? { replaceBatchId: input.replaceBatchId } : {}),
+        ...(input.amendBatches !== undefined ? { amendBatches: input.amendBatches } : {}),
+        ...(input.expectedQueueRevision !== undefined
+          ? { expectedQueueRevision: input.expectedQueueRevision }
+          : {}),
+      });
     },
   });
 }
