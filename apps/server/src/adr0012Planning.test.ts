@@ -13,6 +13,7 @@ import {
   GetFleetResponseSchema,
   GetJobResponseSchema,
   GetReportsResponseSchema,
+  ListRoutesResponseSchema,
   PlanProjectionResponseSchema,
   SubmitCommandBatchResponseSchema,
   WorldSummaryResponseSchema,
@@ -22,6 +23,7 @@ import {
   asBatchId,
   asCatalogId,
   asCommandId,
+  asFlightLineId,
   asRevisionId,
   asRotationId,
   asServiceId,
@@ -1909,6 +1911,209 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
           staggeredJointFc.occurrences.map((o) => o.aircraftId),
         );
         expect(distinctForecastAircraft.size).toBe(3);
+      } finally {
+        await app.close();
+        await persistence.close();
+      }
+    },
+    45_000,
+  );
+
+  it(
+    'ADR 0013: projects queued UpsertFlightLine via GET /plan-projection, persists across advance & export/import, and removes via DeleteFlightLine',
+    async () => {
+      const fixture = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      const persistence = await createPersistence({
+        driver: 'pglite',
+        pgliteDataDir: 'memory://',
+      });
+      await persistence.migrate();
+      const app = buildServerApp({
+        persistence,
+        defaultCatalog: fixture,
+      });
+      try {
+        const homeA = fixture.bundle.airports[0];
+        const destB = fixture.bundle.airports[1];
+        const acType = fixture.bundle.aircraftTypes[0];
+        if (!homeA || !destB || !acType) {
+          throw new Error('Expected at least 2 airports and 1 aircraft type in fixture');
+        }
+
+        const createRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds',
+          payload: {
+            name: 'ADR 0013 Flight Line World',
+            seed: '7713',
+            airlineName: 'FlightLine Air',
+            homeAirportId: homeA.id,
+            difficulty: 'easy',
+            autosaveEnabled: false,
+          },
+        });
+        expect(createRes.statusCode).toBe(201);
+        const created = WorldSummaryResponseSchema.parse(createRes.json());
+        const worldId = created.worldId;
+
+        const batchId = asBatchId('BAT_FL_CREATE');
+        const flId = asFlightLineId('FL_01');
+        const svcOut = asServiceId('SVC_FL01_OUT');
+        const svcIn = asServiceId('SVC_FL01_IN');
+
+        const submitRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: {
+            batch: {
+              id: batchId,
+              commands: [
+                {
+                  id: asCommandId('CMD_FL_SVC_OUT'),
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: created.stateVersion,
+                  command: {
+                    kind: 'UpsertService',
+                    serviceId: svcOut,
+                    originId: homeA.id,
+                    destinationId: destB.id,
+                    fareCents: 22_000,
+                  },
+                },
+                {
+                  id: asCommandId('CMD_FL_SVC_IN'),
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: created.stateVersion,
+                  command: {
+                    kind: 'UpsertService',
+                    serviceId: svcIn,
+                    originId: destB.id,
+                    destinationId: homeA.id,
+                    fareCents: 22_500,
+                  },
+                },
+                {
+                  id: asCommandId('CMD_FL_UPSERT'),
+                  worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: created.stateVersion,
+                  command: {
+                    kind: 'UpsertFlightLine',
+                    flightLine: {
+                      id: flId,
+                      flightNumberPrefix: 'FA100',
+                      legFlightNumbers: ['FA101', 'FA102'],
+                      baseId: homeA.id,
+                      stopAirportIds: [homeA.id, destB.id],
+                      aircraftTypeId: acType.id,
+                      timeReference: 'base_local',
+                      departureMinute: 480,
+                      legDwellMinutes: [acType.turnaroundMinutes, acType.turnaroundMinutes],
+                      activeWeekdays: [0, 2, 4],
+                      legServiceIds: [svcOut, svcIn],
+                      throughDraftFares: [],
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        });
+        expect(submitRes.statusCode).toBe(202);
+        SubmitCommandBatchResponseSchema.parse(submitRes.json());
+
+        // Same-turn GET /plan-projection exposes plannedFlightLines
+        const projRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/plan-projection`,
+        });
+        expect(projRes.statusCode).toBe(200);
+        const proj = PlanProjectionResponseSchema.parse(projRes.json());
+        expect(proj.plannedFlightLines).toHaveLength(1);
+        expect(proj.plannedFlightLines?.[0]?.id).toBe(flId);
+        expect(proj.plannedFlightLines?.[0]?.activeWeekdays).toEqual([0, 2, 4]);
+
+        // Advance 1 week commits the Flight Line into GET /routes?scope=own
+        const advRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/advance`,
+          payload: { expectedVersion: created.stateVersion, idempotencyKey: 'adr0013-adv-1' },
+        });
+        expect(advRes.statusCode).toBe(202);
+        const adv = AdvanceWorldResponseSchema.parse(advRes.json());
+        const job = await pollJobUntilDone(app, worldId, adv.jobId);
+        expect(job.status).toBe('SUCCEEDED');
+
+        const routesRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/routes?scope=own`,
+        });
+        expect(routesRes.statusCode).toBe(200);
+        const routes = ListRoutesResponseSchema.parse(routesRes.json());
+        expect(routes.flightLines).toHaveLength(1);
+        expect(routes.flightLines?.[0]?.id).toBe(flId);
+
+        // Save export -> import round-trip preserves Flight Line
+        const exportRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/export`,
+        });
+        expect(exportRes.statusCode).toBe(200);
+        const bundle = exportRes.json();
+
+        const importRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds/import',
+          payload: bundle,
+        });
+        expect(importRes.statusCode).toBe(201);
+        const imported = WorldSummaryResponseSchema.parse(importRes.json());
+        const importedRoutes = ListRoutesResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/v1/worlds/${imported.worldId}/routes?scope=own`,
+            })
+          ).json(),
+        );
+        expect(importedRoutes.flightLines).toHaveLength(1);
+        expect(importedRoutes.flightLines?.[0]?.id).toBe(flId);
+
+        // DeleteFlightLine removes it cleanly
+        const delRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${imported.worldId}/commands`,
+          payload: {
+            batch: {
+              id: asBatchId('BAT_FL_DELETE'),
+              commands: [
+                {
+                  id: asCommandId('CMD_FL_DELETE'),
+                  worldId: imported.worldId,
+                  airlineId: PLAYER_AIRLINE_ID,
+                  expectedVersion: imported.stateVersion,
+                  command: {
+                    kind: 'DeleteFlightLine',
+                    flightLineId: flId,
+                  },
+                },
+              ],
+            },
+          },
+        });
+        expect(delRes.statusCode).toBe(202);
+
+        const projAfterDel = PlanProjectionResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/v1/worlds/${imported.worldId}/plan-projection`,
+            })
+          ).json(),
+        );
+        expect(projAfterDel.plannedFlightLines).toEqual([]);
       } finally {
         await app.close();
         await persistence.close();

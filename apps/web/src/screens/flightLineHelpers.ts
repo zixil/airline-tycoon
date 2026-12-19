@@ -1,0 +1,1654 @@
+import {
+  MINUTES_PER_DAY,
+  MINUTES_PER_WEEK,
+  asAirportId,
+  asFlightLineId,
+  asRotationId,
+  asServiceId,
+  asThroughServiceId,
+  compareCodepoint,
+  floorMod,
+  type AircraftCabinConfig,
+  type AircraftId,
+  type AircraftRef,
+  type AircraftTypeFixture,
+  type AirlineId,
+  type AirportId,
+  type BatchId,
+  type FlightLineId,
+  type FlightLineTemplate,
+  type FlightLineThroughDraftFare,
+  type FlightLineTimeReference,
+  type FlightLineView,
+  type OwnAircraftView,
+  type PlannedAircraftView,
+  type PublicAirportView,
+  type RotationTemplate,
+  type RouteServiceView,
+  type RouteThroughServiceView,
+} from '@airline-tycoon/shared';
+import type { TFunction } from 'i18next';
+import type { LegDispatchTelemetry } from './aircraftPhysicsUi.js';
+import {
+  MAX_THROUGH_DETOUR_DENOMINATOR,
+  MAX_THROUGH_DETOUR_NUMERATOR,
+  MAX_THROUGH_DWELL_MINUTES,
+  MIN_MAINTENANCE_WINDOW_MINUTES,
+  computeGanttLayout,
+  estimateBlockMinutes,
+  estimateDistanceMeters,
+  estimateReferenceFareCents,
+  validateLegPhysicalCompatibility,
+  type GanttFrozenOccurrenceInput,
+  type LegCompatibilityIssue,
+} from './scheduleHelpers.js';
+
+export interface SymmetricFlightLineLegSpec {
+  readonly legIndex: number;
+  readonly legId: string;
+  readonly direction: 'outbound' | 'inbound';
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly dwellAfterArrivalMinutes: number;
+}
+
+/**
+ * Deterministically expands a symmetric out-and-back stop chain `[S_1, S_2, ..., S_K]` (`2 <= K <= 5`)
+ * into `2 * (K - 1)` legs: `S_1 -> S_2 -> ... -> S_K -> S_{K-1} -> ... -> S_1`.
+ */
+export function expandSymmetricStopChain(
+  stopAirportIds: readonly AirportId[],
+  legDwellMinutes: readonly number[],
+  minTurnaroundMinutes: number,
+): readonly SymmetricFlightLineLegSpec[] {
+  if (stopAirportIds.length < 2) return [];
+  const outboundCount = stopAirportIds.length - 1;
+  const legs: SymmetricFlightLineLegSpec[] = [];
+
+  for (let i = 0; i < outboundCount; i += 1) {
+    const originId = stopAirportIds[i];
+    const destinationId = stopAirportIds[i + 1];
+    if (!originId || !destinationId) continue;
+    const rawDwell = legDwellMinutes[i] ?? minTurnaroundMinutes;
+    legs.push({
+      legIndex: i,
+      legId: `L${String(i + 1)}`,
+      direction: 'outbound',
+      originId,
+      destinationId,
+      dwellAfterArrivalMinutes: Math.max(minTurnaroundMinutes, Math.trunc(rawDwell)),
+    });
+  }
+
+  for (let i = 0; i < outboundCount; i += 1) {
+    const legIndex = outboundCount + i;
+    const stopIdx = outboundCount - i;
+    const originId = stopAirportIds[stopIdx];
+    const destinationId = stopAirportIds[stopIdx - 1];
+    if (!originId || !destinationId) continue;
+    const rawDwell = legDwellMinutes[legIndex] ?? minTurnaroundMinutes;
+    legs.push({
+      legIndex,
+      legId: `L${String(legIndex + 1)}`,
+      direction: 'inbound',
+      originId,
+      destinationId,
+      dwellAfterArrivalMinutes: Math.max(minTurnaroundMinutes, Math.trunc(rawDwell)),
+    });
+  }
+
+  return legs;
+}
+
+export function deriveAirlineFlightPrefix(airlineName: string): string {
+  const letters = airlineName.replace(/[^A-Za-z]/g, '').toUpperCase();
+  if (letters.length >= 2) return letters.slice(0, 2);
+  if (letters.length === 1) return `${letters}A`;
+  return 'AT';
+}
+
+export interface AllocatedFlightLineIdentifiers {
+  readonly flightLineId: FlightLineId;
+  readonly flightNumberPrefix: string;
+  readonly legFlightNumbers: readonly string[];
+  readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+}
+
+/**
+ * Allocates deterministic, collision-free Flight Line IDs, readable Flight Numbers (`AT101/AT102...`),
+ * and Flight-Line-scoped `ServiceId`s (`SVC_FL01_PEK_CAN`).
+ * When editing an existing Flight Line, preserves existing `ServiceId`s whose `(originId, destinationId)`
+ * match and allocates a fresh suffixed `ServiceId` if endpoints changed (avoiding `SERVICE_ENDPOINTS_IMMUTABLE`).
+ */
+export function allocateFlightLineIdentifiers(params: {
+  readonly existingFlightLineId?: FlightLineId | null;
+  readonly existingFlightNumberPrefix?: string | null;
+  readonly existingLegFlightNumbers?: readonly string[];
+  readonly existingLegServiceIds?: readonly string[];
+  readonly existingFlightLines: readonly FlightLineView[];
+  readonly existingServices: readonly RouteServiceView[];
+  readonly stopAirportIds: readonly AirportId[];
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly airlineName?: string;
+}): AllocatedFlightLineIdentifiers {
+  const usedFlIds = new Set(params.existingFlightLines.map((fl) => String(fl.id)));
+  const usedServiceIds = new Set(params.existingServices.map((svc) => String(svc.id)));
+  const serviceById = new Map<string, RouteServiceView>();
+  for (const svc of params.existingServices) {
+    serviceById.set(svc.id, svc);
+  }
+
+  let flNumber = 1;
+  let flightLineId: FlightLineId;
+  if (params.existingFlightLineId) {
+    flightLineId = params.existingFlightLineId;
+    const numMatch = /(\d+)$/.exec(String(flightLineId));
+    if (numMatch?.[1]) {
+      flNumber = Math.max(1, Number(numMatch[1]));
+    }
+  } else {
+    while (usedFlIds.has(`FL_${String(flNumber).padStart(2, '0')}`)) {
+      flNumber += 1;
+    }
+    flightLineId = asFlightLineId(`FL_${String(flNumber).padStart(2, '0')}`);
+  }
+
+  const airlineCode = deriveAirlineFlightPrefix(params.airlineName ?? 'AT');
+  const flightNumberPrefix =
+    params.existingFlightNumberPrefix?.trim() || `${airlineCode}${String(flNumber * 100)}`;
+  const prefixMatch = /^([A-Za-z]+)(\d+)$/.exec(flightNumberPrefix);
+  const codeHead = prefixMatch?.[1]?.toUpperCase() ?? airlineCode;
+  const codeBaseNum = prefixMatch?.[2] ? Number(prefixMatch[2]) : flNumber * 100;
+
+  const legs = expandSymmetricStopChain(params.stopAirportIds, [], 45);
+  const flTag = String(flightLineId).replace(/[^A-Za-z0-9]/g, '');
+
+  const legFlightNumbers: string[] = [];
+  const legServiceIds: ReturnType<typeof asServiceId>[] = [];
+  const allocatedInThisLine = new Set<string>();
+
+  for (let i = 0; i < legs.length; i += 1) {
+    const leg = legs[i];
+    if (!leg) continue;
+    const existingNum = params.existingLegFlightNumbers?.[i]?.trim();
+    legFlightNumbers.push(
+      existingNum && existingNum.length > 0
+        ? existingNum
+        : `${codeHead}${String(codeBaseNum + i + 1)}`,
+    );
+
+    // Check if existing legServiceIds[i] can be reused cleanly (same endpoints, not yet used in this line)
+    const prevSvcId = params.existingLegServiceIds?.[i];
+    const prevSvc = prevSvcId ? serviceById.get(prevSvcId) : undefined;
+    if (
+      prevSvcId &&
+      !allocatedInThisLine.has(prevSvcId) &&
+      (!prevSvc || (prevSvc.originId === leg.originId && prevSvc.destinationId === leg.destinationId))
+    ) {
+      allocatedInThisLine.add(prevSvcId);
+      legServiceIds.push(asServiceId(prevSvcId));
+      continue;
+    }
+
+    // Check if any of the previous legServiceIds of this Flight Line matches these endpoints
+    const matchingPrevId = (params.existingLegServiceIds ?? []).find((candId) => {
+      if (allocatedInThisLine.has(candId)) return false;
+      const candSvc = serviceById.get(candId);
+      return candSvc && candSvc.originId === leg.originId && candSvc.destinationId === leg.destinationId;
+    });
+    if (matchingPrevId) {
+      allocatedInThisLine.add(matchingPrevId);
+      legServiceIds.push(asServiceId(matchingPrevId));
+      continue;
+    }
+
+    const origIata = params.airportById.get(leg.originId)?.iataCode ?? String(leg.originId);
+    const destIata = params.airportById.get(leg.destinationId)?.iataCode ?? String(leg.destinationId);
+    const baseSvcId = `SVC_${flTag}_${origIata}_${destIata}`;
+    let candidateId = baseSvcId;
+    let suffix = 2;
+    while (
+      allocatedInThisLine.has(candidateId) ||
+      (usedServiceIds.has(candidateId) &&
+        (serviceById.get(candidateId)?.originId !== leg.originId ||
+          serviceById.get(candidateId)?.destinationId !== leg.destinationId))
+    ) {
+      candidateId = `${baseSvcId}_${String(suffix)}`;
+      suffix += 1;
+    }
+    allocatedInThisLine.add(candidateId);
+    legServiceIds.push(asServiceId(candidateId));
+  }
+
+  return {
+    flightLineId,
+    flightNumberPrefix,
+    legFlightNumbers,
+    legServiceIds,
+  };
+}
+
+export interface FlightLineLegDraftOverride {
+  readonly fareDollars?: string;
+  readonly maxBoardedPassengers?: number | null;
+}
+
+export interface ComputedFlightLineLeg {
+  readonly legIndex: number;
+  readonly legId: string;
+  readonly direction: 'outbound' | 'inbound';
+  readonly flightNumber: string;
+  readonly serviceId: ReturnType<typeof asServiceId>;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly originIata: string;
+  readonly destinationIata: string;
+  readonly distanceMeters: number;
+  readonly blockMinutes: number;
+  readonly dwellAfterArrivalMinutes: number;
+  /** Offset in minutes from cycle departure (0 for Leg 1). */
+  readonly depOffsetMinutes: number;
+  /** Arrival offset in minutes from cycle departure. */
+  readonly arrOffsetMinutes: number;
+  /** Departure minute-of-day (0..1439) in Origin Local Time (or UTC when timeReference==='utc'). */
+  readonly depDisplayMinuteOfDay: number;
+  /** Arrival minute-of-day (0..1439) in Destination Local Time (or UTC when timeReference==='utc'). */
+  readonly arrDisplayMinuteOfDay: number;
+  /** Day shift of departure relative to cycle start day in Base Local/UTC reference. */
+  readonly depDayOffset: number;
+  /** Day shift of arrival relative to cycle start day in Base Local/UTC reference. */
+  readonly arrDayOffset: number;
+  readonly referenceFareCents: number;
+  readonly fareDollars: string;
+  readonly fareCents: number;
+  readonly maxBoardedPassengers: number | null;
+  readonly clearsExistingCap: boolean;
+  readonly throughEligibleAfterLeg: boolean;
+  readonly dispatchTelemetry: LegDispatchTelemetry | null;
+  readonly issues: readonly LegCompatibilityIssue[];
+}
+
+export interface ComputedFlightLineTimingSummary {
+  readonly legs: readonly ComputedFlightLineLeg[];
+  readonly totalBlockMinutes: number;
+  readonly totalDwellMinutes: number;
+  readonly totalCycleMinutes: number;
+  readonly isLongHaulOver24h: boolean;
+  readonly hasPhysicalIssues: boolean;
+}
+
+export function computeFlightLineTimings(params: {
+  readonly stopAirportIds: readonly AirportId[];
+  readonly aircraftType: AircraftTypeFixture | null;
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly timeReference: FlightLineTimeReference;
+  readonly departureMinute: number;
+  readonly legDwellMinutes: readonly number[];
+  readonly legFlightNumbers: readonly string[];
+  readonly legServiceIds: readonly string[];
+  readonly existingServices: readonly RouteServiceView[];
+  readonly legOverrides?: Readonly<Record<number, FlightLineLegDraftOverride>>;
+  readonly cabinConfig?: AircraftCabinConfig | undefined;
+}): ComputedFlightLineTimingSummary {
+  const minTurn = params.aircraftType?.turnaroundMinutes ?? 45;
+  const specs = expandSymmetricStopChain(params.stopAirportIds, params.legDwellMinutes, minTurn);
+  const serviceById = new Map<string, RouteServiceView>();
+  for (const svc of params.existingServices) {
+    serviceById.set(svc.id, svc);
+  }
+
+  const baseAirport = params.airportById.get(params.stopAirportIds[0] ?? '');
+  const baseOffset = params.timeReference === 'base_local' ? (baseAirport?.utcOffsetMinutes ?? 0) : 0;
+
+  let cursor = 0;
+  let totalBlockMinutes = 0;
+  let totalDwellMinutes = 0;
+  let hasPhysicalIssues = false;
+  const legs: ComputedFlightLineLeg[] = [];
+
+  for (const spec of specs) {
+    const origin = params.airportById.get(spec.originId);
+    const dest = params.airportById.get(spec.destinationId);
+    const dist = origin && dest ? estimateDistanceMeters(origin, dest) : 1_000_000;
+    const block = estimateBlockMinutes(dist, params.aircraftType?.cruiseKmh ?? 820);
+    const refFareCents = estimateReferenceFareCents(dist);
+    const serviceId = asServiceId(params.legServiceIds[spec.legIndex] ?? `SVC_${spec.legId}`);
+    const existing = serviceById.get(serviceId);
+    const override = params.legOverrides?.[spec.legIndex];
+
+    const defaultFareDollars = existing
+      ? String(Math.max(1, Math.round(Number(existing.fareCents) / 100)))
+      : String(Math.max(10, Math.round(refFareCents / 100)));
+    const fareDollars =
+      override?.fareDollars !== undefined && override.fareDollars.trim().length > 0
+        ? override.fareDollars
+        : defaultFareDollars;
+    const parsedFare = Number(fareDollars);
+    const fareCents =
+      Number.isFinite(parsedFare) && parsedFare > 0 ? Math.round(parsedFare * 100) : refFareCents;
+
+    const existingCap = existing?.maxBoardedPassengers ?? null;
+    const maxBoardedPassengers =
+      override?.maxBoardedPassengers !== undefined ? override.maxBoardedPassengers : existingCap;
+    const clearsExistingCap = existingCap !== null && maxBoardedPassengers === null;
+
+    const compat =
+      origin && dest
+        ? validateLegPhysicalCompatibility({
+            origin,
+            destination: dest,
+            aircraftType: params.aircraftType,
+            distanceMeters: dist,
+            cabinConfig: params.cabinConfig,
+            maxBoardedPassengers,
+          })
+        : { issues: [], dispatchTelemetry: null };
+    if (compat.issues.length > 0) {
+      hasPhysicalIssues = true;
+    }
+
+    const depOffsetMinutes = cursor;
+    const arrOffsetMinutes = cursor + block;
+    const depRefTotalMin = params.departureMinute + depOffsetMinutes;
+    const arrRefTotalMin = params.departureMinute + arrOffsetMinutes;
+
+    // Display clock in local time of origin/destination when base_local, or UTC when utc
+    const depUtcFromCycleRef = depRefTotalMin - baseOffset;
+    const arrUtcFromCycleRef = arrRefTotalMin - baseOffset;
+    const origDisplayOffset =
+      params.timeReference === 'base_local' ? (origin?.utcOffsetMinutes ?? baseOffset) : 0;
+    const destDisplayOffset =
+      params.timeReference === 'base_local' ? (dest?.utcOffsetMinutes ?? baseOffset) : 0;
+
+    const depDisplayMinuteOfDay = floorMod(depUtcFromCycleRef + origDisplayOffset, MINUTES_PER_DAY);
+    const arrDisplayMinuteOfDay = floorMod(arrUtcFromCycleRef + destDisplayOffset, MINUTES_PER_DAY);
+    const depDayOffset = Math.floor(depRefTotalMin / MINUTES_PER_DAY);
+    const arrDayOffset = Math.floor(arrRefTotalMin / MINUTES_PER_DAY);
+
+    totalBlockMinutes += block;
+    totalDwellMinutes += spec.dwellAfterArrivalMinutes;
+    cursor = arrOffsetMinutes + spec.dwellAfterArrivalMinutes;
+
+    legs.push({
+      legIndex: spec.legIndex,
+      legId: spec.legId,
+      direction: spec.direction,
+      flightNumber: params.legFlightNumbers[spec.legIndex] ?? `FL${String(spec.legIndex + 1)}`,
+      serviceId,
+      originId: spec.originId,
+      destinationId: spec.destinationId,
+      originIata: origin?.iataCode ?? String(spec.originId),
+      destinationIata: dest?.iataCode ?? String(spec.destinationId),
+      distanceMeters: dist,
+      blockMinutes: block,
+      dwellAfterArrivalMinutes: spec.dwellAfterArrivalMinutes,
+      depOffsetMinutes,
+      arrOffsetMinutes,
+      depDisplayMinuteOfDay,
+      arrDisplayMinuteOfDay,
+      depDayOffset,
+      arrDayOffset,
+      referenceFareCents: refFareCents,
+      fareDollars,
+      fareCents,
+      maxBoardedPassengers,
+      clearsExistingCap,
+      throughEligibleAfterLeg: spec.dwellAfterArrivalMinutes <= MAX_THROUGH_DWELL_MINUTES,
+      dispatchTelemetry: compat.dispatchTelemetry,
+      issues: compat.issues,
+    });
+  }
+
+  return {
+    legs,
+    totalBlockMinutes,
+    totalDwellMinutes,
+    totalCycleMinutes: cursor,
+    isLongHaulOver24h: cursor > MINUTES_PER_DAY,
+    hasPhysicalIssues,
+  };
+}
+
+export interface ApexSafeThroughOffer {
+  readonly chainKey: string;
+  readonly direction: 'outbound' | 'inbound';
+  readonly throughServiceId: ReturnType<typeof asThroughServiceId>;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly originIata: string;
+  readonly destinationIata: string;
+  readonly viaIatas: readonly string[];
+  readonly serviceIds: readonly ReturnType<typeof asServiceId>[];
+  readonly fareDollars: string;
+  readonly fareCents: number;
+  readonly referenceFareCents: number;
+  readonly detourRatio: number;
+  readonly detourValid: boolean;
+  readonly dwellValid: boolean;
+  readonly enabled: boolean;
+}
+
+/**
+ * Generates candidate `ThroughService` offers strictly within the outbound leg sequence
+ * (`0 .. K-2`) and strictly within the inbound leg sequence (`K-1 .. 2*(K-1)-1`)—never
+ * spanning across the turnaround apex `S_K`.
+ */
+export function deriveApexSafeThroughCandidates(params: {
+  readonly flightLineId: FlightLineId;
+  readonly stopAirportIds: readonly AirportId[];
+  readonly legs: readonly ComputedFlightLineLeg[];
+  readonly existingThroughServices: readonly RouteThroughServiceView[];
+  readonly savedDraftFares?: readonly FlightLineThroughDraftFare[];
+  readonly overrides?: Readonly<Record<string, { readonly enabled?: boolean; readonly fareDollars?: string }>>;
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+}): readonly ApexSafeThroughOffer[] {
+  const stopCount = params.stopAirportIds.length;
+  if (stopCount < 3 || params.legs.length < 4) return [];
+
+  const outboundCount = stopCount - 1;
+  const existingByChain = new Map<string, RouteThroughServiceView>();
+  for (const ts of params.existingThroughServices) {
+    if (ts.lifecycle === 'discontinued') continue;
+    existingByChain.set(ts.legServiceIds.join('|'), ts);
+  }
+  const savedDraftByChain = new Map<string, FlightLineThroughDraftFare>();
+  for (const d of params.savedDraftFares ?? []) {
+    savedDraftByChain.set(d.legServiceIds.join('|'), d);
+  }
+
+  const flTag = String(params.flightLineId).replace(/[^A-Za-z0-9]/g, '');
+  const offers: ApexSafeThroughOffer[] = [];
+
+  const ranges: readonly { readonly dir: 'outbound' | 'inbound'; readonly start: number; readonly end: number }[] = [
+    { dir: 'outbound', start: 0, end: outboundCount },
+    { dir: 'inbound', start: outboundCount, end: params.legs.length },
+  ];
+
+  for (const range of ranges) {
+    for (let s = range.start; s < range.end; s += 1) {
+      for (let e = s + 1; e < range.end; e += 1) {
+        const slice = params.legs.slice(s, e + 1);
+        if (slice.length < 2) continue;
+        const first = slice[0];
+        const last = slice[slice.length - 1];
+        if (!first || !last) continue;
+        const origAp = params.airportById.get(first.originId);
+        const destAp = params.airportById.get(last.destinationId);
+        if (!origAp || !destAp || origAp.id === destAp.id) continue;
+
+        const serviceIds = slice.map((l) => l.serviceId);
+        const serviceKey = serviceIds.join('|');
+        const chainKey = `${range.dir}:${first.originId}->${slice.map((l) => l.destinationId).join('->')}`;
+        const viaIatas = slice.slice(0, -1).map((l) => l.destinationIata);
+
+        const totalPathMeters = slice.reduce((acc, l) => acc + l.distanceMeters, 0);
+        const directMeters = estimateDistanceMeters(origAp, destAp);
+        const detourValid =
+          BigInt(totalPathMeters) * MAX_THROUGH_DETOUR_DENOMINATOR <=
+          BigInt(directMeters) * MAX_THROUGH_DETOUR_NUMERATOR;
+        const detourRatio = directMeters > 0 ? totalPathMeters / directMeters : 99;
+        const dwellValid = slice
+          .slice(0, -1)
+          .every((l) => l.dwellAfterArrivalMinutes <= MAX_THROUGH_DWELL_MINUTES);
+
+        const refFareCents = estimateReferenceFareCents(directMeters);
+        const existing = existingByChain.get(serviceKey);
+        const savedDraft = savedDraftByChain.get(serviceKey);
+        const override = params.overrides?.[chainKey];
+
+        const throughServiceId = asThroughServiceId(
+          existing?.id ??
+            savedDraft?.throughServiceId ??
+            `THRU_${flTag}_${origAp.iataCode}_${viaIatas.join('_')}_${destAp.iataCode}`,
+        );
+
+        const defaultFareDollars = existing
+          ? String(Math.max(1, Math.round(Number(existing.fareCents) / 100)))
+          : savedDraft
+            ? String(Math.max(1, Math.round(savedDraft.fareCents / 100)))
+            : String(Math.max(10, Math.round(refFareCents / 100)));
+
+        const fareDollars =
+          override?.fareDollars !== undefined && override.fareDollars.trim().length > 0
+            ? override.fareDollars
+            : defaultFareDollars;
+        const parsedFare = Number(fareDollars);
+        const fareCents =
+          Number.isFinite(parsedFare) && parsedFare > 0 ? Math.round(parsedFare * 100) : refFareCents;
+
+        const defaultEnabled = Boolean(
+          detourValid &&
+            dwellValid &&
+            (existing || (savedDraft ? savedDraft.enabled : !params.savedDraftFares)),
+        );
+        const enabled =
+          override?.enabled !== undefined
+            ? override.enabled && detourValid && dwellValid
+            : defaultEnabled;
+
+        offers.push({
+          chainKey,
+          direction: range.dir,
+          throughServiceId,
+          originId: origAp.id,
+          destinationId: destAp.id,
+          originIata: origAp.iataCode,
+          destinationIata: destAp.iataCode,
+          viaIatas,
+          serviceIds,
+          fareDollars,
+          fareCents,
+          referenceFareCents: refFareCents,
+          detourRatio,
+          detourValid,
+          dwellValid,
+          enabled,
+        });
+      }
+    }
+  }
+
+  return offers;
+}
+
+/**
+ * Computes UTC `departureMinuteOfWeek` (`0..10079`) for weekday `0=Mon..6=Sun` of a Flight Line.
+ */
+export function computeFlightLineCycleUtcDeparture(params: {
+  readonly weekdayIndex: number; // 0=Mon..6=Sun in Flight Line's timeReference
+  readonly departureMinute: number; // 0..1439
+  readonly timeReference: FlightLineTimeReference;
+  readonly baseUtcOffsetMinutes: number;
+}): number {
+  const refWeekMin = params.weekdayIndex * MINUTES_PER_DAY + params.departureMinute;
+  const offset = params.timeReference === 'base_local' ? params.baseUtcOffsetMinutes : 0;
+  return floorMod(refWeekMin - offset, MINUTES_PER_WEEK);
+}
+
+/**
+ * Deterministic `RotationId` for a Flight Line weekday cycle (`ROT_<FL_ID>_D<1..7>`).
+ */
+export function buildFlightLineCycleRotationId(
+  flightLineId: FlightLineId,
+  weekdayIndex: number,
+): ReturnType<typeof asRotationId> {
+  return asRotationId(`ROT_${String(flightLineId)}_D${String(weekdayIndex + 1)}`);
+}
+
+export function buildFlightLineCycleRotation(params: {
+  readonly flightLineId: FlightLineId;
+  readonly weekdayIndex: number;
+  readonly aircraftRef: AircraftRef;
+  readonly departureMinuteOfWeek: number;
+  readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+  readonly legDwellMinutes: readonly number[];
+}): RotationTemplate {
+  return {
+    rotationId: buildFlightLineCycleRotationId(params.flightLineId, params.weekdayIndex),
+    aircraft: params.aircraftRef,
+    departureMinuteOfWeek: params.departureMinuteOfWeek,
+    legs: params.legServiceIds.map((serviceId, idx) => ({
+      legId: `L${String(idx + 1)}`,
+      serviceId,
+      dwellAfterArrivalMinutes: params.legDwellMinutes[idx] ?? 45,
+    })),
+  };
+}
+
+export interface EffectiveTailSnapshot {
+  readonly tailKey: string; // committed: aircraft.id; planned: `planned:${planningKey}`
+  readonly kind: 'committed' | 'planned';
+  readonly aircraftId: AircraftId | null;
+  readonly plannedAircraft: PlannedAircraftView | null;
+  readonly aircraftRef: AircraftRef;
+  readonly label: string;
+  readonly baseId: AirportId;
+  readonly typeId: string;
+  readonly cabinConfig: AircraftCabinConfig | undefined;
+  readonly configuredSeats: number;
+  readonly rotations: readonly RotationTemplate[];
+  readonly earliestUnfrozenTransitionMinute: number | null;
+  readonly groundOccupancyUntilMinute: number;
+  readonly frozenOccurrences: readonly GanttFrozenOccurrenceInput[];
+}
+
+export interface CycleTailOwner {
+  readonly tailKey: string;
+  readonly kind: 'committed' | 'planned';
+  readonly aircraftId: AircraftId | null;
+  readonly planId: BatchId | null;
+  readonly batchRef: string | null;
+  readonly label: string;
+  readonly rotationId: string;
+}
+
+export interface FlightLineCycleOwnership {
+  readonly flightLineId: FlightLineId;
+  /** Map from weekdayIndex (0..6) to owning tail, or null if unassigned (`No Plane`). */
+  readonly ownerByWeekday: Readonly<Record<number, CycleTailOwner | null>>;
+  readonly assignedCount: number;
+  readonly activeCount: number;
+  readonly unassignedWeekdays: readonly number[];
+}
+
+export function rotationMatchesFlightLineCycle(params: {
+  readonly rotation: RotationTemplate;
+  readonly flightLine: Pick<
+    FlightLineView,
+    'id' | 'legServiceIds' | 'departureMinute' | 'timeReference'
+  >;
+  readonly weekdayIndex: number;
+  readonly baseUtcOffsetMinutes: number;
+}): boolean {
+  const { rotation, flightLine, weekdayIndex, baseUtcOffsetMinutes } = params;
+  if (rotation.legs.length !== flightLine.legServiceIds.length) return false;
+  for (let i = 0; i < rotation.legs.length; i += 1) {
+    if (rotation.legs[i]?.serviceId !== flightLine.legServiceIds[i]) {
+      return false;
+    }
+  }
+  const expectedUtc = computeFlightLineCycleUtcDeparture({
+    weekdayIndex,
+    departureMinute: flightLine.departureMinute,
+    timeReference: flightLine.timeReference,
+    baseUtcOffsetMinutes,
+  });
+  return rotation.departureMinuteOfWeek === expectedUtc;
+}
+
+export function rotationBelongsToFlightLine(params: {
+  readonly rotation: RotationTemplate;
+  readonly flightLine: {
+    readonly id: FlightLineId;
+    readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+  };
+}): boolean {
+  const prefix = `ROT_${String(params.flightLine.id)}_D`;
+  if (String(params.rotation.rotationId).startsWith(prefix)) {
+    return true;
+  }
+  if (params.rotation.legs.length !== params.flightLine.legServiceIds.length) {
+    return false;
+  }
+  return params.rotation.legs.every(
+    (leg, idx) => leg.serviceId === params.flightLine.legServiceIds[idx],
+  );
+}
+
+/**
+ * Dynamically derives every Flight Line's per-weekday cycle tail ownership strictly from
+ * effective committed + projected `SetAircraftSchedule` rotations (zero stale pointers).
+ */
+export function resolveFlightLineCycleAssignments(params: {
+  readonly flightLines: readonly FlightLineView[];
+  readonly tails: readonly EffectiveTailSnapshot[];
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+}): ReadonlyMap<FlightLineId, FlightLineCycleOwnership> {
+  const result = new Map<FlightLineId, FlightLineCycleOwnership>();
+
+  for (const fl of params.flightLines) {
+    const baseOffset = params.airportById.get(fl.baseId)?.utcOffsetMinutes ?? 0;
+    const ownerByWeekday: Record<number, CycleTailOwner | null> = {};
+    const unassignedWeekdays: number[] = [];
+    let assignedCount = 0;
+
+    for (const day of fl.activeWeekdays) {
+      let matchedOwner: CycleTailOwner | null = null;
+      const expectedRotId = String(buildFlightLineCycleRotationId(fl.id, day));
+
+      for (const tail of params.tails) {
+        const matchRot = tail.rotations.find(
+          (rot) =>
+            String(rot.rotationId) === expectedRotId ||
+            rotationMatchesFlightLineCycle({
+              rotation: rot,
+              flightLine: fl,
+              weekdayIndex: day,
+              baseUtcOffsetMinutes: baseOffset,
+            }),
+        );
+        if (matchRot) {
+          matchedOwner = {
+            tailKey: tail.tailKey,
+            kind: tail.kind,
+            aircraftId: tail.aircraftId,
+            planId: tail.plannedAircraft?.planId ?? null,
+            batchRef: tail.plannedAircraft?.batchRef ?? null,
+            label: tail.label,
+            rotationId: String(matchRot.rotationId),
+          };
+          break;
+        }
+      }
+
+      ownerByWeekday[day] = matchedOwner;
+      if (matchedOwner) {
+        assignedCount += 1;
+      } else {
+        unassignedWeekdays.push(day);
+      }
+    }
+
+    result.set(fl.id, {
+      flightLineId: fl.id,
+      ownerByWeekday,
+      assignedCount,
+      activeCount: fl.activeWeekdays.length,
+      unassignedWeekdays,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Gracefully synthesizes virtual `FlightLineView`s for any legacy / pre-P1-1.6 aircraft rotations
+ * whose `legServiceIds` are not already represented by a persisted `FlightLineView`.
+ */
+export function synthesizeLegacyFlightLines(params: {
+  readonly persistedFlightLines: readonly FlightLineView[];
+  readonly tails: readonly EffectiveTailSnapshot[];
+  readonly ownServices: readonly RouteServiceView[];
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly airlineId: AirlineId;
+  readonly airlineName?: string;
+}): readonly FlightLineView[] {
+  const coveredServiceChains = new Set<string>(
+    params.persistedFlightLines.map((fl) => fl.legServiceIds.join('|')),
+  );
+  const serviceById = new Map<string, RouteServiceView>();
+  for (const svc of params.ownServices) {
+    serviceById.set(svc.id, svc);
+  }
+
+  // Group uncovered symmetric rotations by (baseId, typeId, legServiceIds, localDepMin)
+  const grouped = new Map<
+    string,
+    {
+      readonly baseId: AirportId;
+      readonly typeId: string;
+      readonly stopAirportIds: readonly AirportId[];
+      readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+      readonly legDwellMinutes: readonly number[];
+      readonly departureMinute: number;
+      readonly weekdays: Set<number>;
+    }
+  >();
+
+  for (const tail of params.tails) {
+    const baseOffset = params.airportById.get(tail.baseId)?.utcOffsetMinutes ?? 0;
+    for (const rot of tail.rotations) {
+      if (rot.legs.length < 2 || rot.legs.length % 2 !== 0) continue;
+      const legSvcIds = rot.legs.map((l) => l.serviceId);
+      const chainKey = legSvcIds.join('|');
+      if (coveredServiceChains.has(chainKey)) continue;
+
+      // Verify symmetric out-and-back stop chain anchored at tail.baseId
+      const half = rot.legs.length / 2;
+      if (half > 4) continue;
+      const stops: AirportId[] = [];
+      let symmetric = true;
+      for (let i = 0; i < half; i += 1) {
+        const legId = legSvcIds[i];
+        const svc = legId ? serviceById.get(legId) : undefined;
+        if (!svc) {
+          symmetric = false;
+          break;
+        }
+        if (i === 0) {
+          if (svc.originId !== tail.baseId) {
+            symmetric = false;
+            break;
+          }
+          stops.push(asAirportId(svc.originId));
+        } else if (svc.originId !== stops[stops.length - 1]) {
+          symmetric = false;
+          break;
+        }
+        stops.push(asAirportId(svc.destinationId));
+      }
+      if (!symmetric || new Set(stops).size !== stops.length) continue;
+
+      for (let i = 0; i < half; i += 1) {
+        const retLegId = legSvcIds[half + i];
+        const retSvc = retLegId ? serviceById.get(retLegId) : undefined;
+        const expectedOrig = stops[half - i];
+        const expectedDest = stops[half - i - 1];
+        if (!retSvc || retSvc.originId !== expectedOrig || retSvc.destinationId !== expectedDest) {
+          symmetric = false;
+          break;
+        }
+      }
+      if (!symmetric) continue;
+
+      const localWeekMin = floorMod(rot.departureMinuteOfWeek + baseOffset, MINUTES_PER_WEEK);
+      const dayIdx = Math.floor(localWeekMin / MINUTES_PER_DAY);
+      const depMin = localWeekMin % MINUTES_PER_DAY;
+      const groupKey = `${tail.baseId}|${tail.typeId}|${chainKey}|${String(depMin)}`;
+
+      let bucket = grouped.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          baseId: tail.baseId,
+          typeId: tail.typeId,
+          stopAirportIds: stops,
+          legServiceIds: legSvcIds,
+          legDwellMinutes: rot.legs.map((l) => l.dwellAfterArrivalMinutes),
+          departureMinute: depMin,
+          weekdays: new Set<number>(),
+        };
+        grouped.set(groupKey, bucket);
+      }
+      bucket.weekdays.add(dayIdx);
+    }
+  }
+
+  if (grouped.size === 0) return params.persistedFlightLines;
+
+  const synthesized: FlightLineView[] = [...params.persistedFlightLines];
+  const airlineCode = deriveAirlineFlightPrefix(params.airlineName ?? 'AT');
+  let seq = 1;
+  const sortedKeys = [...grouped.keys()].sort(compareCodepoint);
+  for (const key of sortedKeys) {
+    const b = grouped.get(key);
+    if (!b) continue;
+    const id = asFlightLineId(`FL_LEG_${String(seq).padStart(2, '0')}`);
+    const prefix = `${airlineCode}${String(900 + seq * 10)}`;
+    synthesized.push({
+      id,
+      airlineId: params.airlineId,
+      flightNumberPrefix: prefix,
+      legFlightNumbers: b.legServiceIds.map((_, idx) => `${airlineCode}${String(900 + seq * 10 + idx + 1)}`),
+      baseId: b.baseId,
+      stopAirportIds: [...b.stopAirportIds],
+      aircraftTypeId: b.typeId as FlightLineView['aircraftTypeId'],
+      timeReference: 'base_local',
+      departureMinute: b.departureMinute,
+      legDwellMinutes: [...b.legDwellMinutes],
+      activeWeekdays: [...b.weekdays].sort((a, bDay) => a - bDay),
+      legServiceIds: [...b.legServiceIds],
+      throughDraftFares: [],
+    });
+    seq += 1;
+  }
+
+  return synthesized;
+}
+
+export type TailCycleConflictKind =
+  | 'base_mismatch'
+  | 'model_mismatch'
+  | 'cabin_envelope_limit'
+  | 'frozen_commitment'
+  | 'overlaps_flight'
+  | 'self_overlaps_prior_cycle'
+  | 'breaks_maintenance_window';
+
+export interface TailCycleConflict {
+  readonly kind: TailCycleConflictKind;
+  readonly detailLabel?: string;
+  readonly untilMinute?: number;
+  readonly airportCode?: string;
+  readonly maxMaintenanceGapMinutes?: number;
+}
+
+export interface TailCycleFeasibility {
+  readonly weekdayIndex: number;
+  readonly fits: boolean;
+  readonly conflict: TailCycleConflict | null;
+}
+
+function intervalsOverlapOnWeekRing(
+  startA: number,
+  durA: number,
+  startB: number,
+  durB: number,
+): boolean {
+  if (durA <= 0 || durB <= 0) return false;
+  if (durA >= MINUTES_PER_WEEK || durB >= MINUTES_PER_WEEK) return true;
+  const a0 = floorMod(startA, MINUTES_PER_WEEK);
+  const b0 = floorMod(startB, MINUTES_PER_WEEK);
+  const segsA =
+    a0 + durA <= MINUTES_PER_WEEK
+      ? [[a0, a0 + durA]]
+      : [
+          [a0, MINUTES_PER_WEEK],
+          [0, a0 + durA - MINUTES_PER_WEEK],
+        ];
+  const segsB =
+    b0 + durB <= MINUTES_PER_WEEK
+      ? [[b0, b0 + durB]]
+      : [
+          [b0, MINUTES_PER_WEEK],
+          [0, b0 + durB - MINUTES_PER_WEEK],
+        ];
+  for (const segA of segsA) {
+    const sa = segA[0];
+    const ea = segA[1];
+    if (sa === undefined || ea === undefined) continue;
+    for (const segB of segsB) {
+      const sb = segB[0];
+      const eb = segB[1];
+      if (sb === undefined || eb === undefined) continue;
+      if (sa < eb && sb < ea) return true;
+    }
+  }
+  return false;
+}
+
+function computeRotationSpanMinutes(
+  rotation: RotationTemplate,
+  blockMinutesByServiceId: ReadonlyMap<string, number>,
+  minTurnaroundMinutes: number,
+): number {
+  let total = 0;
+  for (const leg of rotation.legs) {
+    const blk = blockMinutesByServiceId.get(leg.serviceId) ?? 120;
+    total += blk + Math.max(minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
+  }
+  return total;
+}
+
+/**
+ * Evaluates whether a specific candidate tail (owned or `plannedFleet`) can operate each active weekday
+ * of a Flight Line, returning crisp structured 1-line conflict reasons on any blocked weekday.
+ */
+export function evaluateTailForFlightLine(params: {
+  readonly tail: EffectiveTailSnapshot;
+  readonly flightLine: {
+    readonly id: FlightLineId;
+    readonly baseId: AirportId;
+    readonly aircraftTypeId: string;
+    readonly timeReference: FlightLineTimeReference;
+    readonly departureMinute: number;
+    readonly activeWeekdays: readonly number[];
+    readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+    readonly legDwellMinutes: readonly number[];
+  };
+  readonly legs: readonly ComputedFlightLineLeg[];
+  readonly totalCycleMinutes: number;
+  /** Other weekdays of THIS Flight Line already assigned to `tail` in the current draft. */
+  readonly selectedWeekdaysOnThisTail: readonly number[];
+  readonly aircraftType: AircraftTypeFixture | null;
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly serviceById: ReadonlyMap<string, RouteServiceView>;
+  readonly flightLineLabelByRotationId?: ReadonlyMap<string, string>;
+  readonly nextBoundaryMinute: number;
+}): {
+  readonly tailEligibleForModelAndBase: boolean;
+  readonly cabinIssue: LegCompatibilityIssue | null;
+  readonly byWeekday: Readonly<Record<number, TailCycleFeasibility>>;
+  readonly fitWeekdays: readonly number[];
+} {
+  const { tail, flightLine, legs, totalCycleMinutes, aircraftType, airportById, serviceById } =
+    params;
+  const minTurn = aircraftType?.turnaroundMinutes ?? 45;
+  const baseOffset = airportById.get(flightLine.baseId)?.utcOffsetMinutes ?? 0;
+
+  const byWeekday: Record<number, TailCycleFeasibility> = {};
+
+  if (tail.baseId !== flightLine.baseId) {
+    for (const day of flightLine.activeWeekdays) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: { kind: 'base_mismatch' },
+      };
+    }
+    return { tailEligibleForModelAndBase: false, cabinIssue: null, byWeekday, fitWeekdays: [] };
+  }
+
+  if (tail.typeId !== flightLine.aircraftTypeId) {
+    for (const day of flightLine.activeWeekdays) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: { kind: 'model_mismatch' },
+      };
+    }
+    return { tailEligibleForModelAndBase: false, cabinIssue: null, byWeekday, fitWeekdays: [] };
+  }
+
+  // Verify candidate tail's configured cabin against aircraftEnvelope on every leg
+  let cabinIssue: LegCompatibilityIssue | null = null;
+  for (const leg of legs) {
+    const orig = airportById.get(leg.originId);
+    const dest = airportById.get(leg.destinationId);
+    if (!orig || !dest) continue;
+    const compat = validateLegPhysicalCompatibility({
+      origin: orig,
+      destination: dest,
+      aircraftType,
+      distanceMeters: leg.distanceMeters,
+      cabinConfig: tail.cabinConfig,
+      maxBoardedPassengers: leg.maxBoardedPassengers,
+    });
+    const firstIssue = compat.issues[0];
+    if (firstIssue) {
+      cabinIssue = firstIssue;
+      break;
+    }
+  }
+  if (cabinIssue) {
+    for (const day of flightLine.activeWeekdays) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: {
+          kind: 'cabin_envelope_limit',
+          ...(cabinIssue.airportCode ? { airportCode: cabinIssue.airportCode } : {}),
+        },
+      };
+    }
+    return { tailEligibleForModelAndBase: true, cabinIssue, byWeekday, fitWeekdays: [] };
+  }
+
+  // Build lookup maps for tail's OTHER rotations (excluding rotations belonging to this Flight Line)
+  const otherRotations = tail.rotations.filter(
+    (rot) => !rotationBelongsToFlightLine({ rotation: rot, flightLine }),
+  );
+  const blockMap = new Map<string, number>();
+  const destMap = new Map<string, string>();
+  const labelMap = new Map<string, string>();
+
+  for (const svc of serviceById.values()) {
+    const orig = airportById.get(svc.originId);
+    const dest = airportById.get(svc.destinationId);
+    if (orig && dest) {
+      blockMap.set(
+        svc.id,
+        estimateBlockMinutes(estimateDistanceMeters(orig, dest), aircraftType?.cruiseKmh ?? 820),
+      );
+      destMap.set(svc.id, svc.destinationId);
+      labelMap.set(svc.id, `${orig.iataCode}→${dest.iataCode}`);
+    }
+  }
+  for (const leg of legs) {
+    blockMap.set(leg.serviceId, leg.blockMinutes);
+    destMap.set(leg.serviceId, leg.destinationId);
+    labelMap.set(leg.serviceId, `${leg.originIata}→${leg.destinationIata}`);
+  }
+
+  // Build rotations for already-selected days of THIS flight line on `tail`
+  const selectedDayRotations = new Map<number, RotationTemplate>();
+  for (const d of params.selectedWeekdaysOnThisTail) {
+    const depUtc = computeFlightLineCycleUtcDeparture({
+      weekdayIndex: d,
+      departureMinute: flightLine.departureMinute,
+      timeReference: flightLine.timeReference,
+      baseUtcOffsetMinutes: baseOffset,
+    });
+    selectedDayRotations.set(
+      d,
+      buildFlightLineCycleRotation({
+        flightLineId: flightLine.id,
+        weekdayIndex: d,
+        aircraftRef: tail.aircraftRef,
+        departureMinuteOfWeek: depUtc,
+        legServiceIds: flightLine.legServiceIds,
+        legDwellMinutes: flightLine.legDwellMinutes,
+      }),
+    );
+  }
+
+  const fitWeekdays: number[] = [];
+
+  for (const day of flightLine.activeWeekdays) {
+    const depUtc = computeFlightLineCycleUtcDeparture({
+      weekdayIndex: day,
+      departureMinute: flightLine.departureMinute,
+      timeReference: flightLine.timeReference,
+      baseUtcOffsetMinutes: baseOffset,
+    });
+
+    // Check if adding/removing this cycle conflicts with an active frozen occurrence on this tail
+    const effectiveTransitionMin = Math.max(
+      params.nextBoundaryMinute,
+      tail.earliestUnfrozenTransitionMinute ?? params.nextBoundaryMinute,
+    );
+    const hasFrozenOverlap = tail.frozenOccurrences.some((occ) => {
+      if (occ.arrivalMinute <= params.nextBoundaryMinute) return false;
+      const occDur = Math.max(
+        1,
+        occ.arrivalMinute - occ.departureMinute + (occ.dwellAfterArrivalMinutes ?? minTurn),
+      );
+      const occStartWeek = floorMod(occ.departureMinute, MINUTES_PER_WEEK);
+      // Only flag as frozen conflict when the frozen occurrence actually extends past nextBoundary
+      // and overlaps this weekday slot while the tail isn't already running this exact slot
+      const alreadyRunningThisSlot = tail.rotations.some(
+        (r) =>
+          String(r.rotationId) === String(buildFlightLineCycleRotationId(flightLine.id, day)) &&
+          r.departureMinuteOfWeek === depUtc,
+      );
+      if (alreadyRunningThisSlot) return false;
+      return (
+        effectiveTransitionMin > params.nextBoundaryMinute &&
+        occ.departureMinute < effectiveTransitionMin &&
+        intervalsOverlapOnWeekRing(depUtc, totalCycleMinutes, occStartWeek, occDur)
+      );
+    });
+
+    if (hasFrozenOverlap) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: {
+          kind: 'frozen_commitment',
+          untilMinute: effectiveTransitionMin,
+        },
+      };
+      continue;
+    }
+
+    // Check overlap with tail's OTHER Flight Line rotations
+    let conflictingOtherLabel: string | null = null;
+    for (const rot of otherRotations) {
+      const otherDur = computeRotationSpanMinutes(rot, blockMap, minTurn);
+      if (intervalsOverlapOnWeekRing(depUtc, totalCycleMinutes, rot.departureMinuteOfWeek, otherDur)) {
+        const firstSvc = rot.legs[0]?.serviceId;
+        conflictingOtherLabel =
+          params.flightLineLabelByRotationId?.get(String(rot.rotationId)) ??
+          (firstSvc ? labelMap.get(firstSvc) : undefined) ??
+          String(rot.rotationId);
+        break;
+      }
+    }
+    if (conflictingOtherLabel) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: {
+          kind: 'overlaps_flight',
+          detailLabel: conflictingOtherLabel,
+        },
+      };
+      continue;
+    }
+
+    // Check self-overlap with OTHER selected days of THIS Flight Line on the same tail (>24h cycles)
+    let selfOverlap = false;
+    for (const [selDay, selRot] of selectedDayRotations.entries()) {
+      if (selDay === day) continue;
+      if (
+        intervalsOverlapOnWeekRing(
+          depUtc,
+          totalCycleMinutes,
+          selRot.departureMinuteOfWeek,
+          totalCycleMinutes,
+        )
+      ) {
+        selfOverlap = true;
+        break;
+      }
+    }
+    if (selfOverlap) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: {
+          kind: 'self_overlaps_prior_cycle',
+        },
+      };
+      continue;
+    }
+
+    // Check >= 420m contiguous base maintenance window with this cycle included
+    const candidateRot = buildFlightLineCycleRotation({
+      flightLineId: flightLine.id,
+      weekdayIndex: day,
+      aircraftRef: tail.aircraftRef,
+      departureMinuteOfWeek: depUtc,
+      legServiceIds: flightLine.legServiceIds,
+      legDwellMinutes: flightLine.legDwellMinutes,
+    });
+    const combinedRotations: RotationTemplate[] = [
+      ...otherRotations,
+      ...[...selectedDayRotations.entries()]
+        .filter(([d]) => d !== day)
+        .map(([, r]) => r),
+      candidateRot,
+    ];
+    const layout = computeGanttLayout({
+      rotations: combinedRotations,
+      blockMinutesByServiceId: blockMap,
+      labelByServiceId: labelMap,
+      fallbackBlockMinutes: 120,
+      minTurnaroundMinutes: minTurn,
+      maintenanceBaseId: tail.baseId,
+      destinationByServiceId: destMap,
+    });
+
+    if (layout.hasOverlap) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: { kind: 'overlaps_flight' },
+      };
+      continue;
+    }
+
+    if (!layout.meetsMaintenanceRequirement) {
+      byWeekday[day] = {
+        weekdayIndex: day,
+        fits: false,
+        conflict: {
+          kind: 'breaks_maintenance_window',
+          maxMaintenanceGapMinutes: layout.maxBaseMaintenanceGapMinutes,
+        },
+      };
+      continue;
+    }
+
+    byWeekday[day] = { weekdayIndex: day, fits: true, conflict: null };
+    fitWeekdays.push(day);
+  }
+
+  return {
+    tailEligibleForModelAndBase: true,
+    cabinIssue: null,
+    byWeekday,
+    fitWeekdays,
+  };
+}
+
+/**
+ * Greedily selects the maximal valid subset of unassigned active weekdays of a Flight Line that
+ * can be assigned simultaneously to `tail` without overlapping other flights, self-overlapping
+ * (`>24h` long-haul), or breaking the `420m` contiguous base maintenance window.
+ */
+export function computeGreedyAssignAllFitDays(params: {
+  readonly tail: EffectiveTailSnapshot;
+  readonly flightLine: {
+    readonly id: FlightLineId;
+    readonly baseId: AirportId;
+    readonly aircraftTypeId: string;
+    readonly timeReference: FlightLineTimeReference;
+    readonly departureMinute: number;
+    readonly activeWeekdays: readonly number[];
+    readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+    readonly legDwellMinutes: readonly number[];
+  };
+  readonly legs: readonly ComputedFlightLineLeg[];
+  readonly totalCycleMinutes: number;
+  readonly candidateWeekdays: readonly number[];
+  readonly alreadySelectedOnThisTail: readonly number[];
+  readonly aircraftType: AircraftTypeFixture | null;
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly serviceById: ReadonlyMap<string, RouteServiceView>;
+  readonly nextBoundaryMinute: number;
+}): readonly number[] {
+  const chosen = [...params.alreadySelectedOnThisTail];
+  const added: number[] = [];
+
+  for (const day of params.candidateWeekdays) {
+    if (chosen.includes(day)) continue;
+    const evalRes = evaluateTailForFlightLine({
+      tail: params.tail,
+      flightLine: params.flightLine,
+      legs: params.legs,
+      totalCycleMinutes: params.totalCycleMinutes,
+      selectedWeekdaysOnThisTail: chosen,
+      aircraftType: params.aircraftType,
+      airportById: params.airportById,
+      serviceById: params.serviceById,
+      nextBoundaryMinute: params.nextBoundaryMinute,
+    });
+    if (evalRes.byWeekday[day]?.fits) {
+      chosen.push(day);
+      added.push(day);
+    }
+  }
+  return added;
+}
+
+export interface MainGanttGhostBar {
+  readonly id: string;
+  readonly dayIndex: number; // 0..6 in display timezone
+  readonly startMinOfDay: number;
+  readonly endMinOfDay: number;
+  readonly kind: 'ghost_flight' | 'ghost_maintenance' | 'ghost_frozen' | 'ghost_fit' | 'ghost_conflict';
+  readonly label: string;
+  readonly weekdaySource?: number;
+}
+
+/**
+ * Projects a candidate aircraft's existing flights, frozen commitments, and `420m` maintenance
+ * gap onto the 7-day Main Gantt inside `FlightLineEditorModal` (Steps 3 & 4).
+ */
+export function buildCandidateTailGhostLayer(params: {
+  readonly tail: EffectiveTailSnapshot;
+  readonly excludeFlightLineId?: FlightLineId | null;
+  readonly excludeLegServiceIds?: readonly string[];
+  readonly aircraftType: AircraftTypeFixture | null;
+  readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  readonly serviceById: ReadonlyMap<string, RouteServiceView>;
+  readonly displayOffsetMinutes: number;
+  readonly currentSimMinute: number;
+}): readonly MainGanttGhostBar[] {
+  const { tail, aircraftType, airportById, serviceById, displayOffsetMinutes } = params;
+  const minTurn = aircraftType?.turnaroundMinutes ?? 45;
+
+  const filteredRotations = tail.rotations.filter((rot) => {
+    if (
+      params.excludeFlightLineId &&
+      params.excludeLegServiceIds &&
+      rotationBelongsToFlightLine({
+        rotation: rot,
+        flightLine: {
+          id: params.excludeFlightLineId,
+          legServiceIds: params.excludeLegServiceIds.map((s) => asServiceId(s)),
+        },
+      })
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const blockMap = new Map<string, number>();
+  const destMap = new Map<string, string>();
+  const labelMap = new Map<string, string>();
+  for (const svc of serviceById.values()) {
+    const orig = airportById.get(svc.originId);
+    const dest = airportById.get(svc.destinationId);
+    if (orig && dest) {
+      blockMap.set(
+        svc.id,
+        estimateBlockMinutes(estimateDistanceMeters(orig, dest), aircraftType?.cruiseKmh ?? 820),
+      );
+      destMap.set(svc.id, svc.destinationId);
+      labelMap.set(svc.id, `${orig.iataCode}→${dest.iataCode}`);
+    }
+  }
+
+  const layout = computeGanttLayout({
+    rotations: filteredRotations,
+    blockMinutesByServiceId: blockMap,
+    labelByServiceId: labelMap,
+    fallbackBlockMinutes: 120,
+    minTurnaroundMinutes: minTurn,
+    maintenanceBaseId: tail.baseId,
+    destinationByServiceId: destMap,
+    displayOffsetMinutes,
+    frozenOccurrences: tail.frozenOccurrences,
+    currentSimMinute: params.currentSimMinute,
+    earliestUnfrozenTransitionMinute: tail.earliestUnfrozenTransitionMinute,
+    groundOccupancyUntilMinute: tail.groundOccupancyUntilMinute,
+  });
+
+  const ghostBars: MainGanttGhostBar[] = [];
+  for (const bar of layout.bars) {
+    if (bar.kind === 'leg' || bar.kind === 'turnaround') {
+      ghostBars.push({
+        id: `ghost-${bar.id}`,
+        dayIndex: bar.dayIndex,
+        startMinOfDay: bar.startMinOfDay,
+        endMinOfDay: bar.endMinOfDay,
+        kind: 'ghost_flight',
+        label: bar.kind === 'leg' ? bar.label : '',
+      });
+    } else if (bar.kind === 'maintenance') {
+      ghostBars.push({
+        id: `ghost-${bar.id}`,
+        dayIndex: bar.dayIndex,
+        startMinOfDay: bar.startMinOfDay,
+        endMinOfDay: bar.endMinOfDay,
+        kind: 'ghost_maintenance',
+        label: `${String(MIN_MAINTENANCE_WINDOW_MINUTES)}m`,
+      });
+    } else if (bar.kind === 'frozen') {
+      ghostBars.push({
+        id: `ghost-${bar.id}`,
+        dayIndex: bar.dayIndex,
+        startMinOfDay: bar.startMinOfDay,
+        endMinOfDay: bar.endMinOfDay,
+        kind: 'ghost_frozen',
+        label: bar.label,
+      });
+    }
+  }
+  return ghostBars;
+}
+
+/**
+ * Projects a hovered/selected Flight Line's active cycles onto a selected aircraft's 7-day Gantt
+ * inside Fleet `Schedule` (`RouteEditorScreen`), color-coding fit days vs. red conflict days.
+ */
+export function buildFlightLineGhostOverlayOnTail(params: {
+  readonly flightLine: FlightLineView;
+  readonly legs: readonly ComputedFlightLineLeg[];
+  readonly feasibilityByWeekday: Readonly<Record<number, TailCycleFeasibility>>;
+  readonly baseUtcOffsetMinutes: number;
+  readonly displayOffsetMinutes: number;
+  readonly filterWeekdays?: readonly number[];
+}): readonly MainGanttGhostBar[] {
+  const { flightLine, legs, feasibilityByWeekday, baseUtcOffsetMinutes, displayOffsetMinutes } =
+    params;
+  const days = params.filterWeekdays ?? flightLine.activeWeekdays;
+  const bars: MainGanttGhostBar[] = [];
+
+  for (const day of days) {
+    const depUtc = computeFlightLineCycleUtcDeparture({
+      weekdayIndex: day,
+      departureMinute: flightLine.departureMinute,
+      timeReference: flightLine.timeReference,
+      baseUtcOffsetMinutes,
+    });
+    const fits = feasibilityByWeekday[day]?.fits ?? false;
+    const kind: MainGanttGhostBar['kind'] = fits ? 'ghost_fit' : 'ghost_conflict';
+
+    for (const leg of legs) {
+      const startUtc = depUtc + leg.depOffsetMinutes;
+      const endUtc = depUtc + leg.arrOffsetMinutes + leg.dwellAfterArrivalMinutes;
+      const shiftedStart = floorMod(startUtc + displayOffsetMinutes, MINUTES_PER_WEEK);
+      const duration = endUtc - startUtc;
+      const segs =
+        shiftedStart + duration <= MINUTES_PER_WEEK
+          ? [[shiftedStart, shiftedStart + duration]]
+          : [
+              [shiftedStart, MINUTES_PER_WEEK],
+              [0, shiftedStart + duration - MINUTES_PER_WEEK],
+            ];
+      for (const seg of segs) {
+        const segStart = seg[0];
+        const segEnd = seg[1];
+        if (segStart === undefined || segEnd === undefined) continue;
+        let cursor = segStart;
+        let part = 0;
+        while (cursor < segEnd) {
+          const dayIndex = Math.floor(cursor / MINUTES_PER_DAY);
+          const sliceEnd = Math.min(segEnd, (dayIndex + 1) * MINUTES_PER_DAY);
+          bars.push({
+            id: `fl-ghost-${flightLine.id}-d${String(day)}-l${String(leg.legIndex)}-p${String(part)}`,
+            dayIndex,
+            startMinOfDay: cursor - dayIndex * MINUTES_PER_DAY,
+            endMinOfDay: sliceEnd - dayIndex * MINUTES_PER_DAY,
+            kind,
+            label: part === 0 ? `${leg.flightNumber} ${leg.originIata}→${leg.destinationIata}` : '',
+            weekdaySource: day,
+          });
+          cursor = sliceEnd;
+          part += 1;
+        }
+      }
+    }
+  }
+
+  return bars;
+}
+
+/**
+ * Helper to construct `EffectiveTailSnapshot[]` from committed fleet + `plannedFleet` + `pendingPlans`.
+ */
+export function buildEffectiveTailSnapshots(params: {
+  readonly fleet: readonly OwnAircraftView[];
+  readonly plannedFleet: readonly PlannedAircraftView[];
+  readonly aircraftTypesById: ReadonlyMap<string, AircraftTypeFixture>;
+  readonly pendingRotationsByAircraftId: ReadonlyMap<string, readonly RotationTemplate[]>;
+  readonly pendingBaseByAircraftId?: ReadonlyMap<string, AirportId>;
+}): readonly EffectiveTailSnapshot[] {
+  const snapshots: EffectiveTailSnapshot[] = [];
+
+  for (const ac of params.fleet) {
+    if (ac.lifecycle !== 'active') continue;
+    const acType = params.aircraftTypesById.get(ac.typeId);
+    const latestPendingRev =
+      ac.pendingRevisions.length > 0 ? ac.pendingRevisions[ac.pendingRevisions.length - 1] : null;
+    const committedRotations = latestPendingRev?.rotations ?? ac.activeRevision?.rotations ?? [];
+    const effectiveRotations = params.pendingRotationsByAircraftId.get(ac.id) ?? committedRotations;
+    const frozenOccurrences: GanttFrozenOccurrenceInput[] = [];
+    if (ac.inFlightOccurrence) {
+      frozenOccurrences.push({
+        id: ac.inFlightOccurrence.id,
+        rotationId: ac.inFlightOccurrence.rotationId,
+        serviceId: ac.inFlightOccurrence.serviceId,
+        departureMinute: ac.inFlightOccurrence.departureMinute,
+        arrivalMinute: ac.inFlightOccurrence.arrivalMinute,
+        reservedSeats: ac.inFlightOccurrence.reservedSeats ?? 0,
+        ...(ac.inFlightOccurrence.dwellAfterArrivalMinutes !== undefined
+          ? { dwellAfterArrivalMinutes: ac.inFlightOccurrence.dwellAfterArrivalMinutes }
+          : {}),
+        isInFlight: true,
+      });
+    }
+    for (const occ of ac.nextOccurrences) {
+      if (!occ.frozen) continue;
+      frozenOccurrences.push({
+        id: occ.id,
+        rotationId: occ.rotationId,
+        serviceId: occ.serviceId,
+        departureMinute: occ.departureMinute,
+        arrivalMinute: occ.arrivalMinute,
+        reservedSeats: occ.reservedSeats ?? 0,
+        ...(occ.dwellAfterArrivalMinutes !== undefined
+          ? { dwellAfterArrivalMinutes: occ.dwellAfterArrivalMinutes }
+          : {}),
+      });
+    }
+
+    snapshots.push({
+      tailKey: ac.id,
+      kind: 'committed',
+      aircraftId: ac.id,
+      plannedAircraft: null,
+      aircraftRef: { aircraftId: ac.id },
+      label: ac.id,
+      baseId: params.pendingBaseByAircraftId?.get(ac.id) ?? ac.maintenanceBaseId,
+      typeId: ac.typeId,
+      cabinConfig: ac.cabinConfig,
+      configuredSeats: ac.configuredSeats ?? acType?.economySeats ?? 0,
+      rotations: effectiveRotations,
+      earliestUnfrozenTransitionMinute: ac.earliestUnfrozenTransitionMinute,
+      groundOccupancyUntilMinute: ac.groundOccupancyUntilMinute,
+      frozenOccurrences,
+    });
+  }
+
+  for (const pf of params.plannedFleet) {
+    snapshots.push({
+      tailKey: `planned:${pf.planningKey}`,
+      kind: 'planned',
+      aircraftId: null,
+      plannedAircraft: pf,
+      aircraftRef: { batchRef: pf.batchRef },
+      label: pf.batchRef,
+      baseId: pf.plannedBaseId,
+      typeId: pf.typeId,
+      cabinConfig: pf.cabinConfig,
+      configuredSeats: pf.configuredSeats,
+      rotations: pf.plannedScheduleRevision?.rotations ?? [],
+      earliestUnfrozenTransitionMinute: null,
+      groundOccupancyUntilMinute: 0,
+      frozenOccurrences: [],
+    });
+  }
+
+  return snapshots;
+}
+
+export function formatDurationMinutes(minutes: number): string {
+  const total = Math.max(0, Math.round(minutes));
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  if (h <= 0) return `${String(m)}m`;
+  return m === 0 ? `${String(h)}h` : `${String(h)}h ${String(m)}m`;
+}
+
+export function formatMinuteOfDayHHMM(minuteOfDay: number): string {
+  const safe = floorMod(Math.trunc(minuteOfDay), MINUTES_PER_DAY);
+  const hh = Math.floor(safe / 60);
+  const mm = safe % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function formatUtcOffsetLabel(offsetMinutes: number): string {
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMinutes);
+  const hh = Math.floor(abs / 60);
+  const mm = abs % 60;
+  return `UTC${sign}${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function toFlightLineTemplate(view: FlightLineView): FlightLineTemplate {
+  return {
+    id: view.id,
+    flightNumberPrefix: view.flightNumberPrefix,
+    legFlightNumbers: [...view.legFlightNumbers],
+    baseId: view.baseId,
+    stopAirportIds: [...view.stopAirportIds],
+    aircraftTypeId: view.aircraftTypeId,
+    timeReference: view.timeReference,
+    departureMinute: view.departureMinute,
+    legDwellMinutes: [...view.legDwellMinutes],
+    activeWeekdays: [...view.activeWeekdays].sort((a, b) => a - b),
+    legServiceIds: [...view.legServiceIds],
+    throughDraftFares: view.throughDraftFares.map((d) => ({
+      chainKey: d.chainKey,
+      throughServiceId: d.throughServiceId,
+      legServiceIds: [...d.legServiceIds],
+      fareCents: d.fareCents,
+      enabled: d.enabled,
+    })),
+  };
+}
+
+const WEEKDAY_KEYS_FOR_CONFLICT = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+
+export function formatTailConflictOneLine(
+  conflict: TailCycleConflict,
+  t: TFunction<readonly ['common', 'errors']>,
+  baseUtcOffsetMinutes: number,
+  timeReference: FlightLineTimeReference,
+): string {
+  switch (conflict.kind) {
+    case 'base_mismatch':
+      return t('common:flightLine.conflicts.baseMismatch');
+    case 'model_mismatch':
+      return t('common:flightLine.conflicts.modelMismatch');
+    case 'cabin_envelope_limit':
+      return t('common:flightLine.conflicts.cabinEnvelopeLimit', {
+        airport: conflict.airportCode ?? '',
+      });
+    case 'frozen_commitment': {
+      const offset = timeReference === 'base_local' ? baseUtcOffsetMinutes : 0;
+      const until = conflict.untilMinute ?? 0;
+      const localWeek = floorMod(until + offset, MINUTES_PER_WEEK);
+      const dayIdx = Math.floor(localWeek / MINUTES_PER_DAY);
+      const timeStr = formatMinuteOfDayHHMM(localWeek % MINUTES_PER_DAY);
+      const dayLabel = t(`common:schedule.weekdays.${WEEKDAY_KEYS_FOR_CONFLICT[dayIdx] ?? 'mon'}`);
+      return t('common:flightLine.conflicts.frozenCommitment', {
+        until: `${dayLabel} ${timeStr}`,
+      });
+    }
+    case 'overlaps_flight':
+      return t('common:flightLine.conflicts.overlapsFlight', {
+        flight: conflict.detailLabel ?? '',
+      });
+    case 'self_overlaps_prior_cycle':
+      return t('common:flightLine.conflicts.selfOverlapsPriorCycle');
+    case 'breaks_maintenance_window':
+      return t('common:flightLine.conflicts.breaksMaintenanceWindow', {
+        gap: conflict.maxMaintenanceGapMinutes ?? 0,
+      });
+  }
+}

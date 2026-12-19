@@ -80,11 +80,12 @@ describe('mapPickController & store state transitions', () => {
       [PAC, WST],
     ]);
 
-    // Circular preview closes directly back to base
-    expect(buildMapPickPreviewLegPairs({ ...session, loopPattern: 'circular' })).toEqual([
+    // Symmetric out-and-back preview always closes reverse along chain (circular banned in P1-1.6)
+    expect(buildMapPickPreviewLegPairs({ ...session, loopPattern: 'out_and_back' })).toEqual([
       [WST, PAC],
       [PAC, TXH],
-      [TXH, WST],
+      [TXH, PAC],
+      [PAC, WST],
     ]);
 
     // Reorder respects lockFirstStop (index 0 cannot move; index 2 can swap with index 1)

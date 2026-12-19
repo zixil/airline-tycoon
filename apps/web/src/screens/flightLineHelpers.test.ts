@@ -1,0 +1,603 @@
+import {
+  asAircraftId,
+  asAircraftTypeId,
+  asAirlineId,
+  asAirportId,
+  asBatchId,
+  asCommandId,
+  asFlightLineId,
+  asServiceId,
+  asThroughServiceId,
+  asWorldId,
+  type AircraftTypeFixture,
+  type FlightLineTemplate,
+  type FlightLineView,
+  type PendingPlanSummaryView,
+  type PlannedAircraftView,
+  type PublicAirportView,
+  type RouteServiceView,
+  type RouteThroughServiceView,
+} from '@airline-tycoon/shared';
+import { describe, expect, it } from 'vitest';
+import {
+  allocateFlightLineIdentifiers,
+  buildCandidateTailGhostLayer,
+  buildFlightLineCycleRotation,
+  buildFlightLineGhostOverlayOnTail,
+  computeFlightLineCycleUtcDeparture,
+  computeFlightLineTimings,
+  computeGreedyAssignAllFitDays,
+  deriveApexSafeThroughCandidates,
+  evaluateTailForFlightLine,
+  expandSymmetricStopChain,
+  resolveFlightLineCycleAssignments,
+  type EffectiveTailSnapshot,
+} from './flightLineHelpers.js';
+import {
+  compileDeleteFlightLineSubmissionPlan,
+  compileFlightLineSubmissionPlan,
+  compilePendingAircraftBatchAmendment,
+  getCanonicalCommandRank,
+} from './pendingPlanCompiler.js';
+
+const WORLD_ID = asWorldId('w-fl-unit');
+const AIRLINE_ID = asAirlineId('AIRLINE_PLAYER');
+
+const PEK: PublicAirportView = {
+  id: asAirportId('APT_PEK'),
+  iataCode: 'PEK',
+  icaoCode: 'ZBAA',
+  name: 'Beijing Capital',
+  city: 'Beijing',
+  country: 'CN',
+  region: 'APAC',
+  latitudeMicrodeg: 40_080_000,
+  longitudeMicrodeg: 116_584_000,
+  elevationMeters: 35,
+  populationCatchment: 21_000_000,
+  incomeIndexBps: 12_000,
+  tourismIndexBps: 12_000,
+  runwayCount: 3,
+  longestRunwayMeters: 3800,
+  runwayEfficiencyBps: 8500,
+  capacityProvenance: 'published',
+  capacitySourceVersion: 'v1',
+  movementsPerHour: 88,
+  movementsPer15Minutes: 26,
+  departureFeeCents: 150_000,
+  arrivalFeeCents: 150_000,
+  utcOffsetMinutes: 480,
+};
+
+const SHA: PublicAirportView = {
+  ...PEK,
+  id: asAirportId('APT_SHA'),
+  iataCode: 'SHA',
+  icaoCode: 'ZSSS',
+  name: 'Shanghai Hongqiao',
+  city: 'Shanghai',
+  latitudeMicrodeg: 31_197_900,
+  longitudeMicrodeg: 121_336_300,
+};
+
+const CAN: PublicAirportView = {
+  ...PEK,
+  id: asAirportId('APT_CAN'),
+  iataCode: 'CAN',
+  icaoCode: 'ZGGG',
+  name: 'Guangzhou Baiyun',
+  city: 'Guangzhou',
+  latitudeMicrodeg: 23_392_400,
+  longitudeMicrodeg: 113_298_800,
+};
+
+const JFK: PublicAirportView = {
+  ...PEK,
+  id: asAirportId('APT_JFK'),
+  iataCode: 'JFK',
+  icaoCode: 'KJFK',
+  name: 'John F Kennedy Intl',
+  city: 'New York',
+  country: 'US',
+  region: 'NA',
+  latitudeMicrodeg: 40_641_300,
+  longitudeMicrodeg: -73_778_100,
+  utcOffsetMinutes: -300,
+};
+
+const AIRPORT_BY_ID = new Map<string, PublicAirportView>([
+  [PEK.id, PEK],
+  [SHA.id, SHA],
+  [CAN.id, CAN],
+  [JFK.id, JFK],
+]);
+
+const NB_TYPE: AircraftTypeFixture = {
+  id: asAircraftTypeId('AC_A320'),
+  modelCode: 'A320',
+  manufacturer: 'Airbus',
+  name: 'Airbus A320neo',
+  economySeats: 180,
+  rangeMeters: 6_300_000,
+  cruiseKmh: 840,
+  turnaroundMinutes: 45,
+  fuelBurnKgPerKmMilli: 2400,
+  fixedFuelKgMilli: 250_000,
+  maintenanceCentsPerBlockHour: 150_000,
+  crewCentsPerBlockHour: 120_000,
+  purchasePriceCents: '5000000000',
+  minRunwayLengthMeters: 2100,
+};
+
+const WB_TYPE: AircraftTypeFixture = {
+  ...NB_TYPE,
+  id: asAircraftTypeId('AC_B789'),
+  modelCode: 'B789',
+  manufacturer: 'Boeing',
+  name: 'Boeing 787-9',
+  economySeats: 290,
+  rangeMeters: 14_500_000,
+  cruiseKmh: 900,
+  turnaroundMinutes: 90,
+};
+
+function makeTail(overrides: Partial<EffectiveTailSnapshot>): EffectiveTailSnapshot {
+  const id = overrides.aircraftId ?? asAircraftId('AC_0001');
+  return {
+    tailKey: overrides.tailKey ?? String(id),
+    kind: overrides.kind ?? 'committed',
+    aircraftId: overrides.kind === 'planned' ? null : id,
+    plannedAircraft: overrides.plannedAircraft ?? null,
+    aircraftRef: overrides.aircraftRef ?? { aircraftId: id },
+    label: overrides.label ?? String(id),
+    baseId: overrides.baseId ?? PEK.id,
+    typeId: overrides.typeId ?? NB_TYPE.id,
+    cabinConfig: overrides.cabinConfig,
+    configuredSeats: overrides.configuredSeats ?? 180,
+    rotations: overrides.rotations ?? [],
+    earliestUnfrozenTransitionMinute: overrides.earliestUnfrozenTransitionMinute ?? 10_080,
+    groundOccupancyUntilMinute: overrides.groundOccupancyUntilMinute ?? 0,
+    frozenOccurrences: overrides.frozenOccurrences ?? [],
+  };
+}
+
+describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler', () => {
+  it('expands symmetric stop chains and generates strictly apex-safe ThroughService candidates', () => {
+    const legs = expandSymmetricStopChain([PEK.id, SHA.id, CAN.id], [45, 60, 45, 60], 45);
+    expect(legs.map((l) => `${l.originId}->${l.destinationId}`)).toEqual([
+      'APT_PEK->APT_SHA',
+      'APT_SHA->APT_CAN',
+      'APT_CAN->APT_SHA',
+      'APT_SHA->APT_PEK',
+    ]);
+
+    const ids = allocateFlightLineIdentifiers({
+      existingFlightLines: [],
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    expect(ids.flightLineId).toBe('FL_01');
+    expect(ids.legFlightNumbers).toEqual(['PA101', 'PA102', 'PA103', 'PA104']);
+    expect(ids.legServiceIds).toHaveLength(4);
+
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [45, 60, 45, 60],
+      legFlightNumbers: ids.legFlightNumbers,
+      legServiceIds: ids.legServiceIds,
+      existingServices: [],
+    });
+
+    const through = deriveApexSafeThroughCandidates({
+      flightLineId: ids.flightLineId,
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      legs: timings.legs,
+      existingThroughServices: [],
+      airportById: AIRPORT_BY_ID,
+    });
+    // Strictly outbound PEK->CAN and inbound CAN->PEK; NEVER SHA->CAN->SHA across apex CAN
+    expect(through.map((o) => `${o.direction}:${o.originIata}->${o.destinationIata}`)).toEqual([
+      'outbound:PEK->CAN',
+      'inbound:CAN->PEK',
+    ]);
+  });
+
+  it('allocates distinct ServiceIds for two Flight Lines on the same OD pair so fares & stats stay independent', () => {
+    const fl1Ids = allocateFlightLineIdentifiers({
+      existingFlightLines: [],
+      existingServices: [],
+      stopAirportIds: [PEK.id, CAN.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    const fl1: FlightLineView = {
+      id: fl1Ids.flightLineId,
+      airlineId: AIRLINE_ID,
+      flightNumberPrefix: fl1Ids.flightNumberPrefix,
+      legFlightNumbers: [...fl1Ids.legFlightNumbers],
+      baseId: PEK.id,
+      stopAirportIds: [PEK.id, CAN.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [45, 45],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [...fl1Ids.legServiceIds],
+      throughDraftFares: [],
+    };
+    const svcOutId = fl1Ids.legServiceIds[0] ?? asServiceId('SVC_FALLBACK_1');
+    const svcInId = fl1Ids.legServiceIds[1] ?? asServiceId('SVC_FALLBACK_2');
+    const existingServices: RouteServiceView[] = [
+      {
+        id: svcOutId,
+        airlineId: AIRLINE_ID,
+        originId: PEK.id,
+        destinationId: CAN.id,
+        fareCents: '22000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+      {
+        id: svcInId,
+        airlineId: AIRLINE_ID,
+        originId: CAN.id,
+        destinationId: PEK.id,
+        fareCents: '22000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+    ];
+
+    const fl2Ids = allocateFlightLineIdentifiers({
+      existingFlightLines: [fl1],
+      existingServices,
+      stopAirportIds: [PEK.id, CAN.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    expect(fl2Ids.flightLineId).toBe('FL_02');
+    expect(fl2Ids.legServiceIds[0]).not.toBe(fl1Ids.legServiceIds[0]);
+    expect(fl2Ids.legServiceIds[1]).not.toBe(fl1Ids.legServiceIds[1]);
+  });
+
+  it('derives schedule-based cycle ownership dynamically and evaluates >24h self-overlap & Ghost Overlay', () => {
+    const flId = asFlightLineId('FL_LH');
+    const legSvcs = [asServiceId('SVC_FLLH_PEK_JFK'), asServiceId('SVC_FLLH_JFK_PEK')];
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, JFK.id],
+      aircraftType: WB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 600,
+      legDwellMinutes: [90, 90],
+      legFlightNumbers: ['PA501', 'PA502'],
+      legServiceIds: legSvcs,
+      existingServices: [],
+    });
+    expect(timings.isLongHaulOver24h).toBe(true);
+
+    const longHaulFl: FlightLineView = {
+      id: flId,
+      airlineId: AIRLINE_ID,
+      flightNumberPrefix: 'PA500',
+      legFlightNumbers: ['PA501', 'PA502'],
+      baseId: PEK.id,
+      stopAirportIds: [PEK.id, JFK.id],
+      aircraftTypeId: WB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 600,
+      legDwellMinutes: [90, 90],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: legSvcs,
+      throughDraftFares: [],
+    };
+
+    const tail1 = makeTail({
+      aircraftId: asAircraftId('AC_0001'),
+      typeId: WB_TYPE.id,
+      configuredSeats: 290,
+      rotations: [
+        buildFlightLineCycleRotation({
+          flightLineId: flId,
+          weekdayIndex: 0, // Mon
+          aircraftRef: { aircraftId: asAircraftId('AC_0001') },
+          departureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
+            weekdayIndex: 0,
+            departureMinute: 600,
+            timeReference: 'base_local',
+            baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+          }),
+          legServiceIds: legSvcs,
+          legDwellMinutes: [90, 90],
+        }),
+      ],
+    });
+
+    const ownership = resolveFlightLineCycleAssignments({
+      flightLines: [longHaulFl],
+      tails: [tail1],
+      airportById: AIRPORT_BY_ID,
+    });
+    expect(ownership.get(flId)?.ownerByWeekday[0]?.tailKey).toBe('AC_0001');
+    expect(ownership.get(flId)?.ownerByWeekday[1]).toBeNull();
+    expect(ownership.get(flId)?.assignedCount).toBe(1);
+
+    // Evaluating Tuesday on tail1 while Monday is selected must report self_overlaps_prior_cycle
+    const evalRes = evaluateTailForFlightLine({
+      tail: tail1,
+      flightLine: longHaulFl,
+      legs: timings.legs,
+      totalCycleMinutes: timings.totalCycleMinutes,
+      selectedWeekdaysOnThisTail: [0],
+      aircraftType: WB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: new Map(),
+      nextBoundaryMinute: 10_080,
+    });
+    expect(evalRes.byWeekday[1]?.fits).toBe(false);
+    expect(evalRes.byWeekday[1]?.conflict?.kind).toBe('self_overlaps_prior_cycle');
+    expect(evalRes.byWeekday[2]?.fits).toBe(true); // Wednesday fits!
+
+    // Greedy Assign All Fit Days on an empty widebody picks Mon/Wed/Fri (3 non-overlapping cycles)
+    const emptyTail = makeTail({
+      aircraftId: asAircraftId('AC_0002'),
+      typeId: WB_TYPE.id,
+      configuredSeats: 290,
+    });
+    const greedyDays = computeGreedyAssignAllFitDays({
+      tail: emptyTail,
+      flightLine: longHaulFl,
+      legs: timings.legs,
+      totalCycleMinutes: timings.totalCycleMinutes,
+      candidateWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      alreadySelectedOnThisTail: [],
+      aircraftType: WB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: new Map(),
+      nextBoundaryMinute: 10_080,
+    });
+    expect(greedyDays).toEqual([0, 2, 4]);
+
+    // Ghost overlay produces both ghost_fit and ghost_conflict bars
+    const ghostOnTail = buildFlightLineGhostOverlayOnTail({
+      flightLine: longHaulFl,
+      legs: timings.legs,
+      feasibilityByWeekday: evalRes.byWeekday,
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      displayOffsetMinutes: PEK.utcOffsetMinutes,
+    });
+    expect(ghostOnTail.some((b) => b.kind === 'ghost_conflict')).toBe(true);
+    expect(ghostOnTail.some((b) => b.kind === 'ghost_fit')).toBe(true);
+
+    const tailGhost = buildCandidateTailGhostLayer({
+      tail: tail1,
+      aircraftType: WB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: new Map(),
+      displayOffsetMinutes: PEK.utcOffsetMinutes,
+      currentSimMinute: 10_080,
+    });
+    expect(tailGhost.some((b) => b.kind === 'ghost_flight')).toBe(true);
+  });
+
+  it('compiles 0-tail saves without UpsertThroughService, enforces canonical rank, preserves Flight Lines on Fleet cabin amendments, and clamps deletions', () => {
+    const flId = asFlightLineId('FL_01');
+    const svcs = [
+      asServiceId('SVC_FL01_PEK_SHA'),
+      asServiceId('SVC_FL01_SHA_CAN'),
+      asServiceId('SVC_FL01_CAN_SHA'),
+      asServiceId('SVC_FL01_SHA_PEK'),
+    ];
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [45, 60, 45, 60],
+      legFlightNumbers: ['PA101', 'PA102', 'PA103', 'PA104'],
+      legServiceIds: svcs,
+      existingServices: [],
+    });
+    const throughOffers = deriveApexSafeThroughCandidates({
+      flightLineId: flId,
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      legs: timings.legs,
+      existingThroughServices: [],
+      airportById: AIRPORT_BY_ID,
+    });
+    const template: FlightLineTemplate = {
+      id: flId,
+      flightNumberPrefix: 'PA100',
+      legFlightNumbers: ['PA101', 'PA102', 'PA103', 'PA104'],
+      baseId: PEK.id,
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [45, 60, 45, 60],
+      activeWeekdays: [0, 2, 4],
+      legServiceIds: svcs,
+      throughDraftFares: throughOffers.map((o) => ({
+        chainKey: o.chainKey,
+        throughServiceId: o.throughServiceId,
+        legServiceIds: [...o.serviceIds],
+        fareCents: o.fareCents,
+        enabled: true,
+      })),
+    };
+
+    // 1. 0-tail save emits UpsertService[] + UpsertFlightLine and NO UpsertThroughService
+    const zeroTailPlan = compileFlightLineSubmissionPlan({
+      flightLine: template,
+      previousFlightLine: null,
+      legs: timings.legs,
+      throughOffers,
+      allTails: [],
+      ownerTailKeyByWeekday: { 0: null, 2: null, 4: null },
+      pendingPlans: [],
+      existingThroughServices: [],
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      nextBoundaryMinute: 10_080,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 1,
+      batchTag: 'zero',
+    });
+    expect(zeroTailPlan.amendItems).toHaveLength(0);
+    expect(zeroTailPlan.trailingBatch).not.toBeNull();
+    const zeroKinds = zeroTailPlan.trailingBatch?.commands.map((c) => c.command.kind) ?? [];
+    expect(zeroKinds).toEqual([
+      'UpsertService',
+      'UpsertService',
+      'UpsertService',
+      'UpsertService',
+      'UpsertFlightLine',
+    ]);
+
+    // 2. Planned tail assignment puts BuyAircraft -> UpsertService[] -> UpsertFlightLine -> UpsertThroughService[] -> SetAircraftSchedule in exact canonical rank order
+    const plannedTailView: PlannedAircraftView = {
+      planId: asBatchId('plan-buy-1'),
+      batchRef: 'buy-1',
+      planningKey: 'plan-buy-1:buy-1',
+      typeId: NB_TYPE.id,
+      plannedBaseId: PEK.id,
+      configuredSeats: 180,
+      purchasePriceCents: '5000000000',
+      cabinRefitCostCents: '0',
+      plannedScheduleRevision: null,
+      effectiveFromMinute: 10_080,
+      plannedOccurrences: [],
+    };
+    const buyPlan: PendingPlanSummaryView = {
+      batchId: asBatchId('plan-buy-1'),
+      queueOrder: 0,
+      planRevision: 1,
+      expectedVersion: 1,
+      label: 'Buy A320',
+      estimatedOutflowCents: '5000000000',
+      createdAircraftRefs: ['buy-1'],
+      touchedAirportIds: [PEK.id],
+      batch: {
+        id: asBatchId('plan-buy-1'),
+        commands: [
+          {
+            id: asCommandId('cmd-buy-1'),
+            worldId: WORLD_ID,
+            airlineId: AIRLINE_ID,
+            expectedVersion: 1,
+            command: {
+              kind: 'BuyAircraft',
+              ref: 'buy-1',
+              typeId: NB_TYPE.id,
+              baseId: PEK.id,
+            },
+          },
+        ],
+      },
+    };
+    const plannedTail = makeTail({
+      tailKey: 'planned:plan-buy-1:buy-1',
+      kind: 'planned',
+      plannedAircraft: plannedTailView,
+      aircraftRef: { batchRef: 'buy-1' },
+      label: 'buy-1',
+    });
+
+    const assignedPlan = compileFlightLineSubmissionPlan({
+      flightLine: template,
+      previousFlightLine: null,
+      legs: timings.legs,
+      throughOffers,
+      allTails: [plannedTail],
+      ownerTailKeyByWeekday: { 0: plannedTail.tailKey, 2: null, 4: null },
+      pendingPlans: [buyPlan],
+      existingThroughServices: [],
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      nextBoundaryMinute: 10_080,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 1,
+      batchTag: 'assign',
+    });
+    expect(assignedPlan.trailingBatch).toBeNull();
+    expect(assignedPlan.amendItems).toHaveLength(1);
+    const firstAmend = assignedPlan.amendItems[0];
+    expect(firstAmend).toBeDefined();
+    const amendedCmds = firstAmend?.batch.commands ?? [];
+    for (let i = 1; i < amendedCmds.length; i += 1) {
+      const cur = amendedCmds[i];
+      const prev = amendedCmds[i - 1];
+      if (cur && prev) {
+        expect(getCanonicalCommandRank(cur)).toBeGreaterThanOrEqual(getCanonicalCommandRank(prev));
+      }
+    }
+    expect(amendedCmds.some((c) => c.command.kind === 'UpsertFlightLine')).toBe(true);
+    expect(amendedCmds.some((c) => c.command.kind === 'UpsertThroughService')).toBe(true);
+
+    // 3. FleetScreen base amendment preserves UpsertFlightLine inside the parent plan
+    const fleetAmended = compilePendingAircraftBatchAmendment({
+      parentPlan: { ...buyPlan, batch: firstAmend?.batch ?? buyPlan.batch },
+      batchRef: 'buy-1',
+      aircraftType: NB_TYPE,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 1,
+      commandTag: 'rebase',
+      nextBaseId: SHA.id,
+    });
+    expect(fleetAmended.commands.some((c) => c.command.kind === 'UpsertFlightLine')).toBe(true);
+
+    // 4. Delete Flight Line clamps affected tail & service cancellations to earliestUnfrozenTransitionMinute
+    const committedTail = makeTail({
+      aircraftId: asAircraftId('AC_0001'),
+      earliestUnfrozenTransitionMinute: 14_400,
+      rotations: [
+        buildFlightLineCycleRotation({
+          flightLineId: flId,
+          weekdayIndex: 0,
+          aircraftRef: { aircraftId: asAircraftId('AC_0001') },
+          departureMinuteOfWeek: 0,
+          legServiceIds: svcs,
+          legDwellMinutes: [45, 60, 45, 60],
+        }),
+      ],
+    });
+    const activeThru: RouteThroughServiceView = {
+      id: asThroughServiceId('THRU_FL01_PEK_SHA_CAN'),
+      airlineId: AIRLINE_ID,
+      legServiceIds: svcs.slice(0, 2),
+      fareCents: '35000',
+      lifecycle: 'active',
+      discontinueEffectiveMinute: null,
+    };
+    const delPlan = compileDeleteFlightLineSubmissionPlan({
+      flightLine: { ...template, airlineId: AIRLINE_ID, throughDraftFares: template.throughDraftFares ?? [] },
+      isPersisted: true,
+      otherFlightLines: [],
+      allTails: [committedTail],
+      pendingPlans: [],
+      existingThroughServices: [activeThru],
+      nextBoundaryMinute: 10_080,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 1,
+      batchTag: 'del1',
+    });
+    expect(delPlan.trailingBatch).not.toBeNull();
+    const delCmds = delPlan.trailingBatch?.commands ?? [];
+    const schedCmd = delCmds.find((c) => c.command.kind === 'SetAircraftSchedule');
+    const cancelThruCmd = delCmds.find((c) => c.command.kind === 'CancelThroughService');
+    const cancelSvcCmd = delCmds.find((c) => c.command.kind === 'CancelService');
+    expect(schedCmd?.command.kind === 'SetAircraftSchedule' && schedCmd.command.revision.effectiveFromMinute).toBe(14_400);
+    expect(cancelThruCmd?.command.kind === 'CancelThroughService' && cancelThruCmd.command.effectiveFromMinute).toBe(14_400);
+    expect(cancelSvcCmd?.command.kind === 'CancelService' && cancelSvcCmd.command.effectiveFromMinute).toBe(14_400);
+    expect(delCmds.some((c) => c.command.kind === 'DeleteFlightLine')).toBe(true);
+  });
+});

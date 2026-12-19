@@ -115,7 +115,7 @@ export function applyAirportPickToSession(
     };
   }
 
-  // `stop_chain` mode (ordered 2..5 stops)
+  // `stop_chain` mode (ordered 2..5 distinct symmetric stops)
   const current = session.selectedIds;
   if (current.length >= session.maxCount) {
     return {
@@ -124,8 +124,7 @@ export function applyAirportPickToSession(
       feedbackCode: 'max_stops',
     };
   }
-  const last = current[current.length - 1];
-  if (last === airportId) {
+  if (current.includes(airportId)) {
     return {
       session: { ...session, focusedAirportId: airportId },
       accepted: false,
@@ -230,16 +229,12 @@ export function buildMapPickPreviewLegPairs(
     const first = stops[0];
     const last = stops[stops.length - 1];
     if (first && last && first !== last) {
-      if (session.loopPattern === 'circular') {
-        pairs.push([last, first]);
-      } else {
-        // out_and_back preview closes along the reverse chain
-        for (let i = stops.length - 1; i >= 1; i -= 1) {
-          const a = stops[i];
-          const b = stops[i - 1];
-          if (a && b && a !== b) {
-            pairs.push([a, b]);
-          }
+      // Symmetric out-and-back preview closes strictly along the reverse stop chain (ADR 0013)
+      for (let i = stops.length - 1; i >= 1; i -= 1) {
+        const a = stops[i];
+        const b = stops[i - 1];
+        if (a && b && a !== b) {
+          pairs.push([a, b]);
         }
       }
     }

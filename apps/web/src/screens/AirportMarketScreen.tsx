@@ -203,8 +203,8 @@ const AirportDetailPanel = memo(({
   const [curvesView, setCurvesView] = useState<'chart' | 'table'>('chart');
   const [prevAirportId, setPrevAirportId] = useState(activeAirport.id);
   const setLastError = useAppStore((s) => s.setLastError);
-  const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
-  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
+  const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
+  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
 
   if (prevAirportId !== activeAirport.id) {
     setPrevAirportId(activeAirport.id);
@@ -316,30 +316,15 @@ const AirportDetailPanel = memo(({
   const planDestId = activeIsPlayerBase ? null : activeAirport.id;
 
   const handlePlanRoute = () => {
-    openCreateServiceModal({
-      originId: planOriginId,
-      ...(planDestId && planDestId !== planOriginId ? { destinationId: planDestId } : {}),
+    openFlightLineEditor({
+      initialBaseId: planOriginId,
+      ...(planDestId && planDestId !== planOriginId ? { initialDestinationId: planDestId } : {}),
+      initialStep: 1,
     });
   };
 
   const handleOpenInSchedule = () => {
-    if (planDestId && planDestId !== planOriginId) {
-      openScheduleWithIntent({
-        source: 'airport_market',
-        pair: {
-          airportAId: planOriginId,
-          airportBId: planDestId,
-          directionFilter: 'A_TO_B',
-        },
-        preferredBaseId: planOriginId,
-        loopPattern: 'out_and_back',
-      });
-      return;
-    }
-    openScheduleWithIntent({
-      source: 'airport_market',
-      preferredBaseId: planOriginId,
-    });
+    openTailSchedule();
   };
 
   return (

@@ -1,47 +1,44 @@
 import {
-  asAirportId,
-  asBatchId,
-  asCommandId,
+  MINUTES_PER_WEEK,
+  compareCodepoint,
+  type AircraftTypeFixture,
+  type FlightLineView,
   type PublicAirportView,
-  type ServiceId,
-  type ThroughServiceId,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ApiClientError,
   useAirportsQuery,
   useFleetQuery,
   usePlanProjectionQuery,
   useReportsQuery,
   useRoutesQuery,
-  useSubmitCommandBatchMutation,
 } from '../api/index.js';
-import { GameDialog } from '../components/GameDialog.js';
-import {
-  AssignedAircraftChips,
-  RouteCoverageStrip,
-} from '../components/RouteCoverageStrip.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
   formatDecimalCentsString,
+  formatUsdCents,
   parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import {
-  findPendingSchedulePlanForCommittedTail,
+  buildEffectiveTailSnapshots,
+  computeFlightLineTimings,
+  formatDurationMinutes,
+  formatMinuteOfDayHHMM,
+  resolveFlightLineCycleAssignments,
+  synthesizeLegacyFlightLines,
+  type CycleTailOwner,
+} from './flightLineHelpers.js';
+import {
+  extractPendingBaseByAircraftId,
+  extractPendingRotationsByAircraftId,
+  resolveEffectiveOwnFlightLinesFromPlans,
   resolveEffectiveOwnServicesFromPlans,
 } from './pendingPlanCompiler.js';
-import {
-  computeServicesSevenDayCoverage,
-  estimateBlockMinutes,
-  estimateDistanceMeters,
-  type AircraftScheduleSnapshotForCoverage,
-  type ServiceAircraftAssignmentChip,
-} from './scheduleHelpers.js';
 import { getLatestOwnServiceTraffic } from './workspaceMetrics.js';
 
 export interface RoutesPortfolioScreenProps {
@@ -50,44 +47,40 @@ export interface RoutesPortfolioScreenProps {
   readonly onOpenQueuedPlans?: () => void;
 }
 
-type PortfolioStatusFilter =
-  | 'all'
-  | 'active'
-  | 'unassigned'
-  | 'queued'
-  | 'closing'
-  | 'discontinued';
-type PortfolioSortKey = 'route' | 'frequency' | 'fare' | 'loadFactor' | 'contribution';
+type CycleCoverageFilter = 'all' | 'assigned' | 'unassigned';
+type PortfolioSortKey = 'flightLine' | 'fare' | 'loadFactor' | 'contribution';
 
-interface PortfolioServiceRow {
-  readonly id: ServiceId;
+const WEEKDAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+
+interface SingleLegFlightRow {
+  readonly rowKey: string;
+  readonly flightLine: FlightLineView;
+  readonly legIndex: number;
+  readonly flightNumber: string;
+  readonly serviceId: string;
   readonly originId: string;
   readonly destinationId: string;
   readonly originIata: string;
   readonly destinationIata: string;
   readonly originCity: string;
   readonly destinationCity: string;
-  readonly originUtcOffsetMinutes: number;
-  readonly statusKind: 'active' | 'queued' | 'closing' | 'discontinued';
-  readonly weeklyFrequency: number;
-  readonly dayCounts: readonly [number, number, number, number, number, number, number];
-  readonly assignedChips: readonly ServiceAircraftAssignmentChip[];
-  readonly assignedLabels: readonly string[];
-  readonly fareCents: string;
+  readonly depTimeLabel: string;
+  readonly arrTimeLabel: string;
+  readonly blockMinutes: number;
+  readonly aircraftModelLabel: string;
+  readonly aircraftTypeId: string;
+  readonly baseId: string;
+  readonly baseIata: string;
+  readonly fareCents: number;
   readonly maxBoardedPassengers: number | null;
-  readonly loadFactorBps: number | null;
-  readonly lastWeekRevenueCents: string | null;
-  readonly lastWeekCostCents: string | null;
-  readonly lastWeekContributionCents: string | null;
+  readonly activeWeekdays: readonly number[];
+  readonly ownerByWeekday: Readonly<Record<number, CycleTailOwner | null>>;
+  readonly assignedCount: number;
+  readonly unassignedCount: number;
   readonly isQueuedOnly: boolean;
-  readonly hasPendingUpdate: boolean;
+  readonly loadFactorBps: number | null;
+  readonly lastWeekContributionCents: string | null;
 }
-
-const PORTFOLIO_ROW_HEIGHT_PX = 64;
-const PORTFOLIO_VIEWPORT_HEIGHT_PX = 540;
-const PORTFOLIO_VISIBLE_ROWS = Math.ceil(PORTFOLIO_VIEWPORT_HEIGHT_PX / PORTFOLIO_ROW_HEIGHT_PX);
-const PORTFOLIO_OVERSCAN_ROWS = 8;
-const PORTFOLIO_VIRTUALIZE_THRESHOLD = 80;
 
 export function RoutesPortfolioScreen({
   world,
@@ -95,21 +88,16 @@ export function RoutesPortfolioScreen({
   onOpenQueuedPlans,
 }: RoutesPortfolioScreenProps) {
   const { t } = useTranslation('common');
-  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
-  const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
-  const openMultiAircraftModal = useAppStore((s) => s.openMultiAircraftModal);
-  const setLastError = useAppStore((s) => s.setLastError);
+  const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
+  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
 
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<PortfolioStatusFilter>('all');
-  const [sortBy, setSortBy] = useState<PortfolioSortKey>('route');
-  const [scrollRow, setScrollRow] = useState(0);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [editingFareRow, setEditingFareRow] = useState<PortfolioServiceRow | null>(null);
-  const [fareEditDollars, setFareEditDollars] = useState('');
-  const [fareEditCap, setFareEditCap] = useState('');
-  const seqRef = useRef(1);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [flightLineFilter, setFlightLineFilter] = useState<string>('ALL');
+  const [baseFilter, setBaseFilter] = useState<string>('ALL');
+  const [modelFilter, setModelFilter] = useState<string>('ALL');
+  const [coverageFilter, setCoverageFilter] = useState<CycleCoverageFilter>('all');
+  const [groupByFlightLine, setGroupByFlightLine] = useState<boolean>(false);
+  const [sortBy, setSortBy] = useState<PortfolioSortKey>('flightLine');
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
@@ -120,990 +108,734 @@ export function RoutesPortfolioScreen({
     world.planQueueRevision ?? 0,
   );
   const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
-  const submitMutation = useSubmitCommandBatchMutation(world.worldId);
 
   const airportById = useMemo(() => {
     const map = new Map<string, PublicAirportView>();
-    for (const ap of airportsQuery.data?.airports ?? []) {
-      map.set(ap.id, ap);
-    }
+    for (const ap of airportsQuery.data?.airports ?? []) map.set(ap.id, ap);
     return map;
   }, [airportsQuery.data?.airports]);
 
-  // Latest completed week's settled own per-service traffic & contribution (never forecast estimates)
-  const latestTrafficSummary = useMemo(
-    () => getLatestOwnServiceTraffic(reportsQuery.data?.weeklyReports ?? []),
-    [reportsQuery.data?.weeklyReports],
+  const aircraftTypeById = useMemo(() => {
+    const map = new Map<string, AircraftTypeFixture>();
+    for (const at of fleetQuery.data?.aircraftTypes ?? []) map.set(at.id, at);
+    return map;
+  }, [fleetQuery.data?.aircraftTypes]);
+
+  const pendingPlans = useMemo(
+    () => planProjectionQuery.data?.pendingPlans ?? [],
+    [planProjectionQuery.data?.pendingPlans],
+  );
+  const plannedFleet = useMemo(
+    () => planProjectionQuery.data?.plannedFleet ?? [],
+    [planProjectionQuery.data?.plannedFleet],
   );
 
-  const latestTrafficByServiceId = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        readonly loadFactorBps: number | null;
-        readonly legRevenueCents: string;
-        readonly legOperatingCostCents: string;
-        readonly legContributionCents: string;
-      }
-    >();
-    for (const entry of latestTrafficSummary.items) {
-      map.set(entry.serviceId, {
-        loadFactorBps: entry.loadFactorBps,
-        legRevenueCents: entry.legRevenueCents,
-        legOperatingCostCents: entry.legOperatingCostCents,
-        legContributionCents: entry.legContributionCents,
-      });
-    }
-    return map;
-  }, [latestTrafficSummary.items]);
-
-  const effectiveOwnNetwork = useMemo(
+  const effectiveServicesBundle = useMemo(
     () =>
       resolveEffectiveOwnServicesFromPlans({
         committedServices: routesQuery.data?.services ?? [],
         committedThroughServices: routesQuery.data?.throughServices ?? [],
-        pendingPlans: planProjectionQuery.data?.pendingPlans ?? [],
+        pendingPlans,
         airlineId: world.playerAirlineId,
       }),
     [
-      planProjectionQuery.data?.pendingPlans,
+      pendingPlans,
       routesQuery.data?.services,
       routesQuery.data?.throughServices,
       world.playerAirlineId,
     ],
   );
 
-  const aircraftSchedulesForCoverage = useMemo<
-    readonly AircraftScheduleSnapshotForCoverage[]
-  >(() => {
-    const pendingPlans = planProjectionQuery.data?.pendingPlans ?? [];
-    const fleet = (fleetQuery.data?.fleet ?? []).filter((ac) => ac.lifecycle !== 'sold');
-    const plannedFleet = planProjectionQuery.data?.plannedFleet ?? [];
-    const list: AircraftScheduleSnapshotForCoverage[] = [];
+  const effectiveTails = useMemo(
+    () =>
+      buildEffectiveTailSnapshots({
+        fleet: fleetQuery.data?.fleet ?? [],
+        plannedFleet,
+        aircraftTypesById: aircraftTypeById,
+        pendingRotationsByAircraftId: extractPendingRotationsByAircraftId(pendingPlans),
+        pendingBaseByAircraftId: extractPendingBaseByAircraftId(pendingPlans),
+      }),
+    [aircraftTypeById, fleetQuery.data?.fleet, pendingPlans, plannedFleet],
+  );
 
-    for (const ac of fleet) {
-      const pendingMatch = findPendingSchedulePlanForCommittedTail(ac.id, pendingPlans);
-      const latestRev =
-        ac.pendingRevisions[ac.pendingRevisions.length - 1] ?? ac.activeRevision;
-      const rotations = pendingMatch
-        ? pendingMatch.rotations
-        : (latestRev?.rotations ?? []);
-      list.push({
-        chipKey: ac.id,
-        kind: 'committed',
-        aircraftId: ac.id,
-        label: ac.id,
-        isQueued: Boolean(pendingMatch),
-        rotations,
-      });
+  const persistedFlightLines = useMemo(() => {
+    if (planProjectionQuery.data?.plannedFlightLines) {
+      return planProjectionQuery.data.plannedFlightLines;
     }
-
-    for (const pf of plannedFleet) {
-      list.push({
-        chipKey: `planned:${pf.planningKey}`,
-        kind: 'planned',
-        planningKey: pf.planningKey,
-        batchRef: pf.batchRef,
-        label: pf.batchRef,
-        isQueued: true,
-        rotations: pf.plannedScheduleRevision?.rotations ?? [],
-      });
-    }
-
-    return list;
+    return resolveEffectiveOwnFlightLinesFromPlans({
+      committedFlightLines: routesQuery.data?.flightLines ?? [],
+      pendingPlans,
+      airlineId: world.playerAirlineId,
+    });
   }, [
-    fleetQuery.data?.fleet,
-    planProjectionQuery.data?.pendingPlans,
-    planProjectionQuery.data?.plannedFleet,
+    pendingPlans,
+    planProjectionQuery.data?.plannedFlightLines,
+    routesQuery.data?.flightLines,
+    world.playerAirlineId,
   ]);
 
-  // Map contiguous leg pairs (svcA -> svcB) to intermediate dwell minutes from effective rotations
-  const throughDwellByLegChain = useMemo(() => {
-    const map = new Map<string, readonly number[]>();
-    const allRotations = aircraftSchedulesForCoverage.flatMap((snap) => snap.rotations);
-    for (const rot of allRotations) {
-      for (let start = 0; start < rot.legs.length; start += 1) {
-        const legIds: string[] = [];
-        const dwells: number[] = [];
-        for (let end = start; end < rot.legs.length; end += 1) {
-          const leg = rot.legs[end];
-          if (!leg) break;
-          legIds.push(leg.serviceId);
-          if (legIds.length >= 2) {
-            const key = legIds.join('|');
-            if (!map.has(key)) {
-              map.set(key, [...dwells]);
-            }
-          }
-          dwells.push(leg.dwellAfterArrivalMinutes);
-        }
+  const committedFlIdSet = useMemo(
+    () => new Set<string>((routesQuery.data?.flightLines ?? []).map((fl) => String(fl.id))),
+    [routesQuery.data?.flightLines],
+  );
+
+  const allFlightLines = useMemo(
+    () =>
+      synthesizeLegacyFlightLines({
+        persistedFlightLines,
+        tails: effectiveTails,
+        ownServices: effectiveServicesBundle.services,
+        airportById,
+        airlineId: world.playerAirlineId,
+        airlineName: world.player.name,
+      }),
+    [
+      airportById,
+      effectiveServicesBundle.services,
+      effectiveTails,
+      persistedFlightLines,
+      world.player.name,
+      world.playerAirlineId,
+    ],
+  );
+
+  const ownershipByFlId = useMemo(
+    () =>
+      resolveFlightLineCycleAssignments({
+        flightLines: allFlightLines,
+        tails: effectiveTails,
+        airportById,
+      }),
+    [airportById, allFlightLines, effectiveTails],
+  );
+
+  const latestTrafficSummary = useMemo(
+    () => getLatestOwnServiceTraffic(reportsQuery.data?.weeklyReports ?? []),
+    [reportsQuery.data?.weeklyReports],
+  );
+  const latestTrafficByServiceId = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        readonly loadFactorBps: number | null;
+        readonly legContributionCents: string;
       }
+    >();
+    for (const entry of latestTrafficSummary.items) {
+      map.set(entry.serviceId, {
+        loadFactorBps: entry.loadFactorBps,
+        legContributionCents: entry.legContributionCents,
+      });
     }
     return map;
-  }, [aircraftSchedulesForCoverage]);
+  }, [latestTrafficSummary.items]);
 
-  const rows: readonly PortfolioServiceRow[] = useMemo(() => {
-    const blockMinutesByServiceId = new Map<string, number>();
-    for (const svc of effectiveOwnNetwork.services) {
-      const orig = airportById.get(svc.originId);
-      const dest = airportById.get(svc.destinationId);
-      if (orig && dest) {
-        blockMinutesByServiceId.set(
-          svc.id,
-          estimateBlockMinutes(estimateDistanceMeters(orig, dest), 830),
-        );
+  // Expand every Flight Line into its individual single-leg flights
+  const allLegRows = useMemo<readonly SingleLegFlightRow[]>(() => {
+    const rows: SingleLegFlightRow[] = [];
+    for (const fl of allFlightLines) {
+      const acType = aircraftTypeById.get(fl.aircraftTypeId) ?? null;
+      const timings = computeFlightLineTimings({
+        stopAirportIds: fl.stopAirportIds,
+        aircraftType: acType,
+        airportById,
+        timeReference: fl.timeReference,
+        departureMinute: fl.departureMinute,
+        legDwellMinutes: fl.legDwellMinutes,
+        legFlightNumbers: fl.legFlightNumbers,
+        legServiceIds: fl.legServiceIds,
+        existingServices: effectiveServicesBundle.services,
+      });
+      const ownership = ownershipByFlId.get(fl.id);
+      const ownerByWeekday = ownership?.ownerByWeekday ?? {};
+      const assignedCount = ownership?.assignedCount ?? 0;
+      const unassignedCount = Math.max(0, fl.activeWeekdays.length - assignedCount);
+      const baseAp = airportById.get(fl.baseId);
+      const isQueuedOnly = !committedFlIdSet.has(String(fl.id));
+
+      for (const leg of timings.legs) {
+        const origAp = airportById.get(leg.originId);
+        const destAp = airportById.get(leg.destinationId);
+        const traffic = latestTrafficByServiceId.get(String(leg.serviceId));
+        rows.push({
+          rowKey: `${String(fl.id)}:${String(leg.legIndex)}:${String(leg.serviceId)}`,
+          flightLine: fl,
+          legIndex: leg.legIndex,
+          flightNumber: leg.flightNumber,
+          serviceId: String(leg.serviceId),
+          originId: leg.originId,
+          destinationId: leg.destinationId,
+          originIata: leg.originIata,
+          destinationIata: leg.destinationIata,
+          originCity: origAp?.city ?? leg.originIata,
+          destinationCity: destAp?.city ?? leg.destinationIata,
+          depTimeLabel: `${formatMinuteOfDayHHMM(leg.depDisplayMinuteOfDay)}${leg.depDayOffset > 0 ? `+${String(leg.depDayOffset)}` : ''}`,
+          arrTimeLabel: `${formatMinuteOfDayHHMM(leg.arrDisplayMinuteOfDay)}${leg.arrDayOffset > 0 ? `+${String(leg.arrDayOffset)}` : ''}`,
+          blockMinutes: leg.blockMinutes,
+          aircraftModelLabel: acType ? acType.name : fl.aircraftTypeId,
+          aircraftTypeId: fl.aircraftTypeId,
+          baseId: fl.baseId,
+          baseIata: baseAp?.iataCode ?? String(fl.baseId),
+          fareCents: leg.fareCents,
+          maxBoardedPassengers: leg.maxBoardedPassengers,
+          activeWeekdays: fl.activeWeekdays,
+          ownerByWeekday,
+          assignedCount,
+          unassignedCount,
+          isQueuedOnly,
+          loadFactorBps: traffic?.loadFactorBps ?? null,
+          lastWeekContributionCents: traffic?.legContributionCents ?? null,
+        });
       }
     }
-
-    const minTurnaroundByChipKey = new Map<string, number>();
-    const typeMap = new Map(
-      (fleetQuery.data?.aircraftTypes ?? []).map((at) => [at.id, at.turnaroundMinutes] as const),
-    );
-    for (const ac of fleetQuery.data?.fleet ?? []) {
-      minTurnaroundByChipKey.set(ac.id, typeMap.get(ac.typeId) ?? 30);
-    }
-    for (const pf of planProjectionQuery.data?.plannedFleet ?? []) {
-      minTurnaroundByChipKey.set(`planned:${pf.planningKey}`, typeMap.get(pf.typeId) ?? 30);
-    }
-
-    const coverageByServiceId = computeServicesSevenDayCoverage({
-      services: effectiveOwnNetwork.services,
-      aircraftSchedules: aircraftSchedulesForCoverage,
-      airportById,
-      blockMinutesByServiceId,
-      minTurnaroundByChipKey,
-    });
-
-    return effectiveOwnNetwork.services.map((svc) => {
-      const orig = airportById.get(svc.originId);
-      const dest = airportById.get(svc.destinationId);
-      const statusKind = svc.isQueuedOnly
-        ? 'queued'
-        : svc.lifecycle === 'active'
-          ? 'active'
-          : svc.lifecycle === 'discontinuing'
-            ? 'closing'
-            : 'discontinued';
-      const cov = coverageByServiceId.get(svc.id);
-      const dayCounts = cov?.dayCounts ?? [0, 0, 0, 0, 0, 0, 0];
-      const weeklyFrequency = cov?.totalWeeklyFrequency ?? 0;
-      const assignedChips = cov?.assignedAircraft ?? [];
-      const traffic = svc.isQueuedOnly ? null : (latestTrafficByServiceId.get(svc.id) ?? null);
-
-      return {
-        id: svc.id,
-        originId: svc.originId,
-        destinationId: svc.destinationId,
-        originIata: orig?.iataCode ?? svc.originId,
-        destinationIata: dest?.iataCode ?? svc.destinationId,
-        originCity: orig?.city ?? '',
-        destinationCity: dest?.city ?? '',
-        originUtcOffsetMinutes: orig?.utcOffsetMinutes ?? 0,
-        statusKind,
-        weeklyFrequency,
-        dayCounts,
-        assignedChips,
-        assignedLabels: assignedChips.map((c) => c.label),
-        fareCents: svc.fareCents,
-        maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
-        loadFactorBps: traffic ? traffic.loadFactorBps : null,
-        lastWeekRevenueCents: traffic ? traffic.legRevenueCents : null,
-        lastWeekCostCents: traffic ? traffic.legOperatingCostCents : null,
-        lastWeekContributionCents: traffic ? traffic.legContributionCents : null,
-        isQueuedOnly: svc.isQueuedOnly,
-        hasPendingUpdate: svc.hasPendingUpdate,
-      };
-    });
+    return rows;
   }, [
-    aircraftSchedulesForCoverage,
+    aircraftTypeById,
     airportById,
-    effectiveOwnNetwork.services,
-    fleetQuery.data?.aircraftTypes,
-    fleetQuery.data?.fleet,
+    allFlightLines,
+    committedFlIdSet,
+    effectiveServicesBundle.services,
     latestTrafficByServiceId,
-    planProjectionQuery.data?.plannedFleet,
+    ownershipByFlId,
   ]);
+
+  const distinctBases = useMemo(() => {
+    const ids = [...new Set(allFlightLines.map((fl) => fl.baseId))].sort(compareCodepoint);
+    return ids.map((id) => ({ id, iata: airportById.get(id)?.iataCode ?? String(id) }));
+  }, [airportById, allFlightLines]);
+
+  const distinctModels = useMemo(() => {
+    const ids = [...new Set(allFlightLines.map((fl) => fl.aircraftTypeId))].sort(compareCodepoint);
+    return ids.map((id) => {
+      const at = aircraftTypeById.get(id);
+      return { id, label: at ? at.name : id };
+    });
+  }, [aircraftTypeById, allFlightLines]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const subset = rows.filter((r) => {
-      if (statusFilter === 'active' && r.statusKind !== 'active') return false;
-      if (
-        statusFilter === 'unassigned' &&
-        !(
-          r.weeklyFrequency === 0 &&
-          (r.statusKind === 'active' || r.statusKind === 'queued')
-        )
-      ) {
-        return false;
+    const list = allLegRows.filter((row) => {
+      if (flightLineFilter !== 'ALL' && row.flightLine.id !== flightLineFilter) return false;
+      if (baseFilter !== 'ALL' && row.baseId !== baseFilter) return false;
+      if (modelFilter !== 'ALL' && row.aircraftTypeId !== modelFilter) return false;
+      if (coverageFilter === 'assigned' && row.assignedCount === 0) return false;
+      if (coverageFilter === 'unassigned' && row.unassignedCount === 0) return false;
+      if (q) {
+        const hay =
+          `${row.flightNumber} ${row.serviceId} ${row.flightLine.id} ${row.flightLine.flightNumberPrefix} ${row.originIata} ${row.destinationIata} ${row.originCity} ${row.destinationCity} ${row.aircraftModelLabel}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
-      if (statusFilter === 'queued' && r.statusKind !== 'queued') return false;
-      if (statusFilter === 'closing' && r.statusKind !== 'closing') return false;
-      if (statusFilter === 'discontinued' && r.statusKind !== 'discontinued') return false;
-      if (q.length === 0) return true;
-      return (
-        r.originIata.toLowerCase().includes(q) ||
-        r.destinationIata.toLowerCase().includes(q) ||
-        r.originCity.toLowerCase().includes(q) ||
-        r.destinationCity.toLowerCase().includes(q) ||
-        r.id.toLowerCase().includes(q) ||
-        r.assignedLabels.some((lbl) => lbl.toLowerCase().includes(q))
-      );
+      return true;
     });
 
-    const sorted = [...subset];
-    sorted.sort((a, b) => {
-      if (sortBy === 'frequency') {
-        return b.weeklyFrequency - a.weeklyFrequency || a.originIata.localeCompare(b.originIata);
-      }
-      if (sortBy === 'fare') {
-        const diff = parseDecimalBigInt(b.fareCents) - parseDecimalBigInt(a.fareCents);
-        if (diff !== 0n) return diff > 0n ? 1 : -1;
-      }
-      if (sortBy === 'loadFactor') {
-        return (b.loadFactorBps ?? -1) - (a.loadFactorBps ?? -1);
-      }
+    return [...list].sort((a, b) => {
+      if (sortBy === 'fare') return b.fareCents - a.fareCents;
+      if (sortBy === 'loadFactor') return (b.loadFactorBps ?? -1) - (a.loadFactorBps ?? -1);
       if (sortBy === 'contribution') {
-        if (a.lastWeekContributionCents === null && b.lastWeekContributionCents !== null) return 1;
-        if (a.lastWeekContributionCents !== null && b.lastWeekContributionCents === null) return -1;
-        if (a.lastWeekContributionCents !== null && b.lastWeekContributionCents !== null) {
-          const diff =
-            parseDecimalBigInt(b.lastWeekContributionCents) -
-            parseDecimalBigInt(a.lastWeekContributionCents);
-          if (diff !== 0n) return diff > 0n ? 1 : -1;
-        }
+        const ca = a.lastWeekContributionCents ? parseDecimalBigInt(a.lastWeekContributionCents) : -999_999_999_999n;
+        const cb = b.lastWeekContributionCents ? parseDecimalBigInt(b.lastWeekContributionCents) : -999_999_999_999n;
+        if (ca !== cb) return cb > ca ? 1 : -1;
       }
-      const routeA = `${a.originIata}-${a.destinationIata}`;
-      const routeB = `${b.originIata}-${b.destinationIata}`;
-      return routeA.localeCompare(routeB) || a.id.localeCompare(b.id);
+      const flCmp = compareCodepoint(a.flightLine.id, b.flightLine.id);
+      if (flCmp !== 0) return flCmp;
+      return a.legIndex - b.legIndex;
     });
-    return sorted;
-  }, [rows, search, sortBy, statusFilter]);
+  }, [allLegRows, baseFilter, coverageFilter, flightLineFilter, modelFilter, search, sortBy]);
 
-  const isVirtualized = filteredRows.length > PORTFOLIO_VIRTUALIZE_THRESHOLD;
-  const clampedScrollRow = Math.min(scrollRow, Math.max(0, filteredRows.length - 1));
-  const startIndex = isVirtualized ? Math.max(0, clampedScrollRow - PORTFOLIO_OVERSCAN_ROWS) : 0;
-  const endIndex = isVirtualized
-    ? Math.min(filteredRows.length, clampedScrollRow + PORTFOLIO_VISIBLE_ROWS + PORTFOLIO_OVERSCAN_ROWS)
-    : filteredRows.length;
-  const visibleRows = isVirtualized ? filteredRows.slice(startIndex, endIndex) : filteredRows;
-  const topSpacerHeight = isVirtualized ? startIndex * PORTFOLIO_ROW_HEIGHT_PX : 0;
-  const bottomSpacerHeight = isVirtualized
-    ? Math.max(0, (filteredRows.length - endIndex) * PORTFOLIO_ROW_HEIGHT_PX)
-    : 0;
-
-  const throughServices = effectiveOwnNetwork.throughServices;
-
-  const serviceById = useMemo(() => {
-    const map = new Map<string, { readonly originIata: string; readonly destinationIata: string }>();
-    for (const r of rows) {
-      map.set(r.id, { originIata: r.originIata, destinationIata: r.destinationIata });
-    }
-    return map;
-  }, [rows]);
-
-  const handleDiscontinueService = async (serviceId: ServiceId) => {
-    setLastError(null);
-    setNotice(null);
-    const seq = seqRef.current;
-    seqRef.current += 1;
-    const suffix = `${String(world.stateVersion)}-${String(seq)}`;
-    try {
-      const receipt = await submitMutation.mutateAsync({
-        id: asBatchId(`batch-cancel-svc-${suffix}`),
-        commands: [
-          {
-            id: asCommandId(`cmd-cancel-svc-${suffix}`),
-            worldId: world.worldId,
-            airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
-            command: {
-              kind: 'CancelService',
-              serviceId,
-              effectiveFromMinute:
-                (planProjectionQuery.data?.nextBoundaryMinute ?? world.simMinute + 10_080) + 10_080,
-            },
-          },
-        ],
-      });
-      setNotice(
-        t('fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
+  const groupedRows = useMemo(() => {
+    if (!groupByFlightLine) return null;
+    const groups = new Map<string, { readonly fl: FlightLineView; readonly rows: SingleLegFlightRow[] }>();
+    for (const row of filteredRows) {
+      const existing = groups.get(row.flightLine.id);
+      if (existing) {
+        existing.rows.push(row);
       } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+        groups.set(row.flightLine.id, { fl: row.flightLine, rows: [row] });
       }
     }
-  };
+    return [...groups.values()];
+  }, [filteredRows, groupByFlightLine]);
 
-  const handleDiscontinueThrough = async (throughServiceId: ThroughServiceId) => {
-    setLastError(null);
-    setNotice(null);
-    const seq = seqRef.current;
-    seqRef.current += 1;
-    const suffix = `${String(world.stateVersion)}-${String(seq)}`;
-    try {
-      const receipt = await submitMutation.mutateAsync({
-        id: asBatchId(`batch-cancel-thru-${suffix}`),
-        commands: [
-          {
-            id: asCommandId(`cmd-cancel-thru-${suffix}`),
-            worldId: world.worldId,
-            airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
-            command: {
-              kind: 'CancelThroughService',
-              throughServiceId,
-              effectiveFromMinute:
-                planProjectionQuery.data?.nextBoundaryMinute ?? world.simMinute + 10_080,
-            },
-          },
-        ],
-      });
-      setNotice(
-        t('fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
+  const activeThroughServices = useMemo(
+    () =>
+      effectiveServicesBundle.throughServices.filter((ts) => ts.lifecycle !== 'discontinued'),
+    [effectiveServicesBundle.throughServices],
+  );
 
-  const handleOpenInSchedule = (row?: PortfolioServiceRow) => {
-    if (row) {
-      openScheduleWithIntent({
-        source: 'routes_row',
-        serviceId: row.id,
-        pair: {
-          airportAId: row.originId,
-          airportBId: row.destinationId,
-          directionFilter: 'A_TO_B',
-        },
-        loopPattern: 'out_and_back',
-      });
-      return;
-    }
-    openScheduleWithIntent({
-      source: 'routes_header',
-    });
-  };
+  // KPI summary
+  const totalCycles = allFlightLines.reduce((acc, fl) => acc + fl.activeWeekdays.length, 0);
+  const assignedCycles = allFlightLines.reduce(
+    (acc, fl) => acc + (ownershipByFlId.get(fl.id)?.assignedCount ?? 0),
+    0,
+  );
+  const unassignedCycles = Math.max(0, totalCycles - assignedCycles);
 
-  const handleSelectAircraftChip = (
-    chip: ServiceAircraftAssignmentChip,
-    row: PortfolioServiceRow,
-  ) => {
-    const targetId =
-      chip.kind === 'planned' && chip.planningKey
-        ? `planned:${chip.planningKey}`
-        : (chip.aircraftId ?? '');
-    if (!targetId) return;
-    openScheduleWithIntent({
-      source: 'aircraft_chip',
-      assignmentMode: 'existing',
-      aircraftId: targetId,
-      plannedBaseOverrideId: null,
-      serviceId: row.id,
-      pair: {
-        airportAId: row.originId,
-        airportBId: row.destinationId,
-        directionFilter: 'A_TO_B',
-      },
-      loopPattern: 'out_and_back',
-    });
-  };
+  const renderLegRow = (row: SingleLegFlightRow) => {
+    const chainLabel = row.flightLine.stopAirportIds
+      .map((id) => airportById.get(id)?.iataCode ?? String(id))
+      .join('↔');
 
-  const handleOpenFareEditor = (row: PortfolioServiceRow) => {
-    setEditingFareRow(row);
-    setFareEditDollars((Number(row.fareCents) / 100).toFixed(2));
-    setFareEditCap(row.maxBoardedPassengers !== null ? String(row.maxBoardedPassengers) : '');
-  };
+    return (
+      <tr
+        key={row.rowKey}
+        data-testid={`routes-leg-row-${row.serviceId}`}
+        className="border-b border-[var(--border-subtle)]/60 hover:bg-[var(--bg-surface-hover)]/45"
+      >
+        {/* Flight Number & Parent Flight Line */}
+        <td className="px-3 py-2.5 align-top">
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-xs font-bold text-[var(--text-primary)]">
+              {row.flightNumber}
+            </span>
+            {row.isQueuedOnly && (
+              <StatusBadge tone="info" label={t('routes.status.queued')} />
+            )}
+          </div>
+          <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+            {row.flightLine.id} · {chainLabel}
+          </div>
+        </td>
 
-  const handleSubmitFareEdit = async () => {
-    if (!editingFareRow) return;
-    setLastError(null);
-    setNotice(null);
-    const parsedDollars = Number(fareEditDollars.trim());
-    if (!Number.isFinite(parsedDollars) || parsedDollars <= 0) {
-      setLastError({ code: 'INVALID_INPUT', message: t('pairModal.invalidFareInput') });
-      return;
-    }
-    const fareCents = Math.round(parsedDollars * 100);
-    const rawCap = fareEditCap.trim();
-    const nextCap =
-      rawCap.length === 0 ? null : Math.max(1, Math.trunc(Number(rawCap)));
-    if (rawCap.length > 0 && (!Number.isFinite(Number(rawCap)) || Number(rawCap) < 1)) {
-      setLastError({ code: 'INVALID_INPUT', message: t('pairModal.invalidFareInput') });
-      return;
-    }
+        {/* Origin -> Dest */}
+        <td className="px-3 py-2.5 align-top">
+          <div className="text-xs font-semibold text-[var(--text-primary)]">
+            {row.originIata} → {row.destinationIata}
+          </div>
+          <div className="text-[10px] text-[var(--text-secondary)]">
+            {row.originCity} → {row.destinationCity}
+          </div>
+        </td>
 
-    const seq = seqRef.current;
-    seqRef.current += 1;
-    const suffix = `fare-${String(world.stateVersion)}-${String(seq)}`;
-    try {
-      const receipt = await submitMutation.mutateAsync({
-        batch: {
-          id: asBatchId(`batch-${suffix}`),
-          commands: [
-            {
-              id: asCommandId(`cmd-${suffix}`),
-              worldId: world.worldId,
-              airlineId: world.playerAirlineId,
-              expectedVersion: world.stateVersion,
-              command: {
-                kind: 'UpsertService',
-                serviceId: editingFareRow.id,
-                originId: asAirportId(editingFareRow.originId),
-                destinationId: asAirportId(editingFareRow.destinationId),
-                fareCents,
-                ...(nextCap !== null
-                  ? { maxBoardedPassengers: nextCap }
-                  : editingFareRow.maxBoardedPassengers !== null
-                    ? { maxBoardedPassengers: null }
-                    : {}),
-              },
-            },
-          ],
-        },
-        expectedQueueRevision: world.planQueueRevision ?? 0,
-      });
-      setEditingFareRow(null);
-      setNotice(
-        t('fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
+        {/* Local Dep -> Arr (+d) */}
+        <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
+          <div>
+            {row.depTimeLabel} → {row.arrTimeLabel}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)]">
+            {formatDurationMinutes(row.blockMinutes)} ·{' '}
+            {row.flightLine.timeReference === 'utc' ? 'UTC' : row.baseIata}
+          </div>
+        </td>
 
-  const resetScroll = () => {
-    setScrollRow(0);
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop = 0;
-    }
+        {/* Aircraft Model */}
+        <td className="px-3 py-2.5 align-top text-xs text-[var(--text-secondary)]">
+          <div className="max-w-[140px] truncate font-medium text-[var(--text-primary)]">
+            {row.aircraftModelLabel}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)]">
+            {t('flightLine.baseBadge', { base: row.baseIata })}
+          </div>
+        </td>
+
+        {/* Fare & Pax Cap */}
+        <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
+          <div>{formatUsdCents(BigInt(row.fareCents), locale)}</div>
+          {row.maxBoardedPassengers !== null && (
+            <div className="text-[10px] text-[#FDE68A]">
+              {t('flightLine.capShort', { pax: row.maxBoardedPassengers })}
+            </div>
+          )}
+        </td>
+
+        {/* Mon..Sun 7-Cycle Tail-Assignment Strip */}
+        <td className="px-3 py-2.5 align-top">
+          <div
+            data-testid={`routes-cycle-strip-${row.serviceId}`}
+            className="flex flex-wrap items-center gap-1"
+          >
+            {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
+              const isActive = row.activeWeekdays.includes(dayIdx);
+              if (!isActive) {
+                return (
+                  <span
+                    key={dayKey}
+                    title={`${t(`schedule.weekdays.${dayKey}`)}: —`}
+                    className="inline-flex h-6 w-7 items-center justify-center rounded border border-[var(--border-subtle)]/35 bg-[var(--bg-canvas)]/30 text-[10px] text-[var(--text-muted)] opacity-45"
+                  >
+                    —
+                  </span>
+                );
+              }
+              const owner = row.ownerByWeekday[dayIdx] ?? null;
+              if (owner) {
+                return (
+                  <button
+                    key={dayKey}
+                    type="button"
+                    title={`${t(`schedule.weekdays.${dayKey}`)}: ${owner.label}`}
+                    onClick={() => { openTailSchedule(owner.tailKey); }}
+                    className={`inline-flex h-6 min-w-[2.1rem] flex-col items-center justify-center rounded border px-1 text-[9px] font-semibold leading-tight transition hover:brightness-110 ${
+                      owner.kind === 'planned'
+                        ? 'border-dashed border-[#38BDF8] bg-[#0EA5E9]/20 text-[#BAE6FD]'
+                        : 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#BFDBFE]'
+                    }`}
+                  >
+                    <span>{t(`schedule.weekdays.${dayKey}`)}</span>
+                    <span className="max-w-[3.2rem] truncate text-[8px] opacity-85">
+                      {owner.label.replace(/^AC_/, '')}
+                    </span>
+                  </button>
+                );
+              }
+              return (
+                <button
+                  key={dayKey}
+                  type="button"
+                  title={`${t(`schedule.weekdays.${dayKey}`)}: ${t('flightLine.noPlaneShort')}`}
+                  onClick={() => { openFlightLineEditor({
+                      flightLineId: row.flightLine.id,
+                      initialStep: 4,
+                    }); }
+                  }
+                  className="inline-flex h-6 w-7 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[9px] font-semibold leading-tight text-[#FDE68A] hover:bg-[#F59E0B]/20"
+                >
+                  <span>{t(`schedule.weekdays.${dayKey}`)}</span>
+                  <span className="text-[8px]">○</span>
+                </button>
+              );
+            })}
+          </div>
+        </td>
+
+        {/* Load Factor & Settled Contribution */}
+        <td className="px-3 py-2.5 align-top text-right font-mono text-xs">
+          <div className="text-[var(--text-primary)]">
+            {row.loadFactorBps !== null ? formatBpsPercent(row.loadFactorBps, locale) : '—'}
+          </div>
+          <div
+            className={`text-[10px] ${
+              row.lastWeekContributionCents &&
+              parseDecimalBigInt(row.lastWeekContributionCents) < 0n
+                ? 'text-[#FCA5A5]'
+                : 'text-[#6EE7B7]'
+            }`}
+          >
+            {row.lastWeekContributionCents
+              ? formatDecimalCentsString(row.lastWeekContributionCents, locale)
+              : '—'}
+          </div>
+        </td>
+
+        {/* Whole-Flight-Line Actions */}
+        <td className="px-3 py-2.5 align-top text-right">
+          <div className="flex flex-wrap justify-end gap-1.5">
+            <button
+              type="button"
+              data-testid={`route-edit-fl-${row.serviceId}`}
+              onClick={() => { openFlightLineEditor({
+                  flightLineId: row.flightLine.id,
+                  initialStep: 1,
+                }); }
+              }
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {t('actions.edit')}
+            </button>
+            <button
+              type="button"
+              data-testid={`route-assign-fl-${row.serviceId}`}
+              onClick={() => { openFlightLineEditor({
+                  flightLineId: row.flightLine.id,
+                  initialStep: 4,
+                }); }
+              }
+              className="rounded-lg border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
+            >
+              {t('flightLine.assignPlanesAction')}
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
   };
 
   return (
-    <div className="space-y-4" data-testid="routes-portfolio-screen">
-      {notice && (
-        <div
-          data-testid="routes-portfolio-notice"
-          className="rounded-[5px] border border-[var(--status-positive)]/55 bg-[var(--status-positive)]/14 px-3 py-2 text-xs text-[#A7DFBF]"
-        >
-          {notice}
+    <div data-testid="routes-portfolio-screen" className="mx-auto max-w-7xl space-y-4">
+      {/* Header & KPI Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-[var(--text-primary)]">{t('routes.title')}</h2>
+          <p className="text-xs text-[var(--text-secondary)]">
+            {t('flightLine.routesSubtitle', {
+              lines: allFlightLines.length,
+              legs: allLegRows.length,
+              assigned: assignedCycles,
+              unassigned: unassignedCycles,
+            })}
+          </p>
         </div>
-      )}
+        <div className="flex flex-wrap items-center gap-2">
+          {pendingPlans.length > 0 && onOpenQueuedPlans && (
+            <button
+              type="button"
+              onClick={onOpenQueuedPlans}
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+            >
+              {t('queuedPlans.openButton', { count: pendingPlans.length })}
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="routes-create-flight-line-btn"
+            onClick={() => { openFlightLineEditor({ flightLineId: null, initialStep: 1 }); }}
+            className="at-accent-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold transition"
+          >
+            + {t('flightLine.createFlightLineButton')}
+          </button>
+        </div>
+      </div>
 
-      <PanelCard
-        title={t('routesPortfolio.title', { count: filteredRows.length })}
-        actions={
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <input
-              type="search"
-              data-testid="routes-portfolio-search"
-              aria-label={t('routesPortfolio.searchLabel')}
-              placeholder={t('routesPortfolio.searchPlaceholder')}
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                resetScroll();
-              }}
-              className="w-48 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]"
-            />
-            <select
-              data-testid="routes-portfolio-status-filter"
-              aria-label={t('routesPortfolio.statusFilterLabel')}
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value as PortfolioStatusFilter);
-                resetScroll();
-              }}
-              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
-            >
-              <option value="all">{t('routesPortfolio.filterAll')}</option>
-              <option value="active">{t('routesPortfolio.filterActive')}</option>
-              <option value="unassigned">{t('routesPortfolio.filterUnassigned')}</option>
-              <option value="queued">{t('routesPortfolio.filterQueued')}</option>
-              <option value="closing">{t('routesPortfolio.filterClosing')}</option>
-              <option value="discontinued">{t('routesPortfolio.filterDiscontinued')}</option>
-            </select>
-            <select
-              data-testid="routes-portfolio-sort"
-              aria-label={t('routesPortfolio.sortLabel')}
-              value={sortBy}
-              onChange={(e) => {
-                setSortBy(e.target.value as PortfolioSortKey);
-                resetScroll();
-              }}
-              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
-            >
-              <option value="route">{t('routesPortfolio.sortRoute')}</option>
-              <option value="frequency">{t('routesPortfolio.sortFrequency')}</option>
-              <option value="fare">{t('routesPortfolio.sortFare')}</option>
-              <option value="loadFactor">{t('routesPortfolio.sortLoadFactor')}</option>
-              <option value="contribution">{t('routesPortfolio.sortContribution')}</option>
-            </select>
-            <button
-              type="button"
-              data-testid="routes-create-commercial-btn"
-              onClick={() => {
-                openCreateServiceModal();
-              }}
-              className="at-accent-outline rounded-[4px] border px-3 py-1 text-xs font-semibold transition"
-            >
-              {t('routesPortfolio.createCommercialRouteAction')}
-            </button>
-            <button
-              type="button"
-              data-testid="routes-open-schedule-btn"
-              onClick={() => {
-                handleOpenInSchedule();
-              }}
-              className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition"
-            >
-              {t('routesPortfolio.createInScheduleAction')}
-            </button>
+      {/* Filters & Grouping Bar */}
+      <PanelCard>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="search"
+            data-testid="routes-search-input"
+            value={search}
+            onChange={(e) => { setSearch(e.target.value); }}
+            placeholder={t('flightLine.routesSearchPlaceholder')}
+            className="min-w-[180px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+          />
+
+          <select
+            data-testid="routes-filter-flightline"
+            value={flightLineFilter}
+            onChange={(e) => { setFlightLineFilter(e.target.value); }}
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+          >
+            <option value="ALL">{t('flightLine.filterAllFlightLines')}</option>
+            {allFlightLines.map((fl) => (
+              <option key={fl.id} value={fl.id}>
+                {fl.flightNumberPrefix} ({fl.id})
+              </option>
+            ))}
+          </select>
+
+          <select
+            data-testid="routes-filter-base"
+            value={baseFilter}
+            onChange={(e) => { setBaseFilter(e.target.value); }}
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+          >
+            <option value="ALL">{t('flightLine.filterAllBases')}</option>
+            {distinctBases.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.iata}
+              </option>
+            ))}
+          </select>
+
+          <select
+            data-testid="routes-filter-model"
+            value={modelFilter}
+            onChange={(e) => { setModelFilter(e.target.value); }}
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+          >
+            <option value="ALL">{t('flightLine.filterAllModels')}</option>
+            {distinctModels.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+
+          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+            {(['all', 'assigned', 'unassigned'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                data-testid={`routes-coverage-filter-${mode}`}
+                onClick={() => { setCoverageFilter(mode); }}
+                className={`rounded-md px-2 py-1 font-medium ${
+                  coverageFilter === mode
+                    ? 'bg-[var(--accent)] text-white'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {t(`flightLine.coverageFilter.${mode}`)}
+              </button>
+            ))}
           </div>
-        }
-      >
-        <p className="mb-2.5 text-[11px] text-[var(--text-secondary)]">
-          {t('routesPortfolio.lastWeekSummaryNote')}
-        </p>
 
+          <select
+            data-testid="routes-sort-select"
+            value={sortBy}
+            onChange={(e) => { setSortBy(e.target.value as PortfolioSortKey); }}
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+          >
+            <option value="flightLine">{t('flightLine.sortFlightLine')}</option>
+            <option value="fare">{t('routes.sort.fare')}</option>
+            <option value="loadFactor">{t('routes.sort.loadFactor')}</option>
+            <option value="contribution">{t('routes.sort.contribution')}</option>
+          </select>
+
+          <label className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              data-testid="routes-group-by-fl-toggle"
+              checked={groupByFlightLine}
+              onChange={(e) => { setGroupByFlightLine(e.target.checked); }}
+            />
+            <span>{t('flightLine.groupByFlightLine')}</span>
+          </label>
+        </div>
+      </PanelCard>
+
+      {/* Main Single-Leg Flights Table */}
+      <PanelCard>
         {filteredRows.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 py-2" data-testid="routes-portfolio-empty">
-            <p className="text-sm text-[var(--text-secondary)]">{t('routes.noServices')}</p>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  openCreateServiceModal();
-                }}
-                className="at-accent-btn rounded-[4px] px-3 py-1.5 text-xs font-semibold"
-              >
-                {t('routesPortfolio.createCommercialRouteAction')}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  handleOpenInSchedule();
-                }}
-                className="at-accent-outline rounded-[4px] border px-3 py-1.5 text-xs font-semibold"
-              >
-                {t('routesPortfolio.createInScheduleAction')}
-              </button>
+          <div className="py-10 text-center space-y-2">
+            <div className="text-sm font-semibold text-[var(--text-primary)]">
+              {allLegRows.length === 0
+                ? t('flightLine.emptyRoutesTitle')
+                : t('flightLine.noMatchingRoutesTitle')}
             </div>
+            <p className="text-xs text-[var(--text-secondary)]">
+              {t('flightLine.emptyRoutesBody')}
+            </p>
+            {allLegRows.length === 0 && (
+              <button
+                type="button"
+                onClick={() => { openFlightLineEditor({ flightLineId: null, initialStep: 1 }); }}
+                className="at-accent-btn mt-2 rounded-lg px-4 py-1.5 text-xs font-semibold"
+              >
+                + {t('flightLine.createFlightLineButton')}
+              </button>
+            )}
+          </div>
+        ) : groupByFlightLine && groupedRows ? (
+          <div className="space-y-4">
+            {groupedRows.map(({ fl, rows }) => {
+              const chain = fl.stopAirportIds
+                .map((id) => airportById.get(id)?.iataCode ?? String(id))
+                .join(' ↔ ');
+              const own = ownershipByFlId.get(fl.id);
+              return (
+                <div
+                  key={fl.id}
+                  data-testid={`routes-fl-group-${fl.id}`}
+                  className="overflow-hidden rounded-xl border border-[var(--border-subtle)]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono font-bold text-[var(--text-primary)]">
+                        {fl.flightNumberPrefix} ({fl.id})
+                      </span>
+                      <span className="text-[var(--text-secondary)]">{chain}</span>
+                      <StatusBadge
+                        tone={(own?.unassignedWeekdays.length ?? 0) > 0 ? 'warning' : 'success'}
+                        label={`${String(own?.assignedCount ?? 0)}/${String(fl.activeWeekdays.length)} ${t('flightLine.cyclesAssignedShort')}`}
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => { openFlightLineEditor({ flightLineId: fl.id, initialStep: 1 }); }}
+                        className="rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--bg-surface-hover)]"
+                      >
+                        {t('actions.edit')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { openFlightLineEditor({ flightLineId: fl.id, initialStep: 4 }); }}
+                        className="rounded border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold"
+                      >
+                        {t('flightLine.assignPlanesAction')}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[820px] text-left text-xs">
+                      <tbody>{rows.map(renderLegRow)}</tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
-          <div
-            ref={scrollContainerRef}
-            onScroll={(e) => {
-              if (!isVirtualized) return;
-              const nextRow = Math.floor(e.currentTarget.scrollTop / PORTFOLIO_ROW_HEIGHT_PX);
-              setScrollRow((prev) => (prev === nextRow ? prev : nextRow));
-            }}
-            className={`overflow-x-auto ${isVirtualized ? 'max-h-[540px] overflow-y-auto' : ''}`}
-          >
-            <table className="w-full text-left text-xs" data-testid="existing-services-table">
-              <thead className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[860px] text-left text-xs">
+              <thead className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 text-[11px] text-[var(--text-muted)]">
                 <tr>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colRoute')}</th>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colStatus')}</th>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colFrequency')}</th>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colAircraft')}</th>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colFare')}</th>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colLoadFactor')}</th>
-                  <th className="py-2 pr-3">{t('routesPortfolio.colContribution')}</th>
-                  <th className="py-2">{t('fleet.colAction')}</th>
+                  <th className="px-3 py-2">{t('flightLine.colFlightNumber')}</th>
+                  <th className="px-3 py-2">{t('flightLine.colLeg')}</th>
+                  <th className="px-3 py-2">{t('flightLine.colSchedule')}</th>
+                  <th className="px-3 py-2">{t('flightLine.colModel')}</th>
+                  <th className="px-3 py-2">{t('flightLine.colFare')}</th>
+                  <th className="px-3 py-2">{t('flightLine.colWeeklyCycles')}</th>
+                  <th className="px-3 py-2 text-right">{t('flightLine.colPerformance')}</th>
+                  <th className="px-3 py-2 text-right">{t('flightLine.colActions')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)]/70">
-                {topSpacerHeight > 0 && (
-                  <tr aria-hidden="true" className="border-0">
-                    <td colSpan={8} className="border-0 p-0" style={{ height: topSpacerHeight }} />
-                  </tr>
-                )}
-                {visibleRows.map((row) => {
-                  const contribBig =
-                    row.lastWeekContributionCents !== null
-                      ? parseDecimalBigInt(row.lastWeekContributionCents)
-                      : null;
-                  const contribClass =
-                    contribBig === null
-                      ? 'text-[var(--text-secondary)]'
-                      : contribBig > 0n
-                        ? 'text-[var(--status-positive)]'
-                        : contribBig < 0n
-                          ? 'text-[var(--status-negative)]'
-                          : 'text-[var(--text-primary)]';
-
-                  return (
-                    <tr key={row.id} data-testid={`portfolio-service-row-${row.id}`}>
-                      <td className="py-2 pr-3">
-                        <div className="flex items-center gap-1.5 font-mono font-semibold text-[var(--text-primary)]">
-                          <span className="text-[var(--accent)]">{row.originIata}</span>
-                          <span className="text-[var(--text-secondary)]">→</span>
-                          <span>{row.destinationIata}</span>
-                        </div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">
-                          {row.originCity && row.destinationCity
-                            ? `${row.originCity} → ${row.destinationCity} · `
-                            : ''}
-                          <span className="font-mono">{row.id}</span>
-                        </div>
-                      </td>
-                      <td className="py-2 pr-3">
-                        <div className="flex flex-wrap items-center gap-1">
-                          {row.weeklyFrequency === 0 &&
-                          (row.statusKind === 'active' || row.statusKind === 'queued') ? (
-                            <span data-testid={`portfolio-unassigned-badge-${row.id}`}>
-                              <StatusBadge
-                                tone="warning"
-                                label={t('routesPortfolio.statusUnassignedZero')}
-                              />
-                            </span>
-                          ) : (
-                            <StatusBadge
-                              tone={
-                                row.statusKind === 'active'
-                                  ? 'success'
-                                  : row.statusKind === 'queued'
-                                    ? 'info'
-                                    : row.statusKind === 'closing'
-                                      ? 'warning'
-                                      : 'neutral'
-                              }
-                              label={
-                                row.statusKind === 'queued'
-                                  ? t('routesPortfolio.statusQueued')
-                                  : row.statusKind === 'closing'
-                                    ? t('routesPortfolio.statusClosing')
-                                    : row.statusKind === 'active'
-                                      ? t('lifecycle.active')
-                                      : t('lifecycle.discontinued')
-                              }
-                            />
-                          )}
-                          {row.isQueuedOnly && row.weeklyFrequency === 0 && (
-                            <StatusBadge
-                              tone="info"
-                              label={t('routesPortfolio.statusQueued')}
-                            />
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-2 pr-3">
-                        <RouteCoverageStrip
-                          serviceId={row.id}
-                          dayCounts={row.dayCounts}
-                          totalWeeklyFrequency={row.weeklyFrequency}
-                          originUtcOffsetMinutes={row.originUtcOffsetMinutes}
-                          testIdPrefix="portfolio-coverage"
-                        />
-                      </td>
-                      <td className="py-2 pr-3">
-                        <AssignedAircraftChips
-                          serviceId={row.id}
-                          chips={row.assignedChips}
-                          onSelectChip={(chip) => {
-                            handleSelectAircraftChip(chip, row);
-                          }}
-                        />
-                      </td>
-                      <td className="py-2 pr-3 font-mono text-[var(--text-primary)] tabular-nums">
-                        <div>{formatDecimalCentsString(row.fareCents, locale)}</div>
-                        {row.maxBoardedPassengers !== null && (
-                          <span className="text-[11px] text-[var(--status-warning)]">
-                            {t('routes.serviceCapBadge', { cap: row.maxBoardedPassengers })}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 pr-3 font-mono text-[var(--text-primary)] tabular-nums">
-                        {formatBpsPercent(row.loadFactorBps, locale)}
-                      </td>
-                      <td
-                        className={`py-2 pr-3 font-mono tabular-nums ${contribClass}`}
-                        data-testid={`portfolio-contrib-${row.id}`}
-                      >
-                        <div className="font-semibold">
-                          {row.lastWeekContributionCents !== null
-                            ? formatDecimalCentsString(row.lastWeekContributionCents, locale)
-                            : t('routesPortfolio.contributionUnavailable')}
-                        </div>
-                        {row.lastWeekRevenueCents !== null && row.lastWeekCostCents !== null && (
-                          <div className="text-[10px] text-[var(--text-secondary)]">
-                            {t('routesPortfolio.revCostInline', {
-                              rev: formatDecimalCentsString(row.lastWeekRevenueCents, locale),
-                              cost: formatDecimalCentsString(row.lastWeekCostCents, locale),
-                            })}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2">
-                        <div className="flex flex-wrap gap-1.5">
-                          {(row.statusKind === 'active' || row.statusKind === 'queued') && (
-                            <>
-                              <button
-                                type="button"
-                                data-testid={`portfolio-assign-aircraft-btn-${row.id}`}
-                                onClick={() => {
-                                  openMultiAircraftModal({
-                                    stopAirportIds: [
-                                      asAirportId(row.originId),
-                                      asAirportId(row.destinationId),
-                                    ],
-                                    loopPattern: 'out_and_back',
-                                  });
-                                }}
-                                className="at-accent-btn rounded-[4px] px-2 py-1 text-xs font-semibold"
-                              >
-                                {t('routesPortfolio.assignAircraftAction')}
-                              </button>
-                              <button
-                                type="button"
-                                data-testid={`portfolio-edit-fare-btn-${row.id}`}
-                                onClick={() => {
-                                  handleOpenFareEditor(row);
-                                }}
-                                className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-                              >
-                                {t('routesPortfolio.editFaresAction')}
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            data-testid={`portfolio-open-schedule-btn-${row.id}`}
-                            onClick={() => {
-                              handleOpenInSchedule(row);
-                            }}
-                            className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-medium"
-                          >
-                            {t('routesPortfolio.editInScheduleAction')}
-                          </button>
-                          {row.isQueuedOnly && onOpenQueuedPlans ? (
-                            <button
-                              type="button"
-                              onClick={onOpenQueuedPlans}
-                              className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-                            >
-                              {t('hud.queuedPlansButton')}
-                            </button>
-                          ) : (
-                            row.statusKind === 'active' && (
-                              <button
-                                type="button"
-                                disabled={submitMutation.isPending}
-                                onClick={() => {
-                                  void handleDiscontinueService(row.id);
-                                }}
-                                className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-2 py-1 text-xs text-[#F4B6B6] hover:bg-[var(--status-negative)]/22 disabled:opacity-50"
-                              >
-                                {t('routes.cancelServiceAction')}
-                              </button>
-                            )
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {bottomSpacerHeight > 0 && (
-                  <tr aria-hidden="true" className="border-0">
-                    <td colSpan={8} className="border-0 p-0" style={{ height: bottomSpacerHeight }} />
-                  </tr>
-                )}
-              </tbody>
+              <tbody>{filteredRows.map(renderLegRow)}</tbody>
             </table>
           </div>
         )}
       </PanelCard>
 
-      <PanelCard title={`${t('routes.existingThroughTitle')} (${String(throughServices.length)})`}>
-        {throughServices.length === 0 ? (
-          <p className="text-xs text-[var(--text-secondary)]">{t('routes.noThroughServices')}</p>
-        ) : (
-          <ul className="space-y-2 text-xs" data-testid="existing-through-list">
-            {throughServices.map((ts) => {
-              const legsText = ts.legServiceIds
-                .map((legId) => {
-                  const leg = serviceById.get(legId);
-                  return leg ? `${leg.originIata}→${leg.destinationIata}` : legId;
-                })
-                .join(' · ');
-              const dwells = throughDwellByLegChain.get(ts.legServiceIds.join('|'));
-              const dwellText =
-                dwells && dwells.length > 0
-                  ? dwells.map((d) => `${String(d)}m`).join(' / ')
-                  : t('routesPortfolio.throughDwellUnknown');
-
+      {/* Marketed Through-Flights (3+ stop Flight Lines) */}
+      {activeThroughServices.length > 0 && (
+        <PanelCard title={t('flightLine.marketedThroughFlightsTitle')}>
+          <div className="space-y-2">
+            {activeThroughServices.map((ts) => {
+              const parentFl = allFlightLines.find((fl) =>
+                ts.legServiceIds.every((sid) => fl.legServiceIds.includes(sid)),
+              );
+              const firstSvc = effectiveServicesBundle.services.find(
+                (s) => s.id === ts.legServiceIds[0],
+              );
+              const lastSvc = effectiveServicesBundle.services.find(
+                (s) => s.id === ts.legServiceIds[ts.legServiceIds.length - 1],
+              );
+              const origIata = firstSvc
+                ? (airportById.get(firstSvc.originId)?.iataCode ?? String(firstSvc.originId))
+                : '—';
+              const destIata = lastSvc
+                ? (airportById.get(lastSvc.destinationId)?.iataCode ?? String(lastSvc.destinationId))
+                : '—';
               return (
-                <li
+                <div
                   key={ts.id}
-                  data-testid={`portfolio-through-row-${ts.id}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2"
+                  data-testid={`routes-through-row-${ts.id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-2 text-xs"
                 >
-                  <div className="space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-[var(--text-primary)]">
-                        {legsText}
-                      </span>
-                      <StatusBadge
-                        tone={
-                          ts.lifecycle === 'active'
-                            ? 'success'
-                            : ts.lifecycle === 'discontinuing'
-                              ? 'warning'
-                              : 'neutral'
-                        }
-                        label={t(`lifecycle.${ts.lifecycle}`)}
-                      />
-                      <span className="rounded-[3px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                        {t('routesPortfolio.throughDwellInline', { dwell: dwellText })}
-                      </span>
-                    </div>
-                    <div className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
-                      {ts.id} · {ts.legServiceIds.join(' → ')} ·{' '}
-                      {formatDecimalCentsString(ts.fareCents, locale)}
-                    </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-bold text-[var(--text-primary)]">{ts.id}</span>
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {origIata} → {destIata}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      ({ts.legServiceIds.length} {t('flightLine.legsShort')})
+                    </span>
+                    <StatusBadge
+                      tone="success"
+                      label={formatDecimalCentsString(ts.fareCents, locale)}
+                    />
                   </div>
-                  {ts.lifecycle === 'active' && (
+                  {parentFl && (
                     <button
                       type="button"
-                      disabled={submitMutation.isPending}
-                      onClick={() => {
-                        void handleDiscontinueThrough(ts.id);
-                      }}
-                      className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-2.5 py-1 text-xs text-[#F4B6B6] hover:bg-[var(--status-negative)]/22 disabled:opacity-50"
+                      onClick={() => { openFlightLineEditor({ flightLineId: parentFl.id, initialStep: 3 }); }
+                      }
+                      className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
                     >
-                      {t('routes.cancelThroughAction')}
+                      {t('flightLine.editParentFlightLine')}
                     </button>
                   )}
-                </li>
+                </div>
               );
             })}
-          </ul>
-        )}
-      </PanelCard>
-      {editingFareRow && (
-        <GameDialog
-          open
-          titleId="portfolio-fare-dialog-title"
-          testId="portfolio-fare-dialog"
-          maxWidthClass="max-w-md"
-          onClose={() => {
-            setEditingFareRow(null);
-          }}
-        >
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
-            <div>
-              <h2
-                id="portfolio-fare-dialog-title"
-                className="text-sm font-semibold text-[var(--text-primary)]"
-              >
-                {t('routesPortfolio.editFareDialogTitle', {
-                  origin: editingFareRow.originIata,
-                  destination: editingFareRow.destinationIata,
-                })}
-              </h2>
-              <p className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                {editingFareRow.id}
-              </p>
-            </div>
-            <button
-              type="button"
-              aria-label={t('saves.closeAction')}
-              onClick={() => {
-                setEditingFareRow(null);
-              }}
-              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            >
-              ✕
-            </button>
           </div>
-          <div className="space-y-3 px-5 py-4 text-xs">
-            <div>
-              <label
-                htmlFor="portfolio-fare-edit-input"
-                className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
-              >
-                {t('routesPortfolio.colFare')} ($)
-              </label>
-              <input
-                id="portfolio-fare-edit-input"
-                data-testid="portfolio-fare-edit-input"
-                type="text"
-                inputMode="decimal"
-                value={fareEditDollars}
-                onChange={(e) => {
-                  setFareEditDollars(e.target.value);
-                }}
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] tabular-nums"
-              />
-            </div>
-            <div>
-              <label
-                htmlFor="portfolio-cap-edit-input"
-                className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]"
-              >
-                {t('createService.boardingCapPlaceholder')}
-              </label>
-              <input
-                id="portfolio-cap-edit-input"
-                data-testid="portfolio-cap-edit-input"
-                type="number"
-                min={1}
-                step={1}
-                value={fareEditCap}
-                onChange={(e) => {
-                  setFareEditCap(e.target.value);
-                }}
-                placeholder={t('routesPortfolio.uncappedPlaceholder')}
-                className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] tabular-nums"
-              />
-            </div>
-          </div>
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
-            <button
-              type="button"
-              onClick={() => {
-                setEditingFareRow(null);
-              }}
-              className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
-            >
-              {t('saves.cancelAction')}
-            </button>
-            <button
-              type="button"
-              data-testid="portfolio-fare-save-btn"
-              disabled={submitMutation.isPending}
-              onClick={() => {
-                void handleSubmitFareEdit();
-              }}
-              className="at-accent-btn rounded-[5px] px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
-            >
-              {t('pairModal.queueFareAction')}
-            </button>
-          </div>
-        </GameDialog>
+        </PanelCard>
       )}
+
+      {/* Subtle week boundary reference */}
+      <div className="text-right text-[10px] text-[var(--text-muted)]">
+        {t('flightLine.weekHorizonNote', {
+          week: Math.floor(world.simMinute / MINUTES_PER_WEEK) + 1,
+        })}
+      </div>
     </div>
   );
 }

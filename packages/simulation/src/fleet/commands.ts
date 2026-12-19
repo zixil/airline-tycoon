@@ -20,6 +20,8 @@ import {
   type CommandBatch,
   type CommandEnvelope,
   type CommandId,
+  type FlightLineId,
+  type FlightLineTemplate,
   type RotationTemplate,
   type ScheduleRevision,
   type SimMinute,
@@ -55,6 +57,7 @@ import {
   type AircraftRetirementEvent,
   type AircraftScheduleState,
   type AircraftState,
+  type FlightLineState,
   type QueuedSimulationEvent,
   type ScheduledLegState,
   type WorldState,
@@ -2033,6 +2036,423 @@ export interface BatchExecutionSuccess {
   readonly resolvedAircraftRefs: Readonly<Record<string, AircraftId>>;
 }
 
+export interface FlightLineMutationSuccess {
+  readonly state: WorldState;
+}
+
+function getExpectedSymmetricLegEndpoints(
+  stopAirportIds: readonly AirportId[],
+  legIndex: number,
+): readonly [AirportId, AirportId] | null {
+  const outboundLegs = stopAirportIds.length - 1;
+  if (legIndex < outboundLegs) {
+    const a = stopAirportIds[legIndex];
+    const b = stopAirportIds[legIndex + 1];
+    return a && b ? [a, b] : null;
+  }
+  const mirrorIdx = outboundLegs * 2 - 1 - legIndex;
+  const a = stopAirportIds[mirrorIdx + 1];
+  const b = stopAirportIds[mirrorIdx];
+  return a && b ? [a, b] : null;
+}
+
+function isContiguousApexSafeSubchain(
+  subServiceIds: readonly string[],
+  legServiceIds: readonly string[],
+  outboundLegCount: number,
+): boolean {
+  if (subServiceIds.length < 2) return false;
+  // Check contiguous match strictly inside outbound [0 .. outboundLegCount - 1]
+  for (let start = 0; start + subServiceIds.length <= outboundLegCount; start += 1) {
+    let match = true;
+    for (let offset = 0; offset < subServiceIds.length; offset += 1) {
+      if (legServiceIds[start + offset] !== subServiceIds[offset]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  // Check contiguous match strictly inside inbound [outboundLegCount .. legCount - 1]
+  for (
+    let start = outboundLegCount;
+    start + subServiceIds.length <= legServiceIds.length;
+    start += 1
+  ) {
+    let match = true;
+    for (let offset = 0; offset < subServiceIds.length; offset += 1) {
+      if (legServiceIds[start + offset] !== subServiceIds[offset]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+export function applyUpsertFlightLine(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly flightLine: FlightLineTemplate;
+  readonly catalog: CatalogIndex;
+}): ValidationResult<FlightLineMutationSuccess> {
+  const { state, airlineId, flightLine, catalog } = params;
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Unknown acting airline "${airlineId}"`,
+      },
+    };
+  }
+
+  const operatingBases = getAirlineOperatingBaseIds(airline);
+  if (!operatingBases.includes(flightLine.baseId)) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" base "${flightLine.baseId}" is not an operating base of airline "${airlineId}"`,
+        details: {
+          reason: 'BASE_NOT_OPERATING',
+          flightLineId: flightLine.id,
+          baseId: flightLine.baseId,
+        },
+      },
+    };
+  }
+
+  const stopCount = flightLine.stopAirportIds.length;
+  if (stopCount < 2 || stopCount > 5) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" must have between 2 and 5 stops`,
+        details: { reason: 'INVALID_STOP_COUNT', flightLineId: flightLine.id },
+      },
+    };
+  }
+
+  if (flightLine.stopAirportIds[0] !== flightLine.baseId) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" Stop 1 must equal baseId "${flightLine.baseId}"`,
+        details: { reason: 'BASE_MISMATCH', flightLineId: flightLine.id },
+      },
+    };
+  }
+
+  const seenStops = new Set<string>();
+  for (const stopId of flightLine.stopAirportIds) {
+    if (!catalog.airports.has(stopId)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" references unknown airport "${stopId}"`,
+          details: { reason: 'UNKNOWN_AIRPORT', flightLineId: flightLine.id, airportId: stopId },
+        },
+      };
+    }
+    if (seenStops.has(stopId)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" has duplicate stop airport "${stopId}"`,
+          details: { reason: 'DUPLICATE_STOP', flightLineId: flightLine.id, airportId: stopId },
+        },
+      };
+    }
+    seenStops.add(stopId);
+  }
+
+  const aircraftType = catalog.aircraftTypes.get(flightLine.aircraftTypeId);
+  if (!aircraftType) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" references unknown aircraft type "${flightLine.aircraftTypeId}"`,
+        details: {
+          reason: 'UNKNOWN_AIRCRAFT_TYPE',
+          flightLineId: flightLine.id,
+          aircraftTypeId: flightLine.aircraftTypeId,
+        },
+      },
+    };
+  }
+
+  const outboundLegCount = stopCount - 1;
+  const expectedLegCount = outboundLegCount * 2;
+  if (
+    flightLine.legServiceIds.length !== expectedLegCount ||
+    flightLine.legDwellMinutes.length !== expectedLegCount ||
+    flightLine.legFlightNumbers.length !== expectedLegCount
+  ) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" leg arrays must have length ${String(expectedLegCount)}`,
+        details: { reason: 'INVALID_LEG_COUNT', flightLineId: flightLine.id },
+      },
+    };
+  }
+
+  if (
+    !Number.isInteger(flightLine.departureMinute) ||
+    flightLine.departureMinute < 0 ||
+    flightLine.departureMinute >= 1440
+  ) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" departureMinute must be in 0..1439`,
+        details: { reason: 'INVALID_DEPARTURE_MINUTE', flightLineId: flightLine.id },
+      },
+    };
+  }
+
+  const seenDays = new Set<number>();
+  for (const day of flightLine.activeWeekdays) {
+    if (!Number.isInteger(day) || day < 0 || day > 6 || seenDays.has(day)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" activeWeekdays must contain unique integers in 0..6`,
+          details: { reason: 'INVALID_ACTIVE_WEEKDAYS', flightLineId: flightLine.id },
+        },
+      };
+    }
+    seenDays.add(day);
+  }
+  if (seenDays.size === 0) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" must have at least one active weekday`,
+        details: { reason: 'EMPTY_ACTIVE_WEEKDAYS', flightLineId: flightLine.id },
+      },
+    };
+  }
+
+  for (let i = 0; i < expectedLegCount; i += 1) {
+    const dwell = flightLine.legDwellMinutes[i];
+    if (
+      dwell === undefined ||
+      !Number.isInteger(dwell) ||
+      dwell < aircraftType.turnaroundMinutes ||
+      dwell > 2880
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" leg ${String(i)} dwell ${String(dwell)}m must be >= aircraft turnaround ${String(aircraftType.turnaroundMinutes)}m`,
+          details: {
+            reason: 'DWELL_BELOW_TURNAROUND',
+            flightLineId: flightLine.id,
+            legIndex: i,
+            dwellMinutes: dwell,
+            minTurnaroundMinutes: aircraftType.turnaroundMinutes,
+          },
+        },
+      };
+    }
+
+    const serviceId = flightLine.legServiceIds[i];
+    const service = serviceId ? state.services[serviceId] : undefined;
+    if (!serviceId || !service || service.airlineId !== airlineId) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" references unknown or foreign service "${String(serviceId)}"`,
+          details: { reason: 'UNKNOWN_SERVICE', flightLineId: flightLine.id, serviceId },
+        },
+      };
+    }
+
+    const endpoints = getExpectedSymmetricLegEndpoints(flightLine.stopAirportIds, i);
+    if (
+      !endpoints ||
+      service.originId !== endpoints[0] ||
+      service.destinationId !== endpoints[1]
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" leg ${String(i)} service "${serviceId}" (${service.originId}->${service.destinationId}) does not match symmetric endpoints (${String(endpoints?.[0])}->${String(endpoints?.[1])})`,
+          details: {
+            reason: 'SERVICE_ENDPOINT_MISMATCH',
+            flightLineId: flightLine.id,
+            serviceId,
+            legIndex: i,
+          },
+        },
+      };
+    }
+  }
+
+  for (const draft of flightLine.throughDraftFares ?? []) {
+    if (!Number.isInteger(draft.fareCents) || draft.fareCents <= 0) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" through-fare must be a positive integer`,
+          details: { reason: 'INVALID_THROUGH_FARE', flightLineId: flightLine.id },
+        },
+      };
+    }
+    if (
+      !isContiguousApexSafeSubchain(
+        draft.legServiceIds,
+        flightLine.legServiceIds,
+        outboundLegCount,
+      )
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Flight Line "${flightLine.id}" through-fare chain [${draft.legServiceIds.join(', ')}] must be a contiguous outbound or inbound sub-chain without crossing the turnaround apex`,
+          details: { reason: 'INVALID_THROUGH_SUBCHAIN', flightLineId: flightLine.id },
+        },
+      };
+    }
+  }
+
+  const normalizedFlightLine: FlightLineState = {
+    id: flightLine.id,
+    flightNumberPrefix: flightLine.flightNumberPrefix.trim(),
+    legFlightNumbers: flightLine.legFlightNumbers.map((num) => num.trim()),
+    baseId: flightLine.baseId,
+    stopAirportIds: [...flightLine.stopAirportIds],
+    aircraftTypeId: flightLine.aircraftTypeId,
+    timeReference: flightLine.timeReference,
+    departureMinute: flightLine.departureMinute,
+    legDwellMinutes: [...flightLine.legDwellMinutes],
+    activeWeekdays: [...seenDays].sort((a, b) => a - b),
+    legServiceIds: [...flightLine.legServiceIds],
+    throughDraftFares: (flightLine.throughDraftFares ?? []).map((draft) => ({
+      chainKey: draft.chainKey.trim(),
+      throughServiceId: draft.throughServiceId,
+      legServiceIds: [...draft.legServiceIds],
+      fareCents: draft.fareCents,
+      enabled: draft.enabled,
+    })),
+  };
+
+  const existingFlightLines = airline.flightLines ?? {};
+  const mergedFlightLines: Record<string, FlightLineState> = {};
+  const existingKeys = Object.keys(existingFlightLines);
+  const allKeys = [...new Set([...existingKeys, normalizedFlightLine.id])].sort(compareCodepoint);
+  for (const key of allKeys) {
+    if (key === normalizedFlightLine.id) {
+      mergedFlightLines[key] = normalizedFlightLine;
+    } else {
+      const existingEntry = existingFlightLines[key];
+      if (existingEntry) {
+        mergedFlightLines[key] = existingEntry;
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        airlines: {
+          ...state.airlines,
+          [airlineId]: {
+            ...airline,
+            flightLines: mergedFlightLines,
+          },
+        },
+      },
+    },
+  };
+}
+
+export function applyDeleteFlightLine(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly flightLineId: FlightLineId;
+}): ValidationResult<FlightLineMutationSuccess> {
+  const { state, airlineId, flightLineId } = params;
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Unknown acting airline "${airlineId}"`,
+      },
+    };
+  }
+
+  const existing = airline.flightLines;
+  if (!existing || !existing[flightLineId]) {
+    return {
+      ok: false,
+      error: {
+        code: 'NOT_FOUND',
+        message: `Flight Line "${flightLineId}" not found for airline "${airlineId}"`,
+        details: { reason: 'FLIGHT_LINE_NOT_FOUND', flightLineId },
+      },
+    };
+  }
+
+  const remainingKeys = Object.keys(existing)
+    .filter((key) => key !== flightLineId)
+    .sort(compareCodepoint);
+
+  const nextAirline = (() => {
+    if (remainingKeys.length === 0) {
+      const rest = { ...airline };
+      delete (rest as { flightLines?: unknown }).flightLines;
+      return rest;
+    }
+    const nextFlightLines: Record<string, FlightLineState> = {};
+    for (const key of remainingKeys) {
+      const entry = existing[key];
+      if (entry) {
+        nextFlightLines[key] = entry;
+      }
+    }
+    return {
+      ...airline,
+      flightLines: nextFlightLines,
+    };
+  })();
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        airlines: {
+          ...state.airlines,
+          [airlineId]: nextAirline,
+        },
+      },
+    },
+  };
+}
+
 export interface BatchExecutionFailure {
   readonly ok: false;
   readonly error: DomainValidationError;
@@ -2482,6 +2902,41 @@ export function applyCommandBatch(params: {
         }
         workingState = res.value.state;
         touchedAircraftIds.add(cmd.aircraftId);
+        break;
+      }
+
+      case 'UpsertFlightLine': {
+        const res = applyUpsertFlightLine({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          flightLine: cmd.flightLine,
+          catalog,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        break;
+      }
+
+      case 'DeleteFlightLine': {
+        const res = applyDeleteFlightLine({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          flightLineId: cmd.flightLineId,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
         break;
       }
     }

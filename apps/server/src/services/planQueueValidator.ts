@@ -14,6 +14,7 @@ import {
   type CommandBatch,
   type CommandId,
   type ErrorCode,
+  type FlightLineView,
   type PendingPlanSummaryView,
   type PlanProjectionResponse,
   type PlannedAircraftView,
@@ -116,6 +117,11 @@ function collectTouchedAirportsFromBatch(
       case 'UpsertService':
         airports.add(cmd.originId);
         airports.add(cmd.destinationId);
+        break;
+      case 'UpsertFlightLine':
+        for (const stopId of cmd.flightLine.stopAirportIds) {
+          airports.add(stopId);
+        }
         break;
       case 'SetAircraftSchedule':
         for (const rot of cmd.revision.rotations) {
@@ -475,6 +481,32 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
       }))
       .filter((item) => item.weeklyFlights > 0);
 
+    const plannedFlightLines: FlightLineView[] = actorState?.flightLines
+      ? Object.values(actorState.flightLines)
+          .sort((a, b) => compareCodepoint(a.id, b.id))
+          .map((fl) => ({
+            id: fl.id,
+            airlineId: actorAirlineId,
+            flightNumberPrefix: fl.flightNumberPrefix,
+            legFlightNumbers: [...fl.legFlightNumbers],
+            baseId: fl.baseId,
+            stopAirportIds: [...fl.stopAirportIds],
+            aircraftTypeId: fl.aircraftTypeId,
+            timeReference: fl.timeReference,
+            departureMinute: fl.departureMinute,
+            legDwellMinutes: [...fl.legDwellMinutes],
+            activeWeekdays: [...fl.activeWeekdays],
+            legServiceIds: [...fl.legServiceIds],
+            throughDraftFares: fl.throughDraftFares.map((draft) => ({
+              chainKey: draft.chainKey,
+              throughServiceId: draft.throughServiceId,
+              legServiceIds: [...draft.legServiceIds],
+              fareCents: draft.fareCents,
+              enabled: draft.enabled,
+            })),
+          }))
+      : [];
+
     const projection = deepFreezeProjection<PlanProjectionResponse>({
       stateVersion: committedState.currentVersion,
       planQueueRevision,
@@ -484,6 +516,7 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
       plannedFleet,
       plannedOperatingBaseIds,
       plannedServices,
+      plannedFlightLines,
       queuedOutflowCents: totalQueuedOutflowCents.toString(10),
       projectedRemainingCashCents,
       queuedOwnRoutePairs,

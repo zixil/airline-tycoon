@@ -602,7 +602,7 @@ interface OwnedFleetWorkspaceProps {
 function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWorkspaceProps) {
   const { t } = useTranslation(['common', 'errors']);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
-  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
+  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
   const setLastError = useAppStore((s) => s.setLastError);
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
@@ -1185,16 +1185,8 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     [airports, deliveryEligibleSet],
   );
 
-  const openScheduleForPlannedAircraft = (
-    pf: PlannedAircraftView,
-    overrideBaseId?: AirportId,
-  ) => {
-    openScheduleWithIntent({
-      source: 'fleet_planned',
-      assignmentMode: 'existing',
-      aircraftId: `planned:${pf.planningKey}`,
-      plannedBaseOverrideId: overrideBaseId ?? null,
-    });
+  const openScheduleForPlannedAircraft = (pf: PlannedAircraftView) => {
+    openTailSchedule(`planned:${pf.planningKey}`);
   };
 
   return (
@@ -1466,10 +1458,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                                 type="button"
                                 data-testid={`planned-base-fix-in-schedule-${pf.batchRef}`}
                                 onClick={() => {
-                                  openScheduleForPlannedAircraft(
-                                    pf,
-                                    asAirportId(draftTargetBaseId),
-                                  );
+                                  openScheduleForPlannedAircraft(pf);
                                 }}
                                 className="at-accent-outline rounded-[4px] border px-2 py-0.5 text-[11px] font-semibold"
                               >
@@ -1917,12 +1906,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                             type="button"
                             data-testid={`open-gantt-${ac.id}`}
                             onClick={() => {
-                              openScheduleWithIntent({
-                                source: 'fleet_aircraft',
-                                assignmentMode: 'existing',
-                                aircraftId: ac.id,
-                                plannedBaseOverrideId: null,
-                              });
+                              openTailSchedule(ac.id);
                             }}
                             className="at-accent-outline rounded-[4px] border px-2 py-1 text-xs font-medium"
                           >

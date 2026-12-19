@@ -20,7 +20,12 @@ import {
   type AirportId,
 } from '../ids/index.js';
 import { compareCodepoint } from '../units/index.js';
-import { CommandBatchSchema, ScheduleRevisionSchema } from '../commands/index.js';
+import {
+  CommandBatchSchema,
+  FlightLineTemplateObjectSchema,
+  FlightLineThroughDraftFareSchema,
+  ScheduleRevisionSchema,
+} from '../commands/index.js';
 import {
   AircraftCabinConfigSchema,
   AircraftTypeFixtureSchema,
@@ -311,6 +316,12 @@ export const RouteThroughServiceViewSchema = z.object({
 });
 export type RouteThroughServiceView = z.infer<typeof RouteThroughServiceViewSchema>;
 
+export const FlightLineViewSchema = FlightLineTemplateObjectSchema.extend({
+  airlineId: AirlineIdSchema,
+  throughDraftFares: z.array(FlightLineThroughDraftFareSchema),
+});
+export type FlightLineView = z.infer<typeof FlightLineViewSchema>;
+
 export const ListRoutesResponseSchema = z.object({
   stateVersion: z.number().int().min(0),
   scope: z.enum(['public', 'own']),
@@ -320,6 +331,7 @@ export const ListRoutesResponseSchema = z.object({
   services: z.array(RouteServiceViewSchema),
   throughServices: z.array(RouteThroughServiceViewSchema),
   occurrences: z.array(PublicScheduledLegViewSchema),
+  flightLines: z.array(FlightLineViewSchema).optional(),
 });
 export type ListRoutesResponse = z.infer<typeof ListRoutesResponseSchema>;
 
@@ -650,6 +662,7 @@ export const PlanProjectionResponseSchema = z.object({
   plannedFleet: z.array(PlannedAircraftViewSchema),
   plannedOperatingBaseIds: z.array(AirportIdSchema),
   plannedServices: z.array(RouteServiceViewSchema),
+  plannedFlightLines: z.array(FlightLineViewSchema).optional(),
   queuedOutflowCents: DecimalBigIntStringSchema,
   projectedRemainingCashCents: DecimalBigIntStringSchema,
   queuedOwnRoutePairs: z.array(PlannedRoutePairSummarySchema),

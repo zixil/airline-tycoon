@@ -65,6 +65,8 @@ function resolveTargetWorkspaceForPlan(plan: PendingPlanSummaryView): AppScreenI
     return 'schedule';
   }
   if (
+    kinds.has('UpsertFlightLine') ||
+    kinds.has('DeleteFlightLine') ||
     kinds.has('UpsertService') ||
     kinds.has('CancelService') ||
     kinds.has('UpsertThroughService') ||
@@ -137,7 +139,7 @@ export function QueuedPlansModal({
 }: QueuedPlansModalProps) {
   const { t } = useTranslation(['common', 'errors']);
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
-  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
+  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const cancelMutation = useCancelCommandBatchMutation(world.worldId);
@@ -268,6 +270,19 @@ export function QueuedPlansModal({
         return t('common:queuedPlans.cmdAcceptPartnership', { offerId: cmd.offerId });
       case 'EndPartnership':
         return t('common:queuedPlans.cmdEndPartnership', { partnershipId: cmd.partnerAirlineId });
+      case 'UpsertFlightLine': {
+        const chain = cmd.flightLine.stopAirportIds
+          .map((id) => iataByAirportId.get(id) ?? id)
+          .join('↔');
+        return t('common:queuedPlans.cmdUpsertFlightLine', {
+          prefix: cmd.flightLine.flightNumberPrefix,
+          chain,
+        });
+      }
+      case 'DeleteFlightLine':
+        return t('common:queuedPlans.cmdDeleteFlightLine', {
+          flightLineId: cmd.flightLineId,
+        });
       case 'SetPartnerLimit':
         return t('common:queuedPlans.cmdSetPartnerLimit', { limit: cmd.maxPartnersPerAirline });
     }
@@ -615,12 +630,7 @@ export function QueuedPlansModal({
                             onClose();
                             if (targetScreen === 'schedule') {
                               const scheduledAircraftId = extractScheduledAircraftKeyFromPlan(plan);
-                              openScheduleWithIntent({
-                                source: 'queued_plan',
-                                assignmentMode: 'existing',
-                                ...(scheduledAircraftId ? { aircraftId: scheduledAircraftId } : {}),
-                                plannedBaseOverrideId: null,
-                              });
+                              openTailSchedule(scheduledAircraftId);
                               return;
                             }
                             onJumpToWorkspace(targetScreen);

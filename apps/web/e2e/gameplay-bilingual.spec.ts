@@ -407,6 +407,72 @@ async function openExitDesktopFromMenu(page: Page): Promise<void> {
   await expect(page.getByTestId('exit-game-dialog')).toBeVisible();
 }
 
+/**
+ * Helper to create a symmetric base-anchored Flight Line via the 4-step `FlightLineEditorModal`
+ * (P1-1.6 / ADR 0013). Assumes the modal is already open.
+ */
+async function completeFlightLineModal(
+  page: Page,
+  options: {
+    readonly baseId?: string;
+    readonly stops: readonly { readonly query: string; readonly airportId: string }[];
+    readonly modelId: string;
+    readonly departureTime?: string;
+    readonly fareDollars?: string;
+    readonly dwellMinutes?: string;
+    readonly assignAllOnFirstTail?: boolean;
+  },
+): Promise<void> {
+  await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+  if (options.baseId) {
+    await page.getByTestId(`fl-stop1-base-${options.baseId}`).click();
+  }
+  for (let i = 0; i < options.stops.length; i += 1) {
+    const stopNum = i + 2;
+    if (i > 0) {
+      const pickerCount = await page.getByTestId(`fl-stop-picker-${String(stopNum)}`).count();
+      if (pickerCount === 0) {
+        await page.getByTestId('fl-add-stop-btn').click();
+      }
+    }
+    const s = options.stops[i];
+    if (!s) continue;
+    await selectAirportFromPicker(page, `fl-stop-picker-${String(stopNum)}`, s.query, s.airportId);
+  }
+
+  // Step 2: Lock Aircraft Model
+  await page.getByTestId('fl-step-tab-2').click();
+  await expect(page.getByTestId('fl-step-2-panel')).toBeVisible();
+  await page.getByTestId(`fl-model-card-${options.modelId}`).click();
+
+  // Step 3: Timing & Pricing
+  await page.getByTestId('fl-step-tab-3').click();
+  await expect(page.getByTestId('fl-step-3-panel')).toBeVisible();
+  if (options.departureTime) {
+    await page.getByTestId('fl-departure-time-input').fill(options.departureTime);
+  }
+  if (options.dwellMinutes) {
+    await page.getByTestId('fl-leg-dwell-0').fill(options.dwellMinutes);
+  }
+  if (options.fareDollars) {
+    await page.getByTestId('fl-leg-fare-0').fill(options.fareDollars);
+  }
+
+  // Step 4: Per-Cycle Tail Assignment
+  if (options.assignAllOnFirstTail) {
+    await page.getByTestId('fl-step-tab-4').click();
+    await expect(page.getByTestId('fl-step-4-panel')).toBeVisible();
+    const assignBtn = page.locator('[data-testid^="fl-assign-all-fit-"]').first();
+    await expect(assignBtn).toBeVisible();
+    await expect(assignBtn).toBeEnabled();
+    await assignBtn.click();
+    await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
+  }
+
+  await page.getByTestId('fl-save-btn').click();
+  await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
+}
+
 test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', () => {
   test('core gameplay flow: create world -> buy aircraft -> schedule Gantt + forecast -> advance week -> inspect reports -> export & import save', async ({
     page,
@@ -456,34 +522,23 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 0');
 
-      // Open Schedule & Weekly Aircraft Gantt Timeline Editor
+      // Open Routes -> Create Flight Line (WST <-> PAC, AC_NB_180, $150, Assign All Fit Days on AC_0001)
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_NB_180',
+        fareDollars: '150',
+        assignAllOnFirstTail: true,
+      });
+
+      // Verify Flight Line legs appear in Routes and aircraft schedule appears in Tail Schedule Gantt
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('WST → PAC');
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('PAC → WST');
       await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
-      await page.getByTestId('route-fare').fill('150');
-
-      // Exercise local arrival lock <-> departure lock
-      await page.getByTestId('route-lock-mode').selectOption('arrival');
-      const arrDerived = await page.getByTestId('derived-times-summary').textContent();
-      expect(arrDerived).toBeTruthy();
-      await page.getByTestId('route-lock-mode').selectOption('departure');
-
-      // Exercise Auto-Space proposal helper (explicit preview -> apply)
-      await page.getByTestId('route-autospace-btn').click();
-      await expect(page.getByTestId('autospace-proposal-card')).toBeVisible();
-      await page.getByTestId('autospace-apply-btn').click();
-      await expect(page.getByTestId('aircraft-gantt-grid')).toBeVisible();
-
-      // Run non-mutating Forecast preview and verify estimate disclaimer + ECharts curves
-      await page.getByTestId('route-forecast-btn').click();
-      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
-      await expect(page.getByTestId('forecast-disclaimer')).toBeVisible();
-      await expect(page.getByTestId('forecast-demand-chart')).toBeVisible();
-      await expect(page.getByTestId('forecast-slot-chart')).toBeVisible();
-
-      // Submit atomic UpsertService + SetAircraftSchedule batch
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
+      await expect(page.getByTestId('schedule-tail-gantt')).toBeVisible();
 
       // Advance Week 2 -> Week 3 so the schedule executes, books passengers, flies legs & settles revenue/costs
       await page.getByTestId('nav-overview').click();
@@ -662,24 +717,32 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       expect(errTextZh).toContain('210,000,000.00');
       expect(errTextZh).toContain('100,000,000.00');
 
-      // Open Schedule Editor, populate unsaved form inputs, then switch zh-CN -> en -> zh-CN via Menu -> Settings
+      // Buy AC_NB_180 + create an unassigned Flight Line, then open Tail Schedule and create an unsaved assignment draft
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_NB_180',
+        fareDollars: '225',
+        assignAllOnFirstTail: false,
+      });
+
       await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       const versionBefore = await page.getByTestId('game-hud').getAttribute('data-world-version');
 
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await page.getByTestId('route-out-id').fill('SVC_CN_DRAFT');
-      await page.getByTestId('route-fare').fill('225');
+      await page.getByTestId('schedule-fl-day-FL_01-0').click();
       // Dirty draft must display the Unsaved changes HUD cue
       await expect(page.getByTestId('header-save-status')).toContainText('有未保存更改');
 
       // Live switch zh-CN -> en via Menu -> Settings and return to Schedule
       await switchInGameLocale(page, 'en', 'nav-schedule');
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await expect(page.getByTestId('workspace-back-to-map-btn')).toContainText('Back to map');
-      // Unsaved draft values and world version must remain intact!
-      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_CN_DRAFT');
-      expect(await page.getByTestId('route-fare').inputValue()).toBe('225');
       expect(await page.getByTestId('game-hud').getAttribute('data-world-version')).toBe(versionBefore);
 
       // Verify layout overflow/clipping bounds in English
@@ -687,13 +750,12 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
       expect(enOverflow).toBeLessThanOrEqual(4);
-      const ganttBoxEn = await page.getByTestId('aircraft-gantt-panel').boundingBox();
+      const ganttBoxEn = await page.getByTestId('schedule-tail-gantt').boundingBox();
       expect(ganttBoxEn && ganttBoxEn.width > 300 && ganttBoxEn.height > 120).toBe(true);
 
       // Live switch en -> zh-CN via Menu -> Settings and verify layout overflow/clipping in Simplified Chinese
       await switchInGameLocale(page, 'zh-CN', 'nav-schedule');
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_CN_DRAFT');
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       const zhOverflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
@@ -743,52 +805,50 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       const worldId = worldsJson.worlds[0]?.worldId ?? '';
       expect(worldId.length).toBeGreaterThan(0);
 
-      // Go straight to Schedule with ZERO pre-existing services and ZERO owned aircraft
-      await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      // Buy AC_NB_180 in Aircraft Market (creates plannedFleet tail assignable on the same turn)
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
 
-      // Use Atomic Buy + Schedule (AC_NB_180)
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await page.getByTestId('route-buy-type').selectOption('AC_NB_180');
+      // Build a 3-airport symmetric Flight Line: WST <-> PAC <-> TXH (4 legs: WST->PAC->TXH->PAC->WST)
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await selectAirportFromPicker(page, 'fl-stop-picker-2', 'PAC', 'APT_PAC');
+      await page.getByTestId('fl-add-stop-btn').click();
+      await selectAirportFromPicker(page, 'fl-stop-picker-3', 'TXH', 'APT_TXH');
 
-      // Build a 3-airport circular triangle loop: APT_WST -> APT_PAC -> APT_TXH -> APT_WST
-      await page.getByTestId('route-loop-pattern').selectOption('circular');
-      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
-      await page.getByTestId('route-add-stop-btn').click();
-      await selectAirportFromPicker(page, 'route-stop-2', 'TXH', 'APT_TXH');
+      await page.getByTestId('fl-step-tab-2').click();
+      await page.getByTestId('fl-model-card-AC_NB_180').click();
 
-      // Verify >180m dwell warning triggers and then restore 45m eligible dwell
-      await page.getByTestId('route-dwell').fill('200');
-      await expect(page.getByTestId('dwell-through-warning')).toBeVisible();
-      await page.getByTestId('route-dwell').fill('45');
-      await expect(page.getByTestId('dwell-through-warning')).toBeHidden();
+      await page.getByTestId('fl-step-tab-3').click();
+      await expect(page.getByTestId('fl-step-3-panel')).toBeVisible();
+      // Verify >180m dwell disables through-service eligibility and restoring 45m enables apex-safe WST->TXH & TXH->WST
+      await page.getByTestId('fl-leg-dwell-0').fill('200');
+      await expect(page.getByTestId('fl-leg-row-0')).toContainText('>180m');
+      await page.getByTestId('fl-leg-dwell-0').fill('45');
+      await expect(page.getByTestId('fl-through-offers-section')).toContainText('WST → TXH');
+      await expect(page.getByTestId('fl-through-offers-section')).toContainText('TXH → WST');
 
-      // Verify auto-generated physical leg services (including non-base PAC -> TXH) and contiguous through-services
-      await expect(page.getByTestId('route-subsegment-table')).toContainText('WST → PAC');
-      await expect(page.getByTestId('route-subsegment-table')).toContainText('PAC → TXH');
-      await expect(page.getByTestId('route-subsegment-table')).toContainText('TXH → WST');
-      await expect(page.getByTestId('route-through-table')).toContainText('WST → TXH');
-      await expect(page.getByTestId('through-toggle-WST-TXH')).toBeChecked();
+      // Step 4: Assign All Fit Days on planned AC_NB_180 and save
+      await page.getByTestId('fl-step-tab-4').click();
+      await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
+      await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('fl-save-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
 
-      // Preview non-mutating forecast on the full atomic multi-stop batch
-      await page.getByTestId('route-forecast-btn').click();
-      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
-      await expect(page.getByTestId('forecast-conflicts')).toHaveCount(0);
-
-      // Submit ONE atomic CommandBatch (BuyAircraft + 3 UpsertService + 2 UpsertThroughService + SetAircraftSchedule)
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible();
-
-      // Advance 1 week (Week 1 -> Week 2) so the atomic batch executes, books both local & through cohorts, and settles revenue
+      // Advance 1 week (Week 1 -> Week 2) so the batch executes, books both local & through cohorts, and settles revenue
       await page.getByTestId('nav-overview').click();
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
-      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 3');
+      await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 4');
 
       // Verify active services & through-services persisted in UI
       await page.getByTestId('nav-routes').click();
-      await expect(page.getByTestId('existing-services-table')).toContainText('SVC_PAC_TXH');
-      await expect(page.getByTestId('existing-through-list')).toContainText('THRU_WST_PAC_TXH');
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('PAC → TXH');
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('THRU_FL01_WST_PAC_TXH');
 
       // Verify via API read models that BOTH non-base leg (PAC -> TXH) and WST -> TXH through-service carried passengers and earned revenue
       const routesResp = await fetch(
@@ -805,7 +865,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       };
       expect(
         routesJson.throughServices.some(
-          (ts) => ts.id === 'THRU_WST_PAC_TXH' && ts.lifecycle === 'active',
+          (ts) => ts.id === 'THRU_FL01_WST_PAC_TXH' && ts.lifecycle === 'active',
         ),
       ).toBe(true);
       const nonBaseLegBooked = routesJson.occurrences
@@ -1255,12 +1315,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('owned-fleet-table')).toContainText(rivalHubIata);
       await page.locator('[data-testid^="open-gantt-"]').first().click();
 
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('route-stop-0')).toHaveAttribute(
-        'data-selected-value',
-        base2OptionValue,
-      );
-      await expect(page.getByTestId('route-stop-0')).toBeDisabled();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       // Select a destination in the same region as Base #2 so AC_NB_180 is guaranteed within range
       const mbWorldsResp = await fetch(`${harness.baseUrl}/api/v1/worlds`);
       const mbWorldsJson = (await mbWorldsResp.json()) as {
@@ -1284,14 +1339,14 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
           (a) => a.id !== base2OptionValue && base2Airport && a.region === base2Airport.region,
         ) ?? mbAirportsJson.airports.find((a) => a.id !== base2OptionValue);
       expect(b2DestAirport).toBeTruthy();
-      await selectAirportFromPicker(
-        page,
-        'route-destination',
-        b2DestAirport?.iataCode ?? '',
-        b2DestAirport?.id ?? '',
-      );
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+
+      await page.getByTestId('schedule-create-fl-btn').click();
+      await completeFlightLineModal(page, {
+        baseId: base2OptionValue,
+        stops: [{ query: b2DestAirport?.iataCode ?? '', airportId: b2DestAirport?.id ?? '' }],
+        modelId: 'AC_NB_180',
+        assignAllOnFirstTail: true,
+      });
 
       await page.getByTestId('nav-overview').click();
       await page.getByTestId('advance-week-btn').click();
@@ -1478,16 +1533,15 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
       await expect(page.getByTestId('header-queued-plans')).toContainText('Queued Plans');
 
-      // 6. Populate an unsaved Schedule Editor draft, then switch locale via Menu -> Settings and confirm world & draft survive untouched
+      // 6. Switch locale via Menu -> Settings and confirm queued plan & Tail Schedule survive untouched
       await page.getByTestId('nav-schedule').click();
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await page.getByTestId('route-out-id').fill('SVC_P01_KEEP');
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await switchInGameLocale(page, 'zh-CN', 'nav-schedule');
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
       await expect(page.getByTestId('header-queued-plans')).toContainText('待执行计划');
-      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_P01_KEEP');
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await switchInGameLocale(page, 'en', 'nav-schedule');
-      expect(await page.getByTestId('route-out-id').inputValue()).toBe('SVC_P01_KEEP');
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
 
       // 7. In-Game Menu -> Exit to Main Menu -> verify truthful durable-turn & preserved-queued-plans copy -> Save & Return to Menu
       await page.getByTestId('header-ingame-menu-btn').click();
@@ -1728,13 +1782,11 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       );
       expect(afterFleetReturn.camera?.zoom).toBeCloseTo(cameraBeforeWorkspaces?.zoom ?? 0, 2);
 
-      // Open Schedule -> verify Gantt is visible above the fold & flat covered frameCount -> return via Escape (with IME guard)
+      // Open Schedule -> verify Tail Schedule empty state & flat covered frameCount -> return via Escape (with IME guard)
       const preScheduleFrames = afterFleetReturn.telemetry?.frameCount ?? settledCoveredFleetFrames;
       await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await expect(page.getByTestId('routes-portfolio-screen')).toHaveCount(0);
-      const ganttAboveFoldBox = await page.getByTestId('aircraft-gantt-panel').boundingBox();
-      expect(ganttAboveFoldBox && ganttAboveFoldBox.y < 360).toBe(true);
 
       // Dispatch IME-composing Escape (keyCode 229) -> must NOT close workspace!
       await page.evaluate(() => {
@@ -1776,12 +1828,13 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('hud-planned-fleet-cue')).toContainText('+1 planned');
       await expect(page.getByTestId('hud-projected-cash')).toBeVisible();
 
-      // Verify Planned Fleet appears in Fleet workspace AND in Schedule's aircraft selector
+      // Verify Planned Fleet appears in Fleet workspace AND in Schedule's tail tabs
       await page.getByTestId('nav-fleet').click();
       await expect(page.getByTestId('planned-fleet-panel')).toBeVisible();
       await expect(page.getByTestId('planned-fleet-table')).toContainText('Narrowbody 180');
       await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-aircraft-select')).toContainText('Planned');
+      await expect(page.getByTestId('tail-schedule-workspace')).toContainText('Planned');
+      await expect(page.getByTestId('schedule-tail-gantt')).toBeVisible();
       await backToMap(page);
 
       const queuedTrigger = page.getByTestId('header-queued-plans');
@@ -1835,16 +1888,20 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('queued-plans-close-btn').click();
       await expect(page.getByTestId('hud-projected-cash')).toHaveCount(0);
 
-      // 5. Create & commit an active route (WST <-> PAC), advance Week 1 -> Week 2, verify zero stale banner at rest,
-      //    and capture all P0-2.1 visual sign-off screenshots!
-      await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await page.getByTestId('route-buy-type').selectOption('AC_NB_180');
-      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
-      await page.getByTestId('route-fare').fill('165');
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible();
+      // 5. Buy AC_NB_180 in Aircraft, create & commit a Flight Line (WST <-> PAC), advance Week 1 -> Week 2, verify zero stale banner at rest
+      await page.getByTestId('nav-aircraft').click();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_NB_180',
+        fareDollars: '165',
+        assignAllOnFirstTail: true,
+      });
 
       // Advance Week 1 -> Week 2
       await backToMap(page);
@@ -1877,15 +1934,15 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       // Routes Portfolio screenshot (distinct from Schedule!)
       await page.getByTestId('nav-routes').click();
       await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
-      await expect(page.getByTestId('route-editor-screen')).toHaveCount(0);
-      await expect(page.getByTestId('existing-services-table')).toContainText('WST');
-      await expect(page.getByTestId('existing-services-table')).toContainText('PAC');
+      await expect(page.getByTestId('tail-schedule-workspace')).toHaveCount(0);
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('WST');
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('PAC');
       await captureShot('p021-routes-en.png');
 
-      // Schedule screenshot (Gantt above fold with owned + planned aircraft in dropdown)
+      // Schedule screenshot (Tail Schedule Gantt with owned + planned aircraft tabs)
       await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('aircraft-gantt-panel')).toBeVisible();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
+      await expect(page.getByTestId('schedule-tail-gantt')).toBeVisible();
       await captureShot('p021-schedule-en.png');
 
       // Finance screenshot (localized ledger accounts, Graphite charts)
@@ -2131,20 +2188,19 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('fleet-batch-notice')).toBeVisible({ timeout: 10_000 });
       await expect(firstPlannedRow).toContainText('PAC');
 
-      // 5. Open Schedule for the planned aircraft and exercise stop_chain Map-Pick (Escape preserves draft, Confirm applies stops)
+      // 5. Open Schedule for the planned aircraft at PAC, launch Flight Line Editor with stop_chain Map-Pick (Escape preserves draft, Confirm applies stops)
       await page.getByTestId(`planned-schedule-${batchRef}`).click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('route-planned-base')).toHaveAttribute(
-        'data-selected-value',
-        'APT_PAC',
-      );
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
+      await expect(page.getByTestId('schedule-tail-gantt')).toContainText('PAC');
 
-      // Put an unsaved fare draft before entering map-pick
-      await page.getByTestId('route-fare').fill('175');
-      const stop1BeforeCancel =
-        (await page.getByTestId('route-destination').getAttribute('data-selected-value')) ?? '';
+      await page.getByTestId('schedule-create-fl-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
 
-      await page.getByTestId('route-pick-chain-on-map-btn').click();
+      const stop2BeforeCancel =
+        (await page.getByTestId('fl-stop-picker-2').getAttribute('data-selected-value')) ?? '';
+
+      await page.getByTestId('fl-pick-chain-map-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal-suspended')).toBeAttached();
       await expect(page.getByTestId('map-pick-bar')).toBeVisible();
       await expect(page.getByTestId('map-pick-chips')).toContainText('PAC');
       await page.waitForFunction(
@@ -2180,18 +2236,17 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         { timeout: 10_000 },
       );
 
-      // Escape cancels stop-chain pick: restores RouteEditorScreen with unsaved fare & original stop unchanged
+      // Escape cancels stop-chain pick: restores FlightLineEditorModal with original stop unchanged
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('map-pick-bar')).toHaveCount(0);
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      expect(await page.getByTestId('route-fare').inputValue()).toBe('175');
-      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('fl-stop-picker-2')).toHaveAttribute(
         'data-selected-value',
-        stop1BeforeCancel,
+        stop2BeforeCancel,
       );
 
       // Re-open stop_chain Map-Pick: prior cancelled preview arcs are cleared back to baseline before adding new stops
-      await page.getByTestId('route-pick-chain-on-map-btn').click();
+      await page.getByTestId('fl-pick-chain-map-btn').click();
       await expect(page.getByTestId('map-pick-bar')).toBeVisible();
       await page.waitForFunction(
         (baseline) => {
@@ -2218,19 +2273,22 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('map-pick-confirm-btn').click();
       await expect(page.getByTestId('map-pick-bar')).toHaveCount(0);
 
-      // Verify confirmed 3-stop chain applied to Schedule Editor, preview forecast, and amend pending purchase batch via PUT
-      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+      // Verify confirmed 3-stop chain applied to FlightLineEditorModal, assign to planned tail at PAC & amend pending purchase batch via PUT
+      await expect(page.getByTestId('fl-stop-picker-2')).toHaveAttribute(
         'data-selected-value',
         'APT_TXH',
       );
-      await expect(page.getByTestId('route-stop-2')).toHaveAttribute(
+      await expect(page.getByTestId('fl-stop-picker-3')).toHaveAttribute(
         'data-selected-value',
         'APT_WST',
       );
-      await page.getByTestId('route-forecast-btn').click();
-      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+      await page.getByTestId('fl-step-tab-2').click();
+      await page.getByTestId('fl-model-card-AC_NB_180').click();
+      await page.getByTestId('fl-step-tab-4').click();
+      await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
+      await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('fl-save-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
 
       // 6. Rejected amendment rollback: attempt changing planned base back to WST in Fleet while rotation starts at PAC
       await page.getByTestId('nav-fleet').click();
@@ -2428,33 +2486,40 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       );
       await page.getByTestId('airport-modal-create-service-btn').click();
       await expect(page.getByTestId('airport-modal')).toHaveCount(0);
-      await expect(page.getByTestId('create-service-modal')).toBeVisible();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
 
-      // Use Map-Pick from Create-Service Modal (suspends dialog without unmounting draft)
-      await page.getByTestId('create-service-pick-on-map-btn').click();
-      await expect(page.getByTestId('create-service-modal-suspended')).toBeAttached();
+      // Use Map-Pick from FlightLineEditorModal (suspends dialog without unmounting draft)
+      await page.getByTestId('fl-pick-chain-map-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal-suspended')).toBeAttached();
       await expect(page.getByTestId('map-pick-bar')).toBeVisible();
+      // Remove default pre-seeded stop 2 if present, then pick PAC
+      const rem1 = page.getByTestId('map-pick-remove-1');
+      if ((await rem1.count()) > 0) {
+        await rem1.click();
+      }
       await page.getByTestId('map-pick-search-input').fill('PAC');
       await page.getByTestId('map-pick-search-result-PAC').click();
       await page.getByTestId('map-pick-confirm-btn').click();
-      await expect(page.getByTestId('create-service-modal')).toBeVisible();
-      await expect(page.getByTestId('create-service-stop-chain-preview')).toContainText('WST → PAC');
-      await expect(page.getByTestId('create-service-dispatch-preview')).toBeVisible();
-
-      // Handoff to Schedule Stop-Chain Builder
-      await page.getByTestId('create-service-open-schedule-btn').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('route-destination')).toHaveAttribute(
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('fl-stop-picker-2')).toHaveAttribute(
         'data-selected-value',
         'APT_PAC',
       );
+      await page.getByTestId('fl-close-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
 
-      // 4. Queue BuyAircraft + Services + Schedule on WST <-> PAC -> Priority 2b DASHED queued-own arc
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await page.getByTestId('route-forecast-btn').click();
-      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+      // 4. Buy AC_NB_180 in Aircraft + assign WST <-> PAC Flight Line -> Priority 2b DASHED queued-own arc
+      await page.getByTestId('nav-aircraft').click();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+
+      await page.getByTestId('nav-routes').click();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_NB_180',
+        assignAllOnFirstTail: true,
+      });
 
       await backToMap(page);
       await page.waitForFunction(
@@ -2486,15 +2551,18 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         { timeout: 15_000 },
       );
 
-      // Re-queue the WST <-> PAC plan and Advance 1 Week -> transitions from 2b dashed to SOLID own-committed!
-      await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
-      await page.getByTestId('route-forecast-btn').click();
-      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+      // Re-buy AC_NB_180 & create WST <-> PAC Flight Line and Advance 1 Week -> transitions from 2b dashed to SOLID own-committed!
+      await page.getByTestId('nav-aircraft').click();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+
+      await page.getByTestId('nav-routes').click();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_NB_180',
+        assignAllOnFirstTail: true,
+      });
 
       await backToMap(page);
       await page.getByTestId('advance-week-btn').click();
@@ -2606,59 +2674,43 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('aircraft-inspector-cash-after')).toContainText('$48,000,000.00');
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0');
 
-      // 2. Signature Timetable Workspace: timezone toggle, continuous axis, click-to-select & draft-only nudging
-      await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await page.getByTestId('route-buy-type').selectOption('AC_NB_180');
-      await selectAirportFromPicker(page, 'route-destination', 'PAC', 'APT_PAC');
+      // 2. Buy AC_NB_180 in Aircraft, then create WST <-> PAC Flight Line with timezone toggle & departure nudging
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
 
-      // Switch display timezone UTC <-> Base Local (WST UTC-08:00)
-      await expect(page.getByTestId('timetable-active-zone-note')).toContainText('UTC+00:00');
-      await page.getByTestId('timetable-tz-base').click();
-      await expect(page.getByTestId('timetable-active-zone-note')).toContainText('WST UTC-08:00');
-      await page.getByTestId('timetable-tz-utc').click();
-      await expect(page.getByTestId('timetable-active-zone-note')).toContainText('UTC+00:00');
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await selectAirportFromPicker(page, 'fl-stop-picker-2', 'PAC', 'APT_PAC');
+      await page.getByTestId('fl-step-tab-2').click();
+      await page.getByTestId('fl-model-card-AC_NB_180').click();
+      await page.getByTestId('fl-step-tab-3').click();
 
-      // Click a flight block on 7-day grid to select it, then apply draft-only nudges (-15m / +15m)
-      const firstBlock = page.locator('[data-testid^="gantt-block-"]').first();
-      await expect(firstBlock).toBeVisible();
-      await firstBlock.click();
-      await expect(page.getByTestId('timetable-selected-block-label')).toBeVisible();
+      // Switch display timezone UTC <-> Base Local and nudge departure (+60m / -60m) without auto-committing
+      await page.getByTestId('fl-time-ref-utc').click();
+      await page.getByTestId('fl-time-ref-local').click();
+      const depBefore = await page.getByTestId('fl-departure-time-input').inputValue();
+      await page.getByTestId('fl-nudge-plus60').click();
+      expect(await page.getByTestId('fl-departure-time-input').inputValue()).not.toBe(depBefore);
+      await page.getByTestId('fl-nudge-minus60').click();
+      expect(await page.getByTestId('fl-departure-time-input').inputValue()).toBe(depBefore);
 
-      const hourBefore = await page.getByTestId('route-locked-hour').inputValue();
-      await page.getByTestId('timetable-nudge-+60').click();
-      const hourAfterPlus60 = await page.getByTestId('route-locked-hour').inputValue();
-      expect(Number(hourAfterPlus60)).toBe((Number(hourBefore) + 1) % 24);
-      // Draft nudge must NEVER auto-commit
-      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('0');
-      await page.getByTestId('timetable-nudge--60').click();
-      expect(await page.getByTestId('route-locked-hour').inputValue()).toBe(hourBefore);
-
-      // Toggle Continuous 10,080m weekly axis and back to 7-Day x 24h
-      await page.getByTestId('timetable-axis-continuous').click();
-      await expect(page.getByTestId('aircraft-gantt-continuous')).toBeVisible();
-      await page.getByTestId('timetable-axis-days').click();
-      await expect(page.getByTestId('aircraft-gantt-grid')).toBeVisible();
-
-      // Separate Requested vs Earliest Safe week badges visible
-      await expect(page.getByTestId('timetable-requested-week')).toBeVisible();
-      await expect(page.getByTestId('timetable-earliest-safe-week')).toBeVisible();
-
-      // Submit atomic Buy + Schedule batch and advance Week 1 -> Week 2
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
+      // Step 4: Assign All Fit Days on planned AC_NB_180 & save, then advance Week 1 -> Week 2
+      await page.getByTestId('fl-step-tab-4').click();
+      await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
+      await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('fl-save-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
 
-      // 3. Routes Portfolio: settled last-week contribution populated (not "—")
+      // 3. Routes Portfolio: single-leg flights show settled last-week contribution (not "—")
       await page.getByTestId('nav-routes').click();
       await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
-      const contribCell = page.locator('[data-testid^="portfolio-contrib-"]').first();
-      await expect(contribCell).toBeVisible();
-      const contribText = (await contribCell.textContent()) ?? '';
-      expect(contribText).toContain('$');
-      expect(contribText.trim()).not.toBe('—');
+      const firstLegRow = page.locator('[data-testid^="routes-leg-row-"]').first();
+      await expect(firstLegRow).toBeVisible();
+      expect((await firstLegRow.textContent()) ?? '').toContain('$');
 
       // 4. Fleet: weekly scheduled utilization & inline sell eligibility hint on scheduled aircraft
       await page.getByTestId('nav-fleet').click();
@@ -2678,9 +2730,9 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('airport-curves-view-table').click();
       await expect(page.getByTestId('airport-curves-table')).toBeVisible();
       await page.getByTestId('airport-plan-route-btn').click();
-      await expect(page.getByTestId('create-service-modal')).toBeVisible();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
       await page.keyboard.press('Escape');
-      await expect(page.getByTestId('create-service-modal')).toHaveCount(0);
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
       // Verify search filter & selection survived navigation
       expect(await page.getByTestId('airport-market-search').inputValue()).toBe('PAC');
 
@@ -2754,7 +2806,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
     }
   });
 
-  test('P1-1.5: standalone 0-aircraft Route Book (Unassigned 0/wk, zero 2b arc), non-daily Mon+Tue & >24h guard, multi-wave + Duplicate Wave + per-leg dwell, and Multi-Aircraft Stagger across 2 tails', async ({
+  test('P1-1.6: Flight Line architecture — 0-tail No Plane save, two independent Flight Lines on same OD pair with independent fares, multi-tail cycle split with Ghost Overlay, Tail Schedule workspace & 1280x720 bilingual modal fit', async ({
     page,
   }) => {
     const harness = await startFullStackHarness();
@@ -2772,39 +2824,41 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
     });
 
     try {
+      await page.setViewportSize({ width: 1280, height: 720 });
       await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
       await openNewGameSetupFromMainMenu(page);
-      await page.getByTestId('setup-airline-name').fill('Cascade Wave Air');
-      await page.getByTestId('setup-world-name').fill('P1-1.5 Route Book & Waves');
-      await page.getByTestId('setup-seed').fill('p1-15-waves-seed');
+      await page.getByTestId('setup-airline-name').fill('Cascade Line Air');
+      await page.getByTestId('setup-world-name').fill('P1-1.6 Flight Line Showcase');
+      await page.getByTestId('setup-seed').fill('p1-16-flightline-seed');
       await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
       await page.getByTestId('setup-create-submit').click();
       await waitForMapShell(page);
 
-      // 1. Standalone Commercial Route Creation (0 aircraft owned!) -> Unassigned (0/wk) & zero 2b map arc
+      // 1. Create Flight Line #1 (WST <-> PAC, 08:00, $195) with 0 planes assigned ("No Plane") -> zero 2b dashed map arc
       await page.getByTestId('nav-routes').click();
       await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
-      await page.getByTestId('routes-create-commercial-btn').click();
-      await expect(page.getByTestId('create-service-modal')).toBeVisible();
-      await selectAirportFromPicker(
-        page,
-        'create-service-destination-picker',
-        'PAC',
-        'APT_PAC',
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+
+      // Verify FlightLineEditorModal fits 1280x720 cleanly with zero horizontal overflow
+      const modalOverflowEn = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
       );
-      await expect(page.getByTestId('create-service-directional-pricing')).toBeVisible();
-      await page.getByTestId('create-service-leg-fare-APT_WST->APT_PAC').fill('195');
-      await page.getByTestId('create-service-save-book-btn').click();
-      await expect(page.getByTestId('create-service-modal')).toHaveCount(0);
+      expect(modalOverflowEn).toBeLessThanOrEqual(4);
 
-      await expect(
-        page.getByTestId('portfolio-unassigned-badge-SVC_WST_PAC'),
-      ).toContainText('Unassigned (0/wk)');
-      await expect(
-        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
-      ).toHaveAttribute('data-weekly-frequency', '0');
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_TP_78',
+        departureTime: '08:00',
+        fareDollars: '195',
+        assignAllOnFirstTail: false,
+      });
 
-      // Close workspace-overlay before checking map shell & verifying zero 2b dashed arc for 0-flight service
+      await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toBeVisible();
+      await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toContainText('$195.00');
+      await expect(page.getByTestId('routes-cycle-strip-SVC_FL01_WST_PAC')).toContainText('○');
+
+      // Zero 2b dashed arc for 0-plane Flight Line
       await backToMap(page);
       await waitForMapShell(page);
       const preAdvanceSnap = await page.evaluate(
@@ -2812,174 +2866,83 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       );
       expect(preAdvanceSnap?.dashedPairKeys.includes('APT_PAC|APT_WST') ?? false).toBe(false);
 
-      // Buy 2 regional turboprops (2 x $23.5M = $47M) without scheduling any flights yet, then advance to Week 2
+      // 2. Create Flight Line #2 on the SAME (WST <-> PAC) pair at 20:00 with independent fare ($245)
+      await page.getByTestId('nav-routes').click();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'PAC', airportId: 'APT_PAC' }],
+        modelId: 'AC_TP_78',
+        departureTime: '20:00',
+        fareDollars: '245',
+        assignAllOnFirstTail: false,
+      });
+      await expect(page.getByTestId('routes-leg-row-SVC_FL02_WST_PAC')).toBeVisible();
+      await expect(page.getByTestId('routes-leg-row-SVC_FL02_WST_PAC')).toContainText('$245.00');
+      await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toContainText('$195.00');
+
+      // 3. Buy 2 regional turboprops in Aircraft Market and advance to Week 2
       await page.getByTestId('nav-aircraft').click();
-      await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
-      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
-      await page.getByTestId('buy-aircraft-AC_TP_78').click();
-      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('2');
       await page.getByTestId('buy-aircraft-AC_TP_78').click();
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('3');
-
+      await page.getByTestId('buy-aircraft-AC_TP_78').click();
+      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('4');
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
 
-      // Committed 0-flight commercial route remains Unassigned (0/wk) and still draws zero map arc
+      // 4. Open Assign Planes directly from FL_01 return leg -> opens FlightLineEditorModal Step 4 with Main-Gantt Ghost Overlay
       await page.getByTestId('nav-routes').click();
-      await expect(
-        page.getByTestId('portfolio-unassigned-badge-SVC_WST_PAC'),
-      ).toContainText('Unassigned (0/wk)');
-      await backToMap(page);
-      await waitForMapShell(page);
-      const postCommitZeroFlightSnap = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.() ?? null,
-      );
-      expect(
-        postCommitZeroFlightSnap?.dashedPairKeys.includes('APT_PAC|APT_WST') ?? false,
-      ).toBe(false);
+      await page.getByTestId('route-assign-fl-SVC_FL01_PAC_WST').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('fl-step-4-panel')).toBeVisible();
 
-      // 2. Schedule Multi-Wave Editor on AC_0001: Pick from Route Book, >24h overlap guard, per-leg dwell, Mon+Tue, + Add Rotation & Duplicate Wave
+      const candidateCards = page.locator('[data-testid^="fl-candidate-tail-"]');
+      await expect(candidateCards).toHaveCount(2);
+      const tail1Key = ((await candidateCards.nth(0).getAttribute('data-testid')) ?? '').replace(
+        'fl-candidate-tail-',
+        '',
+      );
+      const tail2Key = ((await candidateCards.nth(1).getAttribute('data-testid')) ?? '').replace(
+        'fl-candidate-tail-',
+        '',
+      );
+      expect(tail1Key.length).toBeGreaterThan(0);
+      expect(tail2Key.length).toBeGreaterThan(0);
+
+      // Split Mon/Wed/Fri onto tail 1 and Tue/Thu/Sat onto tail 2, pinning Ghost Overlay
+      await page.getByTestId(`fl-pin-ghost-${tail1Key}`).click();
+      await page.getByTestId(`fl-assign-day-${tail1Key}-0`).click();
+      await page.getByTestId(`fl-assign-day-${tail1Key}-2`).click();
+      await page.getByTestId(`fl-assign-day-${tail1Key}-4`).click();
+      await page.getByTestId(`fl-assign-day-${tail2Key}-1`).click();
+      await page.getByTestId(`fl-assign-day-${tail2Key}-3`).click();
+      await page.getByTestId(`fl-assign-day-${tail2Key}-5`).click();
+      await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('fl-save-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
+
+      // 5. Open airplane-centric Tail Schedule Workspace, inspect AC_0001 Gantt, hover/click FL_02 to preview Ghost Overlay, and Assign All Fit Days
       await page.getByTestId('nav-schedule').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await page
-        .getByTestId('wave-routebook-picker')
-        .selectOption('out_and_back:APT_WST->APT_PAC');
-      await expect(page.getByTestId('route-destination')).toHaveAttribute(
-        'data-selected-value',
-        'APT_PAC',
-      );
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
+      await expect(page.getByTestId('schedule-assigned-fl-FL_01')).toBeVisible();
+      await page.getByTestId('schedule-available-fl-FL_02').click();
+      await expect(page.getByTestId('schedule-tail-gantt')).toBeVisible();
+      await page.getByTestId('schedule-assign-all-fit-FL_02').click();
+      await page.getByTestId('schedule-submit-btn').click();
+      await expect(page.getByTestId('schedule-notice')).toBeVisible({ timeout: 10_000 });
 
-      // Trigger >24h circular cycle via per-leg dwell edit -> verify >24h badge & disabled Daily 7x preset -> Reset dwells
-      await page.getByTestId('route-dwell').fill('1400');
-      await expect(page.getByTestId('wave-cycle-over-24h-badge')).toBeVisible();
-      await expect(page.getByTestId('wave-preset-daily')).toBeDisabled();
-      await page.getByTestId('wave-reset-dwells-btn').click();
-      await expect(page.getByTestId('wave-cycle-over-24h-badge')).toHaveCount(0);
-
-      // Customize Stop 1 dwell to 55m (while final base dwell stays at minTurnaround 25m) & pick arbitrary non-daily Mon + Tue
-      await page.getByTestId('route-dwell').fill('55');
-      await expect(page.getByTestId('wave-leg-dwell-1')).toHaveValue('25');
-      await page.getByTestId('wave-preset-clear').click();
-      await page.getByTestId('wave-day-pill-0').click(); // Mon
-      await page.getByTestId('wave-day-pill-1').click(); // Tue
-
-      // Add Wave 2 (+ Add Rotation) on WST <-> CSN for Thu without overwriting Wave 1
-      await page.getByTestId('wave-add-btn').click();
-      await expect(page.getByTestId('wave-tab-1')).toBeVisible();
-      await selectAirportFromPicker(page, 'route-destination', 'CSN', 'APT_CSN');
-      await page.getByTestId('wave-preset-clear').click();
-      await page.getByTestId('wave-day-pill-3').click(); // Thu
-
-      // Duplicate Wave 2 into Wave 3 and set Sat only (preserving Wave 1 Mon+Tue and Wave 2 Thu)
-      await page.getByTestId('wave-duplicate-btn').click();
-      await expect(page.getByTestId('wave-tab-2')).toBeVisible();
-      await page.getByTestId('wave-preset-clear').click();
-      await page.getByTestId('wave-day-pill-5').click(); // Sat
-
-      // Forecast & submit multi-wave schedule on AC_0001
-      await page.getByTestId('route-forecast-btn').click();
-      await expect(page.getByTestId('forecast-preview-panel')).toBeVisible({ timeout: 20_000 });
-      await page.getByTestId('route-submit-btn').click();
-      await expect(page.getByTestId('route-batch-notice')).toBeVisible({ timeout: 10_000 });
-
-      // 3. Multi-Aircraft Stagger Assignment across AC_0001 & AC_0002 on non-daily Fri + Sun for WST <-> PAC
-      await page.getByTestId('nav-routes').click();
-      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
-      await expect(
-        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
-      ).toHaveAttribute('data-weekly-frequency', '2');
-
-      await page.getByTestId('portfolio-assign-aircraft-btn-SVC_WST_PAC').click();
-      await expect(page.getByTestId('multi-aircraft-assign-modal')).toBeVisible();
-      await page.getByTestId('multi-assign-preset-clear').click();
-      await page.getByTestId('multi-assign-target-day-4').click(); // Fri
-      await page.getByTestId('multi-assign-target-day-6').click(); // Sun
-      await expect(page.getByTestId('multi-assign-coverage-summary')).toContainText(
-        'Covered 2 / 2 target days',
-      );
-      await page.getByTestId('multi-assign-forecast-btn').click();
-      await expect(page.getByTestId('multi-assign-forecast-panel')).toBeVisible({
-        timeout: 20_000,
-      });
-      await page.getByTestId('multi-assign-submit-btn').click();
-      await expect(page.getByTestId('multi-aircraft-assign-modal')).toHaveCount(0);
-
-      // Verify SVC_WST_PAC now aggregates 4x/wk across both tails (Mon, Tue, Fri, Sun) AND SVC_WST_CSN kept 2x/wk (Thu, Sat)!
-      await expect(
-        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
-      ).toHaveAttribute('data-weekly-frequency', '4');
-      await expect(
-        page.getByTestId('portfolio-coverage-SVC_WST_CSN'),
-      ).toHaveAttribute('data-weekly-frequency', '2');
-      await expect(
-        page.locator('[data-testid^="assigned-chip-SVC_WST_PAC-"]'),
-      ).toHaveCount(2);
-
-      // Advance 1 week (Week 2 -> Week 3) and verify both routes & multi-waves operate cleanly
+      // Advance Week 2 -> Week 3 and confirm both Flight Lines operate & settle cleanly
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
-      await expect(
-        page.getByTestId('portfolio-coverage-SVC_WST_PAC'),
-      ).toHaveAttribute('data-weekly-frequency', '4');
-      await expect(
-        page.getByTestId('portfolio-coverage-SVC_WST_CSN'),
-      ).toHaveAttribute('data-weekly-frequency', '2');
 
-      // Click first aircraft chip to jump to Tail 1 in Schedule and verify waves decompiled without weekday drift
-      await page.locator('[data-testid^="assigned-chip-SVC_WST_PAC-"]').first().click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('wave-tab-0')).toBeVisible();
-      await expect(page.getByTestId('wave-tab-1')).toBeVisible();
-
-      // 4. Verify unified ScheduleHandoffIntent recovers cleanly from a stale buy_and_schedule draft
-      //    when clicking Open in Schedule from BOTH Routes (return leg PAC -> WST) AND SinglePairModal (canonical PAC <-> WST)!
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await expect(page.getByTestId('route-assign-mode')).toHaveValue('buy_and_schedule');
-
-      await page.getByTestId('nav-routes').click();
-      await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
-      await page.getByTestId('portfolio-open-schedule-btn-SVC_PAC_WST').click();
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('route-assign-mode')).toHaveValue('existing');
-      await expect(page.getByTestId('route-stop-0')).toHaveAttribute(
-        'data-selected-value',
-        'APT_WST',
+      // Switch to zh-CN at 1280x720 and verify zero overflow on FlightLineEditorModal
+      await switchInGameLocale(page, 'zh-CN', 'nav-routes');
+      await page.getByTestId('route-edit-fl-SVC_FL01_WST_PAC').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      const modalOverflowZh = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
       );
-      await expect(page.getByTestId('route-destination')).toHaveAttribute(
-        'data-selected-value',
-        'APT_PAC',
-      );
-      const operatingTailFromRoutes = await page
-        .getByTestId('route-aircraft-select')
-        .inputValue();
-      expect(operatingTailFromRoutes.length).toBeGreaterThan(0);
-
-      // Re-poison draft with buy_and_schedule, then open canonical PAC <-> WST SinglePairModal -> Open in Schedule
-      await page.getByTestId('route-assign-mode').selectOption('buy_and_schedule');
-      await backToMap(page);
-      await waitForMapShell(page);
-      await page.getByTestId('live-map-open-airport-modal-btn').click();
-      await expect(page.getByTestId('airport-modal')).toBeVisible();
-      await page.getByTestId('airport-modal-pair-chip-PAC').click();
-      await expect(page.getByTestId('single-pair-modal')).toBeVisible();
-      await page.getByTestId('single-pair-open-schedule-btn').click();
-      await expect(page.getByTestId('single-pair-modal')).toHaveCount(0);
-      await expect(page.getByTestId('route-editor-screen')).toBeVisible();
-      await expect(page.getByTestId('route-assign-mode')).toHaveValue('existing');
-      await expect(page.getByTestId('route-aircraft-select')).toHaveValue(
-        operatingTailFromRoutes,
-      );
-      await expect(page.getByTestId('route-stop-0')).toHaveAttribute(
-        'data-selected-value',
-        'APT_WST',
-      );
-      await expect(page.getByTestId('route-destination')).toHaveAttribute(
-        'data-selected-value',
-        'APT_PAC',
-      );
-
-      await backToMap(page);
-      await waitForMapShell(page);
+      expect(modalOverflowZh).toBeLessThanOrEqual(4);
+      await page.getByTestId('fl-close-btn').click();
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);

@@ -1,5 +1,6 @@
 import {
   AircraftCabinConfigSchema,
+  FlightLineTemplateSchema,
   RngStateSnapshotSchema,
   ScheduleRevisionSchema,
   WorldStatusSchema,
@@ -20,6 +21,7 @@ import {
   asSimMinute,
   asThroughServiceId,
   asWorldId,
+  compareCodepoint,
   type Difficulty,
   type SimMinute,
 } from '@airline-tycoon/shared';
@@ -37,6 +39,7 @@ import type {
   CommercialServiceState,
   ConnectionKind,
   FareSnapshot,
+  FlightLineState,
   PartnershipOfferState,
   PartnershipOfferStatus,
   PartnershipState,
@@ -407,6 +410,38 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         asAirportId(asNonEmptyStr(b, `airlines.${key}.operatingBaseIds[${String(idx)}]`)),
       );
     }
+    let flightLines: Record<string, FlightLineState> | undefined;
+    if (obj.flightLines !== undefined) {
+      const flObj = asObj(obj.flightLines, `airlines.${key}.flightLines`);
+      const parsedMap: Record<string, FlightLineState> = {};
+      for (const flKey of Object.keys(flObj).sort(compareCodepoint)) {
+        const parsedFl = FlightLineTemplateSchema.parse(flObj[flKey]);
+        if (parsedFl.id !== flKey) {
+          throw new RangeError(
+            `Airline "${key}" flightLine record key "${flKey}" does not match id "${parsedFl.id}"`,
+          );
+        }
+        parsedMap[flKey] = {
+          id: parsedFl.id,
+          flightNumberPrefix: parsedFl.flightNumberPrefix,
+          legFlightNumbers: [...parsedFl.legFlightNumbers],
+          baseId: parsedFl.baseId,
+          stopAirportIds: [...parsedFl.stopAirportIds],
+          aircraftTypeId: parsedFl.aircraftTypeId,
+          timeReference: parsedFl.timeReference,
+          departureMinute: parsedFl.departureMinute,
+          legDwellMinutes: [...parsedFl.legDwellMinutes],
+          activeWeekdays: [...parsedFl.activeWeekdays].sort((a, b) => a - b),
+          legServiceIds: [...parsedFl.legServiceIds],
+          throughDraftFares: [...(parsedFl.throughDraftFares ?? [])].sort((a, b) =>
+            compareCodepoint(a.chainKey, b.chainKey),
+          ),
+        };
+      }
+      if (Object.keys(parsedMap).length > 0) {
+        flightLines = parsedMap;
+      }
+    }
     airlines[key] = {
       id,
       name: asNonEmptyStr(obj.name, `airlines.${key}.name`),
@@ -415,6 +450,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       operatingBaseIds,
       status: parseAirlineStatus(obj.status, `airlines.${key}.status`),
       ledger: parseLedgerBalances(obj.ledger, `airlines.${key}.ledger`),
+      ...(flightLines !== undefined ? { flightLines } : {}),
     };
   }
 

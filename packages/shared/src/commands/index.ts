@@ -7,6 +7,7 @@ import {
   AirportIdSchema,
   BatchIdSchema,
   CommandIdSchema,
+  FlightLineIdSchema,
   OfferIdSchema,
   RevisionIdSchema,
   RotationIdSchema,
@@ -14,7 +15,7 @@ import {
   ThroughServiceIdSchema,
   WorldIdSchema,
 } from '../ids/index.js';
-import { MINUTES_PER_WEEK } from '../units/index.js';
+import { MINUTES_PER_DAY, MINUTES_PER_WEEK } from '../units/index.js';
 
 export const AircraftRefSchema = z.union([
   z.object({ aircraftId: AircraftIdSchema }),
@@ -47,6 +48,93 @@ export const ScheduleRevisionSchema = z.object({
 });
 
 export type ScheduleRevision = z.infer<typeof ScheduleRevisionSchema>;
+
+export const FlightLineTimeReferenceSchema = z.enum(['base_local', 'utc']);
+export type FlightLineTimeReference = z.infer<typeof FlightLineTimeReferenceSchema>;
+
+export const FlightLineThroughDraftFareSchema = z.object({
+  chainKey: z.string().trim().min(1).max(160),
+  throughServiceId: ThroughServiceIdSchema,
+  legServiceIds: z.array(ServiceIdSchema).min(2),
+  fareCents: z.number().int().min(0),
+  enabled: z.boolean(),
+});
+export type FlightLineThroughDraftFare = z.infer<typeof FlightLineThroughDraftFareSchema>;
+
+export const FlightLineTemplateObjectSchema = z.object({
+  id: FlightLineIdSchema,
+  flightNumberPrefix: z.string().trim().min(1).max(12),
+  legFlightNumbers: z.array(z.string().trim().min(1).max(16)).min(2).max(8),
+  baseId: AirportIdSchema,
+  stopAirportIds: z.array(AirportIdSchema).min(2).max(5),
+  aircraftTypeId: AircraftTypeIdSchema,
+  timeReference: FlightLineTimeReferenceSchema,
+  departureMinute: z.number().int().min(0).max(MINUTES_PER_DAY - 1),
+  legDwellMinutes: z.array(z.number().int().min(1).max(MINUTES_PER_WEEK)).min(2).max(8),
+  activeWeekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
+  legServiceIds: z.array(ServiceIdSchema).min(2).max(8),
+  throughDraftFares: z.array(FlightLineThroughDraftFareSchema).max(16).optional(),
+});
+
+export const FlightLineTemplateSchema = FlightLineTemplateObjectSchema.superRefine((fl, ctx) => {
+  const expectedLegs = 2 * (fl.stopAirportIds.length - 1);
+  if (fl.stopAirportIds[0] !== fl.baseId) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['stopAirportIds', 0],
+      message: `FlightLine "${fl.id}" stopAirportIds[0] must equal baseId "${fl.baseId}"`,
+    });
+  }
+  const seenStops = new Set<string>();
+  for (let i = 0; i < fl.stopAirportIds.length; i += 1) {
+    const s = fl.stopAirportIds[i];
+    if (!s) continue;
+    if (seenStops.has(s)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['stopAirportIds', i],
+        message: `FlightLine "${fl.id}" contains duplicate stop airport "${s}"`,
+      });
+    }
+    seenStops.add(s);
+  }
+  if (fl.legDwellMinutes.length !== expectedLegs) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['legDwellMinutes'],
+      message: `FlightLine "${fl.id}" legDwellMinutes length (${String(fl.legDwellMinutes.length)}) must equal ${String(expectedLegs)}`,
+    });
+  }
+  if (fl.legServiceIds.length !== expectedLegs) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['legServiceIds'],
+      message: `FlightLine "${fl.id}" legServiceIds length (${String(fl.legServiceIds.length)}) must equal ${String(expectedLegs)}`,
+    });
+  }
+  if (fl.legFlightNumbers.length !== expectedLegs) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['legFlightNumbers'],
+      message: `FlightLine "${fl.id}" legFlightNumbers length (${String(fl.legFlightNumbers.length)}) must equal ${String(expectedLegs)}`,
+    });
+  }
+  const seenDays = new Set<number>();
+  for (let i = 0; i < fl.activeWeekdays.length; i += 1) {
+    const d = fl.activeWeekdays[i];
+    if (d === undefined) continue;
+    if (seenDays.has(d)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['activeWeekdays', i],
+        message: `FlightLine "${fl.id}" activeWeekdays contains duplicate day ${String(d)}`,
+      });
+    }
+    seenDays.add(d);
+  }
+});
+
+export type FlightLineTemplate = z.infer<typeof FlightLineTemplateSchema>;
 
 export const CommandSchema = z.discriminatedUnion('kind', [
   z.object({
@@ -126,6 +214,14 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('RebaseAircraft'),
     aircraftId: AircraftIdSchema,
     newBaseId: AirportIdSchema,
+  }),
+  z.object({
+    kind: z.literal('UpsertFlightLine'),
+    flightLine: FlightLineTemplateSchema,
+  }),
+  z.object({
+    kind: z.literal('DeleteFlightLine'),
+    flightLineId: FlightLineIdSchema,
   }),
 ]);
 

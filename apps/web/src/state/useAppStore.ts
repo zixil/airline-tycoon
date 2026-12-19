@@ -7,6 +7,7 @@ import {
   type AirportId,
   type ApiErrorEnvelope,
   type Difficulty,
+  type FlightLineId,
   type JobId,
   type WorldId,
 } from '@airline-tycoon/shared';
@@ -355,9 +356,15 @@ export interface RoutePairModalTarget {
   readonly airportBId: AirportId;
 }
 
-export interface CreateServiceModalTarget {
-  readonly originId: AirportId | null;
-  readonly destinationId: AirportId | null;
+export type FlightLineEditorStep = 1 | 2 | 3 | 4;
+
+export interface FlightLineEditorTarget {
+  readonly flightLineId: FlightLineId | null;
+  readonly initialStep?: FlightLineEditorStep;
+  readonly initialBaseId?: AirportId | null;
+  readonly initialDestinationId?: AirportId | null;
+  readonly initialStopAirportIds?: readonly AirportId[];
+  readonly initialServiceId?: string | null;
 }
 
 export interface AppUiState {
@@ -367,14 +374,15 @@ export interface AppUiState {
   readonly isSwitchingWorld: boolean;
   readonly selectedAirportId: AirportId | null;
   readonly selectedAircraftId: AircraftId | null;
+  readonly selectedScheduleTailKey: string | null;
   readonly mapProjection: MapProjectionMode;
   readonly mapLabelMode: MapLabelMode;
   readonly mapRouteFilter: MapRouteFilter;
   readonly mapLayerPrefs: MapRouteLayerPreferences;
   readonly airportModalAirportId: AirportId | null;
   readonly routePairModalTarget: RoutePairModalTarget | null;
-  readonly createServiceModalTarget: CreateServiceModalTarget | null;
-  readonly multiAircraftModalTarget: MultiAircraftModalTarget | null;
+  readonly flightLineEditorTarget: FlightLineEditorTarget | null;
+  readonly flightLineEditorDirty: boolean;
   readonly pendingScheduleHandoff: ScheduleHandoffIntent | null;
   readonly corridorDraftsByWorldId: Readonly<Record<string, readonly SavedCorridorDraft[]>>;
   readonly hoveredRoutePairKey: string | null;
@@ -403,6 +411,8 @@ export interface AppUiState {
   leaveWorldToMainMenu: () => void;
   setSelectedAirportId: (airportId: AirportId | null) => void;
   setSelectedAircraftId: (aircraftId: AircraftId | null) => void;
+  setSelectedScheduleTailKey: (tailKey: string | null) => void;
+  openTailSchedule: (tailKey?: string | null) => void;
   setMapProjection: (projection: MapProjectionMode) => void;
   setMapLabelMode: (mode: MapLabelMode) => void;
   setMapRouteFilter: (filter: MapRouteFilter) => void;
@@ -413,10 +423,9 @@ export interface AppUiState {
   closeAirportModal: () => void;
   openRoutePairModal: (airportAId: AirportId, airportBId: AirportId) => void;
   closeRoutePairModal: () => void;
-  openCreateServiceModal: (target?: Partial<CreateServiceModalTarget>) => void;
-  closeCreateServiceModal: () => void;
-  openMultiAircraftModal: (target: MultiAircraftModalTarget) => void;
-  closeMultiAircraftModal: () => void;
+  openFlightLineEditor: (target?: Partial<FlightLineEditorTarget>) => void;
+  closeFlightLineEditor: () => void;
+  setFlightLineEditorDirty: (dirty: boolean) => void;
   openScheduleWithIntent: (input: Omit<ScheduleHandoffIntent, 'handoffNonce'>) => void;
   consumeScheduleHandoff: (handoffNonce: number) => void;
   upsertWorldCorridorDraft: (worldId: WorldId, draft: SavedCorridorDraft) => void;
@@ -599,14 +608,15 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   isSwitchingWorld: false,
   selectedAirportId: null,
   selectedAircraftId: null,
+  selectedScheduleTailKey: null,
   mapProjection: readPersistedMapProjection(),
   mapLabelMode: readPersistedMapLabelMode(),
   mapRouteFilter: 'all',
   mapLayerPrefs: readPersistedMapLayerPrefs(),
   airportModalAirportId: null,
   routePairModalTarget: null,
-  createServiceModalTarget: null,
-  multiAircraftModalTarget: null,
+  flightLineEditorTarget: null,
+  flightLineEditorDirty: false,
   pendingScheduleHandoff: null,
   corridorDraftsByWorldId: {},
   hoveredRoutePairKey: null,
@@ -645,8 +655,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       mapPickFeedback: null,
       airportModalAirportId: null,
       routePairModalTarget: null,
-      createServiceModalTarget: null,
-      multiAircraftModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
+      selectedScheduleTailKey: null,
       pendingScheduleHandoff: null,
       hoveredRoutePairKey: null,
       lastError: null,
@@ -670,8 +681,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       mapPickFeedback: null,
       airportModalAirportId: null,
       routePairModalTarget: null,
-      createServiceModalTarget: null,
-      multiAircraftModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
+      selectedScheduleTailKey: null,
       pendingScheduleHandoff: null,
       corridorDraftsByWorldId: {},
       hoveredRoutePairKey: null,
@@ -686,6 +698,19 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   },
   setSelectedAircraftId: (selectedAircraftId) => {
     set({ selectedAircraftId });
+  },
+  setSelectedScheduleTailKey: (selectedScheduleTailKey) => {
+    set({ selectedScheduleTailKey });
+  },
+  openTailSchedule: (tailKey) => {
+    set({
+      activeScreen: 'schedule',
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
+      ...(tailKey !== undefined ? { selectedScheduleTailKey: tailKey } : {}),
+    });
   },
   setMapProjection: (mapProjection) => {
     safeWriteStorage(MAP_PROJECTION_STORAGE_KEY, mapProjection);
@@ -734,8 +759,8 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       selectedAirportId: airportId,
       airportModalAirportId: airportId,
       routePairModalTarget: null,
-      createServiceModalTarget: null,
-      multiAircraftModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
     });
   },
   closeAirportModal: () => {
@@ -746,8 +771,8 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     const [normA, normB] = normalizeGeographicPair(airportAId, airportBId);
     set({
       airportModalAirportId: null,
-      createServiceModalTarget: null,
-      multiAircraftModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
       hoveredRoutePairKey: null,
       routePairModalTarget: {
         pairKey: buildGeographicPairKey(normA, normB),
@@ -759,30 +784,32 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   closeRoutePairModal: () => {
     set({ routePairModalTarget: null });
   },
-  openCreateServiceModal: (target) => {
+  openFlightLineEditor: (target) => {
     set({
       airportModalAirportId: null,
       routePairModalTarget: null,
-      multiAircraftModalTarget: null,
-      createServiceModalTarget: {
-        originId: target?.originId ?? null,
-        destinationId: target?.destinationId ?? null,
+      flightLineEditorDirty: false,
+      flightLineEditorTarget: {
+        flightLineId: target?.flightLineId ?? null,
+        ...(target?.initialStep !== undefined ? { initialStep: target.initialStep } : {}),
+        ...(target?.initialBaseId !== undefined ? { initialBaseId: target.initialBaseId } : {}),
+        ...(target?.initialDestinationId !== undefined
+          ? { initialDestinationId: target.initialDestinationId }
+          : {}),
+        ...(target?.initialStopAirportIds !== undefined
+          ? { initialStopAirportIds: target.initialStopAirportIds }
+          : {}),
+        ...(target?.initialServiceId !== undefined
+          ? { initialServiceId: target.initialServiceId }
+          : {}),
       },
     });
   },
-  closeCreateServiceModal: () => {
-    set({ createServiceModalTarget: null });
+  closeFlightLineEditor: () => {
+    set({ flightLineEditorTarget: null, flightLineEditorDirty: false });
   },
-  openMultiAircraftModal: (target) => {
-    set({
-      airportModalAirportId: null,
-      routePairModalTarget: null,
-      createServiceModalTarget: null,
-      multiAircraftModalTarget: target,
-    });
-  },
-  closeMultiAircraftModal: () => {
-    set({ multiAircraftModalTarget: null });
+  setFlightLineEditorDirty: (flightLineEditorDirty) => {
+    set({ flightLineEditorDirty });
   },
   openScheduleWithIntent: (input) => {
     const nonce = scheduleHandoffNonceSeq++;
@@ -790,8 +817,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       activeScreen: 'schedule',
       airportModalAirportId: null,
       routePairModalTarget: null,
-      createServiceModalTarget: null,
-      multiAircraftModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
+      ...(input.aircraftId ? { selectedScheduleTailKey: input.aircraftId } : {}),
       pendingScheduleHandoff: {
         ...input,
         handoffNonce: nonce,
@@ -1151,8 +1179,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
         mapPickFeedback: null,
         airportModalAirportId: null,
         routePairModalTarget: null,
-        createServiceModalTarget: null,
-        multiAircraftModalTarget: null,
+        flightLineEditorTarget: null,
+        flightLineEditorDirty: false,
+        selectedScheduleTailKey: null,
         pendingScheduleHandoff: null,
         corridorDraftsByWorldId: nextCorridors,
         hoveredRoutePairKey: null,
@@ -1196,8 +1225,9 @@ export const useAppStore = create<AppUiState>((set, get) => ({
         mapPickFeedback: null,
         airportModalAirportId: null,
         routePairModalTarget: null,
-        createServiceModalTarget: null,
-        multiAircraftModalTarget: null,
+        flightLineEditorTarget: null,
+        flightLineEditorDirty: false,
+        selectedScheduleTailKey: null,
         pendingScheduleHandoff: null,
         corridorDraftsByWorldId: nextCorridors,
         hoveredRoutePairKey: null,

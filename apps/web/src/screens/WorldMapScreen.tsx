@@ -73,7 +73,7 @@ export function WorldMapScreen({
   const setHoveredRoutePairKey = useAppStore((s) => s.setHoveredRoutePairKey);
   const openAirportModal = useAppStore((s) => s.openAirportModal);
   const openRoutePairModal = useAppStore((s) => s.openRoutePairModal);
-  const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
+  const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const accentPreset = useAppStore((s) => s.accentPreset);
   const customAccentHex = useAppStore((s) => s.customAccentHex);
@@ -442,7 +442,7 @@ export function WorldMapScreen({
                       type="button"
                       data-testid="live-map-create-service-btn"
                       onClick={() => {
-                        openCreateServiceModal({ originId: selectedAirport.id });
+                        openFlightLineEditor({ initialBaseId: selectedAirport.id, initialStep: 1 });
                       }}
                       className="at-accent-btn rounded px-2.5 py-0.5 text-xs font-semibold"
                     >

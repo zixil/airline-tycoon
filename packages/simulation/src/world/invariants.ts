@@ -137,6 +137,75 @@ export function validateWorldStateInvariants(params: {
       baseSet.add(baseId);
     }
     operatingBaseSetsByAirline.set(airline.id, baseSet);
+
+    if (airline.flightLines !== undefined) {
+      for (const [flKey, fl] of Object.entries(airline.flightLines)) {
+        if (fl.id !== flKey) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `Airline "${airline.id}" flightLine key "${flKey}" does not match id "${fl.id}"`,
+          );
+        }
+        if (fl.stopAirportIds.length < 2 || fl.stopAirportIds.length > 5) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `FlightLine "${fl.id}" must have 2..5 stopAirportIds`,
+          );
+        }
+        if (fl.stopAirportIds[0] !== fl.baseId || !catalog.airports.has(fl.baseId)) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `FlightLine "${fl.id}" baseId "${fl.baseId}" must equal stopAirportIds[0] and exist in catalog`,
+          );
+        }
+        const seenStops = new Set<string>();
+        for (const stopId of fl.stopAirportIds) {
+          if (seenStops.has(stopId) || !catalog.airports.has(stopId)) {
+            return fail(
+              'LIFECYCLE_INTEGRITY',
+              `FlightLine "${fl.id}" has invalid or duplicate stop airport "${stopId}"`,
+            );
+          }
+          seenStops.add(stopId);
+        }
+        if (!catalog.aircraftTypes.has(fl.aircraftTypeId)) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `FlightLine "${fl.id}" references unknown aircraftTypeId "${fl.aircraftTypeId}"`,
+          );
+        }
+        const expectedLegs = 2 * (fl.stopAirportIds.length - 1);
+        if (
+          fl.legDwellMinutes.length !== expectedLegs ||
+          fl.legServiceIds.length !== expectedLegs ||
+          fl.legFlightNumbers.length !== expectedLegs
+        ) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `FlightLine "${fl.id}" leg arrays must have length ${String(expectedLegs)}`,
+          );
+        }
+        const stopSeq: string[] = [
+          ...fl.stopAirportIds,
+          ...fl.stopAirportIds.slice(0, -1).reverse(),
+        ];
+        for (let i = 0; i < expectedLegs; i += 1) {
+          const svcId = fl.legServiceIds[i];
+          const svc = svcId ? state.services[svcId] : undefined;
+          if (
+            !svc ||
+            svc.airlineId !== airline.id ||
+            svc.originId !== stopSeq[i] ||
+            svc.destinationId !== stopSeq[i + 1]
+          ) {
+            return fail(
+              'LIFECYCLE_INTEGRITY',
+              `FlightLine "${fl.id}" leg ${String(i + 1)} service "${svcId ?? ''}" does not match airline/endpoints`,
+            );
+          }
+        }
+      }
+    }
   }
 
   for (const aircraft of Object.values(state.fleet)) {

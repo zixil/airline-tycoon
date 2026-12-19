@@ -690,6 +690,18 @@ export function forecastCommandBatch(params: {
             touchedAirportIds.add(cmd.newBaseId);
           }
           break;
+        case 'UpsertFlightLine':
+          for (const stopId of cmd.flightLine.stopAirportIds) {
+            if (catalog.airports.has(stopId)) {
+              touchedAirportIds.add(stopId);
+            }
+          }
+          for (const svcId of cmd.flightLine.legServiceIds) {
+            touchedServiceIds.add(svcId);
+          }
+          break;
+        case 'DeleteFlightLine':
+          break;
       }
     }
   }

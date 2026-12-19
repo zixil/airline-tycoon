@@ -13,6 +13,9 @@ import {
   type CommandBatch,
   type Difficulty,
   type EventId,
+  type FlightLineId,
+  type FlightLineThroughDraftFare,
+  type FlightLineTimeReference,
   type OccurrenceId,
   type OfferId,
   type PartnershipId,
@@ -88,6 +91,21 @@ export interface SimulationClockCursor {
 
 export type AirlineStatus = 'active' | 'distressed' | 'bankrupt';
 
+export interface FlightLineState {
+  readonly id: FlightLineId;
+  readonly flightNumberPrefix: string;
+  readonly legFlightNumbers: readonly string[];
+  readonly baseId: AirportId;
+  readonly stopAirportIds: readonly AirportId[];
+  readonly aircraftTypeId: AircraftTypeId;
+  readonly timeReference: FlightLineTimeReference;
+  readonly departureMinute: number;
+  readonly legDwellMinutes: readonly number[];
+  readonly activeWeekdays: readonly number[];
+  readonly legServiceIds: readonly ServiceId[];
+  readonly throughDraftFares: readonly FlightLineThroughDraftFare[];
+}
+
 export interface AirlineState {
   readonly id: AirlineId;
   readonly name: string;
@@ -96,6 +114,11 @@ export interface AirlineState {
   readonly operatingBaseIds: readonly AirportId[];
   readonly status: AirlineStatus;
   readonly ledger: AirlineLedgerBalances;
+  /**
+   * Optional airline-private Flight Line commercial/timing templates (`ADR 0013`).
+   * Omitted when empty so canonical world hashes for M1–M5 worlds remain bit-identical.
+   */
+  readonly flightLines?: Readonly<Record<string, FlightLineState>>;
 }
 
 /**

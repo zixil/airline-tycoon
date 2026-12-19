@@ -33,6 +33,7 @@ import {
   type DeleteWorldSaveResponse,
   type ErrorCode,
   type FleetQuery,
+  type FlightLineView,
   type ForecastBatchAmendmentItem,
   type ForecastResponse,
   type GetFleetResponse,
@@ -1873,6 +1874,33 @@ export class WorldService {
         : compareCodepoint(a.id, b.id),
     );
 
+    const flightLinesView: FlightLineView[] =
+      query.scope === 'own' && playerAirline.flightLines
+        ? Object.values(playerAirline.flightLines)
+            .sort((a, b) => compareCodepoint(a.id, b.id))
+            .map((fl) => ({
+              id: fl.id,
+              airlineId: playerAirline.id,
+              flightNumberPrefix: fl.flightNumberPrefix,
+              legFlightNumbers: [...fl.legFlightNumbers],
+              baseId: fl.baseId,
+              stopAirportIds: [...fl.stopAirportIds],
+              aircraftTypeId: fl.aircraftTypeId,
+              timeReference: fl.timeReference,
+              departureMinute: fl.departureMinute,
+              legDwellMinutes: [...fl.legDwellMinutes],
+              activeWeekdays: [...fl.activeWeekdays],
+              legServiceIds: [...fl.legServiceIds],
+              throughDraftFares: fl.throughDraftFares.map((draft) => ({
+                chainKey: draft.chainKey,
+                throughServiceId: draft.throughServiceId,
+                legServiceIds: [...draft.legServiceIds],
+                fareCents: draft.fareCents,
+                enabled: draft.enabled,
+              })),
+            }))
+        : [];
+
     return {
       stateVersion: world.currentVersion,
       scope: query.scope,
@@ -1882,6 +1910,7 @@ export class WorldService {
       services: servicesView,
       throughServices: throughServicesView,
       occurrences: occurrencesView,
+      ...(query.scope === 'own' ? { flightLines: flightLinesView } : {}),
     };
   }
 

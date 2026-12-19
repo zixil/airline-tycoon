@@ -5,6 +5,7 @@ import {
   type AircraftScheduleState,
   type AirlineState,
   type BookingManifestState,
+  type FlightLineState,
   type QueuedSimulationEvent,
   type WeeklyAirlineMetricsBucket,
   type WeeklyMetricsAccumulator,
@@ -110,9 +111,33 @@ function canonicalizeWeekAccumulator(
   };
 }
 
+function canonicalizeFlightLine(fl: FlightLineState): Record<string, unknown> {
+  const sortedWeekdays = [...fl.activeWeekdays].sort((a, b) => a - b);
+  const sortedThrough = [...fl.throughDraftFares].sort((a, b) =>
+    compareCodepoint(a.chainKey, b.chainKey),
+  );
+  return {
+    id: fl.id,
+    flightNumberPrefix: fl.flightNumberPrefix,
+    legFlightNumbers: [...fl.legFlightNumbers],
+    baseId: fl.baseId,
+    stopAirportIds: [...fl.stopAirportIds],
+    aircraftTypeId: fl.aircraftTypeId,
+    timeReference: fl.timeReference,
+    departureMinute: fl.departureMinute,
+    legDwellMinutes: [...fl.legDwellMinutes],
+    activeWeekdays: sortedWeekdays,
+    legServiceIds: [...fl.legServiceIds],
+    throughDraftFares: sortedThrough,
+  };
+}
+
 function canonicalizeAirline(airline: AirlineState): Record<string, unknown> {
   const bases = getAirlineOperatingBaseIds(airline);
   const isDefaultSingleBase = bases.length === 1 && bases[0] === airline.homeAirportId;
+  const flightLinesRecord = airline.flightLines;
+  const hasFlightLines =
+    flightLinesRecord !== undefined && Object.keys(flightLinesRecord).length > 0;
   return {
     id: airline.id,
     name: airline.name,
@@ -121,6 +146,9 @@ function canonicalizeAirline(airline: AirlineState): Record<string, unknown> {
     ...(isDefaultSingleBase ? {} : { operatingBaseIds: [...bases].sort(compareCodepoint) }),
     status: airline.status,
     ledger: airline.ledger,
+    ...(hasFlightLines
+      ? { flightLines: sortRecordByKey(flightLinesRecord, canonicalizeFlightLine) }
+      : {}),
   };
 }
 

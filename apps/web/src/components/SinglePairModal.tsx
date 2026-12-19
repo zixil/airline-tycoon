@@ -107,8 +107,8 @@ function SinglePairModalInner({
   const setLastError = useAppStore((s) => s.setLastError);
   const highlightedRivalIds = useAppStore((s) => s.mapLayerPrefs.highlightedRivalIds);
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
-  const openMultiAircraftModal = useAppStore((s) => s.openMultiAircraftModal);
-  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
+  const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
+  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
 
   const [activeTab, setActiveTab] = useState<PairTabId>('overview');
   const [directionFilter, setDirectionFilter] = useState<PairDirectionFilter>('both');
@@ -197,28 +197,13 @@ function SinglePairModalInner({
     planProjectionQuery.data?.plannedFleet,
   ]);
 
-  const handleSelectChip = (
-    chip: ServiceAircraftAssignmentChip,
-    svc: RoutePairServiceSummary,
-  ) => {
+  const handleSelectChip = (chip: ServiceAircraftAssignmentChip) => {
     const targetId =
       chip.kind === 'planned' && chip.planningKey
         ? `planned:${chip.planningKey}`
         : (chip.aircraftId ?? '');
     if (!targetId) return;
-    openScheduleWithIntent({
-      source: 'aircraft_chip',
-      assignmentMode: 'existing',
-      aircraftId: targetId,
-      plannedBaseOverrideId: null,
-      serviceId: svc.serviceId,
-      pair: {
-        airportAId: svc.originId,
-        airportBId: svc.destinationId,
-        directionFilter: 'A_TO_B',
-      },
-      loopPattern: 'out_and_back',
-    });
+    openTailSchedule(targetId);
     onClose();
   };
 
@@ -896,9 +881,11 @@ function SinglePairModalInner({
                                   type="button"
                                   data-testid={`pair-assign-aircraft-btn-${svc.serviceId}`}
                                   onClick={() => {
-                                    openMultiAircraftModal({
-                                      stopAirportIds: [svc.originId, svc.destinationId],
-                                      loopPattern: 'out_and_back',
+                                    openFlightLineEditor({
+                                      initialServiceId: svc.serviceId,
+                                      initialBaseId: svc.originId,
+                                      initialDestinationId: svc.destinationId,
+                                      initialStep: 4,
                                     });
                                   }}
                                   className="at-accent-outline rounded border px-2 py-1 text-[11px] font-semibold"
@@ -973,7 +960,7 @@ function SinglePairModalInner({
                               serviceId={svc.serviceId}
                               chips={cov?.assignedAircraft ?? []}
                               onSelectChip={(chip) => {
-                                handleSelectChip(chip, svc);
+                                handleSelectChip(chip);
                               }}
                             />
                           </div>
@@ -1057,15 +1044,11 @@ function SinglePairModalInner({
                 preferredServiceIds,
               });
             } else {
-              openScheduleWithIntent({
-                source: 'single_pair',
-                pair: {
-                  airportAId,
-                  airportBId,
-                  directionFilter,
-                },
-                ...(preferredServiceIds.length > 0 ? { preferredServiceIds } : {}),
-                loopPattern: 'out_and_back',
+              openFlightLineEditor({
+                initialServiceId: preferredServiceIds[0] ?? null,
+                initialBaseId: airportAId,
+                initialDestinationId: airportBId,
+                initialStep: 1,
               });
               onClose();
             }

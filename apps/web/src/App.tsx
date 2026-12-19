@@ -12,17 +12,16 @@ import {
   useWorldSummaryQuery,
 } from './api/index.js';
 import { AirportModal } from './components/AirportModal.js';
-import { CreateServiceModal } from './components/CreateServiceModal.js';
 import {
   ExitGameDialog,
   ExitedScreen,
   type SessionLeaveDialogMode,
 } from './components/ExitGameDialog.js';
+import { FlightLineEditorModal } from './components/FlightLineEditorModal.js';
 import { FloatingToolbar } from './components/FloatingToolbar.js';
 import { GameDialog } from './components/GameDialog.js';
 import { GameHUD, type HudSaveStatusBadge } from './components/GameHUD.js';
 import { InGameMenuModal } from './components/InGameMenuModal.js';
-import { MultiAircraftAssignModal } from './components/MultiAircraftAssignModal.js';
 import { QueuedPlansModal } from './components/QueuedPlansModal.js';
 import { SaveLoadModal } from './components/SaveLoadModal.js';
 import { SinglePairModal } from './components/SinglePairModal.js';
@@ -99,12 +98,10 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const routePairModalTarget = useAppStore((s) => s.routePairModalTarget);
   const openRoutePairModal = useAppStore((s) => s.openRoutePairModal);
   const closeRoutePairModal = useAppStore((s) => s.closeRoutePairModal);
-  const createServiceModalTarget = useAppStore((s) => s.createServiceModalTarget);
-  const openCreateServiceModal = useAppStore((s) => s.openCreateServiceModal);
-  const closeCreateServiceModal = useAppStore((s) => s.closeCreateServiceModal);
-  const multiAircraftModalTarget = useAppStore((s) => s.multiAircraftModalTarget);
-  const closeMultiAircraftModal = useAppStore((s) => s.closeMultiAircraftModal);
-  const openScheduleWithIntent = useAppStore((s) => s.openScheduleWithIntent);
+  const flightLineEditorTarget = useAppStore((s) => s.flightLineEditorTarget);
+  const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
+  const closeFlightLineEditor = useAppStore((s) => s.closeFlightLineEditor);
+  const flightLineEditorDirty = useAppStore((s) => s.flightLineEditorDirty);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
   const routeEditorDirty = useAppStore((s) => s.routeEditorDirty);
   const lastError = useAppStore((s) => s.lastError);
@@ -140,8 +137,8 @@ function AppShell({ onEnteredExited }: AppShellProps) {
     setSaveLoadOpen(false);
     setQueuedPlansOpen(false);
     setLeaveDialogMode(null);
-    if (multiAircraftModalTarget !== null) {
-      closeMultiAircraftModal();
+    if (flightLineEditorTarget !== null) {
+      closeFlightLineEditor();
     }
   }
 
@@ -166,9 +163,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const planProjection = planProjectionQuery.data ?? null;
 
   const modalNeedsAirports =
-    airportModalAirportId !== null ||
-    createServiceModalTarget !== null ||
-    multiAircraftModalTarget !== null;
+    airportModalAirportId !== null || flightLineEditorTarget !== null;
   const shellAirportsQuery = useAirportsQuery(
     modalNeedsAirports && !isExiting ? activeWorldId : null,
     world?.stateVersion,
@@ -194,7 +189,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const hasUnsavedTurns =
     world !== null &&
     (world.lastManualSaveVersion === null || world.stateVersion !== world.lastManualSaveVersion);
-  const hasUnsavedDrafts = world !== null && routeEditorDirty;
+  const hasUnsavedDrafts = world !== null && (routeEditorDirty || flightLineEditorDirty);
   const hasPendingBatches = world !== null && pendingPlanCount > 0;
   const hasUnsavedProgress = hasUnsavedTurns || hasUnsavedDrafts || hasPendingBatches;
 
@@ -247,8 +242,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
       queuedPlansOpen ||
       airportModalAirportId !== null ||
       routePairModalTarget !== null ||
-      createServiceModalTarget !== null ||
-      multiAircraftModalTarget !== null ||
+      flightLineEditorTarget !== null ||
       leaveDialogMode !== null ||
       Boolean(world?.pausedForBankruptcy));
 
@@ -720,7 +714,7 @@ function AppShell({ onEnteredExited }: AppShellProps) {
             openRoutePairModal(a, b);
           }}
           onCreateService={(originId) => {
-            openCreateServiceModal({ originId });
+            openFlightLineEditor({ initialBaseId: originId, initialStep: 1 });
           }}
           onCompareInMarket={(airportId) => {
             setSelectedAirportId(airportId);
@@ -739,51 +733,33 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           locale={currentLocale}
           onClose={closeRoutePairModal}
           onOpenCreateService={(originId, destinationId) => {
-            openCreateServiceModal({ originId, destinationId });
+            openFlightLineEditor({
+              initialBaseId: originId,
+              initialDestinationId: destinationId,
+              initialStep: 1,
+            });
           }}
           onOpenInSchedule={(originId, destinationId, options) => {
-            openScheduleWithIntent({
-              source: 'single_pair',
-              pair: {
-                airportAId: originId,
-                airportBId: destinationId,
-                ...(options?.directionFilter !== undefined
-                  ? { directionFilter: options.directionFilter }
-                  : {}),
-              },
-              ...(options?.preferredServiceIds && options.preferredServiceIds.length > 0
-                ? { preferredServiceIds: options.preferredServiceIds }
-                : {}),
-              loopPattern: 'out_and_back',
+            const firstSvcId = options?.preferredServiceIds?.[0] ?? null;
+            openFlightLineEditor({
+              initialServiceId: firstSvcId,
+              initialBaseId: originId,
+              initialDestinationId: destinationId,
+              initialStep: firstSvcId ? 1 : 1,
             });
           }}
         />
       )}
 
-      {createServiceModalTarget !== null && world && (
-        <CreateServiceModal
+      {flightLineEditorTarget !== null && world && (
+        <FlightLineEditorModal
           open
-          initialOriginId={createServiceModalTarget.originId}
-          initialDestinationId={createServiceModalTarget.destinationId}
+          target={flightLineEditorTarget}
           world={world}
           airports={shellAirportsQuery.data?.airports ?? []}
           locale={currentLocale}
           suspendedForMapPick={isMapPickActive}
-          onClose={closeCreateServiceModal}
-          onOpenInSchedule={() => {
-            setActiveScreen('schedule');
-          }}
-        />
-      )}
-
-      {multiAircraftModalTarget !== null && world && (
-        <MultiAircraftAssignModal
-          open
-          target={multiAircraftModalTarget}
-          world={world}
-          airports={shellAirportsQuery.data?.airports ?? []}
-          locale={currentLocale}
-          onClose={closeMultiAircraftModal}
+          onClose={closeFlightLineEditor}
         />
       )}
 
