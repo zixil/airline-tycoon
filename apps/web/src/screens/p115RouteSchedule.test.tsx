@@ -26,10 +26,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as apiClient from '../api/client.js';
+import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
 import { FlightLineEditorModal } from '../components/FlightLineEditorModal.js';
+import { QueuedPlansModal } from '../components/QueuedPlansModal.js';
 import { SinglePairModal } from '../components/SinglePairModal.js';
 import { createWebI18n } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { FleetScreen } from './FleetScreen.js';
 import { RouteEditorScreen } from './RouteEditorScreen.js';
 import { RoutesPortfolioScreen } from './RoutesPortfolioScreen.js';
 
@@ -355,7 +358,7 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     expect(useAppStore.getState().flightLineEditorTarget).toBeNull();
   });
 
-  it('supports 4-step FlightLineEditorModal with >24h daily cycles, model-change notice, Ghost Overlay, and multi-tail assignment', async () => {
+  it('supports single-page FlightLineEditorModal with >24h non-overlapping sub-lanes, calm No Plane bars, hover-only blocked conflict, Ghost sub-track, and multi-tail assignment', async () => {
     const buyPlanId = asBatchId('batch-buy-wb2');
     const plannedWb2: PlannedAircraftView = {
       planId: buyPlanId,
@@ -428,7 +431,7 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
         <I18nextProvider i18n={i18n}>
           <FlightLineEditorModal
             open
-            target={{ flightLineId: SAMPLE_FL.id, initialStep: 3 }}
+            target={{ flightLineId: SAMPLE_FL.id }}
             world={WORLD}
             airports={[HKG, TPE, JFK]}
             locale="en"
@@ -439,30 +442,39 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       </QueryClientProvider>,
     );
 
-    // Step 3 shows >24h long-haul daily hint with all 7 daily cycles active
+    // Single-page layout exposes path, model, timing, candidate tails & 7-day Gantt together with zero 4-tab wizard
     await waitFor(() => {
-      expect(screen.getByTestId('fl-step-3-panel')).toBeTruthy();
+      expect(screen.getByTestId('fl-single-page-body')).toBeTruthy();
+      expect(screen.queryByTestId('fl-step-tab-1')).toBeNull();
       expect(screen.getByTestId('fl-long-haul-notice')).toBeTruthy();
-    });
-
-    // Jump directly to Step 4 (Assign Planes)
-    fireEvent.click(screen.getByTestId('fl-step-tab-4'));
-    await waitFor(() => {
-      expect(screen.getByTestId('fl-step-4-panel')).toBeTruthy();
       expect(screen.getByTestId('fl-candidate-tail-AC_0001')).toBeTruthy();
       expect(screen.getByTestId(`fl-candidate-tail-planned:${plannedWb2.planningKey}`)).toBeTruthy();
+      expect(screen.getByTestId('fl-main-gantt')).toBeTruthy();
     });
 
-    // Assign Monday to AC_0001 -> Tuesday becomes blocked with self-overlap 1-line conflict reason!
-    fireEvent.click(screen.getByTestId('fl-assign-day-AC_0001-0'));
+    // >24h daily HKG<->JFK Flight Line packs carry-in return legs & new outbound legs into 2 non-overlapping sub-lanes
+    expect(screen.getByTestId('fl-main-gantt-day-1').getAttribute('data-sublane-count')).toBe('2');
+
+    // Assign All Fit Days on AC_0001 (takes Mon/Wed/Fri) -> Tue/Thu/Sat/Sun MUST stay calm neutral 'unassigned', NEVER alarm-red 'conflict'!
+    fireEvent.click(screen.getByTestId('fl-assign-all-fit-AC_0001'));
     await waitFor(() => {
       expect(screen.getByTestId('fl-conflict-reason-AC_0001')).toBeTruthy();
-      expect(
-        screen.getByTestId<HTMLButtonElement>('fl-assign-day-AC_0001-1').disabled,
-      ).toBe(true);
+      expect(screen.getByTestId<HTMLButtonElement>('fl-assign-day-AC_0001-1').disabled).toBe(true);
+    });
+    expect(screen.queryAllByTestId('fl-main-gantt-bar-conflict')).toHaveLength(0);
+    expect(screen.getAllByTestId('fl-main-gantt-bar-unassigned').length).toBeGreaterThan(0);
+
+    // Explicitly hovering a specific blocked day button (Tuesday = 1) highlights ONLY that hovered day in conflict
+    fireEvent.mouseEnter(screen.getByTestId('fl-assign-day-wrap-AC_0001-1'));
+    await waitFor(() => {
+      expect(screen.getAllByTestId('fl-main-gantt-bar-conflict').length).toBeGreaterThan(0);
+    });
+    fireEvent.mouseLeave(screen.getByTestId('fl-assign-day-wrap-AC_0001-1'));
+    await waitFor(() => {
+      expect(screen.queryAllByTestId('fl-main-gantt-bar-conflict')).toHaveLength(0);
     });
 
-    // Pin AC_0001 to Gantt & assign Tuesday to planned wb-2!
+    // Pin AC_0001 to Gantt & assign Tuesday to planned wb-2
     fireEvent.click(screen.getByTestId('fl-pin-ghost-AC_0001'));
     fireEvent.click(screen.getByTestId(`fl-assign-day-planned:${plannedWb2.planningKey}-1`));
 
@@ -657,6 +669,287 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       initialBaseId: HKG.id,
       initialDestinationId: JFK.id,
       initialStep: 4,
+    });
+  });
+
+  it('P1-1.6a: starts fresh Create Flight Line with empty Stop 2 even when selectedAirportId is set on background map, while honoring explicit initialDestinationId', async () => {
+    mockBaseApis();
+    // Simulate passive map airport selection (JFK selected on background map)
+    useAppStore.getState().setSelectedAirportId(JFK.id);
+
+    const { qc, i18n } = await makeTestWrapper();
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: null }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-stop-picker-2').getAttribute('data-selected-value')).toBe('');
+      expect(screen.getByTestId('fl-select-stop2-prompt')).toBeTruthy();
+      expect(screen.getByTestId<HTMLButtonElement>('fl-save-btn').disabled).toBe(true);
+    });
+
+    // Explicit initialDestinationId (from AirportModal / PairModal / AirportMarket) pre-fills Stop 2 cleanly
+    rerender(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: null, initialBaseId: HKG.id, initialDestinationId: TPE.id }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-stop-picker-2').getAttribute('data-selected-value')).toBe(
+        TPE.id,
+      );
+      expect(screen.queryByTestId('fl-select-stop2-prompt')).toBeNull();
+    });
+  });
+
+  it('P1-1.6a: inline + Buy 1x aircraft keeps FlightLineEditorModal & draft intact and immediately surfaces new planned tail', async () => {
+    mockBaseApis({ fleet: [] });
+    const newBuyBatchId = asBatchId('batch-fl-buy-inline-1');
+    const newPlannedTail: PlannedAircraftView = {
+      planId: newBuyBatchId,
+      batchRef: 'buy-1-inline',
+      planningKey: `${newBuyBatchId}:buy-1-inline`,
+      typeId: WB_TYPE.id,
+      plannedBaseId: HKG.id,
+      configuredSeats: 320,
+      purchasePriceCents: '14000000000',
+      cabinRefitCostCents: '0',
+      plannedScheduleRevision: null,
+      effectiveFromMinute: 20_160,
+      plannedOccurrences: [],
+    };
+    const submitSpy = vi.spyOn(apiClient, 'submitCommandBatch').mockImplementation(() => {
+      vi.spyOn(apiClient, 'getPlanProjection').mockResolvedValue({
+        stateVersion: 1,
+        planQueueRevision: 3,
+        airlineId: WORLD.playerAirlineId,
+        nextBoundaryMinute: 20_160,
+        queuedOutflowCents: '14000000000',
+        projectedRemainingCashCents: '11000000000',
+        pendingPlans: [],
+        plannedOperatingBaseIds: [HKG.id],
+        plannedFleet: [newPlannedTail],
+        plannedServices: [],
+        plannedFlightLines: [],
+        queuedOwnRoutePairs: [],
+      });
+      return Promise.resolve({
+        stateVersion: 1,
+        planQueueRevision: 3,
+        batchId: newBuyBatchId,
+        queueOrder: 0,
+        planRevision: 1,
+        status: 'PENDING',
+        expectedVersion: 1,
+        deduplicated: false,
+      });
+    });
+
+    const onClose = vi.fn();
+    const { qc, i18n } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: null, initialBaseId: HKG.id, initialDestinationId: TPE.id }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={onClose}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-inline-buy-aircraft-btn')).toBeTruthy();
+    });
+    // Edit fare before clicking inline buy to verify draft state is preserved
+    fireEvent.change(screen.getByTestId('fl-leg-fare-0'), { target: { value: '333' } });
+
+    fireEvent.click(screen.getByTestId('fl-inline-buy-aircraft-btn'));
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByTestId(`fl-candidate-tail-planned:${newPlannedTail.planningKey}`),
+      ).toBeTruthy();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId<HTMLInputElement>('fl-leg-fare-0').value).toBe('333');
+    // Projected cash dropped from $250M to $110M < $140M WB_TYPE price -> inline Buy button now disabled!
+    expect(screen.getByTestId<HTMLButtonElement>('fl-inline-buy-aircraft-btn').disabled).toBe(true);
+  });
+
+  it('P1-1.6a: disables Buy buttons in AircraftMarketPicker and FleetScreen Inspector when projected cash is insufficient', async () => {
+    const lowCashWorld: WorldSummaryResponse = {
+      ...WORLD,
+      player: {
+        ...WORLD.player,
+        cashCents: '6000000000', // $60M: enough for NB_TYPE ($50M), NOT enough for WB_TYPE ($140M)
+      },
+    };
+    mockBaseApis();
+    vi.spyOn(apiClient, 'getPlanProjection').mockResolvedValue({
+      stateVersion: 1,
+      planQueueRevision: 2,
+      airlineId: WORLD.playerAirlineId,
+      nextBoundaryMinute: 20_160,
+      queuedOutflowCents: '0',
+      projectedRemainingCashCents: '6000000000',
+      pendingPlans: [],
+      plannedOperatingBaseIds: [HKG.id],
+      plannedFleet: [],
+      plannedServices: [],
+      plannedFlightLines: [],
+      queuedOwnRoutePairs: [],
+    });
+
+    const onAction = vi.fn();
+    const { qc, i18n } = await makeTestWrapper();
+
+    const { unmount } = render(
+      <I18nextProvider i18n={i18n}>
+        <AircraftMarketPicker
+          aircraftTypes={[NB_TYPE, WB_TYPE]}
+          locale="en"
+          actionMode="buy"
+          availableCashCents="6000000000"
+          onAction={onAction}
+        />
+      </I18nextProvider>,
+    );
+
+    const nbBuyBtn = screen.getByTestId<HTMLButtonElement>(`buy-aircraft-${NB_TYPE.id}`);
+    const wbBuyBtn = screen.getByTestId<HTMLButtonElement>(`buy-aircraft-${WB_TYPE.id}`);
+    expect(nbBuyBtn.disabled).toBe(false);
+    expect(wbBuyBtn.disabled).toBe(true);
+    expect(wbBuyBtn.className).toContain('disabled:cursor-not-allowed');
+    expect(wbBuyBtn.className).toContain('disabled:opacity-45');
+    unmount();
+
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FleetScreen world={lowCashWorld} locale="en" mode="aircraft" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    // FleetScreen defaults inspected aircraft to aircraftTypes[0] = WB_TYPE ($140M > $60M) -> Inspector Buy disabled
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLButtonElement>('aircraft-inspector-buy-btn').disabled).toBe(
+        true,
+      );
+    });
+    // Clicking NB_TYPE row ($50M <= $60M) enables Inspector Buy button
+    fireEvent.click(screen.getByTestId(`aircraft-catalog-row-${NB_TYPE.id}`));
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLButtonElement>('aircraft-inspector-buy-btn').disabled).toBe(
+        false,
+      );
+    });
+  });
+
+  it('P1-1.6a: enforces strict LIFO cancellation in QueuedPlansModal (#1..#N-1 disabled, #N enabled, Cancel All unwinds #N->#1)', async () => {
+    mockBaseApis();
+    const plan1Id = asBatchId('batch-plan-1');
+    const plan2Id = asBatchId('batch-plan-2');
+    const plan3Id = asBatchId('batch-plan-3');
+    const makePlan = (id: ReturnType<typeof asBatchId>, queueOrder: number): PendingPlanSummaryView => ({
+      batchId: id,
+      queueOrder,
+      planRevision: 1,
+      expectedVersion: 1,
+      label: `Plan ${String(queueOrder + 1)}`,
+      estimatedOutflowCents: '1000000',
+      createdAircraftRefs: [],
+      touchedAirportIds: [HKG.id],
+      batch: { id, commands: [] },
+    });
+
+    const cancelCalls: { batchId: string; expectedQueueRevision: number }[] = [];
+    vi.spyOn(apiClient, 'cancelCommandBatch').mockImplementation((_worldId, batchId, payload) => {
+      cancelCalls.push({ batchId, expectedQueueRevision: payload.expectedQueueRevision });
+      return Promise.resolve({
+        stateVersion: 1,
+        planQueueRevision: payload.expectedQueueRevision + 1,
+        cancelledBatchIds: [batchId],
+        amendedBatchIds: [],
+      });
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <QueuedPlansModal
+            open
+            world={WORLD}
+            planProjection={{
+              stateVersion: 1,
+              planQueueRevision: 10,
+              airlineId: WORLD.playerAirlineId,
+              nextBoundaryMinute: 20_160,
+              queuedOutflowCents: '3000000',
+              projectedRemainingCashCents: '24997000000',
+              pendingPlans: [makePlan(plan1Id, 0), makePlan(plan2Id, 1), makePlan(plan3Id, 2)],
+              plannedOperatingBaseIds: [HKG.id],
+              plannedFleet: [],
+              plannedServices: [],
+              plannedFlightLines: [],
+              queuedOwnRoutePairs: [],
+            }}
+            isLoadingProjection={false}
+            locale="en"
+            isWorldBusy={false}
+            onClose={() => undefined}
+            onJumpToWorkspace={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    // Plans #1 and #2 Cancel buttons must be disabled with localized LIFO hints; #3 must be enabled
+    expect(screen.getByTestId<HTMLButtonElement>(`queued-plan-cancel-${plan1Id}`).disabled).toBe(true);
+    expect(screen.getByTestId<HTMLButtonElement>(`queued-plan-cancel-${plan2Id}`).disabled).toBe(true);
+    expect(screen.getByTestId<HTMLButtonElement>(`queued-plan-cancel-${plan3Id}`).disabled).toBe(false);
+    expect(screen.getByTestId(`queued-plan-lifo-hint-${plan1Id}`)).toBeTruthy();
+    expect(screen.getByTestId(`queued-plan-lifo-hint-${plan2Id}`)).toBeTruthy();
+    expect(screen.queryByTestId(`queued-plan-lifo-hint-${plan3Id}`)).toBeNull();
+
+    // Cancel All (Last to First) unwinds #3 -> #2 -> #1 chaining planQueueRevision (10 -> 11 -> 12)
+    fireEvent.click(screen.getByTestId('queued-plans-cancel-all-btn'));
+    await waitFor(() => {
+      expect(cancelCalls).toEqual([
+        { batchId: plan3Id, expectedQueueRevision: 10 },
+        { batchId: plan2Id, expectedQueueRevision: 11 },
+        { batchId: plan1Id, expectedQueueRevision: 12 },
+      ]);
     });
   });
 });

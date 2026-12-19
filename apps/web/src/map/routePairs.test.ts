@@ -8,6 +8,8 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MAP_LAYER_PREFERENCES,
   PairArcGeometryCache,
+  buildGreatCircleArcSegments,
+  buildUniformDashedPolylines,
   orderPickedRoutePairCandidates,
   partitionMapRoutePairs,
   type MapAirportView,
@@ -363,5 +365,118 @@ describe('P0-4 Geographic Route-Pair Partitioning, Caching & Chooser Ordering', 
       buildGeographicPairKey(APT_A, APT_B),
       buildGeographicPairKey(APT_B, APT_D),
     ]);
+  });
+
+  it('P1-1.6a: partitions committed 0/wk ownUnassigned pairs as pickable muted grey (#7A828E ~70%) and toggles via showOwnUnassigned', () => {
+    const keyAB = buildGeographicPairKey(APT_A, APT_B);
+    const pairs: RoutePairIndexItem[] = [
+      {
+        pairKey: keyAB,
+        airportAId: APT_A,
+        airportBId: APT_B,
+        hasOwnCommitted: false,
+        hasOwnQueued: false,
+        hasOwnUnassigned: true,
+        partnerAirlineIds: [AIRLINE_PARTNER],
+        rivalAirlineIds: [AIRLINE_RIVAL_1],
+      },
+    ];
+
+    const shown = partitionMapRoutePairs({
+      routePairs: pairs,
+      airportById: AIRPORT_BY_ID,
+      preferences: { ...DEFAULT_MAP_LAYER_PREFERENCES, showOwnUnassigned: true },
+      accentColorHex: '#C9A66B',
+    });
+    expect(shown.ownUnassigned).toHaveLength(1);
+    expect(shown.ownUnassigned[0]?.widthPx).toBe(1.5);
+    expect(shown.ownUnassigned[0]?.colorRgba).toEqual([122, 130, 142, 179]);
+    expect(shown.ownUnassigned[0]?.pickable).toBe(true);
+    expect(shown.partner).toHaveLength(0);
+
+    // Toggling showOwnUnassigned off falls back cleanly to next visible relationship (partner)
+    const hidden = partitionMapRoutePairs({
+      routePairs: pairs,
+      airportById: AIRPORT_BY_ID,
+      preferences: { ...DEFAULT_MAP_LAYER_PREFERENCES, showOwnUnassigned: false },
+      accentColorHex: '#C9A66B',
+    });
+    expect(hidden.ownUnassigned).toHaveLength(0);
+    expect(hidden.partner).toHaveLength(1);
+  });
+
+  it('P1-1.6a: resamples dashed polylines to pixel-uniform spacing across long (JFK->LHR) and short (IST->KWI) legs in Mercator and Globe', () => {
+    const jfk = { lon: -73.7781, lat: 40.6413 };
+    const lhr = { lon: -0.4543, lat: 51.47 };
+    const ist = { lon: 28.7519, lat: 41.2753 };
+    const kwi = { lon: 47.9689, lat: 29.2266 };
+
+    const mercatorLenPx = (path: readonly (readonly [number, number, number])[], zoom: number) => {
+      const worldPx = 512 * Math.pow(2, zoom);
+      const proj = (lon: number, lat: number): readonly [number, number] => {
+        const mx = (lon + 180) / 360;
+        const rad = (lat * Math.PI) / 180;
+        const my = 0.5 - Math.log(Math.tan(Math.PI / 4 + rad / 2)) / (2 * Math.PI);
+        return [mx, my];
+      };
+      let total = 0;
+      for (let i = 0; i + 1 < path.length; i += 1) {
+        const a = path[i];
+        const b = path[i + 1];
+        if (!a || !b) continue;
+        const [x0, y0] = proj(a[0], a[1]);
+        const [x1, y1] = proj(b[0], b[1]);
+        total += Math.hypot(x1 - x0, y1 - y0) * worldPx;
+      }
+      return total;
+    };
+
+    const zoom = 2.5;
+    const longPoly = buildGreatCircleArcSegments(jfk, lhr, {
+      steps: 48,
+      peakAltitudeMeters: 12_000,
+      projection: 'mercator',
+    });
+    const shortPoly = buildGreatCircleArcSegments(ist, kwi, {
+      steps: 48,
+      peakAltitudeMeters: 12_000,
+      projection: 'mercator',
+    });
+
+    const longDashes = buildUniformDashedPolylines(longPoly, {
+      projection: 'mercator',
+      zoom,
+      dashPx: 8,
+      gapPx: 6,
+    });
+    const shortDashes = buildUniformDashedPolylines(shortPoly, {
+      projection: 'mercator',
+      zoom,
+      dashPx: 8,
+      gapPx: 6,
+    });
+
+    // Long leg has proportionally more dashes than short leg (not a fixed step count!)
+    expect(longDashes.length).toBeGreaterThan(shortDashes.length * 2);
+
+    // Full interior dashes on BOTH legs measure ~8 px (identical visual dash length)
+    const longMidDashPx = mercatorLenPx(longDashes[1] ?? [], zoom);
+    const shortMidDashPx = mercatorLenPx(shortDashes[1] ?? [], zoom);
+    expect(longMidDashPx).toBeGreaterThan(7.5);
+    expect(longMidDashPx).toBeLessThan(8.5);
+    expect(shortMidDashPx).toBeGreaterThan(7.5);
+    expect(shortMidDashPx).toBeLessThan(8.5);
+    expect(Math.abs(longMidDashPx - shortMidDashPx)).toBeLessThan(0.5);
+
+    // Globe projection also scales dash counts proportionally with spherical arc length
+    const longGlobeDashes = buildUniformDashedPolylines(
+      buildGreatCircleArcSegments(jfk, lhr, { steps: 48, peakAltitudeMeters: 12_000, projection: 'globe' }),
+      { projection: 'globe', zoom, dashPx: 8, gapPx: 6 },
+    );
+    const shortGlobeDashes = buildUniformDashedPolylines(
+      buildGreatCircleArcSegments(ist, kwi, { steps: 48, peakAltitudeMeters: 12_000, projection: 'globe' }),
+      { projection: 'globe', zoom, dashPx: 8, gapPx: 6 },
+    );
+    expect(longGlobeDashes.length).toBeGreaterThan(shortGlobeDashes.length * 2);
   });
 });

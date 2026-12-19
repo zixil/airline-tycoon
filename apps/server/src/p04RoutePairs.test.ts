@@ -13,6 +13,7 @@ import {
   asAirportId,
   asBatchId,
   asCommandId,
+  asFlightLineId,
   asPartnershipId,
   asRevisionId,
   asRotationId,
@@ -698,5 +699,135 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
     expect(partnerSvcSummary?.lifecycle).toBe('active');
     expect(partnerSvcSummary?.discontinueEffectiveMinute).toBeNull();
     expect(partnerSvcSummary?.ownLastWeekFinancials).toBeNull();
+  });
+
+  it('P1-1.6a: projects queued 0/wk Flight Line as hasOwnQueued, committed 0/wk Flight Line as hasOwnUnassigned, and assigned Flight Line as hasOwnCommitted', async () => {
+    const { app, loaded } = await createTestApp();
+    const hubA = loaded.bundle.airports.find((a) => a.iataCode === 'WST') ?? loaded.bundle.airports[0];
+    const hubB = loaded.bundle.airports.find((a) => a.iataCode === 'PAC') ?? loaded.bundle.airports[1];
+    const acType = loaded.bundle.aircraftTypes[0];
+    if (!hubA || !hubB || !acType) throw new Error('Missing catalog test fixtures');
+
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/worlds',
+      payload: {
+        seed: 'p1-16a-fl-map-arcs',
+        name: 'P1-1.6a Flight Line Arcs',
+        airlineName: 'Skyline Unassigned',
+        homeAirportId: hubA.id,
+        difficulty: 'normal',
+        maxPartnersPerAirline: 3,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const world = WorldSummaryResponseSchema.parse(createRes.json());
+    const pairKey = buildGeographicPairKey(hubA.id, hubB.id);
+
+    // 1. Queue a 0/wk Flight Line (UpsertService x2 + UpsertFlightLine, zero aircraft assigned)
+    const svcOut = asServiceId('SVC_FL01_AB');
+    const svcIn = asServiceId('SVC_FL01_BA');
+    const flId = asFlightLineId('FL_01');
+    const queueRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.worldId}/commands`,
+      payload: {
+        batch: {
+          id: asBatchId('batch-fl01-unassigned'),
+          commands: [
+            {
+              id: asCommandId('cmd-fl01-svc-out'),
+              worldId: world.worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: world.stateVersion,
+              command: {
+                kind: 'UpsertService',
+                serviceId: svcOut,
+                originId: hubA.id,
+                destinationId: hubB.id,
+                fareCents: 21_000,
+              },
+            },
+            {
+              id: asCommandId('cmd-fl01-svc-in'),
+              worldId: world.worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: world.stateVersion,
+              command: {
+                kind: 'UpsertService',
+                serviceId: svcIn,
+                originId: hubB.id,
+                destinationId: hubA.id,
+                fareCents: 21_000,
+              },
+            },
+            {
+              id: asCommandId('cmd-fl01-template'),
+              worldId: world.worldId,
+              airlineId: PLAYER_AIRLINE_ID,
+              expectedVersion: world.stateVersion,
+              command: {
+                kind: 'UpsertFlightLine',
+                flightLine: {
+                  id: flId,
+                  flightNumberPrefix: 'SK100',
+                  legFlightNumbers: ['SK101', 'SK102'],
+                  baseId: hubA.id,
+                  stopAirportIds: [hubA.id, hubB.id],
+                  aircraftTypeId: acType.id,
+                  timeReference: 'base_local',
+                  departureMinute: 480,
+                  legDwellMinutes: [acType.turnaroundMinutes, acType.turnaroundMinutes],
+                  activeWeekdays: [0, 2, 4],
+                  legServiceIds: [svcOut, svcIn],
+                  throughDraftFares: [],
+                },
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(queueRes.statusCode).toBe(202);
+
+    // Before advancing: newly queued Flight Line shows as hasOwnQueued (2px dashed accent)
+    const pairsQueued = ListRoutePairsResponseSchema.parse(
+      (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.worldId}/route-pairs` })).json(),
+    );
+    const queuedEntry = pairsQueued.pairs.find((p) => p.pairKey === pairKey);
+    expect(queuedEntry?.hasOwnCommitted).toBe(false);
+    expect(queuedEntry?.hasOwnQueued).toBe(true);
+    expect(queuedEntry?.hasOwnUnassigned).toBe(false);
+
+    // 2. Advance 1 week with 0 planes assigned -> committed 0/wk Flight Line shows as hasOwnUnassigned!
+    const advRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/worlds/${world.worldId}/advance`,
+      payload: { expectedVersion: world.stateVersion, idempotencyKey: 'adv-p116a-1' },
+    });
+    expect(advRes.statusCode).toBe(202);
+    const advJob = AdvanceWorldResponseSchema.parse(advRes.json());
+    const done1 = await pollJobUntilDone(app, world.worldId, advJob.jobId);
+    expect(done1.status).toBe('SUCCEEDED');
+
+    const pairsUnassigned = ListRoutePairsResponseSchema.parse(
+      (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.worldId}/route-pairs` })).json(),
+    );
+    const unassignedEntry = pairsUnassigned.pairs.find((p) => p.pairKey === pairKey);
+    expect(unassignedEntry?.hasOwnCommitted).toBe(false);
+    expect(unassignedEntry?.hasOwnQueued).toBe(false);
+    expect(unassignedEntry?.hasOwnUnassigned).toBe(true);
+
+    // GET /route-pairs/:A/:B exposes own 0/wk services so SinglePairModal -> My Flights offers Edit / Assign Planes
+    const detailUnassigned = RoutePairDetailResponseSchema.parse(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${world.worldId}/route-pairs/${hubA.id}/${hubB.id}`,
+        })
+      ).json(),
+    );
+    expect(detailUnassigned.totals.ownAirlineActive).toBe(true);
+    expect(detailUnassigned.services.filter((s) => s.relationship === 'own')).toHaveLength(2);
   });
 });

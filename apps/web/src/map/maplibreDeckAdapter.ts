@@ -39,8 +39,10 @@ import {
 } from './offlineBasemap.js';
 import {
   PairArcGeometryCache,
+  buildUniformDashedPolylines,
   orderPickedRoutePairCandidates,
   pointToSegmentDistancePx,
+  quantizeDashZoomBucket,
   type MapRouteBaseRelationship,
   type MapRoutePairTier,
   type PartitionedRouteLayers,
@@ -80,6 +82,7 @@ const ROUTE_LAYER_IDS = {
   rivalOrdinary: 'route-pairs-rival-ordinary',
   partner: 'route-pairs-partner',
   rivalHighlighted: 'route-pairs-rival-highlighted',
+  ownUnassigned: 'route-pairs-own-unassigned',
   ownQueued: 'route-pairs-own-queued',
   ownCommitted: 'route-pairs-own-committed',
   selected: 'route-pairs-selected',
@@ -281,6 +284,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private cachedPairCountsByLayer: Record<string, number> = {};
   private cachedDashedPairKeys: readonly string[] = [];
   private cachedTotalUniquePairs = 0;
+  private cachedDashZoomBucket = 2;
   private routeBufferRebuildCount = 0;
   private readonly pairGeometryCache = new PairArcGeometryCache();
   private cachedAirportsRef: readonly MapAirportView[] | null = null;
@@ -355,6 +359,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     if (this.map) {
       this.map.setProjection({ type: this.projection });
       this.appliedProjection = this.projection;
+      this.refreshDashedLayersIfZoomChanged();
     }
     this.syncAirportGeoJsonSourceIfNeeded();
     this.syncCountryHighlightIfNeeded();
@@ -424,6 +429,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       return;
     }
     if (this.props && this.styleLoaded) {
+      this.refreshDashedLayersIfZoomChanged();
       this.syncOverlayLayers();
     }
   };
@@ -1188,6 +1194,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     catalogId: string,
     projection: MapProjectionMode,
     isDense: boolean,
+    zoom: number,
   ): PrecomputedRouteSegment[] {
     const out: PrecomputedRouteSegment[] = [];
     for (const pair of pairs) {
@@ -1199,6 +1206,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         projection,
         lineStyle: pair.lineStyle,
         isDense,
+        zoom,
       });
       const rgba: [number, number, number, number] = [
         pair.colorRgba[0],
@@ -1231,6 +1239,77 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     return out;
   }
 
+  private refreshDashedLayersIfZoomChanged(): void {
+    if (!this.map || !this.cachedPartitionedRef) {
+      return;
+    }
+    const partitioned = this.cachedPartitionedRef;
+    const hasDashedOrDotted =
+      partitioned.ownQueued.length > 0 ||
+      partitioned.draftPreview.length > 0 ||
+      partitioned.selected.some((p) => p.lineStyle === 'dashed');
+    if (!hasDashedOrDotted) {
+      return;
+    }
+    const nextZoomBucket = quantizeDashZoomBucket(this.map.getZoom());
+    if (nextZoomBucket === this.cachedDashZoomBucket) {
+      return;
+    }
+    this.cachedDashZoomBucket = nextZoomBucket;
+    const isDense = partitioned.byPairKey.size > 500;
+    const catalogId = this.cachedRoutesCatalogId;
+    const projection = this.cachedRoutesProjection ?? this.projection;
+
+    const updatedLayers: PathLayer<PrecomputedRouteSegment>[] = [];
+    for (const layer of this.cachedRouteLayers) {
+      if (
+        layer.id === ROUTE_LAYER_IDS.ownQueued ||
+        layer.id === ROUTE_LAYER_IDS.draftPreview ||
+        (layer.id === ROUTE_LAYER_IDS.selected &&
+          partitioned.selected.some((p) => p.lineStyle === 'dashed'))
+      ) {
+        const pairs =
+          layer.id === ROUTE_LAYER_IDS.ownQueued
+            ? partitioned.ownQueued
+            : layer.id === ROUTE_LAYER_IDS.draftPreview
+              ? partitioned.draftPreview
+              : partitioned.selected;
+        const segs = this.buildSegmentsForPairs(
+          pairs,
+          catalogId,
+          projection,
+          isDense,
+          nextZoomBucket,
+        );
+        const pickable = layer.id !== ROUTE_LAYER_IDS.draftPreview;
+        const widthMinPixels = layer.id === ROUTE_LAYER_IDS.selected ? 3 : 2;
+        const widthMaxPixels = layer.id === ROUTE_LAYER_IDS.selected ? 5 : 4;
+        updatedLayers.push(
+          new PathLayer<PrecomputedRouteSegment>({
+            id: layer.id,
+            data: segs,
+            getPath: (d) => d.path as [number, number, number][],
+            getColor: (d) => d.color,
+            getWidth: (d) => d.width,
+            widthUnits: 'pixels',
+            widthMinPixels,
+            widthMaxPixels,
+            billboard: true,
+            capRounded: !isDense,
+            jointRounded: !isDense,
+            pickable,
+            parameters: {
+              depthWriteEnabled: false,
+            },
+          }),
+        );
+      } else {
+        updatedLayers.push(layer);
+      }
+    }
+    this.cachedRouteLayers = updatedLayers;
+  }
+
   private precomputeRoutesIfNeeded(
     routes: readonly MapRouteView[],
     partitioned: PartitionedRouteLayers | null | undefined,
@@ -1258,6 +1337,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       this.cachedRouteSegmentsByPairKey = new Map();
       const totalUniquePairs = partitioned.byPairKey.size;
       const isDense = totalUniquePairs > 500;
+      const dashZoomBucket = quantizeDashZoomBucket(
+        this.map?.getZoom() ?? this.props?.initialCamera?.zoom ?? 2,
+      );
+      this.cachedDashZoomBucket = dashZoomBucket;
 
       const allSegments: PrecomputedRouteSegment[] = [];
       const layers: PathLayer<PrecomputedRouteSegment>[] = [];
@@ -1300,6 +1383,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           widthMaxPixels: 3,
         },
         {
+          id: ROUTE_LAYER_IDS.ownUnassigned,
+          pairs: partitioned.ownUnassigned,
+          pickable: true,
+          widthMinPixels: 1.5,
+          widthMaxPixels: 3.5,
+        },
+        {
           id: ROUTE_LAYER_IDS.ownQueued,
           pairs: partitioned.ownQueued,
           pickable: true,
@@ -1332,7 +1422,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       for (const spec of layerSpecs) {
         if (spec.pairs.length === 0) continue;
         pairCounts[spec.id] = spec.pairs.length;
-        const segs = this.buildSegmentsForPairs(spec.pairs, catalogId, projection, isDense);
+        const segs = this.buildSegmentsForPairs(
+          spec.pairs,
+          catalogId,
+          projection,
+          isDense,
+          dashZoomBucket,
+        );
         if (segs.length === 0) continue;
         for (const s of segs) {
           allSegments.push(s);
@@ -1411,22 +1507,30 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           : [161, 161, 161, isDense ? 40 : 78];
       const width = isDotted ? 3.2 : route.isPlayerOwned ? (isDense ? 1.4 : 2.2) : 0.8;
 
-      for (let i = 0; i < parts.length; i += 1) {
-        const part = parts[i];
-        if (!part || part.length < 2) continue;
-        if (isDotted) {
-          for (let k = 0; k + 1 < part.length; k += 2) {
-            const p0 = part[k];
-            const p1 = part[k + 1];
-            if (!p0 || !p1) continue;
-            segments.push({
-              id: `${route.id}#${String(i)}#${String(k)}`,
-              path: [p0, p1],
-              color: rgba,
-              width,
-            });
-          }
-        } else {
+      if (isDotted) {
+        const legacyDashZoom = quantizeDashZoomBucket(
+          this.map?.getZoom() ?? this.props?.initialCamera?.zoom ?? 2,
+        );
+        const uniformDashes = buildUniformDashedPolylines(parts, {
+          projection,
+          zoom: legacyDashZoom,
+          dashPx: 7,
+          gapPx: 6,
+        });
+        for (let k = 0; k < uniformDashes.length; k += 1) {
+          const dashPath = uniformDashes[k];
+          if (!dashPath || dashPath.length < 2) continue;
+          segments.push({
+            id: `${route.id}#dash#${String(k)}`,
+            path: dashPath,
+            color: rgba,
+            width,
+          });
+        }
+      } else {
+        for (let i = 0; i < parts.length; i += 1) {
+          const part = parts[i];
+          if (!part || part.length < 2) continue;
           segments.push({
             id: `${route.id}#${String(i)}`,
             path: part,

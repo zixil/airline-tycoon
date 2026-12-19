@@ -188,6 +188,7 @@ export function WorldMapScreen({
       ...partitionedRouteLayers.selected,
       ...partitionedRouteLayers.ownCommitted,
       ...partitionedRouteLayers.ownQueued,
+      ...partitionedRouteLayers.ownUnassigned,
       ...partitionedRouteLayers.partner,
       ...partitionedRouteLayers.rivalHighlighted,
     ];
@@ -256,7 +257,11 @@ export function WorldMapScreen({
         setChooserState(null);
         setHoveredRoutePairKey(null);
         if (only) {
-          openRoutePairModal(only.airportAId, only.airportBId);
+          openRoutePairModal(
+            only.airportAId,
+            only.airportBId,
+            only.baseRelationship === 'own_unassigned' ? { initialTab: 'own' } : undefined,
+          );
         }
         return;
       }
@@ -335,8 +340,17 @@ export function WorldMapScreen({
           airportById={airportById}
           onHoverPair={setHoveredRoutePairKey}
           onSelectPair={(a, b) => {
+            const matched = chooserState.candidates.find(
+              (c) =>
+                (c.airportAId === a && c.airportBId === b) ||
+                (c.airportAId === b && c.airportBId === a),
+            );
             setChooserState(null);
-            openRoutePairModal(a, b);
+            openRoutePairModal(
+              a,
+              b,
+              matched?.baseRelationship === 'own_unassigned' ? { initialTab: 'own' } : undefined,
+            );
           }}
           onClose={() => {
             setChooserState(null);

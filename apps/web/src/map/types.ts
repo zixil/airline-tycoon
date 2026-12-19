@@ -98,6 +98,7 @@ export type MapRoutePairTier =
   | 'selected'
   | 'own_committed'
   | 'own_queued'
+  | 'own_unassigned'
   | 'partner'
   | 'rival_highlighted'
   | 'rival_ordinary'
@@ -106,6 +107,7 @@ export type MapRoutePairTier =
 export type MapRouteBaseRelationship =
   | 'own_committed'
   | 'own_queued'
+  | 'own_unassigned'
   | 'partner'
   | 'rival_highlighted'
   | 'rival_ordinary'
@@ -115,6 +117,7 @@ export type MapRouteLineStyle = 'solid' | 'dashed' | 'dotted';
 
 export interface MapRouteLayerPreferences {
   readonly showOwn: boolean;
+  readonly showOwnUnassigned?: boolean;
   readonly showPartner: boolean;
   readonly showRival: boolean;
   readonly highlightedRivalIds: readonly AirlineId[];
@@ -136,6 +139,7 @@ export interface PartitionedRoutePair {
   readonly pickable: boolean;
   readonly hasOwnCommitted: boolean;
   readonly hasOwnQueued: boolean;
+  readonly hasOwnUnassigned?: boolean;
   readonly partnerAirlineIds: readonly AirlineId[];
   readonly rivalAirlineIds: readonly AirlineId[];
   readonly representativeRivalId: AirlineId | null;
@@ -145,6 +149,7 @@ export interface PartitionedRouteLayers {
   readonly selected: readonly PartitionedRoutePair[];
   readonly ownCommitted: readonly PartitionedRoutePair[];
   readonly ownQueued: readonly PartitionedRoutePair[];
+  readonly ownUnassigned: readonly PartitionedRoutePair[];
   readonly partner: readonly PartitionedRoutePair[];
   readonly rivalHighlighted: readonly PartitionedRoutePair[];
   readonly rivalOrdinary: readonly PartitionedRoutePair[];

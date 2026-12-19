@@ -30,6 +30,7 @@ import {
   deriveApexSafeThroughCandidates,
   evaluateTailForFlightLine,
   expandSymmetricStopChain,
+  packGanttRowSubLanes,
   resolveFlightLineCycleAssignments,
   type EffectiveTailSnapshot,
 } from './flightLineHelpers.js';
@@ -599,5 +600,35 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
     expect(cancelThruCmd?.command.kind === 'CancelThroughService' && cancelThruCmd.command.effectiveFromMinute).toBe(14_400);
     expect(cancelSvcCmd?.command.kind === 'CancelService' && cancelSvcCmd.command.effectiveFromMinute).toBe(14_400);
     expect(delCmds.some((c) => c.command.kind === 'DeleteFlightLine')).toBe(true);
+  });
+
+  it('P1-1.6a: packs overlapping >24h carry-in return legs and new outbound departure legs into non-overlapping horizontal sub-lanes', () => {
+    // Non-overlapping <24h day stays in 1 single sub-lane
+    const shortHaul = packGanttRowSubLanes([
+      { id: 'PA101', startMinOfDay: 480, endMinOfDay: 660, laneGroup: 10 },
+      { id: 'PA102', startMinOfDay: 720, endMinOfDay: 900, laneGroup: 10 },
+    ]);
+    expect(shortHaul.laneCount).toBe(1);
+    expect(shortHaul.items.every((it) => it.laneIndex === 0)).toBe(true);
+
+    // >24h daily cycle (JFK<->LHR<->IST<->KWI): carry-in PA104..PA106 (00:00..13:37, laneGroup 9)
+    // overlaps today's outbound PA101 (08:00..15:01, laneGroup 10) -> must pack into 2 distinct sub-lanes
+    const longHaul = packGanttRowSubLanes([
+      { id: 'PA104', startMinOfDay: 0, endMinOfDay: 210, laneGroup: 9 },
+      { id: 'PA105', startMinOfDay: 255, endMinOfDay: 465, laneGroup: 9 },
+      { id: 'PA106', startMinOfDay: 510, endMinOfDay: 817, laneGroup: 9 },
+      { id: 'PA101', startMinOfDay: 480, endMinOfDay: 901, laneGroup: 10 },
+      { id: 'PA102', startMinOfDay: 946, endMinOfDay: 1180, laneGroup: 10 },
+    ]);
+    expect(longHaul.laneCount).toBe(2);
+
+    const laneById = new Map(longHaul.items.map((it) => [it.bar.id, it.laneIndex] as const));
+    // Yesterday's carry-in legs all stay cleanly aligned on upper Sub-Lane 0
+    expect(laneById.get('PA104')).toBe(0);
+    expect(laneById.get('PA105')).toBe(0);
+    expect(laneById.get('PA106')).toBe(0);
+    // Today's outbound legs all stay cleanly aligned on lower Sub-Lane 1
+    expect(laneById.get('PA101')).toBe(1);
+    expect(laneById.get('PA102')).toBe(1);
   });
 });

@@ -6,7 +6,11 @@ import {
   type AirportId,
   type RoutePairIndexItem,
 } from '@airline-tycoon/shared';
-import { buildGreatCircleArcSegments } from './geometry.js';
+import {
+  MERCATOR_MAX_LAT_DEG,
+  buildGreatCircleArcSegments,
+  greatCircleCentralAngleRad,
+} from './geometry.js';
 import { parseMapHexToRgb } from './offlineBasemap.js';
 import type {
   MapAirportView,
@@ -33,12 +37,14 @@ export type {
 
 export const DEFAULT_MAP_LAYER_PREFERENCES: MapRouteLayerPreferences = Object.freeze({
   showOwn: true,
+  showOwnUnassigned: true,
   showPartner: true,
   showRival: true,
   highlightedRivalIds: [],
   rivalOpacity: 0.26,
 });
 
+const OWN_UNASSIGNED_RGB: readonly [number, number, number] = [122, 130, 142]; // Muted neutral grey #7A828E
 const PARTNER_RGB: readonly [number, number, number] = [96, 182, 160]; // Jade #60B6A0
 const ORDINARY_RIVAL_RGB: readonly [number, number, number] = [168, 174, 184];
 
@@ -89,14 +95,16 @@ export function getTierPriorityRank(tier: MapRoutePairTier | MapRouteBaseRelatio
       return 1;
     case 'own_queued':
       return 2;
-    case 'partner':
+    case 'own_unassigned':
       return 3;
-    case 'rival_highlighted':
+    case 'partner':
       return 4;
-    case 'rival_ordinary':
+    case 'rival_highlighted':
       return 5;
-    case 'draft_preview':
+    case 'rival_ordinary':
       return 6;
+    case 'draft_preview':
+      return 7;
   }
 }
 
@@ -138,6 +146,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
   const [accR, accG, accB] = parseMapHexToRgb(accentColorHex);
   const highlightedRivalSet = new Set<string>(preferences.highlightedRivalIds);
   const rivalAlpha = Math.round(clampRivalOpacity(preferences.rivalOpacity) * 255);
+  const showOwnUnassigned = preferences.showOwnUnassigned ?? true;
 
   // Step 1: Canonical deduplication across all input pairs.
   const merged = new Map<
@@ -148,6 +157,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       readonly airportBId: AirportId;
       hasOwnCommitted: boolean;
       hasOwnQueued: boolean;
+      hasOwnUnassigned: boolean;
       readonly partnerIds: Set<AirlineId>;
       readonly rivalIds: Set<AirlineId>;
       isDraftPreview: boolean;
@@ -166,6 +176,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         airportBId,
         hasOwnCommitted: false,
         hasOwnQueued: false,
+        hasOwnUnassigned: false,
         partnerIds: new Set<AirlineId>(),
         rivalIds: new Set<AirlineId>(),
         isDraftPreview: false,
@@ -174,6 +185,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
     }
     if (item.hasOwnCommitted) rec.hasOwnCommitted = true;
     if (item.hasOwnQueued) rec.hasOwnQueued = true;
+    if (item.hasOwnUnassigned) rec.hasOwnUnassigned = true;
     for (const pid of item.partnerAirlineIds) rec.partnerIds.add(pid);
     for (const rid of item.rivalAirlineIds) rec.rivalIds.add(rid);
   }
@@ -190,6 +202,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         airportBId,
         hasOwnCommitted: false,
         hasOwnQueued: false,
+        hasOwnUnassigned: false,
         partnerIds: new Set<AirlineId>(),
         rivalIds: new Set<AirlineId>(),
         isDraftPreview: true,
@@ -204,6 +217,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
   const selected: PartitionedRoutePair[] = [];
   const ownCommitted: PartitionedRoutePair[] = [];
   const ownQueued: PartitionedRoutePair[] = [];
+  const ownUnassigned: PartitionedRoutePair[] = [];
   const partner: PartitionedRoutePair[] = [];
   const rivalHighlighted: PartitionedRoutePair[] = [];
   const rivalOrdinary: PartitionedRoutePair[] = [];
@@ -240,6 +254,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         pickable: false,
         hasOwnCommitted: rec.hasOwnCommitted,
         hasOwnQueued: rec.hasOwnQueued,
+        hasOwnUnassigned: rec.hasOwnUnassigned,
         partnerAirlineIds,
         rivalAirlineIds,
         representativeRivalId,
@@ -269,6 +284,12 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       baseColor = [accR, accG, accB, 255];
       baseWidth = 2;
       baseStyle = 'dashed';
+      basePickable = true;
+    } else if (preferences.showOwn && showOwnUnassigned && rec.hasOwnUnassigned) {
+      baseRel = 'own_unassigned';
+      baseColor = [OWN_UNASSIGNED_RGB[0], OWN_UNASSIGNED_RGB[1], OWN_UNASSIGNED_RGB[2], 179]; // ~70%
+      baseWidth = 1.5;
+      baseStyle = 'solid';
       basePickable = true;
     } else if (preferences.showPartner && partnerAirlineIds.length > 0) {
       baseRel = 'partner';
@@ -326,6 +347,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         pickable: true,
         hasOwnCommitted: rec.hasOwnCommitted,
         hasOwnQueued: rec.hasOwnQueued,
+        hasOwnUnassigned: rec.hasOwnUnassigned,
         partnerAirlineIds,
         rivalAirlineIds,
         representativeRivalId,
@@ -362,6 +384,9 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       case 'own_queued':
         ownQueued.push(entry);
         break;
+      case 'own_unassigned':
+        ownUnassigned.push(entry);
+        break;
       case 'partner':
         partner.push(entry);
         break;
@@ -378,6 +403,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
     selected,
     ownCommitted,
     ownQueued,
+    ownUnassigned,
     partner,
     rivalHighlighted,
     rivalOrdinary,
@@ -387,58 +413,154 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
   };
 }
 
-/**
- * Splits polylines into crisp dashed sub-segments (2 steps on, 1 step off).
- */
-export function buildDashedSegmentsFromPolylines(
-  polylines: readonly (readonly (readonly [number, number, number])[])[],
-): (readonly [number, number, number])[][] {
-  const dashed: (readonly [number, number, number])[][] = [];
-  for (const part of polylines) {
-    if (part.length < 2) continue;
-    for (let i = 0; i + 1 < part.length; i += 3) {
-      const p0 = part[i];
-      const p1 = part[i + 1];
-      const p2 = part[i + 2];
-      if (!p0 || !p1) continue;
-      if (p2) {
-        dashed.push([p0, p1, p2]);
-      } else {
-        dashed.push([p0, p1]);
-      }
-    }
+const MAX_DASHES_PER_POLYLINE = 240;
+
+function projectPointToMercatorUnit(lon: number, lat: number): readonly [number, number] {
+  const clampedLat = Math.max(-MERCATOR_MAX_LAT_DEG, Math.min(MERCATOR_MAX_LAT_DEG, lat));
+  const mx = (lon + 180) / 360;
+  const latRad = (clampedLat * Math.PI) / 180;
+  const my = 0.5 - Math.log(Math.tan(Math.PI / 4 + latRad / 2)) / (2 * Math.PI);
+  return [mx, my];
+}
+
+function measureSegmentNormalizedWorldLength(
+  p0: readonly [number, number, number],
+  p1: readonly [number, number, number],
+  projection: MapProjectionMode,
+): number {
+  if (projection === 'mercator') {
+    const [x0, y0] = projectPointToMercatorUnit(p0[0], p0[1]);
+    const [x1, y1] = projectPointToMercatorUnit(p1[0], p1[1]);
+    return Math.hypot(x1 - x0, y1 - y0);
   }
-  return dashed;
+  return (
+    greatCircleCentralAngleRad(
+      { lon: p0[0], lat: p0[1] },
+      { lon: p1[0], lat: p1[1] },
+    ) /
+    (2 * Math.PI)
+  );
+}
+
+function interpolatePolylinePointAt(
+  part: readonly (readonly [number, number, number])[],
+  cumLen: readonly number[],
+  segIdx: number,
+  targetDist: number,
+): readonly [number, number, number] {
+  const p0 = part[segIdx];
+  const p1 = part[segIdx + 1];
+  if (!p0) return [0, 0, 0];
+  if (!p1) return p0;
+  const d0 = cumLen[segIdx] ?? 0;
+  const d1 = cumLen[segIdx + 1] ?? d0;
+  const span = d1 - d0;
+  if (span <= 1e-12) return p0;
+  const t = Math.max(0, Math.min(1, (targetDist - d0) / span));
+  return [
+    p0[0] + (p1[0] - p0[0]) * t,
+    p0[1] + (p1[1] - p0[1]) * t,
+    p0[2] + (p1[2] - p0[2]) * t,
+  ];
+}
+
+export function quantizeDashZoomBucket(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 2;
+  const clamped = Math.max(0.5, Math.min(10, zoom));
+  return Math.round(clamped * 2) / 2;
 }
 
 /**
- * Splits polylines into dotted sub-segments (1 step on, 1 step off).
+ * Resamples continuous great-circle polylines into pixel-uniform dash/gap segments using
+ * projection-aware normalized world length (`Mercator` world square `[0,1]×[0,1]` or `Globe`
+ * spherical arc fraction `θ / 2π`) scaled by `512 * 2^zoom`, ensuring short and long legs
+ * render identical screen-pixel dash and gap lengths without per-vertex restarts.
  */
-export function buildDottedSegmentsFromPolylines(
+export function buildUniformDashedPolylines(
   polylines: readonly (readonly (readonly [number, number, number])[])[],
+  options: {
+    readonly projection: MapProjectionMode;
+    readonly zoom: number;
+    readonly dashPx: number;
+    readonly gapPx: number;
+  },
 ): (readonly [number, number, number])[][] {
-  const dotted: (readonly [number, number, number])[][] = [];
+  const worldPixels = 512 * Math.pow(2, Math.max(0.5, Math.min(12, options.zoom)));
+  const baseDashWorld = Math.max(1e-7, options.dashPx / worldPixels);
+  const baseGapWorld = Math.max(1e-7, options.gapPx / worldPixels);
+  const basePeriodWorld = baseDashWorld + baseGapWorld;
+  const dashRatio = baseDashWorld / basePeriodWorld;
+
+  const result: (readonly [number, number, number])[][] = [];
+
   for (const part of polylines) {
     if (part.length < 2) continue;
-    for (let i = 0; i + 1 < part.length; i += 2) {
-      const p0 = part[i];
-      const p1 = part[i + 1];
-      if (!p0 || !p1) continue;
-      dotted.push([p0, p1]);
+
+    const cumLen: number[] = [0];
+    let totalLen = 0;
+    for (let i = 0; i + 1 < part.length; i += 1) {
+      const a = part[i];
+      const b = part[i + 1];
+      if (!a || !b) {
+        cumLen.push(totalLen);
+        continue;
+      }
+      totalLen += measureSegmentNormalizedWorldLength(a, b, options.projection);
+      cumLen.push(totalLen);
+    }
+
+    if (totalLen <= baseDashWorld * 1.15) {
+      result.push([...part]);
+      continue;
+    }
+
+    const periodWorld = Math.max(basePeriodWorld, totalLen / MAX_DASHES_PER_POLYLINE);
+    const dashWorld = periodWorld * dashRatio;
+
+    let segCursor = 0;
+    for (let startDist = 0; startDist < totalLen - 1e-12; startDist += periodWorld) {
+      const endDist = Math.min(totalLen, startDist + dashWorld);
+      if (endDist - startDist <= 1e-12) break;
+
+      while (segCursor + 1 < cumLen.length - 1 && (cumLen[segCursor + 1] ?? 0) <= startDist) {
+        segCursor += 1;
+      }
+
+      const dashPts: (readonly [number, number, number])[] = [
+        interpolatePolylinePointAt(part, cumLen, segCursor, startDist),
+      ];
+
+      let scanIdx = segCursor;
+      while (scanIdx + 1 < part.length && (cumLen[scanIdx + 1] ?? totalLen) < endDist) {
+        const v = part[scanIdx + 1];
+        if (v) {
+          dashPts.push(v);
+        }
+        scanIdx += 1;
+      }
+
+      const endSegIdx = Math.min(part.length - 2, scanIdx);
+      dashPts.push(interpolatePolylinePointAt(part, cumLen, endSegIdx, endDist));
+
+      if (dashPts.length >= 2) {
+        result.push(dashPts);
+      }
     }
   }
-  return dotted;
+
+  return result;
 }
 
 export interface CachedPairArcGeometry {
   readonly solid: readonly (readonly [number, number, number])[][];
-  dashed?: readonly (readonly [number, number, number])[][];
-  dotted?: readonly (readonly [number, number, number])[][];
+  readonly smoothContinuous?: readonly (readonly [number, number, number])[][];
+  dashedByZoomBucket?: Map<number, readonly (readonly [number, number, number])[][]>;
+  dottedByZoomBucket?: Map<number, readonly (readonly [number, number, number])[][]>;
 }
 
 /**
  * Persistent great-circle arc cache keyed strictly by `(catalogId, pairKey, projection, density)`
- * so camera pan/zoom/rotation and modal open/close never recompute great-circle geometry.
+ * so camera pan/rotation and modal open/close never recompute great-circle geometry.
  */
 export class PairArcGeometryCache {
   private readonly cache = new Map<string, CachedPairArcGeometry>();
@@ -452,18 +574,29 @@ export class PairArcGeometryCache {
     readonly projection: MapProjectionMode;
     readonly lineStyle: MapRouteLineStyle;
     readonly isDense: boolean;
+    readonly zoom?: number;
   }): readonly (readonly [number, number, number])[][] {
-    const { catalogId, pairKey, origin, destination, projection, lineStyle, isDense } = params;
+    const { catalogId, pairKey, origin, destination, projection, lineStyle, isDense, zoom = 2 } =
+      params;
     const key = `${catalogId}|${pairKey}|${projection}|${isDense ? 'dense' : 'std'}`;
     let entry = this.cache.get(key);
     if (!entry) {
       this.computeCount += 1;
+      const angleDeg = (greatCircleCentralAngleRad(origin, destination) * 180) / Math.PI;
+      const smoothSteps = Math.max(24, Math.min(64, Math.ceil(angleDeg * 1.1)));
       const solid = buildGreatCircleArcSegments(origin, destination, {
-        steps: isDense ? 8 : 28,
+        steps: isDense ? 8 : smoothSteps,
         peakAltitudeMeters: isDense ? 0 : 12_000,
         projection,
       });
-      entry = { solid };
+      entry = {
+        solid,
+        ...(isDense
+          ? {}
+          : {
+              smoothContinuous: solid,
+            }),
+      };
       this.cache.set(key, entry);
     }
 
@@ -471,33 +604,53 @@ export class PairArcGeometryCache {
       return entry.solid;
     }
 
-    if (lineStyle === 'dashed') {
-      if (!entry.dashed) {
-        const denseForDash = isDense
-          ? buildGreatCircleArcSegments(origin, destination, {
-              steps: 36,
-              peakAltitudeMeters: 12_000,
-              projection,
-            })
-          : buildGreatCircleArcSegments(origin, destination, {
-              steps: 36,
-              peakAltitudeMeters: 12_000,
-              projection,
-            });
-        entry.dashed = buildDashedSegmentsFromPolylines(denseForDash);
-      }
-      return entry.dashed;
-    }
-
-    if (!entry.dotted) {
-      const denseForDot = buildGreatCircleArcSegments(origin, destination, {
-        steps: 48,
-        peakAltitudeMeters: 16_000,
+    const zoomBucket = quantizeDashZoomBucket(zoom);
+    const continuous =
+      entry.smoothContinuous ??
+      buildGreatCircleArcSegments(origin, destination, {
+        steps: Math.max(
+          24,
+          Math.min(64, Math.ceil(((greatCircleCentralAngleRad(origin, destination) * 180) / Math.PI) * 1.1)),
+        ),
+        peakAltitudeMeters: 12_000,
         projection,
       });
-      entry.dotted = buildDottedSegmentsFromPolylines(denseForDot);
+
+    if (lineStyle === 'dashed') {
+      let byZoom = entry.dashedByZoomBucket;
+      if (!byZoom) {
+        byZoom = new Map();
+        entry.dashedByZoomBucket = byZoom;
+      }
+      let cached = byZoom.get(zoomBucket);
+      if (!cached) {
+        cached = buildUniformDashedPolylines(continuous, {
+          projection,
+          zoom: zoomBucket,
+          dashPx: 9,
+          gapPx: 6,
+        });
+        byZoom.set(zoomBucket, cached);
+      }
+      return cached;
     }
-    return entry.dotted;
+
+    let byZoom = entry.dottedByZoomBucket;
+    if (!byZoom) {
+      byZoom = new Map();
+      entry.dottedByZoomBucket = byZoom;
+    }
+    let cached = byZoom.get(zoomBucket);
+    if (!cached) {
+      cached = buildUniformDashedPolylines(continuous, {
+        projection,
+        zoom: zoomBucket,
+        dashPx: 7,
+        gapPx: 6,
+      });
+      byZoom.set(zoomBucket, cached);
+    }
+    return cached;
   }
 
   public getStats(): { readonly size: number; readonly computeCount: number } {

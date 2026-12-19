@@ -1309,6 +1309,169 @@ export interface MainGanttGhostBar {
   readonly kind: 'ghost_flight' | 'ghost_maintenance' | 'ghost_frozen' | 'ghost_fit' | 'ghost_conflict';
   readonly label: string;
   readonly weekdaySource?: number;
+  readonly laneGroup?: number;
+}
+
+export interface PackableGanttInterval {
+  readonly id: string;
+  readonly startMinOfDay: number;
+  readonly endMinOfDay: number;
+  readonly laneGroup?: number;
+}
+
+export interface PackedGanttRow<T extends PackableGanttInterval> {
+  readonly laneCount: number;
+  readonly items: readonly { readonly bar: T; readonly laneIndex: number }[];
+}
+
+function ganttIntervalsOverlap(
+  a: { readonly start: number; readonly end: number },
+  b: { readonly start: number; readonly end: number },
+): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+/**
+ * Deterministically packs overlapping bars within a single weekday Gantt row into
+ * non-overlapping horizontal sub-lanes. Bars sharing the same `laneGroup` (e.g. yesterday's
+ * carry-in return legs vs. today's outbound departure legs on `>24h` Flight Lines) stay
+ * aligned on the same sub-lane whenever mutually non-overlapping.
+ */
+export function packGanttRowSubLanes<T extends PackableGanttInterval>(
+  bars: readonly T[],
+): PackedGanttRow<T> {
+  if (bars.length === 0) {
+    return { laneCount: 1, items: [] };
+  }
+
+  const byStart = [...bars].sort((a, b) =>
+    a.startMinOfDay !== b.startMinOfDay
+      ? a.startMinOfDay - b.startMinOfDay
+      : a.endMinOfDay !== b.endMinOfDay
+        ? a.endMinOfDay - b.endMinOfDay
+        : compareCodepoint(a.id, b.id),
+  );
+
+  let hasAnyOverlap = false;
+  let maxEnd = -Infinity;
+  for (const bar of byStart) {
+    const start = bar.startMinOfDay;
+    const end = Math.max(bar.startMinOfDay + 1, bar.endMinOfDay);
+    if (start < maxEnd) {
+      hasAnyOverlap = true;
+      break;
+    }
+    if (end > maxEnd) maxEnd = end;
+  }
+
+  if (!hasAnyOverlap) {
+    return {
+      laneCount: 1,
+      items: byStart.map((bar) => ({ bar, laneIndex: 0 })),
+    };
+  }
+
+  const grouped = new Map<number, T[]>();
+  const ungrouped: T[] = [];
+  for (const bar of byStart) {
+    if (bar.laneGroup !== undefined) {
+      const list = grouped.get(bar.laneGroup) ?? [];
+      list.push(bar);
+      grouped.set(bar.laneGroup, list);
+    } else {
+      ungrouped.push(bar);
+    }
+  }
+
+  const lanes: { readonly start: number; readonly end: number }[][] = [];
+  const placed: { readonly bar: T; readonly laneIndex: number }[] = [];
+
+  const placeSingle = (bar: T) => {
+    const iv = { start: bar.startMinOfDay, end: Math.max(bar.startMinOfDay + 1, bar.endMinOfDay) };
+    let targetLane = -1;
+    for (let i = 0; i < lanes.length; i += 1) {
+      const lane = lanes[i];
+      if (lane && !lane.some((existing) => ganttIntervalsOverlap(existing, iv))) {
+        targetLane = i;
+        break;
+      }
+    }
+    if (targetLane < 0) {
+      targetLane = lanes.length;
+      lanes.push([]);
+    }
+    lanes[targetLane]?.push(iv);
+    placed.push({ bar, laneIndex: targetLane });
+  };
+
+  const sortedGroupKeys = [...grouped.keys()].sort((a, b) => a - b);
+  for (const groupKey of sortedGroupKeys) {
+    const groupBars = grouped.get(groupKey) ?? [];
+    // Check if bars within this group are mutually non-overlapping
+    let groupInternalOverlap = false;
+    let grpMaxEnd = -Infinity;
+    for (const b of groupBars) {
+      const s = b.startMinOfDay;
+      const e = Math.max(b.startMinOfDay + 1, b.endMinOfDay);
+      if (s < grpMaxEnd) {
+        groupInternalOverlap = true;
+        break;
+      }
+      if (e > grpMaxEnd) grpMaxEnd = e;
+    }
+
+    if (groupInternalOverlap) {
+      for (const b of groupBars) {
+        placeSingle(b);
+      }
+      continue;
+    }
+
+    const groupIntervals = groupBars.map((b) => ({
+      start: b.startMinOfDay,
+      end: Math.max(b.startMinOfDay + 1, b.endMinOfDay),
+    }));
+
+    let targetLane = -1;
+    for (let i = 0; i < lanes.length; i += 1) {
+      const lane = lanes[i];
+      if (
+        lane &&
+        !groupIntervals.some((iv) => lane.some((existing) => ganttIntervalsOverlap(existing, iv)))
+      ) {
+        targetLane = i;
+        break;
+      }
+    }
+    if (targetLane < 0) {
+      targetLane = lanes.length;
+      lanes.push([]);
+    }
+    for (let i = 0; i < groupBars.length; i += 1) {
+      const b = groupBars[i];
+      const iv = groupIntervals[i];
+      if (!b || !iv) continue;
+      lanes[targetLane]?.push(iv);
+      placed.push({ bar: b, laneIndex: targetLane });
+    }
+  }
+
+  for (const bar of ungrouped) {
+    placeSingle(bar);
+  }
+
+  placed.sort((a, b) =>
+    a.laneIndex !== b.laneIndex
+      ? a.laneIndex - b.laneIndex
+      : a.bar.startMinOfDay !== b.bar.startMinOfDay
+        ? a.bar.startMinOfDay - b.bar.startMinOfDay
+        : compareCodepoint(a.bar.id, b.bar.id),
+  );
+
+  return {
+    laneCount: Math.max(1, lanes.length),
+    items: placed,
+  };
 }
 
 /**

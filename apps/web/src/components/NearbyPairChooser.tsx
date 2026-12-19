@@ -27,6 +27,8 @@ function getRelationshipBadgeSpec(
       return { labelKey: 'map.relOwn', tone: 'success' };
     case 'own_queued':
       return { labelKey: 'map.relQueuedOwn', tone: 'info' };
+    case 'own_unassigned':
+      return { labelKey: 'map.relUnassignedOwn', tone: 'neutral' };
     case 'partner':
       return { labelKey: 'map.relPartner', tone: 'info' };
     case 'rival_highlighted':

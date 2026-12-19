@@ -297,19 +297,39 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
               {inspectedAircraft.highPlateauCertified && (
                 <StatusBadge tone="info" label={t('common:fleet.highPlateauCertifiedShort')} />
               )}
-              <button
-                type="button"
-                data-testid="aircraft-inspector-buy-btn"
-                disabled={submitMutation.isPending}
-                onClick={() => {
-                  handleBuyAircraft(inspectedAircraft);
-                }}
-                className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold disabled:opacity-50"
-              >
-                {submitMutation.isPending
-                  ? t('common:fleet.buying')
-                  : t('common:fleet.buyAction')}
-              </button>
+              {(() => {
+                const inspectorInsufficientCash =
+                  parseDecimalBigInt(inspectedAircraft.purchasePriceCents) > availableCashCents;
+                const inspectorTooltip = inspectorInsufficientCash
+                  ? t('common:fleet.insufficientCashTooltip', {
+                      required: formatDecimalCentsString(
+                        inspectedAircraft.purchasePriceCents,
+                        locale,
+                      ),
+                      available: formatDecimalCentsString(availableCashCents, locale),
+                    })
+                  : undefined;
+                return (
+                  <button
+                    type="button"
+                    data-testid="aircraft-inspector-buy-btn"
+                    disabled={submitMutation.isPending || inspectorInsufficientCash}
+                    title={inspectorTooltip}
+                    onClick={() => {
+                      if (!inspectorInsufficientCash) {
+                        handleBuyAircraft(inspectedAircraft);
+                      }
+                    }}
+                    className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {submitMutation.isPending
+                      ? t('common:fleet.buying')
+                      : inspectorInsufficientCash
+                        ? t('common:fleet.insufficientCashShort')
+                        : t('common:fleet.buyAction')}
+                  </button>
+                );
+              })()}
             </div>
           }
         >
@@ -584,6 +604,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
             actionMode="buy"
             inspectedTypeId={inspectedAircraft?.id ?? null}
             actionPending={submitMutation.isPending}
+            availableCashCents={availableCashCents}
             onAction={handleBuyAircraft}
             onInspect={handleInspectAircraft}
           />

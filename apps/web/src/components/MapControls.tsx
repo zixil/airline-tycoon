@@ -283,9 +283,11 @@ export function MapControls({
                     ? 'map.relOwn'
                     : pair.baseRelationship === 'own_queued'
                       ? 'map.relQueuedOwn'
-                      : pair.baseRelationship === 'partner'
-                        ? 'map.relPartner'
-                        : 'map.relHighlightedRival';
+                      : pair.baseRelationship === 'own_unassigned'
+                        ? 'map.relUnassignedOwn'
+                        : pair.baseRelationship === 'partner'
+                          ? 'map.relPartner'
+                          : 'map.relHighlightedRival';
                 return (
                   <li key={pair.pairKey}>
                     <button
@@ -433,6 +435,26 @@ export function MapControls({
                       onSetLayerPrefs({ showOwn: e.target.checked });
                     }}
                     className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-surface-hover)]">
+                  <span className="flex items-center gap-2 text-[var(--text-primary)]">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-1.5 w-4 rounded-sm bg-[#7A828E]/70"
+                    />
+                    {t('map.layerOwnUnassignedToggle')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="map-layer-toggle-own-unassigned"
+                    checked={layerPrefs.showOwnUnassigned ?? true}
+                    disabled={!layerPrefs.showOwn}
+                    onChange={(e) => {
+                      onSetLayerPrefs({ showOwnUnassigned: e.target.checked });
+                    }}
+                    className="h-3.5 w-3.5 accent-[var(--accent)] disabled:opacity-45"
                   />
                 </label>
 

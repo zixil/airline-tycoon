@@ -477,8 +477,8 @@ describe('MapLibreDeckAdapter suspended lifecycle', () => {
         ]
       : [];
     adapter.update({ ...baseProps, routes: dottedPreview });
-    // 48 great-circle steps split into alternating dot micro-segments => ~24 segments
-    expect(adapter.getTelemetry().routeSegmentCount).toBeGreaterThanOrEqual(20);
+    // Uniform pixel-spaced great-circle dashes (proportional to projected arc length, not fixed step count)
+    expect(adapter.getTelemetry().routeSegmentCount).toBeGreaterThanOrEqual(4);
 
     // Clearing preview routes removes all temporary geometry
     adapter.update({ ...baseProps, routes: [] });
@@ -600,6 +600,29 @@ describe('MapLibreDeckAdapter suspended lifecycle', () => {
     const snap3 = adapter.getRouteLayerSnapshot();
     expect(snap3.layerIds).toEqual(['route-pairs-rival-ordinary']);
     expect(snap3.pickableLayerIds).toEqual([]);
+
+    // Committed 0/wk unassigned Flight Line pair mounts pickable route-pairs-own-unassigned layer
+    const unassignedPartitioned = partitionMapRoutePairs({
+      routePairs: [
+        {
+          pairKey: buildGeographicPairKey(aptWst, aptPac),
+          airportAId: aptPac,
+          airportBId: aptWst,
+          hasOwnCommitted: false,
+          hasOwnQueued: false,
+          hasOwnUnassigned: true,
+          partnerAirlineIds: [],
+          rivalAirlineIds: [],
+        },
+      ],
+      airportById,
+      preferences: DEFAULT_MAP_LAYER_PREFERENCES,
+      accentColorHex: '#C9A66B',
+    });
+    adapter.update({ ...baseProps, partitionedRouteLayers: unassignedPartitioned });
+    const snap4 = adapter.getRouteLayerSnapshot();
+    expect(snap4.layerIds).toEqual(['route-pairs-own-unassigned']);
+    expect(snap4.pickableLayerIds).toEqual(['route-pairs-own-unassigned']);
 
     adapter.destroy();
   });

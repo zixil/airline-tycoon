@@ -440,14 +440,12 @@ async function completeFlightLineModal(
     await selectAirportFromPicker(page, `fl-stop-picker-${String(stopNum)}`, s.query, s.airportId);
   }
 
-  // Step 2: Lock Aircraft Model
-  await page.getByTestId('fl-step-tab-2').click();
-  await expect(page.getByTestId('fl-step-2-panel')).toBeVisible();
+  // Select Aircraft Model via inline searchable model popover (single-page editor)
+  await page.getByTestId('fl-model-picker-toggle').click();
+  await expect(page.getByTestId('fl-model-picker-popover')).toBeVisible();
   await page.getByTestId(`fl-model-card-${options.modelId}`).click();
 
-  // Step 3: Timing & Pricing
-  await page.getByTestId('fl-step-tab-3').click();
-  await expect(page.getByTestId('fl-step-3-panel')).toBeVisible();
+  // Timing & Pricing (already visible on single-page workspace once Stop 2 is selected)
   if (options.departureTime) {
     await page.getByTestId('fl-departure-time-input').fill(options.departureTime);
   }
@@ -458,10 +456,8 @@ async function completeFlightLineModal(
     await page.getByTestId('fl-leg-fare-0').fill(options.fareDollars);
   }
 
-  // Step 4: Per-Cycle Tail Assignment
+  // Per-Cycle Tail Assignment (right column of single-page workspace)
   if (options.assignAllOnFirstTail) {
-    await page.getByTestId('fl-step-tab-4').click();
-    await expect(page.getByTestId('fl-step-4-panel')).toBeVisible();
     const assignBtn = page.locator('[data-testid^="fl-assign-all-fit-"]').first();
     await expect(assignBtn).toBeVisible();
     await expect(assignBtn).toBeEnabled();
@@ -705,17 +701,17 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await waitForMapShell(page);
       await expect(page.getByTestId('header-airline-name')).toHaveText('东方天际航空');
 
-      // Trigger structured INSUFFICIENT_CASH error in zh-CN (AC_VL_460 / SYN-V460 costs $210M vs $100M cash)
+      // Verify cash-gated Buy buttons in zh-CN (AC_VL_460 / SYN-V460 costs $210M vs $100M cash -> disabled with localized label & tooltip)
       await page.getByTestId('nav-aircraft').click();
       await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
-      await page.getByTestId('buy-aircraft-AC_VL_460').click();
-      const errBanner = page.getByTestId('api-error-banner');
-      await expect(errBanner).toBeVisible();
-      const errTextZh = (await errBanner.textContent()) ?? '';
-      expect(errTextZh).toContain('INSUFFICIENT_CASH');
-      expect(errTextZh).toContain('可用现金不足');
-      expect(errTextZh).toContain('210,000,000.00');
-      expect(errTextZh).toContain('100,000,000.00');
+      const vlBuyBtn = page.getByTestId('buy-aircraft-AC_VL_460');
+      await expect(vlBuyBtn).toBeDisabled();
+      await expect(vlBuyBtn).toContainText('现金不足');
+      const vlBuyTitle = (await vlBuyBtn.getAttribute('title')) ?? '';
+      expect(vlBuyTitle).toContain('210,000,000.00');
+      expect(vlBuyTitle).toContain('100,000,000.00');
+      await page.getByTestId('aircraft-catalog-row-AC_VL_460').click();
+      await expect(page.getByTestId('aircraft-inspector-buy-btn')).toBeDisabled();
 
       // Buy AC_NB_180 + create an unassigned Flight Line, then open Tail Schedule and create an unsaved assignment draft
       await page.getByTestId('buy-aircraft-AC_NB_180').click();
@@ -820,20 +816,19 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('fl-add-stop-btn').click();
       await selectAirportFromPicker(page, 'fl-stop-picker-3', 'TXH', 'APT_TXH');
 
-      await page.getByTestId('fl-step-tab-2').click();
+      await page.getByTestId('fl-model-picker-toggle').click();
       await page.getByTestId('fl-model-card-AC_NB_180').click();
 
-      await page.getByTestId('fl-step-tab-3').click();
-      await expect(page.getByTestId('fl-step-3-panel')).toBeVisible();
       // Verify >180m dwell disables through-service eligibility and restoring 45m enables apex-safe WST->TXH & TXH->WST
       await page.getByTestId('fl-leg-dwell-0').fill('200');
       await expect(page.getByTestId('fl-leg-row-0')).toContainText('>180m');
       await page.getByTestId('fl-leg-dwell-0').fill('45');
+      // Collapsible Through-Service Fares section expands cleanly on click
+      await page.getByTestId('fl-through-toggle').click();
       await expect(page.getByTestId('fl-through-offers-section')).toContainText('WST → TXH');
       await expect(page.getByTestId('fl-through-offers-section')).toContainText('TXH → WST');
 
-      // Step 4: Assign All Fit Days on planned AC_NB_180 and save
-      await page.getByTestId('fl-step-tab-4').click();
+      // Assign All Fit Days on planned AC_NB_180 and save directly from single-page workspace
       await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
       await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
       await page.getByTestId('fl-save-btn').click();
@@ -2222,21 +2217,21 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('map-pick-search-result-TXH').click();
       await expect(page.getByTestId('map-pick-loop-closure')).toBeVisible();
 
-      // Verify dotted preview great-circle segments are rendered on the map above baseline routes
+      // Verify uniform pixel-spaced preview great-circle segments are rendered on the map above baseline routes
       await page.waitForFunction(
         (baseline) => {
           const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
           return Boolean(
             t &&
               t.routeCount > baseline.routeCount &&
-              t.routeSegmentCount >= baseline.routeSegmentCount + 20,
+              t.routeSegmentCount >= baseline.routeSegmentCount + 4,
           );
         },
         baselineRouteTelemetry,
         { timeout: 10_000 },
       );
 
-      // Escape cancels stop-chain pick: restores FlightLineEditorModal with original stop unchanged
+      // Escape cancels stop-chain pick: restores FlightLineEditorModal with original empty stop unchanged
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('map-pick-bar')).toHaveCount(0);
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
@@ -2261,8 +2256,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         baselineRouteTelemetry,
         { timeout: 10_000 },
       );
-      // Remove pre-seeded stop 1, then add WST & TXH and reorder TXH before WST
-      await page.getByTestId('map-pick-remove-1').click();
+      // Pick WST & TXH and reorder TXH before WST (Stop 2 started empty so no pre-seeded chip to remove)
       await page.getByTestId('map-pick-search-input').fill('WST');
       await page.getByTestId('map-pick-search-result-WST').click();
       await page.getByTestId('map-pick-search-input').fill('TXH');
@@ -2282,9 +2276,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         'data-selected-value',
         'APT_WST',
       );
-      await page.getByTestId('fl-step-tab-2').click();
+      await page.getByTestId('fl-model-picker-toggle').click();
       await page.getByTestId('fl-model-card-AC_NB_180').click();
-      await page.getByTestId('fl-step-tab-4').click();
       await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
       await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
       await page.getByTestId('fl-save-btn').click();
@@ -2683,9 +2676,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('routes-create-flight-line-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
       await selectAirportFromPicker(page, 'fl-stop-picker-2', 'PAC', 'APT_PAC');
-      await page.getByTestId('fl-step-tab-2').click();
+      await page.getByTestId('fl-model-picker-toggle').click();
       await page.getByTestId('fl-model-card-AC_NB_180').click();
-      await page.getByTestId('fl-step-tab-3').click();
 
       // Switch display timezone UTC <-> Base Local and nudge departure (+60m / -60m) without auto-committing
       await page.getByTestId('fl-time-ref-utc').click();
@@ -2696,8 +2688,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('fl-nudge-minus60').click();
       expect(await page.getByTestId('fl-departure-time-input').inputValue()).toBe(depBefore);
 
-      // Step 4: Assign All Fit Days on planned AC_NB_180 & save, then advance Week 1 -> Week 2
-      await page.getByTestId('fl-step-tab-4').click();
+      // Assign All Fit Days on planned AC_NB_180 & save, then advance Week 1 -> Week 2
       await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
       await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
       await page.getByTestId('fl-save-btn').click();
@@ -2834,11 +2825,14 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('setup-create-submit').click();
       await waitForMapShell(page);
 
-      // 1. Create Flight Line #1 (WST <-> PAC, 08:00, $195) with 0 planes assigned ("No Plane") -> zero 2b dashed map arc
+      // 1. Create Flight Line #1 (WST <-> PAC, 08:00, $195) with 0 planes assigned ("No Plane") -> renders as dashed Queued Own arc before advancing
       await page.getByTestId('nav-routes').click();
       await expect(page.getByTestId('routes-portfolio-screen')).toBeVisible();
       await page.getByTestId('routes-create-flight-line-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('fl-single-page-body')).toBeVisible();
+      // Fresh Create Flight Line must start with empty Stop 2 (no fallback destination)
+      await expect(page.getByTestId('fl-stop-picker-2')).toHaveAttribute('data-selected-value', '');
 
       // Verify FlightLineEditorModal fits 1280x720 cleanly with zero horizontal overflow
       const modalOverflowEn = await page.evaluate(
@@ -2858,13 +2852,17 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toContainText('$195.00');
       await expect(page.getByTestId('routes-cycle-strip-SVC_FL01_WST_PAC')).toContainText('○');
 
-      // Zero 2b dashed arc for 0-plane Flight Line
+      // Newly queued 0/wk Flight Line renders on map as dashed Own Queued arc
       await backToMap(page);
       await waitForMapShell(page);
-      const preAdvanceSnap = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.() ?? null,
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(snap?.dashedPairKeys.includes('APT_PAC|APT_WST'));
+        },
+        undefined,
+        { timeout: 15_000 },
       );
-      expect(preAdvanceSnap?.dashedPairKeys.includes('APT_PAC|APT_WST') ?? false).toBe(false);
 
       // 2. Create Flight Line #2 on the SAME (WST <-> PAC) pair at 20:00 with independent fare ($245)
       await page.getByTestId('nav-routes').click();
@@ -2880,23 +2878,49 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('routes-leg-row-SVC_FL02_WST_PAC')).toContainText('$245.00');
       await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toContainText('$195.00');
 
-      // 3. Buy 2 regional turboprops in Aircraft Market and advance to Week 2
-      await page.getByTestId('nav-aircraft').click();
-      await page.getByTestId('buy-aircraft-AC_TP_78').click();
-      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('3');
-      await page.getByTestId('buy-aircraft-AC_TP_78').click();
-      await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('4');
+      // 3. Verify LIFO cancellation gating in QueuedPlansModal (#1 disabled, #2 enabled), then buy 2 turboprops & advance to Week 2
+      await page.getByTestId('header-queued-plans').click();
+      await expect(page.getByTestId('queued-plans-modal')).toBeVisible();
+      const cancelButtons = page.locator('[data-testid^="queued-plan-cancel-"]');
+      await expect(cancelButtons).toHaveCount(2);
+      await expect(cancelButtons.nth(0)).toBeDisabled();
+      await expect(cancelButtons.nth(1)).toBeEnabled();
+      await expect(page.getByTestId('queued-plans-cancel-all-btn')).toBeVisible();
+      await page.getByTestId('queued-plans-close-btn').click();
+
+      // Advance to Week 2 while 0/wk -> WST <-> PAC transitions to pickable muted-grey Own Unassigned arc on map
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
+      await backToMap(page);
+      await page.waitForFunction(
+        () => {
+          const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
+          return Boolean(
+            snap &&
+              snap.layerIds.includes('route-pairs-own-unassigned') &&
+              snap.pickableLayerIds.includes('route-pairs-own-unassigned'),
+          );
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
 
-      // 4. Open Assign Planes directly from FL_01 return leg -> opens FlightLineEditorModal Step 4 with Main-Gantt Ghost Overlay
+      // 4. Open Edit / Assign Planes directly from FL_01 return leg -> buy 2x AC_TP_78 INLINE without leaving FlightLineEditorModal!
       await page.getByTestId('nav-routes').click();
       await page.getByTestId('route-assign-fl-SVC_FL01_PAC_WST').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
-      await expect(page.getByTestId('fl-step-4-panel')).toBeVisible();
+      await expect(page.getByTestId('fl-single-page-body')).toBeVisible();
+      await expect(page.getByTestId('fl-inline-buy-aircraft-btn')).toBeVisible();
+      await page.getByTestId('fl-inline-buy-aircraft-btn').click();
+      await expect(page.locator('[data-testid^="fl-candidate-tail-"]')).toHaveCount(1, {
+        timeout: 15_000,
+      });
+      await page.getByTestId('fl-inline-buy-aircraft-btn').click();
+      await expect(page.locator('[data-testid^="fl-candidate-tail-"]')).toHaveCount(2, {
+        timeout: 15_000,
+      });
 
       const candidateCards = page.locator('[data-testid^="fl-candidate-tail-"]');
-      await expect(candidateCards).toHaveCount(2);
       const tail1Key = ((await candidateCards.nth(0).getAttribute('data-testid')) ?? '').replace(
         'fl-candidate-tail-',
         '',
@@ -2916,11 +2940,13 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId(`fl-assign-day-${tail2Key}-1`).click();
       await page.getByTestId(`fl-assign-day-${tail2Key}-3`).click();
       await page.getByTestId(`fl-assign-day-${tail2Key}-5`).click();
+      // Unassigned Sunday must stay calm neutral (zero alarm-red conflict bars)
+      await expect(page.getByTestId('fl-main-gantt-bar-conflict')).toHaveCount(0);
       await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
       await page.getByTestId('fl-save-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
 
-      // 5. Open airplane-centric Tail Schedule Workspace, inspect AC_0001 Gantt, hover/click FL_02 to preview Ghost Overlay, and Assign All Fit Days
+      // 5. Open airplane-centric Tail Schedule Workspace, inspect planned tail Gantt, hover/click FL_02 to preview Ghost Overlay, and Assign All Fit Days
       await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await expect(page.getByTestId('schedule-assigned-fl-FL_01')).toBeVisible();
@@ -2934,7 +2960,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
 
-      // Switch to zh-CN at 1280x720 and verify zero overflow on FlightLineEditorModal
+      // Switch to zh-CN at 1280x720 and verify zero overflow on single-page FlightLineEditorModal
       await switchInGameLocale(page, 'zh-CN', 'nav-routes');
       await page.getByTestId('route-edit-fl-SVC_FL01_WST_PAC').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();

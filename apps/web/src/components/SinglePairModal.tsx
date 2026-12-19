@@ -52,6 +52,7 @@ export interface SinglePairModalProps {
   readonly open: boolean;
   readonly airportAId: AirportId | null;
   readonly airportBId: AirportId | null;
+  readonly initialTab?: 'overview' | 'own' | 'partners' | 'competition';
   readonly world: WorldSummaryResponse;
   readonly locale: SupportedLocale;
   readonly onClose: () => void;
@@ -97,6 +98,7 @@ function parseDollarsToCents(raw: string): bigint | null {
 function SinglePairModalInner({
   airportAId,
   airportBId,
+  initialTab = 'overview',
   world,
   locale,
   onClose,
@@ -110,7 +112,7 @@ function SinglePairModalInner({
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
 
-  const [activeTab, setActiveTab] = useState<PairTabId>('overview');
+  const [activeTab, setActiveTab] = useState<PairTabId>(initialTab);
   const [directionFilter, setDirectionFilter] = useState<PairDirectionFilter>('both');
   const [expandedPatterns, setExpandedPatterns] = useState<Readonly<Record<string, boolean>>>({});
   const [fareDrafts, setFareDrafts] = useState<Readonly<Record<string, string>>>({});
@@ -641,7 +643,10 @@ function SinglePairModalInner({
           {(
             [
               { id: 'overview', label: t('common:pairModal.tabOverview') },
-              { id: 'own', label: `${t('common:pairModal.tabMyFlights')} (${String(ownPatterns.length)})` },
+              {
+                id: 'own',
+                label: `${t('common:pairModal.tabMyFlights')} (${String(ownPatterns.length > 0 ? ownPatterns.length : ownServices.length)})`,
+              },
               { id: 'partners', label: `${t('common:pairModal.tabPartners')} (${String(partnerPatterns.length)})` },
               { id: 'competition', label: `${t('common:pairModal.tabCompetition')} (${String(rivalPatterns.length)})` },
             ] as const

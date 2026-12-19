@@ -951,6 +951,7 @@ export const RoutePairIndexItemSchema = z.object({
   airportBId: AirportIdSchema,
   hasOwnCommitted: z.boolean(),
   hasOwnQueued: z.boolean(),
+  hasOwnUnassigned: z.boolean().optional(),
   partnerAirlineIds: z.array(AirlineIdSchema),
   rivalAirlineIds: z.array(AirlineIdSchema),
 });

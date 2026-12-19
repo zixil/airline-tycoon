@@ -117,6 +117,7 @@ export function buildRoutePairsIndex(params: {
       readonly airportBId: AirportId;
       hasOwnCommitted: boolean;
       hasOwnQueued: boolean;
+      hasOwnCommittedFlightLine: boolean;
       readonly partnerAirlineIds: Set<AirlineId>;
       readonly rivalAirlineIds: Set<AirlineId>;
     }
@@ -134,6 +135,7 @@ export function buildRoutePairsIndex(params: {
         airportBId,
         hasOwnCommitted: false,
         hasOwnQueued: false,
+        hasOwnCommittedFlightLine: false,
         partnerAirlineIds: new Set<AirlineId>(),
         rivalAirlineIds: new Set<AirlineId>(),
       };
@@ -183,12 +185,44 @@ export function buildRoutePairsIndex(params: {
     recordCommittedPairFlight(occ.operatingAirlineId, occ.originId, occ.destinationId);
   }
 
-  // 3. Overlay accepted own queued flight assignments (Priority 2b when !hasOwnCommitted).
+  // 2b. Include unordered leg pairs from committed actor Flight Lines (enables 0/wk unassigned map arcs).
+  const committedActorFlightLines = projected.airlines[actorAirlineId]?.flightLines ?? {};
+  const committedFlLegPairsByFlId = new Map<string, Set<string>>();
+  for (const fl of Object.values(committedActorFlightLines)) {
+    const legKeys = new Set<string>();
+    for (let i = 0; i + 1 < fl.stopAirportIds.length; i += 1) {
+      const sA = fl.stopAirportIds[i];
+      const sB = fl.stopAirportIds[i + 1];
+      if (!sA || !sB || sA === sB) continue;
+      const entry = ensurePair(sA, sB);
+      if (entry) {
+        entry.hasOwnCommittedFlightLine = true;
+        legKeys.add(entry.pairKey);
+      }
+    }
+    committedFlLegPairsByFlId.set(fl.id, legKeys);
+  }
+
+  // 3. Overlay accepted own queued flight assignments (Priority 2b when !hasOwnCommitted)
+  //    and newly queued Flight Line leg pairs from `planProjection.plannedFlightLines`.
   for (const qPair of planProjection.queuedOwnRoutePairs) {
     if (qPair.weeklyFlights <= 0) continue;
     const entry = ensurePair(qPair.airportAId, qPair.airportBId);
     if (entry) {
       entry.hasOwnQueued = true;
+    }
+  }
+
+  for (const plannedFl of planProjection.plannedFlightLines ?? []) {
+    const committedLegKeys = committedFlLegPairsByFlId.get(plannedFl.id);
+    for (let i = 0; i + 1 < plannedFl.stopAirportIds.length; i += 1) {
+      const sA = plannedFl.stopAirportIds[i];
+      const sB = plannedFl.stopAirportIds[i + 1];
+      if (!sA || !sB || sA === sB) continue;
+      const entry = ensurePair(sA, sB);
+      if (entry && (!committedLegKeys || !committedLegKeys.has(entry.pairKey))) {
+        entry.hasOwnQueued = true;
+      }
     }
   }
 
@@ -200,6 +234,8 @@ export function buildRoutePairsIndex(params: {
       airportBId: entry.airportBId,
       hasOwnCommitted: entry.hasOwnCommitted,
       hasOwnQueued: entry.hasOwnQueued,
+      hasOwnUnassigned:
+        entry.hasOwnCommittedFlightLine && !entry.hasOwnCommitted && !entry.hasOwnQueued,
       partnerAirlineIds: [...entry.partnerAirlineIds].sort(compareCodepoint),
       rivalAirlineIds: [...entry.rivalAirlineIds].sort(compareCodepoint),
     }));

@@ -1,4 +1,5 @@
 import {
+  compareCodepoint,
   hasRealAircraftPhysics,
   type AircraftCabinConfig,
   type AircraftTypeFixture,
@@ -149,6 +150,7 @@ export function QueuedPlansModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [dependencyConflict, setDependencyConflict] = useState<DependencyConflictState | null>(null);
   const [cancellingBatchId, setCancellingBatchId] = useState<BatchId | null>(null);
+  const [isCancellingAll, setIsCancellingAll] = useState(false);
   const [configuringPlannedKey, setConfiguringPlannedKey] = useState<string | null>(null);
   const [cabinServerError, setCabinServerError] = useState<string | null>(null);
 
@@ -203,7 +205,15 @@ export function QueuedPlansModal({
     return found && hasRealAircraftPhysics(found) ? found : null;
   }, [aircraftTypeById, configuringPlanned]);
 
-  const pendingPlans = planProjection?.pendingPlans ?? [];
+  const pendingPlans = useMemo(
+    () =>
+      [...(planProjection?.pendingPlans ?? [])].sort((a, b) =>
+        a.queueOrder !== b.queueOrder
+          ? a.queueOrder - b.queueOrder
+          : compareCodepoint(a.batchId, b.batchId),
+      ),
+    [planProjection?.pendingPlans],
+  );
   const effectiveWeek = formatWeekNumber(
     planProjection?.nextBoundaryMinute ?? world.simMinute + 10_080,
   );
@@ -341,6 +351,55 @@ export function QueuedPlansModal({
       }
     } finally {
       setCancellingBatchId(null);
+    }
+  };
+
+  const handleCancelAllLifo = async () => {
+    if (
+      isWorldBusy ||
+      cancelMutation.isPending ||
+      isCancellingAll ||
+      !planProjection ||
+      pendingPlans.length < 2
+    ) {
+      return;
+    }
+    setNotice(null);
+    setErrorMessage(null);
+    setDependencyConflict(null);
+    setIsCancellingAll(true);
+    let currentQueueRevision = planProjection.planQueueRevision;
+    let totalCancelled = 0;
+    try {
+      for (let i = pendingPlans.length - 1; i >= 0; i -= 1) {
+        const plan = pendingPlans[i];
+        if (!plan) continue;
+        setCancellingBatchId(plan.batchId);
+        const res = await cancelMutation.mutateAsync({
+          batchId: plan.batchId,
+          payload: {
+            expectedWorldVersion: world.stateVersion,
+            expectedQueueRevision: currentQueueRevision,
+            expectedPlanRevision: plan.planRevision,
+          },
+        });
+        currentQueueRevision = res.planQueueRevision;
+        totalCancelled += res.cancelledBatchIds.length;
+      }
+      setNotice(
+        t('common:queuedPlans.cancelledNotice', {
+          count: totalCancelled,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setErrorMessage(translateApiError(t, err.toEnvelopeError(), locale));
+      } else {
+        setErrorMessage(String(err));
+      }
+    } finally {
+      setCancellingBatchId(null);
+      setIsCancellingAll(false);
     }
   };
 
@@ -532,15 +591,32 @@ export function QueuedPlansModal({
         )}
 
         <section aria-label={t('common:queuedPlans.pendingSectionTitle')} className="space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-[var(--text-primary)]">
               {t('common:queuedPlans.pendingSectionTitle', { count: pendingPlans.length })}
             </h3>
-            {isWorldBusy && (
-              <span className="text-[11px] text-[#EDD49F]">
-                {t('common:queuedPlans.lockedWhileAdvancing')}
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {isWorldBusy && (
+                <span className="text-[11px] text-[#EDD49F]">
+                  {t('common:queuedPlans.lockedWhileAdvancing')}
+                </span>
+              )}
+              {pendingPlans.length >= 2 && (
+                <button
+                  type="button"
+                  data-testid="queued-plans-cancel-all-btn"
+                  disabled={isWorldBusy || cancelMutation.isPending || isCancellingAll}
+                  onClick={() => {
+                    void handleCancelAllLifo();
+                  }}
+                  className="rounded border border-[#DF7474]/55 bg-[#DF7474]/15 px-2.5 py-1 text-[11px] font-semibold text-[#F4B6B6] hover:bg-[#DF7474]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {isCancellingAll
+                    ? t('common:queuedPlans.cancellingAction')
+                    : t('common:queuedPlans.cancelAllLifoAction')}
+                </button>
+              )}
+            </div>
           </div>
 
           {isLoadingProjection && !planProjection ? (
@@ -558,6 +634,12 @@ export function QueuedPlansModal({
                 const targetScreen = resolveTargetWorkspaceForPlan(plan);
                 const commandSummaries = plan.batch.commands.map(describeCommand);
                 const isCancellingThis = cancellingBatchId === plan.batchId;
+                const isLastInQueue = index === pendingPlans.length - 1;
+                const cancelDisabled =
+                  isWorldBusy || cancelMutation.isPending || isCancellingAll || !isLastInQueue;
+                const lifoHint = !isLastInQueue
+                  ? t('common:queuedPlans.cancelLaterPlansFirstHint')
+                  : undefined;
                 return (
                   <li
                     key={plan.batchId}
@@ -639,19 +721,32 @@ export function QueuedPlansModal({
                         >
                           {t('common:queuedPlans.openWorkspaceAction')}
                         </button>
-                        <button
-                          type="button"
-                          data-testid={`queued-plan-cancel-${plan.batchId}`}
-                          disabled={isWorldBusy || cancelMutation.isPending}
-                          onClick={() => {
-                            void handleCancelPlan(plan);
-                          }}
-                          className="rounded border border-[#DF7474]/55 bg-[#DF7474]/15 px-2.5 py-1 text-xs font-semibold text-[#F4B6B6] hover:bg-[#DF7474]/25 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {isCancellingThis
-                            ? t('common:queuedPlans.cancellingAction')
-                            : t('common:queuedPlans.cancelPlanAction')}
-                        </button>
+                        <div className="flex flex-col items-end gap-0.5">
+                          <button
+                            type="button"
+                            data-testid={`queued-plan-cancel-${plan.batchId}`}
+                            disabled={cancelDisabled}
+                            title={lifoHint}
+                            onClick={() => {
+                              if (isLastInQueue) {
+                                void handleCancelPlan(plan);
+                              }
+                            }}
+                            className="rounded border border-[#DF7474]/55 bg-[#DF7474]/15 px-2.5 py-1 text-xs font-semibold text-[#F4B6B6] hover:bg-[#DF7474]/25 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {isCancellingThis
+                              ? t('common:queuedPlans.cancellingAction')
+                              : t('common:queuedPlans.cancelPlanAction')}
+                          </button>
+                          {lifoHint && (
+                            <span
+                              data-testid={`queued-plan-lifo-hint-${plan.batchId}`}
+                              className="text-[10px] text-[var(--text-muted)]"
+                            >
+                              {lifoHint}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </li>

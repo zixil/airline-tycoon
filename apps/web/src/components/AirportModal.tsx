@@ -135,6 +135,9 @@ function AirportModalInner({
       } else if (pair.hasOwnQueued) {
         ownQueued += 1;
         interactivePairs.push({ pairKey: pair.pairKey, otherAirportId: otherId, otherIata, kind: 'queued' });
+      } else if (pair.hasOwnUnassigned) {
+        ownQueued += 1;
+        interactivePairs.push({ pairKey: pair.pairKey, otherAirportId: otherId, otherIata, kind: 'queued' });
       } else if (pair.partnerAirlineIds.length > 0) {
         partner += 1;
         interactivePairs.push({ pairKey: pair.pairKey, otherAirportId: otherId, otherIata, kind: 'partner' });

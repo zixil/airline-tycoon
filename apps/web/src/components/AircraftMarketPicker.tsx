@@ -6,6 +6,7 @@ import {
   formatDecimalCentsString,
   formatDistanceKm,
   formatIntegerCount,
+  parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
@@ -24,6 +25,8 @@ export interface AircraftMarketPickerProps {
   readonly selectedTypeId?: string | null;
   readonly inspectedTypeId?: string | null;
   readonly actionPending?: boolean;
+  /** Available projected cash in cents (decimal string or bigint); gates Buy buttons when price exceeds available cash. */
+  readonly availableCashCents?: string | bigint | null;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
   readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
   readonly maxHeightClassName?: string;
@@ -43,6 +46,7 @@ interface AircraftRowStaticLabels {
   readonly statusOutOfProduction: string;
   readonly buyAction: string;
   readonly buying: string;
+  readonly insufficientCashShort: string;
   readonly selectAction: string;
   readonly selectedAction: string;
   readonly propulsionNames: Readonly<Record<PropulsionTypeKey, string>>;
@@ -57,6 +61,7 @@ interface AircraftCatalogRowProps {
   readonly isSelected: boolean;
   readonly isInspected: boolean;
   readonly actionPending: boolean;
+  readonly availableCashBigInt: bigint | null;
   readonly labels: AircraftRowStaticLabels;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
   readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
@@ -70,6 +75,7 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
   isSelected,
   isInspected,
   actionPending,
+  availableCashBigInt,
   labels,
   onAction,
   onInspect,
@@ -77,6 +83,16 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
   const { t } = labels;
   const hourlyTotal = acType.crewCentsPerBlockHour + acType.maintenanceCentsPerBlockHour;
   const highlighted = isSelected || isInspected;
+  const insufficientCash =
+    actionMode === 'buy' &&
+    availableCashBigInt !== null &&
+    parseDecimalBigInt(acType.purchasePriceCents) > availableCashBigInt;
+  const insufficientCashTooltip = insufficientCash
+    ? t('fleet.insufficientCashTooltip', {
+        required: formatDecimalCentsString(acType.purchasePriceCents, locale),
+        available: formatDecimalCentsString(availableCashBigInt, locale),
+      })
+    : undefined;
 
   return (
     <tr
@@ -207,14 +223,21 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
           <button
             type="button"
             data-testid={`buy-aircraft-${acType.id}`}
-            disabled={actionPending}
+            disabled={actionPending || insufficientCash}
+            title={insufficientCashTooltip}
             onClick={(e) => {
               e.stopPropagation();
-              onAction(acType);
+              if (!insufficientCash) {
+                onAction(acType);
+              }
             }}
-            className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition disabled:opacity-50"
+            className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
           >
-            {actionPending ? labels.buying : labels.buyAction}
+            {actionPending
+              ? labels.buying
+              : insufficientCash
+                ? labels.insufficientCashShort
+                : labels.buyAction}
           </button>
         ) : (
           <button
@@ -245,6 +268,7 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
   selectedTypeId,
   inspectedTypeId,
   actionPending = false,
+  availableCashCents,
   onAction,
   onInspect,
   maxHeightClassName = 'max-h-[540px]',
@@ -299,6 +323,13 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
     [baseFiltered, category, hasExtended],
   );
 
+  const availableCashBigInt = useMemo(() => {
+    if (availableCashCents === undefined || availableCashCents === null) return null;
+    return typeof availableCashCents === 'bigint'
+      ? availableCashCents
+      : parseDecimalBigInt(availableCashCents);
+  }, [availableCashCents]);
+
   const rowLabels = useMemo<AircraftRowStaticLabels>(
     () => ({
       highPlateauCertifiedShort: t('fleet.highPlateauCertifiedShort'),
@@ -306,6 +337,7 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
       statusOutOfProduction: t('fleet.statusOutOfProduction'),
       buyAction: t('fleet.buyAction'),
       buying: t('fleet.buying'),
+      insufficientCashShort: t('fleet.insufficientCashShort'),
       selectAction: t('fleet.selectAction'),
       selectedAction: t('fleet.selectedAction'),
       propulsionNames: {
@@ -531,6 +563,7 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
                   isSelected={selectedTypeId === acType.id}
                   isInspected={inspectedTypeId === acType.id}
                   actionPending={actionPending}
+                  availableCashBigInt={availableCashBigInt}
                   labels={rowLabels}
                   onAction={onAction}
                   {...(onInspect ? { onInspect } : {})}

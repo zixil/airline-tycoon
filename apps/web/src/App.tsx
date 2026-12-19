@@ -729,6 +729,9 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           open
           airportAId={routePairModalTarget.airportAId}
           airportBId={routePairModalTarget.airportBId}
+          {...(routePairModalTarget.initialTab !== undefined
+            ? { initialTab: routePairModalTarget.initialTab }
+            : {})}
           world={world}
           locale={currentLocale}
           onClose={closeRoutePairModal}

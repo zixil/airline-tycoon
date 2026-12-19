@@ -107,6 +107,7 @@ function readPersistedMapLayerPrefs(): MapRouteLayerPreferences {
     const rec = parsed as Record<string, unknown>;
     return {
       showOwn: typeof rec.showOwn === 'boolean' ? rec.showOwn : true,
+      showOwnUnassigned: typeof rec.showOwnUnassigned === 'boolean' ? rec.showOwnUnassigned : true,
       showPartner: typeof rec.showPartner === 'boolean' ? rec.showPartner : true,
       showRival: typeof rec.showRival === 'boolean' ? rec.showRival : true,
       highlightedRivalIds: Array.isArray(rec.highlightedRivalIds)
@@ -350,10 +351,13 @@ export interface StartMapPickInput {
   readonly returnFocusElement?: HTMLElement | null;
 }
 
+export type RoutePairModalTabId = 'overview' | 'own' | 'partners' | 'competition';
+
 export interface RoutePairModalTarget {
   readonly pairKey: string;
   readonly airportAId: AirportId;
   readonly airportBId: AirportId;
+  readonly initialTab?: RoutePairModalTabId;
 }
 
 export type FlightLineEditorStep = 1 | 2 | 3 | 4;
@@ -382,6 +386,7 @@ export interface AppUiState {
   readonly airportModalAirportId: AirportId | null;
   readonly routePairModalTarget: RoutePairModalTarget | null;
   readonly flightLineEditorTarget: FlightLineEditorTarget | null;
+  readonly flightLineEditorOpenNonce: number;
   readonly flightLineEditorDirty: boolean;
   readonly pendingScheduleHandoff: ScheduleHandoffIntent | null;
   readonly corridorDraftsByWorldId: Readonly<Record<string, readonly SavedCorridorDraft[]>>;
@@ -421,7 +426,11 @@ export interface AppUiState {
   resetMapLayerPrefs: () => void;
   openAirportModal: (airportId: AirportId) => void;
   closeAirportModal: () => void;
-  openRoutePairModal: (airportAId: AirportId, airportBId: AirportId) => void;
+  openRoutePairModal: (
+    airportAId: AirportId,
+    airportBId: AirportId,
+    options?: { readonly initialTab?: RoutePairModalTabId },
+  ) => void;
   closeRoutePairModal: () => void;
   openFlightLineEditor: (target?: Partial<FlightLineEditorTarget>) => void;
   closeFlightLineEditor: () => void;
@@ -616,6 +625,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   airportModalAirportId: null,
   routePairModalTarget: null,
   flightLineEditorTarget: null,
+  flightLineEditorOpenNonce: 0,
   flightLineEditorDirty: false,
   pendingScheduleHandoff: null,
   corridorDraftsByWorldId: {},
@@ -766,7 +776,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   closeAirportModal: () => {
     set({ airportModalAirportId: null });
   },
-  openRoutePairModal: (airportAId, airportBId) => {
+  openRoutePairModal: (airportAId, airportBId, options) => {
     if (airportAId === airportBId) return;
     const [normA, normB] = normalizeGeographicPair(airportAId, airportBId);
     set({
@@ -778,6 +788,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
         pairKey: buildGeographicPairKey(normA, normB),
         airportAId: normA,
         airportBId: normB,
+        ...(options?.initialTab ? { initialTab: options.initialTab } : {}),
       },
     });
   },
@@ -785,10 +796,11 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     set({ routePairModalTarget: null });
   },
   openFlightLineEditor: (target) => {
-    set({
+    set((state) => ({
       airportModalAirportId: null,
       routePairModalTarget: null,
       flightLineEditorDirty: false,
+      flightLineEditorOpenNonce: state.flightLineEditorOpenNonce + 1,
       flightLineEditorTarget: {
         flightLineId: target?.flightLineId ?? null,
         ...(target?.initialStep !== undefined ? { initialStep: target.initialStep } : {}),
@@ -803,7 +815,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
           ? { initialServiceId: target.initialServiceId }
           : {}),
       },
-    });
+    }));
   },
   closeFlightLineEditor: () => {
     set({ flightLineEditorTarget: null, flightLineEditorDirty: false });
