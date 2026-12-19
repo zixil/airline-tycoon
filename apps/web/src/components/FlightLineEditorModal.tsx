@@ -17,16 +17,21 @@ import {
   type PublicAirportView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  getTrackedPlanQueueRevision,
+  invalidateWorldQueries,
   useAmendCommandBatchMutation,
   useFleetQuery,
   useForecastBatchMutation,
+  useHasInFlightWorldCommandMutation,
   usePlanProjectionQuery,
   useRoutesQuery,
   useSubmitCommandBatchMutation,
+  useTrackedPlanQueueRevision,
 } from '../api/index.js';
 import {
   formatBpsPercent,
@@ -104,6 +109,7 @@ export function FlightLineEditorModal({
   onClose,
 }: FlightLineEditorModalProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const queryClient = useQueryClient();
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const startMapPick = useAppStore((s) => s.startMapPick);
   const setFlightLineEditorDirty = useAppStore((s) => s.setFlightLineEditorDirty);
@@ -120,6 +126,20 @@ export function FlightLineEditorModal({
   const submitBatch = useSubmitCommandBatchMutation(world.worldId);
   const amendBatch = useAmendCommandBatchMutation(world.worldId);
   const forecastMutation = useForecastBatchMutation(world.worldId);
+  const hasInFlightCommandMutation = useHasInFlightWorldCommandMutation(world.worldId);
+  const forecastTimerRef = useRef<number | null>(null);
+  const forecastAbortRef = useRef<AbortController | null>(null);
+
+  const abortLiveForecast = useCallback(() => {
+    if (forecastTimerRef.current !== null) {
+      window.clearTimeout(forecastTimerRef.current);
+      forecastTimerRef.current = null;
+    }
+    if (forecastAbortRef.current !== null) {
+      forecastAbortRef.current.abort();
+      forecastAbortRef.current = null;
+    }
+  }, []);
 
   const airportById = useMemo(() => {
     const map = new Map<string, PublicAirportView>();
@@ -805,8 +825,15 @@ export function FlightLineEditorModal({
     timings.legs,
   ]);
 
-  const effectiveQueueRevision =
-    planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0;
+  const fallbackQueueRevision = Math.max(
+    planProjectionQuery.data?.planQueueRevision ?? 0,
+    world.planQueueRevision ?? 0,
+  );
+  const effectiveQueueRevision = useTrackedPlanQueueRevision(
+    world.worldId,
+    world.stateVersion,
+    fallbackQueueRevision,
+  );
 
   // Compile submission plan (used for both live forecast & save)
   const compiledPlan = useMemo(() => {
@@ -844,38 +871,74 @@ export function FlightLineEditorModal({
     world.worldId,
   ]);
 
-  // Debounced live non-mutating forecast whenever draft is valid
+  // Debounced live non-mutating forecast whenever draft is valid, projection is synced, and no mutation is in flight
   const forecastKey = useMemo(
     () => (compiledPlan ? JSON.stringify(compiledPlan) : ''),
     [compiledPlan],
   );
+  const projectionRevision = planProjectionQuery.data?.planQueueRevision;
+  const isProjectionSynced =
+    !planProjectionQuery.isPending &&
+    !planProjectionQuery.isFetching &&
+    (projectionRevision === undefined || projectionRevision >= effectiveQueueRevision);
+  const isForecastBlocked =
+    !open ||
+    isSubmitting ||
+    isBuyingInline ||
+    hasInFlightCommandMutation ||
+    !isProjectionSynced;
+
   useEffect(() => {
-    if (!open || !compiledPlan) {
+    abortLiveForecast();
+    if (isForecastBlocked || !compiledPlan) {
       return;
     }
+    const controller = new AbortController();
+    forecastAbortRef.current = controller;
     const timer = window.setTimeout(() => {
+      forecastTimerRef.current = null;
+      if (controller.signal.aborted) {
+        return;
+      }
       const amendBatches = compiledPlan.amendItems.map((item) => ({
         batchId: item.batchId,
         batch: item.batch,
       }));
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        effectiveQueueRevision,
+      );
       forecastMutation.mutate(
         {
           ...(compiledPlan.trailingBatch ? { batch: compiledPlan.trailingBatch } : {}),
           ...(amendBatches.length > 0 ? { amendBatches } : {}),
-          expectedQueueRevision: effectiveQueueRevision,
+          expectedQueueRevision,
+          signal: controller.signal,
         },
         {
           onSuccess: (res) => {
-            setForecastData(res);
+            if (!controller.signal.aborted) {
+              setForecastData(res);
+            }
           },
         },
       );
     }, 250);
+    forecastTimerRef.current = timer;
     return () => {
-      window.clearTimeout(timer);
+      if (forecastTimerRef.current === timer) {
+        window.clearTimeout(timer);
+        forecastTimerRef.current = null;
+      }
+      controller.abort();
+      if (forecastAbortRef.current === controller) {
+        forecastAbortRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [forecastKey, open, effectiveQueueRevision]);
+  }, [forecastKey, isForecastBlocked, effectiveQueueRevision]);
 
   const markDirty = () => {
     setFlightLineEditorDirty(true);
@@ -979,12 +1042,19 @@ export function FlightLineEditorModal({
     if (!selectedAircraftType || inlineBuyInsufficientCash || isBuyingInline || isSubmitting) {
       return;
     }
+    abortLiveForecast();
     setIsBuyingInline(true);
     setSubmitError(null);
     setInlineBuyNotice(null);
     const nonce = nextFlightLineBatchNonce();
     const buyRef = `buy-${String(world.stateVersion)}-${nonce}`;
     const baseIata = baseAirport?.iataCode ?? String(baseId);
+    const expectedQueueRevision = getTrackedPlanQueueRevision(
+      queryClient,
+      world.worldId,
+      world.stateVersion,
+      effectiveQueueRevision,
+    );
     try {
       await submitBatch.mutateAsync({
         batch: {
@@ -1004,13 +1074,12 @@ export function FlightLineEditorModal({
             },
           ],
         },
-        expectedQueueRevision: effectiveQueueRevision,
+        expectedQueueRevision,
         label: t('common:queuedPlans.cmdBuyAircraft', {
           model: selectedAircraftType.name,
           base: baseIata,
         }),
       });
-      await planProjectionQuery.refetch();
       setInlineBuyNotice(
         t('common:flightLine.inlineBuyQueuedNotice', {
           ref: buyRef,
@@ -1128,8 +1197,15 @@ export function FlightLineEditorModal({
 
   const handleSave = async () => {
     if (!compiledPlan || !draftFlightLineTemplate) return;
+    abortLiveForecast();
     setIsSubmitting(true);
     setSubmitError(null);
+    let currentQueueRevision = getTrackedPlanQueueRevision(
+      queryClient,
+      world.worldId,
+      world.stateVersion,
+      effectiveQueueRevision,
+    );
     const submitPlan = compileFlightLineSubmissionPlan({
       flightLine: draftFlightLineTemplate,
       previousFlightLine: editingFlightLine,
@@ -1144,9 +1220,9 @@ export function FlightLineEditorModal({
       worldId: world.worldId,
       airlineId: world.playerAirlineId,
       expectedVersion: world.stateVersion,
-      batchTag: `fl-${String(draftFlightLineTemplate.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(effectiveQueueRevision)}-${nextFlightLineBatchNonce()}`,
+      batchTag: `fl-${String(draftFlightLineTemplate.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(currentQueueRevision)}-${nextFlightLineBatchNonce()}`,
     });
-    let currentQueueRevision = effectiveQueueRevision;
+    let mutatedAny = false;
     try {
       for (const item of submitPlan.amendItems) {
         const res = await amendBatch.mutateAsync({
@@ -1158,19 +1234,32 @@ export function FlightLineEditorModal({
             ...(item.label !== null ? { label: item.label } : {}),
             batch: item.batch,
           },
+          invalidateOnSuccess: false,
         });
         currentQueueRevision = res.planQueueRevision;
+        mutatedAny = true;
       }
       if (submitPlan.trailingBatch) {
-        await submitBatch.mutateAsync({
+        const res = await submitBatch.mutateAsync({
           batch: submitPlan.trailingBatch,
           expectedQueueRevision: currentQueueRevision,
           label: `${draftFlightLineTemplate.flightNumberPrefix} (${timings.legs[0]?.originIata ?? ''}↔${timings.legs[Math.max(0, stopAirportIds.length - 2)]?.destinationIata ?? ''})`,
+          invalidateOnSuccess: false,
         });
+        if (res.planQueueRevision !== undefined) {
+          currentQueueRevision = res.planQueueRevision;
+        }
+        mutatedAny = true;
+      }
+      if (mutatedAny) {
+        await invalidateWorldQueries(queryClient, world.worldId);
       }
       setFlightLineEditorDirty(false);
       onClose();
     } catch (err) {
+      if (mutatedAny) {
+        await invalidateWorldQueries(queryClient, world.worldId);
+      }
       if (err instanceof ApiClientError) {
         setSubmitError(translateApiError(t, err.toEnvelopeError(), locale));
       } else {
@@ -1183,8 +1272,15 @@ export function FlightLineEditorModal({
 
   const handleDelete = async () => {
     if (!editingFlightLine) return;
+    abortLiveForecast();
     setIsSubmitting(true);
     setSubmitError(null);
+    let currentQueueRevision = getTrackedPlanQueueRevision(
+      queryClient,
+      world.worldId,
+      world.stateVersion,
+      effectiveQueueRevision,
+    );
     const delPlan = compileDeleteFlightLineSubmissionPlan({
       flightLine: editingFlightLine,
       isPersisted: isEditingPersisted,
@@ -1196,9 +1292,9 @@ export function FlightLineEditorModal({
       worldId: world.worldId,
       airlineId: world.playerAirlineId,
       expectedVersion: world.stateVersion,
-      batchTag: `delfl-${String(editingFlightLine.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(effectiveQueueRevision)}-${nextFlightLineBatchNonce()}`,
+      batchTag: `delfl-${String(editingFlightLine.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(currentQueueRevision)}-${nextFlightLineBatchNonce()}`,
     });
-    let currentQueueRevision = effectiveQueueRevision;
+    let mutatedAny = false;
     try {
       for (const item of delPlan.amendItems) {
         const res = await amendBatch.mutateAsync({
@@ -1210,19 +1306,32 @@ export function FlightLineEditorModal({
             ...(item.label !== null ? { label: item.label } : {}),
             batch: item.batch,
           },
+          invalidateOnSuccess: false,
         });
         currentQueueRevision = res.planQueueRevision;
+        mutatedAny = true;
       }
       if (delPlan.trailingBatch) {
-        await submitBatch.mutateAsync({
+        const res = await submitBatch.mutateAsync({
           batch: delPlan.trailingBatch,
           expectedQueueRevision: currentQueueRevision,
           label: `Delete ${editingFlightLine.flightNumberPrefix}`,
+          invalidateOnSuccess: false,
         });
+        if (res.planQueueRevision !== undefined) {
+          currentQueueRevision = res.planQueueRevision;
+        }
+        mutatedAny = true;
+      }
+      if (mutatedAny) {
+        await invalidateWorldQueries(queryClient, world.worldId);
       }
       setFlightLineEditorDirty(false);
       onClose();
     } catch (err) {
+      if (mutatedAny) {
+        await invalidateWorldQueries(queryClient, world.worldId);
+      }
       if (err instanceof ApiClientError) {
         setSubmitError(translateApiError(t, err.toEnvelopeError(), locale));
       } else {
@@ -1349,6 +1458,7 @@ export function FlightLineEditorModal({
       titleId="flight-line-editor-title"
       testId="flight-line-editor-modal"
       maxWidthClass="max-w-6xl"
+      verticalAlign="top"
       onClose={onClose}
     >
       <div className="flex max-h-[calc(100dvh-2rem)] min-w-0 flex-col overflow-hidden">
@@ -2490,23 +2600,34 @@ export function FlightLineEditorModal({
                               </div>
 
                               {/* Crisp 1-line conflict reason(s) for blocked days */}
-                              {blockedReasons.length > 0 && (
-                                <div
-                                  data-testid={`fl-conflict-reason-${tail.tailKey}`}
-                                  className="mt-1 truncate text-[10px] text-[#FCA5A5]"
-                                >
-                                  {blockedReasons
-                                    .slice(0, 2)
-                                    .map(
-                                      (r) =>
-                                        `${t(`common:schedule.weekdays.${WEEKDAY_KEYS[r.day] ?? 'mon'}`)}: ${r.text}`,
-                                    )
-                                    .join(' · ')}
-                                  {blockedReasons.length > 2
+                              {blockedReasons.length > 0 && (() => {
+                                const fullConflictText = blockedReasons
+                                  .map(
+                                    (r) =>
+                                      `${t(`common:schedule.weekdays.${WEEKDAY_KEYS[r.day] ?? 'mon'}`)}: ${r.text}`,
+                                  )
+                                  .join(' · ');
+                                const summaryConflictText = `${blockedReasons
+                                  .slice(0, 2)
+                                  .map(
+                                    (r) =>
+                                      `${t(`common:schedule.weekdays.${WEEKDAY_KEYS[r.day] ?? 'mon'}`)}: ${r.text}`,
+                                  )
+                                  .join(' · ')}${
+                                  blockedReasons.length > 2
                                     ? ` (+${String(blockedReasons.length - 2)})`
-                                    : ''}
-                                </div>
-                              )}
+                                    : ''
+                                }`;
+                                return (
+                                  <div
+                                    data-testid={`fl-conflict-reason-${tail.tailKey}`}
+                                    title={fullConflictText}
+                                    className="mt-1 h-4 leading-4 truncate text-[10px] text-[#FCA5A5]"
+                                  >
+                                    {summaryConflictText}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           );
                         })}
@@ -2530,6 +2651,7 @@ export function FlightLineEditorModal({
                 primaryBars={mainGanttPrimaryBars}
                 ghostBars={ghostBars}
                 compact
+                reserveGhostSpace
                 headerRight={
                   pinnedTailKey ? (
                     <button

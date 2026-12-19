@@ -10,10 +10,13 @@ import {
   type PlannedAircraftView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  getTrackedPlanQueueRevision,
+  invalidateWorldQueries,
   useAirportsQuery,
   useAmendCommandBatchMutation,
   useCancelCommandBatchMutation,
@@ -139,6 +142,7 @@ export function QueuedPlansModal({
   onJumpToWorkspace,
 }: QueuedPlansModalProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const queryClient = useQueryClient();
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
@@ -309,12 +313,18 @@ export function QueuedPlansModal({
     setErrorMessage(null);
     setDependencyConflict(null);
     setCancellingBatchId(plan.batchId);
+    const expectedQueueRevision = getTrackedPlanQueueRevision(
+      queryClient,
+      world.worldId,
+      world.stateVersion,
+      planProjection.planQueueRevision,
+    );
     try {
       const res = await cancelMutation.mutateAsync({
         batchId: plan.batchId,
         payload: {
           expectedWorldVersion: world.stateVersion,
-          expectedQueueRevision: planProjection.planQueueRevision,
+          expectedQueueRevision,
           expectedPlanRevision: plan.planRevision,
           ...(alsoCancelBatchIds && alsoCancelBatchIds.length > 0
             ? { alsoCancelBatchIds: [...alsoCancelBatchIds] }
@@ -368,7 +378,12 @@ export function QueuedPlansModal({
     setErrorMessage(null);
     setDependencyConflict(null);
     setIsCancellingAll(true);
-    let currentQueueRevision = planProjection.planQueueRevision;
+    let currentQueueRevision = getTrackedPlanQueueRevision(
+      queryClient,
+      world.worldId,
+      world.stateVersion,
+      planProjection.planQueueRevision,
+    );
     let totalCancelled = 0;
     try {
       for (let i = pendingPlans.length - 1; i >= 0; i -= 1) {
@@ -382,9 +397,13 @@ export function QueuedPlansModal({
             expectedQueueRevision: currentQueueRevision,
             expectedPlanRevision: plan.planRevision,
           },
+          invalidateOnSuccess: false,
         });
         currentQueueRevision = res.planQueueRevision;
         totalCancelled += res.cancelledBatchIds.length;
+      }
+      if (totalCancelled > 0) {
+        await invalidateWorldQueries(queryClient, world.worldId);
       }
       setNotice(
         t('common:queuedPlans.cancelledNotice', {
@@ -392,6 +411,9 @@ export function QueuedPlansModal({
         }),
       );
     } catch (err) {
+      if (totalCancelled > 0) {
+        await invalidateWorldQueries(queryClient, world.worldId);
+      }
       if (err instanceof ApiClientError) {
         setErrorMessage(translateApiError(t, err.toEnvelopeError(), locale));
       } else {
@@ -428,11 +450,17 @@ export function QueuedPlansModal({
       nextCabinConfig,
     });
     try {
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        planProjection.planQueueRevision,
+      );
       const receipt = await amendMutation.mutateAsync({
         batchId: parentPlan.batchId,
         payload: {
           expectedWorldVersion: world.stateVersion,
-          expectedQueueRevision: planProjection.planQueueRevision,
+          expectedQueueRevision,
           expectedPlanRevision: parentPlan.planRevision,
           ...(parentPlan.label ? { label: parentPlan.label } : {}),
           batch: amendedBatch,

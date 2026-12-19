@@ -15,17 +15,22 @@ import {
   type RotationTemplate,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  getTrackedPlanQueueRevision,
+  invalidateWorldQueries,
   useAirportsQuery,
   useAmendCommandBatchMutation,
   useFleetQuery,
   useForecastBatchMutation,
+  useHasInFlightWorldCommandMutation,
   usePlanProjectionQuery,
   useRoutesQuery,
   useSubmitCommandBatchMutation,
+  useTrackedPlanQueueRevision,
 } from '../api/index.js';
 import { MainGanttWithGhost, type PrimaryGanttBar } from '../components/MainGanttWithGhost.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
@@ -144,6 +149,7 @@ export function RouteEditorScreen({
   const markRouteEditorSubmitted = useAppStore((s) => s.markRouteEditorSubmitted);
   const setLastError = useAppStore((s) => s.setLastError);
 
+  const queryClient = useQueryClient();
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
@@ -156,6 +162,30 @@ export function RouteEditorScreen({
   const submitBatch = useSubmitCommandBatchMutation(world.worldId);
   const amendBatch = useAmendCommandBatchMutation(world.worldId);
   const forecastMutation = useForecastBatchMutation(world.worldId);
+  const hasInFlightCommandMutation = useHasInFlightWorldCommandMutation(world.worldId);
+  const forecastTimerRef = useRef<number | null>(null);
+  const forecastAbortRef = useRef<AbortController | null>(null);
+
+  const abortLiveForecast = useCallback(() => {
+    if (forecastTimerRef.current !== null) {
+      window.clearTimeout(forecastTimerRef.current);
+      forecastTimerRef.current = null;
+    }
+    if (forecastAbortRef.current !== null) {
+      forecastAbortRef.current.abort();
+      forecastAbortRef.current = null;
+    }
+  }, []);
+
+  const fallbackQueueRevision = Math.max(
+    planProjectionQuery.data?.planQueueRevision ?? 0,
+    world.planQueueRevision ?? 0,
+  );
+  const effectiveQueueRevision = useTrackedPlanQueueRevision(
+    world.worldId,
+    world.stateVersion,
+    fallbackQueueRevision,
+  );
 
   const [draftRotationsByTailKey, setDraftRotationsByTailKey] = useState<
     Record<string, readonly RotationTemplate[]>
@@ -853,21 +883,44 @@ export function RouteEditorScreen({
 
   const compiledSelectedTailPlan = useMemo(() => {
     if (!selectedTail) return null;
-    const tag = `tail-${selectedTail.tailKey.replace(/[^A-Za-z0-9]/g, '').slice(-10)}-v${String(world.stateVersion)}-q${String(world.planQueueRevision ?? 0)}`;
+    const tag = `tail-${selectedTail.tailKey.replace(/[^A-Za-z0-9]/g, '').slice(-10)}-v${String(world.stateVersion)}-q${String(effectiveQueueRevision)}`;
     return buildSelectedTailPlan(tag);
-  }, [buildSelectedTailPlan, selectedTail, world.planQueueRevision, world.stateVersion]);
+  }, [buildSelectedTailPlan, effectiveQueueRevision, selectedTail, world.stateVersion]);
 
-  // Debounced live non-mutating forecast
+  // Debounced live non-mutating forecast (gated while projection is fetching/stale or mutations are running)
   const forecastKey = useMemo(
     () => (compiledSelectedTailPlan ? JSON.stringify(compiledSelectedTailPlan) : ''),
     [compiledSelectedTailPlan],
   );
   const visibleForecastData = compiledSelectedTailPlan ? forecastData : null;
+  const projectionRevision = planProjectionQuery.data?.planQueueRevision;
+  const isProjectionSynced =
+    !planProjectionQuery.isPending &&
+    !planProjectionQuery.isFetching &&
+    (projectionRevision === undefined || projectionRevision >= effectiveQueueRevision);
+  const isForecastBlocked =
+    isSubmitting ||
+    hasInFlightCommandMutation ||
+    !isProjectionSynced;
+
   useEffect(() => {
-    if (!compiledSelectedTailPlan) {
+    abortLiveForecast();
+    if (isForecastBlocked || !compiledSelectedTailPlan) {
       return;
     }
+    const controller = new AbortController();
+    forecastAbortRef.current = controller;
     const timer = window.setTimeout(() => {
+      forecastTimerRef.current = null;
+      if (controller.signal.aborted) {
+        return;
+      }
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        effectiveQueueRevision,
+      );
       forecastMutation.mutate(
         {
           ...(compiledSelectedTailPlan.trailingBatch
@@ -883,25 +936,47 @@ export function RouteEditorScreen({
                 ],
               }
             : {}),
-          expectedQueueRevision: world.planQueueRevision ?? 0,
+          expectedQueueRevision,
+          signal: controller.signal,
         },
         {
-          onSuccess: (res) => { setForecastData(res); },
+          onSuccess: (res) => {
+            if (!controller.signal.aborted) {
+              setForecastData(res);
+            }
+          },
         },
       );
     }, 250);
-    return () => { window.clearTimeout(timer); };
+    forecastTimerRef.current = timer;
+    return () => {
+      if (forecastTimerRef.current === timer) {
+        window.clearTimeout(timer);
+        forecastTimerRef.current = null;
+      }
+      controller.abort();
+      if (forecastAbortRef.current === controller) {
+        forecastAbortRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [forecastKey, world.planQueueRevision]);
+  }, [forecastKey, isForecastBlocked, effectiveQueueRevision]);
 
   const handleApplyChanges = async () => {
     if (!compiledSelectedTailPlan || !selectedTail) return;
-    const submitTag = `tail-${selectedTail.tailKey.replace(/[^A-Za-z0-9]/g, '').slice(-10)}-v${String(world.stateVersion)}-q${String(world.planQueueRevision ?? 0)}-${nextTailScheduleBatchNonce()}`;
+    abortLiveForecast();
+    let currentQueueRevision = getTrackedPlanQueueRevision(
+      queryClient,
+      world.worldId,
+      world.stateVersion,
+      effectiveQueueRevision,
+    );
+    const submitTag = `tail-${selectedTail.tailKey.replace(/[^A-Za-z0-9]/g, '').slice(-10)}-v${String(world.stateVersion)}-q${String(currentQueueRevision)}-${nextTailScheduleBatchNonce()}`;
     const submitPlan = buildSelectedTailPlan(submitTag);
     if (!submitPlan) return;
     setIsSubmitting(true);
     setSubmitError(null);
-    let currentQueueRevision = world.planQueueRevision ?? 0;
+    let mutatedAny = false;
     try {
       if (submitPlan.amendPlan) {
         const res = await amendBatch.mutateAsync({
@@ -915,20 +990,33 @@ export function RouteEditorScreen({
               : {}),
             batch: submitPlan.amendPlan.batch,
           },
+          invalidateOnSuccess: false,
         });
         currentQueueRevision = res.planQueueRevision;
+        mutatedAny = true;
       }
       if (submitPlan.trailingBatch) {
-        await submitBatch.mutateAsync({
+        const res = await submitBatch.mutateAsync({
           batch: submitPlan.trailingBatch,
           expectedQueueRevision: currentQueueRevision,
           label: `${selectedTail.label} Schedule`,
+          invalidateOnSuccess: false,
         });
+        if (res.planQueueRevision !== undefined) {
+          currentQueueRevision = res.planQueueRevision;
+        }
+        mutatedAny = true;
+      }
+      if (mutatedAny) {
+        await invalidateWorldQueries(queryClient, world.worldId);
       }
       setDraftRotationsByTailKey({});
       markRouteEditorSubmitted();
       setNotice(t('common:flightLine.tailScheduleSavedNotice', { tail: selectedTail.label }));
     } catch (err) {
+      if (mutatedAny) {
+        await invalidateWorldQueries(queryClient, world.worldId);
+      }
       if (err instanceof ApiClientError) {
         const envErr = err.toEnvelopeError();
         setLastError(envErr);
@@ -1138,8 +1226,9 @@ export function RouteEditorScreen({
             ghostBars={ghostBars}
             freezeHorizonBands={tailGanttLayout.freezeHorizon?.dayBands ?? []}
             emptyHint={t('common:flightLine.tailEmptyGanttHint')}
+            reserveGhostSpace
             headerRight={
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <StatusBadge
                   tone={tailGanttLayout.meetsMaintenanceRequirement ? 'success' : 'danger'}
                   label={t('common:flightLine.maintBadge', {
@@ -1405,20 +1494,30 @@ export function RouteEditorScreen({
                           })}
                         </div>
 
-                        {blockedReasons.length > 0 && (
-                          <div
-                            data-testid={`schedule-conflict-reason-${fl.id}`}
-                            className="truncate text-[11px] text-[#FCA5A5]"
-                          >
-                            {blockedReasons
-                              .slice(0, 2)
-                              .map(
-                                (r) =>
-                                  `${t(`common:schedule.weekdays.${WEEKDAY_KEYS[r.day] ?? 'mon'}`)}: ${r.text}`,
-                              )
-                              .join(' · ')}
-                          </div>
-                        )}
+                        {blockedReasons.length > 0 && (() => {
+                          const fullConflictText = blockedReasons
+                            .map(
+                              (r) =>
+                                `${t(`common:schedule.weekdays.${WEEKDAY_KEYS[r.day] ?? 'mon'}`)}: ${r.text}`,
+                            )
+                            .join(' · ');
+                          const summaryConflictText = blockedReasons
+                            .slice(0, 2)
+                            .map(
+                              (r) =>
+                                `${t(`common:schedule.weekdays.${WEEKDAY_KEYS[r.day] ?? 'mon'}`)}: ${r.text}`,
+                            )
+                            .join(' · ');
+                          return (
+                            <div
+                              data-testid={`schedule-conflict-reason-${fl.id}`}
+                              title={fullConflictText}
+                              className="h-4 leading-4 truncate text-[11px] text-[#FCA5A5]"
+                            >
+                              {summaryConflictText}
+                            </div>
+                          );
+                        })()}
                       </div>
                     );
                   })}

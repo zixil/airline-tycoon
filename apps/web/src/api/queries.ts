@@ -1,4 +1,11 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query';
+import { useSyncExternalStore } from 'react';
 import {
   normalizeGeographicPair,
   type AdvanceWorldRequest,
@@ -81,6 +88,145 @@ export const queryKeys = {
   job: (worldId: WorldId, jobId: JobId) => ['world', worldId, 'job', jobId] as const,
 };
 
+interface TrackedQueueRevisionEntry {
+  readonly stateVersion: number;
+  readonly queueRevision: number;
+}
+
+class QueryClientQueueRevisionStore {
+  private readonly entries = new Map<string, TrackedQueueRevisionEntry>();
+  private readonly listeners = new Set<() => void>();
+  private readonly inFlightCommandMutations = new Map<string, number>();
+
+  public subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  private emit(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  public record(
+    worldId: WorldId,
+    stateVersion: number,
+    queueRevision: number,
+    options?: { readonly forceReset?: boolean },
+  ): void {
+    const key = String(worldId);
+    const prev = this.entries.get(key);
+    const nextQueueRevision =
+      !options?.forceReset && prev && prev.stateVersion === stateVersion
+        ? Math.max(prev.queueRevision, queueRevision)
+        : queueRevision;
+    if (
+      prev &&
+      prev.stateVersion === stateVersion &&
+      prev.queueRevision === nextQueueRevision
+    ) {
+      return;
+    }
+    this.entries.set(key, { stateVersion, queueRevision: nextQueueRevision });
+    this.emit();
+  }
+
+  public get(worldId: WorldId | null, stateVersion: number | undefined, fallback: number): number {
+    if (!worldId || stateVersion === undefined) {
+      return fallback;
+    }
+    const entry = this.entries.get(String(worldId));
+    if (!entry || entry.stateVersion !== stateVersion) {
+      return fallback;
+    }
+    return Math.max(entry.queueRevision, fallback);
+  }
+
+  public beginMutation(worldId: WorldId): void {
+    const key = String(worldId);
+    this.inFlightCommandMutations.set(key, (this.inFlightCommandMutations.get(key) ?? 0) + 1);
+    this.emit();
+  }
+
+  public endMutation(worldId: WorldId): void {
+    const key = String(worldId);
+    const next = Math.max(0, (this.inFlightCommandMutations.get(key) ?? 0) - 1);
+    if (next === 0) {
+      this.inFlightCommandMutations.delete(key);
+    } else {
+      this.inFlightCommandMutations.set(key, next);
+    }
+    this.emit();
+  }
+
+  public hasInFlightMutation(worldId: WorldId | null): boolean {
+    if (!worldId) return false;
+    return (this.inFlightCommandMutations.get(String(worldId)) ?? 0) > 0;
+  }
+}
+
+const queueRevisionStoreByClient = new WeakMap<QueryClient, QueryClientQueueRevisionStore>();
+
+function getQueueRevisionStore(qc: QueryClient): QueryClientQueueRevisionStore {
+  let store = queueRevisionStoreByClient.get(qc);
+  if (!store) {
+    store = new QueryClientQueueRevisionStore();
+    queueRevisionStoreByClient.set(qc, store);
+  }
+  return store;
+}
+
+export function recordTrackedPlanQueueRevision(
+  qc: QueryClient,
+  worldId: WorldId,
+  stateVersion: number,
+  queueRevision: number,
+  options?: { readonly forceReset?: boolean },
+): void {
+  getQueueRevisionStore(qc).record(worldId, stateVersion, queueRevision, options);
+}
+
+export function getTrackedPlanQueueRevision(
+  qc: QueryClient,
+  worldId: WorldId | null,
+  stateVersion: number | undefined,
+  fallback = 0,
+): number {
+  return getQueueRevisionStore(qc).get(worldId, stateVersion, fallback);
+}
+
+export function useTrackedPlanQueueRevision(
+  worldId: WorldId | null,
+  stateVersion: number | undefined,
+  fallback = 0,
+): number {
+  const qc = useQueryClient();
+  const store = getQueueRevisionStore(qc);
+  return useSyncExternalStore(
+    store.subscribe,
+    () => store.get(worldId, stateVersion, fallback),
+    () => fallback,
+  );
+}
+
+export function useHasInFlightWorldCommandMutation(worldId: WorldId | null): boolean {
+  const qc = useQueryClient();
+  const store = getQueueRevisionStore(qc);
+  return useSyncExternalStore(
+    store.subscribe,
+    () => store.hasInFlightMutation(worldId),
+    () => false,
+  );
+}
+
+export async function invalidateWorldQueries(qc: QueryClient, worldId: WorldId): Promise<void> {
+  await qc.invalidateQueries({ queryKey: ['world', worldId] });
+  void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+}
+
 export function useSystemRuntimeQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.systemRuntime,
@@ -127,13 +273,16 @@ export function useWorldsListQuery() {
 }
 
 export function useWorldSummaryQuery(worldId: WorldId | null) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: worldId ? queryKeys.worldSummary(worldId) : ['world', 'none', 'summary'],
-    queryFn: () => {
+    queryFn: async () => {
       if (!worldId) {
         throw new Error('No world selected');
       }
-      return getWorldSummary(worldId);
+      const data = await getWorldSummary(worldId);
+      recordTrackedPlanQueueRevision(qc, worldId, data.stateVersion, data.planQueueRevision ?? 0);
+      return data;
     },
     enabled: worldId !== null,
     staleTime: 5 * 60_000,
@@ -245,14 +394,23 @@ export function usePlanProjectionQuery(
   version: number | undefined,
   queueRevision = 0,
 ) {
+  const qc = useQueryClient();
   const safeVersion = version ?? 0;
   return useQuery({
     queryKey: worldId
       ? queryKeys.planProjection(worldId, safeVersion, queueRevision)
       : ['world', 'none', 0, 'planProjection', 0],
-    queryFn: () => {
+    queryFn: async () => {
       if (!worldId) throw new Error('No world selected');
-      return getPlanProjection(worldId);
+      const data = await getPlanProjection(worldId);
+      recordTrackedPlanQueueRevision(qc, worldId, data.stateVersion, data.planQueueRevision);
+      if (data.planQueueRevision !== queueRevision || data.stateVersion !== safeVersion) {
+        qc.setQueryData(
+          queryKeys.planProjection(worldId, data.stateVersion, data.planQueueRevision),
+          data,
+        );
+      }
+      return data;
     },
     enabled: worldId !== null && version !== undefined,
     staleTime: VERSIONED_READ_STALE_TIME_MS,
@@ -365,6 +523,13 @@ export function useCreateWorldMutation() {
   return useMutation({
     mutationFn: (payload: CreateWorldRequest) => createWorld(payload),
     onSuccess: (created) => {
+      recordTrackedPlanQueueRevision(
+        qc,
+        created.worldId,
+        created.stateVersion,
+        created.planQueueRevision ?? 0,
+        { forceReset: true },
+      );
       qc.setQueryData(queryKeys.worldSummary(created.worldId), created);
       void qc.invalidateQueries({ queryKey: queryKeys.worlds });
     },
@@ -376,61 +541,151 @@ export function useImportWorldMutation() {
   return useMutation({
     mutationFn: (bundle: unknown) => importWorldSave(bundle),
     onSuccess: (imported) => {
+      recordTrackedPlanQueueRevision(
+        qc,
+        imported.worldId,
+        imported.stateVersion,
+        imported.planQueueRevision ?? 0,
+        { forceReset: true },
+      );
       qc.setQueryData(queryKeys.worldSummary(imported.worldId), imported);
       void qc.invalidateQueries({ queryKey: queryKeys.worlds });
     },
   });
 }
 
-export function useSubmitCommandBatchMutation(worldId: WorldId | null) {
+export interface CommandMutationOptions {
+  readonly invalidateOnSuccess?: boolean;
+}
+
+export type SubmitCommandBatchMutationInput =
+  | CommandBatch
+  | (SubmitCommandBatchRequest & { readonly invalidateOnSuccess?: boolean });
+
+export function useSubmitCommandBatchMutation(
+  worldId: WorldId | null,
+  options?: CommandMutationOptions,
+) {
   const qc = useQueryClient();
+  const store = getQueueRevisionStore(qc);
+  const defaultInvalidate = options?.invalidateOnSuccess ?? true;
   return useMutation({
-    mutationFn: (payload: CommandBatch | SubmitCommandBatchRequest) => {
+    onMutate: () => {
+      if (worldId) {
+        store.beginMutation(worldId);
+      }
+      return { trackedWorldId: worldId };
+    },
+    mutationFn: (input: SubmitCommandBatchMutationInput) => {
       if (!worldId) throw new Error('No world selected');
+      const payload: CommandBatch | SubmitCommandBatchRequest =
+        'batch' in input
+          ? {
+              batch: input.batch,
+              ...(input.expectedQueueRevision !== undefined
+                ? { expectedQueueRevision: input.expectedQueueRevision }
+                : {}),
+              ...(input.label !== undefined ? { label: input.label } : {}),
+            }
+          : input;
       return submitCommandBatch(worldId, payload);
     },
-    onSuccess: () => {
-      if (worldId) {
-        void qc.invalidateQueries({ queryKey: ['world', worldId] });
-        void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+    onSuccess: async (receipt, input) => {
+      if (!worldId) return;
+      if (receipt.planQueueRevision !== undefined) {
+        store.record(worldId, receipt.stateVersion, receipt.planQueueRevision);
+      }
+      const shouldInvalidate =
+        'batch' in input && input.invalidateOnSuccess !== undefined
+          ? input.invalidateOnSuccess
+          : defaultInvalidate;
+      if (shouldInvalidate) {
+        await invalidateWorldQueries(qc, worldId);
+      }
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      if (context?.trackedWorldId) {
+        store.endMutation(context.trackedWorldId);
       }
     },
   });
 }
 
-export function useAmendCommandBatchMutation(worldId: WorldId | null) {
+export interface AmendCommandBatchMutationInput {
+  readonly batchId: BatchId;
+  readonly payload: AmendCommandBatchRequest;
+  readonly invalidateOnSuccess?: boolean;
+}
+
+export function useAmendCommandBatchMutation(
+  worldId: WorldId | null,
+  options?: CommandMutationOptions,
+) {
   const qc = useQueryClient();
+  const store = getQueueRevisionStore(qc);
+  const defaultInvalidate = options?.invalidateOnSuccess ?? true;
   return useMutation({
-    mutationFn: (input: {
-      readonly batchId: BatchId;
-      readonly payload: AmendCommandBatchRequest;
-    }) => {
+    onMutate: () => {
+      if (worldId) {
+        store.beginMutation(worldId);
+      }
+      return { trackedWorldId: worldId };
+    },
+    mutationFn: (input: AmendCommandBatchMutationInput) => {
       if (!worldId) throw new Error('No world selected');
       return amendCommandBatch(worldId, input.batchId, input.payload);
     },
-    onSuccess: () => {
-      if (worldId) {
-        void qc.invalidateQueries({ queryKey: ['world', worldId] });
-        void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+    onSuccess: async (receipt, input) => {
+      if (!worldId) return;
+      store.record(worldId, receipt.stateVersion, receipt.planQueueRevision);
+      const shouldInvalidate = input.invalidateOnSuccess ?? defaultInvalidate;
+      if (shouldInvalidate) {
+        await invalidateWorldQueries(qc, worldId);
+      }
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      if (context?.trackedWorldId) {
+        store.endMutation(context.trackedWorldId);
       }
     },
   });
 }
 
-export function useCancelCommandBatchMutation(worldId: WorldId | null) {
+export interface CancelCommandBatchMutationInput {
+  readonly batchId: BatchId;
+  readonly payload: CancelCommandBatchRequest;
+  readonly invalidateOnSuccess?: boolean;
+}
+
+export function useCancelCommandBatchMutation(
+  worldId: WorldId | null,
+  options?: CommandMutationOptions,
+) {
   const qc = useQueryClient();
+  const store = getQueueRevisionStore(qc);
+  const defaultInvalidate = options?.invalidateOnSuccess ?? true;
   return useMutation({
-    mutationFn: (input: {
-      readonly batchId: BatchId;
-      readonly payload: CancelCommandBatchRequest;
-    }) => {
+    onMutate: () => {
+      if (worldId) {
+        store.beginMutation(worldId);
+      }
+      return { trackedWorldId: worldId };
+    },
+    mutationFn: (input: CancelCommandBatchMutationInput) => {
       if (!worldId) throw new Error('No world selected');
       return cancelCommandBatch(worldId, input.batchId, input.payload);
     },
-    onSuccess: () => {
-      if (worldId) {
-        void qc.invalidateQueries({ queryKey: ['world', worldId] });
-        void qc.invalidateQueries({ queryKey: queryKeys.worlds });
+    onSuccess: async (receipt, input) => {
+      if (!worldId) return;
+      store.record(worldId, receipt.stateVersion, receipt.planQueueRevision);
+      const shouldInvalidate = input.invalidateOnSuccess ?? defaultInvalidate;
+      if (shouldInvalidate) {
+        await invalidateWorldQueries(qc, worldId);
+      }
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      if (context?.trackedWorldId) {
+        store.endMutation(context.trackedWorldId);
       }
     },
   });
@@ -443,6 +698,7 @@ export type ForecastMutationInput =
       readonly replaceBatchId?: BatchId;
       readonly amendBatches?: readonly ForecastBatchAmendmentItem[];
       readonly expectedQueueRevision?: number;
+      readonly signal?: AbortSignal;
     };
 
 export function useForecastBatchMutation(worldId: WorldId | null) {
@@ -458,6 +714,7 @@ export function useForecastBatchMutation(worldId: WorldId | null) {
         ...(input.expectedQueueRevision !== undefined
           ? { expectedQueueRevision: input.expectedQueueRevision }
           : {}),
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
       });
     },
   });
@@ -500,6 +757,13 @@ export function useLoadWorldSaveMutation() {
   return useMutation({
     mutationFn: (saveId: SaveId) => loadWorldSave(saveId),
     onSuccess: (restored) => {
+      recordTrackedPlanQueueRevision(
+        qc,
+        restored.worldId,
+        restored.stateVersion,
+        restored.planQueueRevision ?? 0,
+        { forceReset: true },
+      );
       // Drop any cached routes/fleet/reports/airports/jobs for this world so rewinding
       // to an earlier stateVersion never surfaces stale future reports or routes.
       qc.removeQueries({

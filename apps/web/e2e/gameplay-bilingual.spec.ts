@@ -2804,6 +2804,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
     const blockedExternal = await attachOfflineGuard(page);
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
+    const conflictResponses: string[] = [];
 
     page.on('pageerror', (err) => {
       pageErrors.push(err.message);
@@ -2812,6 +2813,18 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       if (msg.type() === 'error') {
         consoleErrors.push(msg.text());
       }
+    });
+    page.on('response', (res) => {
+      if (res.status() === 409) {
+        conflictResponses.push(`${res.request().method()} ${res.url()}`);
+      }
+    });
+
+    // Simulate slow-runner plan-projection latency (~180ms) across inline buy, multi-tail save & Tail Schedule edits
+    // while keeping attachOfflineGuard active via route.fallback().
+    await page.route('**/api/v1/worlds/*/plan-projection', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      await route.fallback();
     });
 
     try {
@@ -2946,11 +2959,53 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('fl-save-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
 
-      // 5. Open airplane-centric Tail Schedule Workspace, inspect planned tail Gantt, hover/click FL_02 to preview Ghost Overlay, and Assign All Fit Days
+      // 4b. P1-1.6b Zero-Layout-Shift Ghost Hover Check in FlightLineEditorModal:
+      // Open FL_02 (where tail1 already owns FL_01 Mon/Wed/Fri), hover tail1 to populate Ghost Overlay,
+      // and verify the candidate tail card bounding box stays completely stationary (Δy < 0.5px, Δh < 0.5px).
+      await page.getByTestId('route-assign-fl-SVC_FL02_WST_PAC').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveAttribute(
+        'data-vertical-align',
+        'top',
+      );
+      const flEditorTailCard = page.getByTestId(`fl-candidate-tail-${tail1Key}`);
+      await expect(flEditorTailCard).toBeVisible();
+      await flEditorTailCard.scrollIntoViewIfNeeded();
+      const tailBoxBeforeHover = await flEditorTailCard.boundingBox();
+      expect(tailBoxBeforeHover).not.toBeNull();
+      await flEditorTailCard.hover();
+      await expect(page.getByTestId('fl-main-gantt-ghost-track-0')).toHaveAttribute(
+        'data-ghost-active',
+        'true',
+      );
+      await expect(page.locator('[data-testid^="fl-main-gantt-ghost-ghost_"]').first()).toBeVisible();
+      const tailBoxDuringHover = await flEditorTailCard.boundingBox();
+      expect(tailBoxDuringHover).not.toBeNull();
+      if (tailBoxBeforeHover && tailBoxDuringHover) {
+        expect(Math.abs(tailBoxDuringHover.y - tailBoxBeforeHover.y)).toBeLessThan(0.5);
+        expect(Math.abs(tailBoxDuringHover.height - tailBoxBeforeHover.height)).toBeLessThan(0.5);
+      }
+      await page.getByTestId('fl-close-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
+
+      // 5. Open airplane-centric Tail Schedule Workspace, verify zero-layout-shift Ghost Hover on FL_02 card, then Assign All Fit Days
       await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await expect(page.getByTestId('schedule-assigned-fl-FL_01')).toBeVisible();
-      await page.getByTestId('schedule-available-fl-FL_02').click();
+      const scheduleFl02Card = page.getByTestId('schedule-available-fl-FL_02');
+      await expect(scheduleFl02Card).toBeVisible();
+      await scheduleFl02Card.scrollIntoViewIfNeeded();
+      const fl02BoxBeforeHover = await scheduleFl02Card.boundingBox();
+      expect(fl02BoxBeforeHover).not.toBeNull();
+      await scheduleFl02Card.hover();
+      await expect(page.locator('[data-testid^="schedule-tail-gantt-ghost-ghost_"]').first()).toBeVisible();
+      const fl02BoxDuringHover = await scheduleFl02Card.boundingBox();
+      expect(fl02BoxDuringHover).not.toBeNull();
+      if (fl02BoxBeforeHover && fl02BoxDuringHover) {
+        expect(Math.abs(fl02BoxDuringHover.y - fl02BoxBeforeHover.y)).toBeLessThan(0.5);
+        expect(Math.abs(fl02BoxDuringHover.height - fl02BoxBeforeHover.height)).toBeLessThan(0.5);
+      }
+      await scheduleFl02Card.click();
       await expect(page.getByTestId('schedule-tail-gantt')).toBeVisible();
       await page.getByTestId('schedule-assign-all-fit-FL_02').click();
       await page.getByTestId('schedule-submit-btn').click();
@@ -2972,6 +3027,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);
+      expect(conflictResponses).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {
       await harness.close();

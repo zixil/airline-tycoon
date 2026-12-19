@@ -10,10 +10,12 @@ import {
   type RoutePairServiceSummary,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  getTrackedPlanQueueRevision,
   useFleetQuery,
   useForecastBatchMutation,
   usePlanProjectionQuery,
@@ -106,6 +108,7 @@ function SinglePairModalInner({
   onOpenInSchedule,
 }: SinglePairModalInnerProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const queryClient = useQueryClient();
   const setLastError = useAppStore((s) => s.setLastError);
   const highlightedRivalIds = useAppStore((s) => s.mapLayerPrefs.highlightedRivalIds);
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
@@ -282,9 +285,15 @@ function SinglePairModalInner({
     }
     try {
       const batch = buildFareUpdateBatch(svc, cents);
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+      );
       const res = await forecastMutation.mutateAsync({
         batch,
-        expectedQueueRevision: world.planQueueRevision ?? 0,
+        expectedQueueRevision,
       });
       setFareForecastBySvc((prev) => ({ ...prev, [svc.serviceId]: res }));
     } catch (err) {
@@ -307,9 +316,15 @@ function SinglePairModalInner({
     }
     try {
       const batch = buildFareUpdateBatch(svc, cents);
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+      );
       const receipt = await submitMutation.mutateAsync({
         batch,
-        expectedQueueRevision: world.planQueueRevision ?? 0,
+        expectedQueueRevision,
       });
       setNotice(
         t('common:fleet.batchQueuedNotice', {
@@ -334,6 +349,12 @@ function SinglePairModalInner({
     seqRef.current += 1;
     const suffix = `pair-cancel-${String(world.stateVersion)}-${String(seq)}`;
     try {
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+      );
       const receipt = await submitMutation.mutateAsync({
         batch: {
           id: asBatchId(`batch-${suffix}`),
@@ -351,7 +372,7 @@ function SinglePairModalInner({
             },
           ],
         },
-        expectedQueueRevision: world.planQueueRevision ?? 0,
+        expectedQueueRevision,
       });
       setNotice(
         t('common:fleet.batchQueuedNotice', {

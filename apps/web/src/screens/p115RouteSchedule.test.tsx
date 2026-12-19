@@ -28,10 +28,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as apiClient from '../api/client.js';
 import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
 import { FlightLineEditorModal } from '../components/FlightLineEditorModal.js';
+import { MainGanttWithGhost } from '../components/MainGanttWithGhost.js';
 import { QueuedPlansModal } from '../components/QueuedPlansModal.js';
 import { SinglePairModal } from '../components/SinglePairModal.js';
 import { createWebI18n } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import type { MainGanttGhostBar } from './flightLineHelpers.js';
 import { FleetScreen } from './FleetScreen.js';
 import { RouteEditorScreen } from './RouteEditorScreen.js';
 import { RoutesPortfolioScreen } from './RoutesPortfolioScreen.js';
@@ -444,6 +446,9 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
 
     // Single-page layout exposes path, model, timing, candidate tails & 7-day Gantt together with zero 4-tab wizard
     await waitFor(() => {
+      expect(screen.getByTestId('flight-line-editor-modal').getAttribute('data-vertical-align')).toBe(
+        'top',
+      );
       expect(screen.getByTestId('fl-single-page-body')).toBeTruthy();
       expect(screen.queryByTestId('fl-step-tab-1')).toBeNull();
       expect(screen.getByTestId('fl-long-haul-notice')).toBeTruthy();
@@ -951,5 +956,302 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
         { batchId: plan1Id, expectedQueueRevision: 12 },
       ]);
     });
+  });
+
+  it('reserves constant ghost sub-track height across Mon..Sun rows when ghostBars transitions from empty to populated (P1-1.6b)', async () => {
+    const { i18n } = await makeTestWrapper();
+    const primaryBars = [
+      {
+        id: 'p-mon-1',
+        dayIndex: 0,
+        startMinOfDay: 480,
+        endMinOfDay: 900,
+        label: 'PA101 HKG→JFK',
+        style: 'assigned' as const,
+      },
+      {
+        id: 'p-mon-2',
+        dayIndex: 0,
+        startMinOfDay: 540,
+        endMinOfDay: 840,
+        label: 'PA102 JFK→HKG',
+        style: 'unassigned' as const,
+      },
+    ];
+    const populatedGhosts: MainGanttGhostBar[] = [
+      {
+        id: 'g-mon-1',
+        dayIndex: 0,
+        startMinOfDay: 60,
+        endMinOfDay: 420,
+        kind: 'ghost_flight',
+        label: 'FL_02',
+      },
+      {
+        id: 'g-mon-2',
+        dayIndex: 0,
+        startMinOfDay: 180,
+        endMinOfDay: 500,
+        kind: 'ghost_conflict',
+        label: 'Overlap',
+      },
+      {
+        id: 'g-wed-1',
+        dayIndex: 2,
+        startMinOfDay: 300,
+        endMinOfDay: 720,
+        kind: 'ghost_maintenance',
+        label: '420m Maint',
+      },
+    ];
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <MainGanttWithGhost
+          testId="gantt-stable"
+          title="Flight Line Schedule"
+          subtitle="Solid bars = assigned cycles"
+          primaryBars={primaryBars}
+          ghostBars={[]}
+          compact
+          reserveGhostSpace
+        />
+      </I18nextProvider>,
+    );
+
+    const idleHeights = Array.from({ length: 7 }, (_, dayIdx) => {
+      const row = screen.getByTestId(`gantt-stable-day-${String(dayIdx)}`);
+      const track = screen.getByTestId(`gantt-stable-day-track-${String(dayIdx)}`);
+      const ghostTrack = screen.getByTestId(`gantt-stable-ghost-track-${String(dayIdx)}`);
+      expect(ghostTrack.getAttribute('data-ghost-active')).toBe('false');
+      return {
+        attr: row.getAttribute('data-row-height'),
+        inlineHeight: track.style.height,
+      };
+    });
+
+    // Transition ghostBars from empty -> populated (including overlapping Monday ghost bars)
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <MainGanttWithGhost
+          testId="gantt-stable"
+          title="Flight Line Schedule"
+          subtitle="Ghost Overlay active: showing AC_0005 commitments with a much longer single-line status message"
+          primaryBars={primaryBars}
+          ghostBars={populatedGhosts}
+          compact
+          reserveGhostSpace
+        />
+      </I18nextProvider>,
+    );
+
+    for (let dayIdx = 0; dayIdx < 7; dayIdx += 1) {
+      const row = screen.getByTestId(`gantt-stable-day-${String(dayIdx)}`);
+      const track = screen.getByTestId(`gantt-stable-day-track-${String(dayIdx)}`);
+      expect(row.getAttribute('data-row-height')).toBe(idleHeights[dayIdx]?.attr);
+      expect(track.style.height).toBe(idleHeights[dayIdx]?.inlineHeight);
+    }
+    expect(
+      screen.getByTestId('gantt-stable-ghost-track-0').getAttribute('data-ghost-active'),
+    ).toBe('true');
+    expect(screen.getByTestId('gantt-stable-ghost-ghost_flight')).toBeTruthy();
+    expect(screen.getByTestId('gantt-stable-ghost-ghost_conflict')).toBeTruthy();
+    expect(screen.getByTestId('gantt-stable-subtitle').className).toContain('h-4');
+    expect(screen.getByTestId('gantt-stable-subtitle').className).toContain('truncate');
+
+    // Empty-primary Gantt (e.g. unassigned aircraft in RouteEditorScreen) also keeps emptyHint slot height invariant
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <MainGanttWithGhost
+          testId="gantt-stable"
+          title="Empty Tail"
+          subtitle="0% utilization"
+          primaryBars={[]}
+          ghostBars={[]}
+          emptyHint="No flights scheduled yet"
+          reserveGhostSpace
+        />
+      </I18nextProvider>,
+    );
+    const emptyIdleHeight = screen.getByTestId('gantt-stable-day-track-0').style.height;
+    expect(screen.getByTestId('gantt-stable-empty-hint').className).not.toContain('invisible');
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <MainGanttWithGhost
+          testId="gantt-stable"
+          title="Empty Tail"
+          subtitle="Ghost preview active"
+          primaryBars={[]}
+          ghostBars={populatedGhosts}
+          emptyHint="No flights scheduled yet"
+          reserveGhostSpace
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('gantt-stable-day-track-0').style.height).toBe(emptyIdleHeight);
+    expect(screen.getByTestId('gantt-stable-empty-hint').className).toContain('invisible');
+  });
+
+  it('P1-1.6c: gates and aborts automatic POST /forecast while planProjection is fetching or a mutation is in flight, and never sends a stale expectedQueueRevision', async () => {
+    mockBaseApis({ fleet: [] });
+
+    type Deferred<T> = {
+      readonly promise: Promise<T>;
+      readonly resolve: (value: T) => void;
+    };
+    const makeDeferred = <T,>(): Deferred<T> => {
+      let resolveFn!: (value: T) => void;
+      const promise = new Promise<T>((resolve) => {
+        resolveFn = resolve;
+      });
+      return { promise, resolve: resolveFn };
+    };
+
+    const initialProjectionDeferred = makeDeferred<Awaited<ReturnType<typeof apiClient.getPlanProjection>>>();
+    const postBuyProjectionDeferred = makeDeferred<Awaited<ReturnType<typeof apiClient.getPlanProjection>>>();
+    let projectionCallCount = 0;
+
+    vi.spyOn(apiClient, 'getPlanProjection').mockImplementation(() => {
+      projectionCallCount += 1;
+      if (projectionCallCount === 1) {
+        return initialProjectionDeferred.promise;
+      }
+      return postBuyProjectionDeferred.promise;
+    });
+
+    const forecastCalls: {
+      readonly expectedQueueRevision: number | undefined;
+      readonly signal: AbortSignal | undefined;
+    }[] = [];
+    const inFlightForecastDeferred = makeDeferred<Awaited<ReturnType<typeof apiClient.forecastBatch>>>();
+
+    vi.spyOn(apiClient, 'forecastBatch').mockImplementation((_worldId, _batch, options) => {
+      forecastCalls.push({
+        expectedQueueRevision: options?.expectedQueueRevision,
+        signal: options?.signal,
+      });
+      if (forecastCalls.length === 1) {
+        return inFlightForecastDeferred.promise;
+      }
+      return Promise.resolve({
+        stateVersion: 1,
+        nextBoundaryMinute: 20_160,
+        isEstimate: true,
+        valid: true,
+        conflicts: [],
+        occurrences: [],
+        earliestSafeTransitions: [],
+        totals: {
+          estimatedPassengers: 240,
+          estimatedRevenueCents: '4800000',
+          estimatedOperatingCostCents: '1600000',
+          estimatedContributionCents: '3200000',
+        },
+        local24hDemandCurves: [],
+        airportSlotCurves: [],
+      });
+    });
+
+    const newBuyBatchId = asBatchId('batch-fl-buy-p116c');
+    const newPlannedTail: PlannedAircraftView = {
+      planId: newBuyBatchId,
+      batchRef: 'buy-1-p116c',
+      planningKey: `${newBuyBatchId}:buy-1-p116c`,
+      typeId: WB_TYPE.id,
+      plannedBaseId: HKG.id,
+      configuredSeats: 320,
+      purchasePriceCents: '14000000000',
+      cabinRefitCostCents: '0',
+      plannedScheduleRevision: null,
+      effectiveFromMinute: 20_160,
+      plannedOccurrences: [],
+    };
+    const submitDeferred = makeDeferred<Awaited<ReturnType<typeof apiClient.submitCommandBatch>>>();
+    vi.spyOn(apiClient, 'submitCommandBatch').mockImplementation(() => submitDeferred.promise);
+
+    const { qc, i18n } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: null, initialBaseId: HKG.id, initialDestinationId: TPE.id }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. While initial planProjection is still fetching, automatic POST /forecast MUST NOT fire (even past 250ms debounce)
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(forecastCalls).toHaveLength(0);
+
+    // 2. Resolve initial projection (rev 2) -> automatic POST /forecast fires once with expectedQueueRevision = 2
+    initialProjectionDeferred.resolve({
+      stateVersion: 1,
+      planQueueRevision: 2,
+      airlineId: WORLD.playerAirlineId,
+      nextBoundaryMinute: 20_160,
+      queuedOutflowCents: '0',
+      projectedRemainingCashCents: '25000000000',
+      pendingPlans: [],
+      plannedOperatingBaseIds: [HKG.id],
+      plannedFleet: [],
+      plannedServices: [],
+      plannedFlightLines: [],
+      queuedOwnRoutePairs: [],
+    });
+
+    await waitFor(() => {
+      expect(forecastCalls).toHaveLength(1);
+    });
+    expect(forecastCalls[0]?.expectedQueueRevision).toBe(2);
+    expect(forecastCalls[0]?.signal?.aborted).toBe(false);
+
+    // 3. Click inline + Buy 1x while forecast #1 is still in flight -> forecast #1 MUST be aborted immediately
+    fireEvent.click(screen.getByTestId('fl-inline-buy-aircraft-btn'));
+    expect(forecastCalls[0]?.signal?.aborted).toBe(true);
+
+    // Resolve POST /commands (bumping server planQueueRevision 2 -> 3), while post-buy planProjection refetch is STILL pending
+    submitDeferred.resolve({
+      stateVersion: 1,
+      planQueueRevision: 3,
+      batchId: newBuyBatchId,
+      queueOrder: 0,
+      planRevision: 1,
+      status: 'PENDING',
+      expectedVersion: 1,
+      deduplicated: false,
+    });
+
+    // Even past the 250ms debounce while planProjection refetch is still pending, NO forecast may fire with stale rev 2
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(forecastCalls).toHaveLength(1);
+
+    // 4. Resolve post-buy planProjection (rev 3) -> automatic POST /forecast now fires with fresh expectedQueueRevision = 3
+    postBuyProjectionDeferred.resolve({
+      stateVersion: 1,
+      planQueueRevision: 3,
+      airlineId: WORLD.playerAirlineId,
+      nextBoundaryMinute: 20_160,
+      queuedOutflowCents: '14000000000',
+      projectedRemainingCashCents: '11000000000',
+      pendingPlans: [],
+      plannedOperatingBaseIds: [HKG.id],
+      plannedFleet: [newPlannedTail],
+      plannedServices: [],
+      plannedFlightLines: [],
+      queuedOwnRoutePairs: [],
+    });
+
+    await waitFor(() => {
+      expect(forecastCalls).toHaveLength(2);
+    });
+    expect(forecastCalls[1]?.expectedQueueRevision).toBe(3);
   });
 });

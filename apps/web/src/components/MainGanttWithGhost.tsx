@@ -39,6 +39,7 @@ export interface MainGanttWithGhostProps {
   readonly headerRight?: ReactNode;
   readonly emptyHint?: string;
   readonly compact?: boolean;
+  readonly reserveGhostSpace?: boolean;
   readonly testId?: string;
 }
 
@@ -95,6 +96,7 @@ export function MainGanttWithGhost({
   headerRight,
   emptyHint,
   compact = false,
+  reserveGhostSpace = false,
   testId = 'main-gantt',
 }: MainGanttWithGhostProps) {
   const { t } = useTranslation('common');
@@ -103,20 +105,31 @@ export function MainGanttWithGhost({
   const padPx = 3;
   const ghostLaneHeightPx = 14;
   const ghostLaneGapPx = 2;
+  const reservedGhostHeightPx = 4 + ghostLaneHeightPx + 2;
 
   return (
     <div
       data-testid={testId}
       className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-2.5"
     >
-      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-xs font-semibold text-[var(--text-primary)]">{title}</div>
-          {subtitle && (
-            <div className="truncate text-[11px] text-[var(--text-secondary)]">{subtitle}</div>
+      <div className="mb-1.5 flex min-h-8 flex-nowrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="h-4 leading-4 truncate text-xs font-semibold text-[var(--text-primary)]">
+            {title}
+          </div>
+          {subtitle !== undefined && (
+            <div
+              data-testid={`${testId}-subtitle`}
+              title={subtitle}
+              className="h-4 leading-4 truncate text-[11px] text-[var(--text-secondary)]"
+            >
+              {subtitle}
+            </div>
           )}
         </div>
-        {headerRight && <div className="flex flex-wrap items-center gap-2">{headerRight}</div>}
+        {headerRight && (
+          <div className="flex shrink-0 items-center gap-2">{headerRight}</div>
+        )}
       </div>
 
       {/* Hour axis header */}
@@ -152,12 +165,15 @@ export function MainGanttWithGhost({
             Math.max(0, packedPrimary.laneCount - 1) * laneGapPx;
 
           const hasDayGhost = packedGhost !== null && packedGhost.items.length > 0;
-          const ghostAreaHeightPx = hasDayGhost
-            ? 4 +
-              packedGhost.laneCount * ghostLaneHeightPx +
-              Math.max(0, packedGhost.laneCount - 1) * ghostLaneGapPx +
-              2
-            : 0;
+          const showGhostTrack = reserveGhostSpace || hasDayGhost;
+          const ghostAreaHeightPx = reserveGhostSpace
+            ? reservedGhostHeightPx
+            : hasDayGhost
+              ? 4 +
+                packedGhost.laneCount * ghostLaneHeightPx +
+                Math.max(0, packedGhost.laneCount - 1) * ghostLaneGapPx +
+                2
+              : 0;
           const totalRowHeightPx = primaryAreaHeightPx + ghostAreaHeightPx;
 
           return (
@@ -165,6 +181,7 @@ export function MainGanttWithGhost({
               key={dayKey}
               data-testid={`${testId}-day-${String(dayIdx)}`}
               data-sublane-count={String(packedPrimary.laneCount)}
+              data-row-height={String(totalRowHeightPx)}
               className="flex items-start gap-2"
             >
               <div
@@ -174,6 +191,7 @@ export function MainGanttWithGhost({
                 {t(`schedule.weekdays.${dayKey}`)}
               </div>
               <div
+                data-testid={`${testId}-day-track-${String(dayIdx)}`}
                 style={{ height: `${String(totalRowHeightPx)}px` }}
                 className="relative flex-1 overflow-hidden rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/70"
               >
@@ -232,36 +250,43 @@ export function MainGanttWithGhost({
                 })}
 
                 {/* Dedicated compact Ghost sub-track beneath primary Flight Line sub-lanes */}
-                {hasDayGhost && (
+                {showGhostTrack && (
                   <div
                     data-testid={`${testId}-ghost-track-${String(dayIdx)}`}
+                    data-ghost-active={hasDayGhost ? 'true' : 'false'}
                     style={{
                       top: `${String(primaryAreaHeightPx)}px`,
                       height: `${String(ghostAreaHeightPx)}px`,
                     }}
-                    className="pointer-events-none absolute inset-x-0 border-t border-dashed border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45"
+                    className={`pointer-events-none absolute inset-x-0 overflow-hidden border-t border-dashed ${
+                      hasDayGhost
+                        ? 'border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45'
+                        : 'border-[var(--border-subtle)]/30 bg-[var(--bg-surface)]/20'
+                    }`}
                   >
-                    {packedGhost.items.map(({ bar: g, laneIndex }) => {
-                      const widthMin = Math.max(12, g.endMinOfDay - g.startMinOfDay);
-                      const topPx = 2 + laneIndex * (ghostLaneHeightPx + ghostLaneGapPx);
-                      return (
-                        <div
-                          key={g.id}
-                          data-testid={`${testId}-ghost-${g.kind}`}
-                          data-sublane={String(laneIndex)}
-                          style={{
-                            left: pct(g.startMinOfDay),
-                            width: pct(widthMin),
-                            top: `${String(topPx)}px`,
-                            height: `${String(ghostLaneHeightPx)}px`,
-                          }}
-                          title={g.label || undefined}
-                          className={`pointer-events-none absolute flex items-center overflow-hidden rounded px-1 text-[9px] font-medium ${ghostBarClass(g.kind)}`}
-                        >
-                          {g.label && <span className="truncate">{g.label}</span>}
-                        </div>
-                      );
-                    })}
+                    {hasDayGhost &&
+                      packedGhost.items.map(({ bar: g, laneIndex }) => {
+                        const widthMin = Math.max(12, g.endMinOfDay - g.startMinOfDay);
+                        const effectiveLane = reserveGhostSpace ? 0 : laneIndex;
+                        const topPx = 2 + effectiveLane * (ghostLaneHeightPx + ghostLaneGapPx);
+                        return (
+                          <div
+                            key={g.id}
+                            data-testid={`${testId}-ghost-${g.kind}`}
+                            data-sublane={String(laneIndex)}
+                            style={{
+                              left: pct(g.startMinOfDay),
+                              width: pct(widthMin),
+                              top: `${String(topPx)}px`,
+                              height: `${String(ghostLaneHeightPx)}px`,
+                            }}
+                            title={g.label || undefined}
+                            className={`pointer-events-none absolute flex items-center overflow-hidden rounded px-1 text-[9px] font-medium ${ghostBarClass(g.kind)}`}
+                          >
+                            {g.label && <span className="truncate">{g.label}</span>}
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </div>
@@ -270,9 +295,19 @@ export function MainGanttWithGhost({
         })}
       </div>
 
-      {primaryBars.length === 0 && ghostBars.length === 0 && emptyHint && (
-        <div className="mt-2 text-center text-[11px] text-[var(--text-muted)]">{emptyHint}</div>
-      )}
+      {primaryBars.length === 0 &&
+        emptyHint &&
+        (reserveGhostSpace || ghostBars.length === 0) && (
+          <div
+            data-testid={`${testId}-empty-hint`}
+            aria-hidden={ghostBars.length > 0 ? 'true' : undefined}
+            className={`mt-2 h-4 leading-4 truncate text-center text-[11px] text-[var(--text-muted)] ${
+              ghostBars.length > 0 ? 'invisible' : ''
+            }`}
+          >
+            {emptyHint}
+          </div>
+        )}
     </div>
   );
 }

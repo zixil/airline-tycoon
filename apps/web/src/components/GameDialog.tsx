@@ -30,6 +30,7 @@ export interface GameDialogProps {
   readonly testId: string;
   readonly maxWidthClass?: string;
   readonly borderClass?: string;
+  readonly verticalAlign?: 'center' | 'top';
   readonly dismissible?: boolean;
   /**
    * P0-3 hook: when true, temporarily suspends dialog visibility/focus trap without
@@ -55,6 +56,7 @@ export function GameDialog({
   testId,
   maxWidthClass = 'max-w-lg',
   borderClass = 'border-[var(--border-subtle)]',
+  verticalAlign = 'center',
   dismissible = true,
   suspendedForMapPick = false,
   onClose,
@@ -186,6 +188,7 @@ export function GameDialog({
       aria-labelledby={titleId}
       aria-label={titleId ? undefined : ariaLabel}
       data-testid={testId}
+      data-vertical-align={verticalAlign}
       onMouseDown={(event) => {
         if (
           dismissible &&
@@ -196,7 +199,9 @@ export function GameDialog({
           onCloseRef.current();
         }
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className={`fixed inset-0 z-50 flex justify-center bg-black/70 ${
+        verticalAlign === 'top' ? 'items-start px-4 pb-4 pt-6' : 'items-center p-4'
+      }`}
     >
       <div
         ref={panelRef}

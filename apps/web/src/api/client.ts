@@ -244,10 +244,12 @@ export async function forecastBatch(
     readonly replaceBatchId?: BatchId;
     readonly amendBatches?: readonly ForecastBatchAmendmentItem[];
     readonly expectedQueueRevision?: number;
+    readonly signal?: AbortSignal;
   },
 ): Promise<ForecastResponse> {
   return requestJson(`/api/v1/worlds/${encodeURIComponent(worldId)}/forecast`, ForecastResponseSchema, {
     method: 'POST',
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     body: JSON.stringify({
       ...(batch !== undefined ? { batch } : {}),
       ...(options?.replaceBatchId !== undefined ? { replaceBatchId: options.replaceBatchId } : {}),

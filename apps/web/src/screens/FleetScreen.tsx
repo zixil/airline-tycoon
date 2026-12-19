@@ -16,10 +16,12 @@ import {
   type PublicAirportView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  getTrackedPlanQueueRevision,
   useAirportsQuery,
   useAmendCommandBatchMutation,
   useFleetQuery,
@@ -654,6 +656,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     Record<string, string>
   >({});
 
+  const queryClient = useQueryClient();
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
@@ -869,12 +872,17 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
       nextCabinConfig: cabinConfig,
     });
     try {
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+      );
       const receipt = await amendMutation.mutateAsync({
         batchId: parentPlan.batchId,
         payload: {
           expectedWorldVersion: world.stateVersion,
-          expectedQueueRevision:
-            planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+          expectedQueueRevision,
           expectedPlanRevision: parentPlan.planRevision,
           ...(parentPlan.label ? { label: parentPlan.label } : {}),
           batch: amendedBatch,
@@ -932,12 +940,17 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
       nextBaseId,
     });
     try {
+      const expectedQueueRevision = getTrackedPlanQueueRevision(
+        queryClient,
+        world.worldId,
+        world.stateVersion,
+        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+      );
       const receipt = await amendMutation.mutateAsync({
         batchId: parentPlan.batchId,
         payload: {
           expectedWorldVersion: world.stateVersion,
-          expectedQueueRevision:
-            planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
+          expectedQueueRevision,
           expectedPlanRevision: parentPlan.planRevision,
           ...(parentPlan.label ? { label: parentPlan.label } : {}),
           batch: amendedBatch,
