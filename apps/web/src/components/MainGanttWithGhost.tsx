@@ -39,6 +39,7 @@ export interface MainGanttWithGhostProps {
   readonly headerRight?: ReactNode;
   readonly emptyHint?: string;
   readonly compact?: boolean;
+  readonly docked?: boolean;
   readonly reserveGhostSpace?: boolean;
   readonly testId?: string;
 }
@@ -87,6 +88,21 @@ function ghostBarClass(kind: MainGanttGhostBar['kind']): string {
   }
 }
 
+function ghostLayerZIndex(kind: MainGanttGhostBar['kind']): number {
+  switch (kind) {
+    case 'ghost_maintenance':
+      return 1;
+    case 'ghost_flight':
+      return 2;
+    case 'ghost_fit':
+      return 3;
+    case 'ghost_frozen':
+      return 4;
+    case 'ghost_conflict':
+      return 5;
+  }
+}
+
 export function MainGanttWithGhost({
   title,
   subtitle,
@@ -96,32 +112,57 @@ export function MainGanttWithGhost({
   headerRight,
   emptyHint,
   compact = false,
+  docked = false,
   reserveGhostSpace = false,
   testId = 'main-gantt',
 }: MainGanttWithGhostProps) {
   const { t } = useTranslation('common');
-  const laneHeightPx = compact ? 20 : 24;
-  const laneGapPx = 2;
-  const padPx = 3;
-  const ghostLaneHeightPx = 14;
-  const ghostLaneGapPx = 2;
-  const reservedGhostHeightPx = 4 + ghostLaneHeightPx + 2;
+  const outerBorderVerticalPx = 2; // 1px top + 1px bottom border on day-track under border-box
+  const ghostBorderTopPx = 1; // 1px dashed border-t on ghost-track under border-box
+  const laneHeightPx = docked ? 13 : compact ? 20 : 24;
+  const laneGapPx = docked ? 1 : 2;
+  const padTopPx = docked ? 1 : 3;
+  const padBottomPx = docked ? 1 : 3;
+  const ghostLaneHeightPx = docked || compact ? 14 : 16;
+  const ghostLaneGapPx = docked ? 1 : 2;
+  const ghostPadTopPx = 2;
+  const ghostPadBottomPx = 2;
+
+  const computeGhostAreaHeightPx = (ghostLaneCount: number): number => {
+    const lanes = Math.max(1, ghostLaneCount);
+    return (
+      ghostBorderTopPx +
+      ghostPadTopPx +
+      lanes * ghostLaneHeightPx +
+      Math.max(0, lanes - 1) * ghostLaneGapPx +
+      ghostPadBottomPx
+    );
+  };
+  const reservedGhostHeightPx = computeGhostAreaHeightPx(1);
 
   return (
     <div
       data-testid={testId}
-      className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-2.5"
+      className={`min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 ${
+        docked ? 'p-1.5' : 'p-2.5'
+      }`}
     >
-      <div className="mb-1.5 flex min-h-8 flex-nowrap items-center justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="h-4 leading-4 truncate text-xs font-semibold text-[var(--text-primary)]">
+      <div
+        className={`flex flex-nowrap items-center justify-between gap-2 ${
+          docked ? 'mb-0.5 h-4' : 'mb-1.5 min-h-8'
+        }`}
+      >
+        <div className={docked ? 'flex min-w-0 flex-1 items-center gap-2' : 'min-w-0 flex-1'}>
+          <div className="h-4 shrink-0 leading-4 truncate text-xs font-semibold text-[var(--text-primary)]">
             {title}
           </div>
           {subtitle !== undefined && (
             <div
               data-testid={`${testId}-subtitle`}
               title={subtitle}
-              className="h-4 leading-4 truncate text-[11px] text-[var(--text-secondary)]"
+              className={`h-4 leading-4 truncate text-[var(--text-secondary)] ${
+                docked ? 'min-w-0 flex-1 text-[10px]' : 'text-[11px]'
+              }`}
             >
               {subtitle}
             </div>
@@ -133,9 +174,13 @@ export function MainGanttWithGhost({
       </div>
 
       {/* Hour axis header */}
-      <div className="mb-1 flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+      <div
+        className={`flex items-center gap-2 text-[10px] text-[var(--text-muted)] ${
+          docked ? 'mb-0.5' : 'mb-1'
+        }`}
+      >
         <div className="w-10 shrink-0" />
-        <div className="relative h-3.5 flex-1">
+        <div className={`relative flex-1 ${docked ? 'h-3' : 'h-3.5'}`}>
           {HOUR_TICKS.map((hour) => (
             <span
               key={hour}
@@ -150,7 +195,7 @@ export function MainGanttWithGhost({
         </div>
       </div>
 
-      <div className="space-y-1">
+      <div className={docked ? 'max-h-[268px] space-y-0.5 overflow-y-auto pr-0.5' : 'space-y-1'}>
         {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
           const dayPrimary = primaryBars.filter((b) => b.dayIndex === dayIdx);
           const dayGhost = ghostBars.filter((b) => b.dayIndex === dayIdx);
@@ -160,21 +205,20 @@ export function MainGanttWithGhost({
           const packedGhost = dayGhost.length > 0 ? packGanttRowSubLanes(dayGhost) : null;
 
           const primaryAreaHeightPx =
-            padPx * 2 +
+            padTopPx +
             packedPrimary.laneCount * laneHeightPx +
-            Math.max(0, packedPrimary.laneCount - 1) * laneGapPx;
+            Math.max(0, packedPrimary.laneCount - 1) * laneGapPx +
+            padBottomPx;
 
           const hasDayGhost = packedGhost !== null && packedGhost.items.length > 0;
           const showGhostTrack = reserveGhostSpace || hasDayGhost;
           const ghostAreaHeightPx = reserveGhostSpace
             ? reservedGhostHeightPx
             : hasDayGhost
-              ? 4 +
-                packedGhost.laneCount * ghostLaneHeightPx +
-                Math.max(0, packedGhost.laneCount - 1) * ghostLaneGapPx +
-                2
+              ? computeGhostAreaHeightPx(packedGhost.laneCount)
               : 0;
-          const totalRowHeightPx = primaryAreaHeightPx + ghostAreaHeightPx;
+          const innerRowHeightPx = primaryAreaHeightPx + ghostAreaHeightPx;
+          const totalRowHeightPx = innerRowHeightPx + outerBorderVerticalPx;
 
           return (
             <div
@@ -182,6 +226,7 @@ export function MainGanttWithGhost({
               data-testid={`${testId}-day-${String(dayIdx)}`}
               data-sublane-count={String(packedPrimary.laneCount)}
               data-row-height={String(totalRowHeightPx)}
+              data-inner-height={String(innerRowHeightPx)}
               className="flex items-start gap-2"
             >
               <div
@@ -192,6 +237,7 @@ export function MainGanttWithGhost({
               </div>
               <div
                 data-testid={`${testId}-day-track-${String(dayIdx)}`}
+                data-inner-height={String(innerRowHeightPx)}
                 style={{ height: `${String(totalRowHeightPx)}px` }}
                 className="relative flex-1 overflow-hidden rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/70"
               >
@@ -220,7 +266,7 @@ export function MainGanttWithGhost({
                 {/* Primary sub-lanes (packed non-overlapping) */}
                 {packedPrimary.items.map(({ bar, laneIndex }) => {
                   const widthMin = Math.max(14, bar.endMinOfDay - bar.startMinOfDay);
-                  const topPx = padPx + laneIndex * (laneHeightPx + laneGapPx);
+                  const topPx = padTopPx + laneIndex * (laneHeightPx + laneGapPx);
                   const Tag = bar.onClick ? 'button' : 'div';
                   return (
                     <Tag
@@ -235,7 +281,9 @@ export function MainGanttWithGhost({
                         height: `${String(laneHeightPx)}px`,
                       }}
                       title={bar.title ?? `${bar.label}${bar.sublabel ? ` (${bar.sublabel})` : ''}`}
-                      className={`absolute flex items-center gap-1 overflow-hidden rounded px-1.5 text-[10px] font-semibold transition ${primaryBarClass(bar.style)} ${
+                      className={`absolute flex items-center gap-1 overflow-hidden rounded font-semibold transition ${
+                        docked ? 'px-1 text-[9px] leading-none' : 'px-1.5 text-[10px]'
+                      } ${primaryBarClass(bar.style)} ${
                         bar.onClick ? 'cursor-pointer hover:brightness-110' : ''
                       }`}
                     >
@@ -254,6 +302,8 @@ export function MainGanttWithGhost({
                   <div
                     data-testid={`${testId}-ghost-track-${String(dayIdx)}`}
                     data-ghost-active={hasDayGhost ? 'true' : 'false'}
+                    data-ghost-top={String(primaryAreaHeightPx)}
+                    data-ghost-height={String(ghostAreaHeightPx)}
                     style={{
                       top: `${String(primaryAreaHeightPx)}px`,
                       height: `${String(ghostAreaHeightPx)}px`,
@@ -268,7 +318,8 @@ export function MainGanttWithGhost({
                       packedGhost.items.map(({ bar: g, laneIndex }) => {
                         const widthMin = Math.max(12, g.endMinOfDay - g.startMinOfDay);
                         const effectiveLane = reserveGhostSpace ? 0 : laneIndex;
-                        const topPx = 2 + effectiveLane * (ghostLaneHeightPx + ghostLaneGapPx);
+                        const topPx =
+                          ghostPadTopPx + effectiveLane * (ghostLaneHeightPx + ghostLaneGapPx);
                         return (
                           <div
                             key={g.id}
@@ -279,9 +330,12 @@ export function MainGanttWithGhost({
                               width: pct(widthMin),
                               top: `${String(topPx)}px`,
                               height: `${String(ghostLaneHeightPx)}px`,
+                              zIndex: ghostLayerZIndex(g.kind),
                             }}
                             title={g.label || undefined}
-                            className={`pointer-events-none absolute flex items-center overflow-hidden rounded px-1 text-[9px] font-medium ${ghostBarClass(g.kind)}`}
+                            className={`pointer-events-none absolute flex items-center overflow-hidden rounded px-1 font-medium leading-none ${
+                              docked || compact ? 'text-[9px]' : 'text-[10px]'
+                            } ${ghostBarClass(g.kind)}`}
                           >
                             {g.label && <span className="truncate">{g.label}</span>}
                           </div>

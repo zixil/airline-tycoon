@@ -161,7 +161,10 @@ function computeSingleAircraftMaxRotationDuration(
         const svc = state.services[leg.serviceId];
         if (!svc) continue;
         const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-        dur += computeLegBlockMinutes(dist, aircraftType.cruiseKmh) + leg.dwellAfterArrivalMinutes;
+        dur +=
+          computeLegBlockMinutes(dist, aircraftType.cruiseKmh) +
+          (leg.extraFlightMinutes ?? 0) +
+          leg.dwellAfterArrivalMinutes;
       }
       if (dur > maxDuration) {
         maxDuration = dur;
@@ -335,7 +338,8 @@ function computeSingleAircraftRingLegs(
       const svc = state.services[leg.serviceId];
       if (!svc) continue;
       const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-      const blockMinutes = computeLegBlockMinutes(dist, aircraftType.cruiseKmh);
+      const blockMinutes =
+        computeLegBlockMinutes(dist, aircraftType.cruiseKmh) + (leg.extraFlightMinutes ?? 0);
       out.push({
         originId: svc.originId,
         depRing: floorMod(cursor, MINUTES_PER_WEEK),

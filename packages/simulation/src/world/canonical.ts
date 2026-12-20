@@ -29,9 +29,19 @@ function sortRecordByKey<T>(
 }
 
 function canonicalizeRevision(revision: ScheduleRevision): ScheduleRevision {
-  const sortedRotations = [...revision.rotations].sort((a, b) =>
-    compareCodepoint(a.rotationId, b.rotationId),
-  );
+  const sortedRotations = [...revision.rotations]
+    .sort((a, b) => compareCodepoint(a.rotationId, b.rotationId))
+    .map((rot) => ({
+      ...rot,
+      legs: rot.legs.map((leg) => ({
+        legId: leg.legId,
+        serviceId: leg.serviceId,
+        dwellAfterArrivalMinutes: leg.dwellAfterArrivalMinutes,
+        ...(leg.extraFlightMinutes !== undefined && leg.extraFlightMinutes > 0
+          ? { extraFlightMinutes: leg.extraFlightMinutes }
+          : {}),
+      })),
+    }));
   return {
     revisionId: revision.revisionId,
     effectiveFromMinute: revision.effectiveFromMinute,
@@ -116,6 +126,8 @@ function canonicalizeFlightLine(fl: FlightLineState): Record<string, unknown> {
   const sortedThrough = [...fl.throughDraftFares].sort((a, b) =>
     compareCodepoint(a.chainKey, b.chainKey),
   );
+  const legExtra = fl.legExtraFlightMinutes;
+  const hasNonZeroExtra = legExtra !== undefined && legExtra.some((m) => m > 0);
   return {
     id: fl.id,
     flightNumberPrefix: fl.flightNumberPrefix,
@@ -126,6 +138,7 @@ function canonicalizeFlightLine(fl: FlightLineState): Record<string, unknown> {
     timeReference: fl.timeReference,
     departureMinute: fl.departureMinute,
     legDwellMinutes: [...fl.legDwellMinutes],
+    ...(hasNonZeroExtra ? { legExtraFlightMinutes: [...legExtra] } : {}),
     activeWeekdays: sortedWeekdays,
     legServiceIds: [...fl.legServiceIds],
     throughDraftFares: sortedThrough,

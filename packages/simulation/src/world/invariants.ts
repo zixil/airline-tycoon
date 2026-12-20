@@ -3,6 +3,7 @@ import {
   asSimMinute,
   compareCodepoint,
   computeConfiguredCabinStats,
+  computeMaxExtraFlightMinutes,
   hasRealAircraftPhysics,
 } from '@airline-tycoon/shared';
 import {
@@ -10,7 +11,10 @@ import {
   STATE_SCHEMA_VERSION,
   assertValidEventEnqueue,
 } from '../clock/index.js';
-import { validateAirportAircraftCompatibility } from '../fleet/feasibility.js';
+import {
+  computeLegBlockMinutes,
+  validateAirportAircraftCompatibility,
+} from '../fleet/feasibility.js';
 import {
   getOccurrencesForAircraft,
   validateAircraftTimelineTransitions,
@@ -168,7 +172,8 @@ export function validateWorldStateInvariants(params: {
           }
           seenStops.add(stopId);
         }
-        if (!catalog.aircraftTypes.has(fl.aircraftTypeId)) {
+        const flAircraftType = catalog.aircraftTypes.get(fl.aircraftTypeId);
+        if (!flAircraftType) {
           return fail(
             'LIFECYCLE_INTEGRITY',
             `FlightLine "${fl.id}" references unknown aircraftTypeId "${fl.aircraftTypeId}"`,
@@ -178,7 +183,9 @@ export function validateWorldStateInvariants(params: {
         if (
           fl.legDwellMinutes.length !== expectedLegs ||
           fl.legServiceIds.length !== expectedLegs ||
-          fl.legFlightNumbers.length !== expectedLegs
+          fl.legFlightNumbers.length !== expectedLegs ||
+          (fl.legExtraFlightMinutes !== undefined &&
+            fl.legExtraFlightMinutes.length !== expectedLegs)
         ) {
           return fail(
             'LIFECYCLE_INTEGRITY',
@@ -202,6 +209,18 @@ export function validateWorldStateInvariants(params: {
               'LIFECYCLE_INTEGRITY',
               `FlightLine "${fl.id}" leg ${String(i + 1)} service "${svcId ?? ''}" does not match airline/endpoints`,
             );
+          }
+          if (fl.legExtraFlightMinutes !== undefined) {
+            const extra = fl.legExtraFlightMinutes[i];
+            const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+            const minBlock = computeLegBlockMinutes(dist, flAircraftType.cruiseKmh);
+            const maxExtra = computeMaxExtraFlightMinutes(minBlock);
+            if (extra === undefined || !Number.isSafeInteger(extra) || extra < 0 || extra > maxExtra) {
+              return fail(
+                'LIFECYCLE_INTEGRITY',
+                `FlightLine "${fl.id}" leg ${String(i + 1)} extraFlightMinutes (${String(extra)}) out of [0, ${String(maxExtra)}]`,
+              );
+            }
           }
         }
       }

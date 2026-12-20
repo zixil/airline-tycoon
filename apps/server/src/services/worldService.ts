@@ -1889,6 +1889,9 @@ export class WorldService {
               timeReference: fl.timeReference,
               departureMinute: fl.departureMinute,
               legDwellMinutes: [...fl.legDwellMinutes],
+              ...(fl.legExtraFlightMinutes && fl.legExtraFlightMinutes.some((m) => m > 0)
+                ? { legExtraFlightMinutes: [...fl.legExtraFlightMinutes] }
+                : {}),
               activeWeekdays: [...fl.activeWeekdays],
               legServiceIds: [...fl.legServiceIds],
               throughDraftFares: fl.throughDraftFares.map((draft) => ({

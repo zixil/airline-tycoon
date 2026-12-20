@@ -880,8 +880,14 @@ export function resolveEffectiveOwnFlightLinesFromPlans(params: {
       const cmd = env.command;
       if (cmd.kind === 'UpsertFlightLine') {
         const prev = map.get(cmd.flightLine.id);
+        const hasExtra =
+          cmd.flightLine.legExtraFlightMinutes !== undefined &&
+          cmd.flightLine.legExtraFlightMinutes.some((m) => m > 0);
         map.set(cmd.flightLine.id, {
           ...cmd.flightLine,
+          ...(hasExtra && cmd.flightLine.legExtraFlightMinutes
+            ? { legExtraFlightMinutes: [...cmd.flightLine.legExtraFlightMinutes] }
+            : {}),
           airlineId: params.airlineId,
           throughDraftFares: [...(cmd.flightLine.throughDraftFares ?? [])],
           isQueuedOnly: prev ? prev.isQueuedOnly : true,
@@ -922,7 +928,8 @@ function areRotationArraysEqual(
         !lb ||
         la.legId !== lb.legId ||
         la.serviceId !== lb.serviceId ||
-        la.dwellAfterArrivalMinutes !== lb.dwellAfterArrivalMinutes
+        la.dwellAfterArrivalMinutes !== lb.dwellAfterArrivalMinutes ||
+        (la.extraFlightMinutes ?? 0) !== (lb.extraFlightMinutes ?? 0)
       ) {
         return false;
       }
@@ -1076,6 +1083,7 @@ export function compileFlightLineSubmissionPlan(params: {
         }),
         legServiceIds: flightLine.legServiceIds,
         legDwellMinutes: flightLine.legDwellMinutes,
+        legExtraFlightMinutes: flightLine.legExtraFlightMinutes,
       }),
     );
 
@@ -1126,25 +1134,36 @@ export function compileFlightLineSubmissionPlan(params: {
     },
   }));
 
-  // Emit UpsertThroughService ONLY when >= 1 cycle is assigned AND detour & <= 180m dwell hold
+  // P1-1.6c: Auto-sum component leg fares for every eligible same-direction through-service
+  // (detour <= 2.5x and intermediate dwell <= 180m) whenever >= 1 cycle is assigned.
+  const legFareByServiceId = new Map<string, number>();
+  for (const leg of legs) {
+    legFareByServiceId.set(String(leg.serviceId), leg.fareCents);
+  }
   const activeThroughOffers =
     totalAssignedCycles > 0
-      ? throughOffers.filter((o) => o.enabled && o.detourValid && o.dwellValid)
+      ? throughOffers.filter((o) => o.detourValid && o.dwellValid)
       : [];
   const activeThroughIds = new Set<string>(activeThroughOffers.map((o) => String(o.throughServiceId)));
 
-  const throughServiceEnvelopes: CommandEnvelope[] = activeThroughOffers.map((offer, idx) => ({
-    id: asCommandId(`cmd-${batchTag}-thru-${String(idx + 1)}`),
-    worldId,
-    airlineId,
-    expectedVersion,
-    command: {
-      kind: 'UpsertThroughService',
-      throughServiceId: offer.throughServiceId,
-      legServiceIds: [...offer.serviceIds],
-      fareCents: offer.fareCents,
-    },
-  }));
+  const throughServiceEnvelopes: CommandEnvelope[] = activeThroughOffers.map((offer, idx) => {
+    const autoSumFareCents = offer.serviceIds.reduce(
+      (sum, sid) => sum + (legFareByServiceId.get(String(sid)) ?? 0),
+      0,
+    );
+    return {
+      id: asCommandId(`cmd-${batchTag}-thru-${String(idx + 1)}`),
+      worldId,
+      airlineId,
+      expectedVersion,
+      command: {
+        kind: 'UpsertThroughService',
+        throughServiceId: offer.throughServiceId,
+        legServiceIds: [...offer.serviceIds],
+        fareCents: autoSumFareCents > 0 ? autoSumFareCents : offer.fareCents,
+      },
+    };
+  });
 
   const upsertFlightLineEnv: CommandEnvelope = {
     id: asCommandId(`cmd-${batchTag}-fl`),

@@ -27,6 +27,8 @@ import { useAppStore } from '../state/useAppStore.js';
 import {
   buildEffectiveTailSnapshots,
   computeFlightLineTimings,
+  deriveApexSafeThroughCandidates,
+  formatDayOffsetBadge,
   formatDurationMinutes,
   formatMinuteOfDayHHMM,
   resolveFlightLineCycleAssignments,
@@ -67,6 +69,7 @@ interface SingleLegFlightRow {
   readonly depTimeLabel: string;
   readonly arrTimeLabel: string;
   readonly blockMinutes: number;
+  readonly extraFlightMinutes: number;
   readonly aircraftModelLabel: string;
   readonly aircraftTypeId: string;
   readonly baseId: string;
@@ -242,6 +245,7 @@ export function RoutesPortfolioScreen({
         timeReference: fl.timeReference,
         departureMinute: fl.departureMinute,
         legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
         legFlightNumbers: fl.legFlightNumbers,
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,
@@ -269,9 +273,10 @@ export function RoutesPortfolioScreen({
           destinationIata: leg.destinationIata,
           originCity: origAp?.city ?? leg.originIata,
           destinationCity: destAp?.city ?? leg.destinationIata,
-          depTimeLabel: `${formatMinuteOfDayHHMM(leg.depDisplayMinuteOfDay)}${leg.depDayOffset > 0 ? `+${String(leg.depDayOffset)}` : ''}`,
-          arrTimeLabel: `${formatMinuteOfDayHHMM(leg.arrDisplayMinuteOfDay)}${leg.arrDayOffset > 0 ? `+${String(leg.arrDayOffset)}` : ''}`,
+          depTimeLabel: `${formatMinuteOfDayHHMM(leg.depDisplayMinuteOfDay)}${formatDayOffsetBadge(leg.depDayOffset)}`,
+          arrTimeLabel: `${formatMinuteOfDayHHMM(leg.arrDisplayMinuteOfDay)}${formatDayOffsetBadge(leg.arrDayOffset)}`,
           blockMinutes: leg.blockMinutes,
+          extraFlightMinutes: leg.extraFlightMinutes,
           aircraftModelLabel: acType ? acType.name : fl.aircraftTypeId,
           aircraftTypeId: fl.aircraftTypeId,
           baseId: fl.baseId,
@@ -362,6 +367,108 @@ export function RoutesPortfolioScreen({
     [effectiveServicesBundle.throughServices],
   );
 
+  // Read-only auto-summed through-service status rows across all 3+ stop Flight Lines
+  const throughSummaryRows = useMemo(() => {
+    const activeById = new Map<string, (typeof activeThroughServices)[number]>();
+    for (const ts of activeThroughServices) {
+      activeById.set(ts.id, ts);
+    }
+    const seenIds = new Set<string>();
+    const rows: {
+      readonly id: string;
+      readonly flightLineId: FlightLineView['id'] | null;
+      readonly originIata: string;
+      readonly destinationIata: string;
+      readonly viaIatas: readonly string[];
+      readonly legCount: number;
+      readonly fareCents: bigint;
+      readonly status: 'active' | 'pending_plane' | 'dwell_over_180m' | 'detour_exceeded';
+    }[] = [];
+
+    for (const fl of allFlightLines) {
+      if (fl.stopAirportIds.length < 3) continue;
+      const acType = aircraftTypeById.get(fl.aircraftTypeId) ?? null;
+      const timings = computeFlightLineTimings({
+        stopAirportIds: fl.stopAirportIds,
+        aircraftType: acType,
+        airportById,
+        timeReference: fl.timeReference,
+        departureMinute: fl.departureMinute,
+        legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
+        legFlightNumbers: fl.legFlightNumbers,
+        legServiceIds: fl.legServiceIds,
+        existingServices: effectiveServicesBundle.services,
+      });
+      const offers = deriveApexSafeThroughCandidates({
+        flightLineId: fl.id,
+        stopAirportIds: fl.stopAirportIds,
+        legs: timings.legs,
+        existingThroughServices: effectiveServicesBundle.throughServices,
+        airportById,
+      });
+      const assignedCount = ownershipByFlId.get(fl.id)?.assignedCount ?? 0;
+
+      for (const offer of offers) {
+        const activeTs = activeById.get(offer.throughServiceId);
+        seenIds.add(offer.throughServiceId);
+        const status: 'active' | 'pending_plane' | 'dwell_over_180m' | 'detour_exceeded' =
+          activeTs && offer.detourValid && offer.dwellValid
+            ? 'active'
+            : !offer.detourValid
+              ? 'detour_exceeded'
+              : !offer.dwellValid
+                ? 'dwell_over_180m'
+                : assignedCount > 0
+                  ? 'active'
+                  : 'pending_plane';
+        rows.push({
+          id: offer.throughServiceId,
+          flightLineId: fl.id,
+          originIata: offer.originIata,
+          destinationIata: offer.destinationIata,
+          viaIatas: offer.viaIatas,
+          legCount: offer.serviceIds.length,
+          fareCents: activeTs ? parseDecimalBigInt(activeTs.fareCents) : BigInt(offer.fareCents),
+          status,
+        });
+      }
+    }
+
+    // Also include any legacy active through-services not matched to a Flight Line
+    for (const ts of activeThroughServices) {
+      if (seenIds.has(ts.id)) continue;
+      const firstSvc = effectiveServicesBundle.services.find((s) => s.id === ts.legServiceIds[0]);
+      const lastSvc = effectiveServicesBundle.services.find(
+        (s) => s.id === ts.legServiceIds[ts.legServiceIds.length - 1],
+      );
+      rows.push({
+        id: ts.id,
+        flightLineId: null,
+        originIata: firstSvc
+          ? (airportById.get(firstSvc.originId)?.iataCode ?? String(firstSvc.originId))
+          : '—',
+        destinationIata: lastSvc
+          ? (airportById.get(lastSvc.destinationId)?.iataCode ?? String(lastSvc.destinationId))
+          : '—',
+        viaIatas: [],
+        legCount: ts.legServiceIds.length,
+        fareCents: parseDecimalBigInt(ts.fareCents),
+        status: 'active',
+      });
+    }
+
+    return rows;
+  }, [
+    activeThroughServices,
+    aircraftTypeById,
+    airportById,
+    allFlightLines,
+    effectiveServicesBundle.services,
+    effectiveServicesBundle.throughServices,
+    ownershipByFlId,
+  ]);
+
   // KPI summary
   const totalCycles = allFlightLines.reduce((acc, fl) => acc + fl.activeWeekdays.length, 0);
   const assignedCycles = allFlightLines.reduce(
@@ -412,7 +519,8 @@ export function RoutesPortfolioScreen({
             {row.depTimeLabel} → {row.arrTimeLabel}
           </div>
           <div className="text-[10px] text-[var(--text-muted)]">
-            {formatDurationMinutes(row.blockMinutes)} ·{' '}
+            {formatDurationMinutes(row.blockMinutes)}
+            {row.extraFlightMinutes > 0 ? ` (+${String(row.extraFlightMinutes)}m)` : ''} ·{' '}
             {row.flightLine.timeReference === 'utc' ? 'UTC' : row.baseIata}
           </div>
         </td>
@@ -774,58 +882,62 @@ export function RoutesPortfolioScreen({
         )}
       </PanelCard>
 
-      {/* Marketed Through-Flights (3+ stop Flight Lines) */}
-      {activeThroughServices.length > 0 && (
+      {/* Compact Read-Only Auto-Summed Through-Flights (3+ stop Flight Lines) */}
+      {throughSummaryRows.length > 0 && (
         <PanelCard title={t('flightLine.marketedThroughFlightsTitle')}>
-          <div className="space-y-2">
-            {activeThroughServices.map((ts) => {
-              const parentFl = allFlightLines.find((fl) =>
-                ts.legServiceIds.every((sid) => fl.legServiceIds.includes(sid)),
-              );
-              const firstSvc = effectiveServicesBundle.services.find(
-                (s) => s.id === ts.legServiceIds[0],
-              );
-              const lastSvc = effectiveServicesBundle.services.find(
-                (s) => s.id === ts.legServiceIds[ts.legServiceIds.length - 1],
-              );
-              const origIata = firstSvc
-                ? (airportById.get(firstSvc.originId)?.iataCode ?? String(firstSvc.originId))
-                : '—';
-              const destIata = lastSvc
-                ? (airportById.get(lastSvc.destinationId)?.iataCode ?? String(lastSvc.destinationId))
-                : '—';
-              return (
-                <div
-                  key={ts.id}
-                  data-testid={`routes-through-row-${ts.id}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono font-bold text-[var(--text-primary)]">{ts.id}</span>
-                    <span className="font-semibold text-[var(--text-primary)]">
-                      {origIata} → {destIata}
-                    </span>
+          <div data-testid="routes-through-summary" className="space-y-1.5">
+            <div className="text-[11px] text-[var(--text-secondary)]">
+              {t('flightLine.throughAutoSumReadOnlyNote')}
+            </div>
+            {throughSummaryRows.map((row) => (
+              <div
+                key={row.id}
+                data-testid={`routes-through-row-${row.id}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-1.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono font-bold text-[var(--text-primary)]">{row.id}</span>
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {row.originIata} → {row.destinationIata}
+                  </span>
+                  {row.viaIatas.length > 0 && (
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      ({ts.legServiceIds.length} {t('flightLine.legsShort')})
+                      ({t('flightLine.viaLabel', { via: row.viaIatas.join('/') })})
                     </span>
-                    <StatusBadge
-                      tone="success"
-                      label={formatDecimalCentsString(ts.fareCents, locale)}
-                    />
-                  </div>
-                  {parentFl && (
-                    <button
-                      type="button"
-                      onClick={() => { openFlightLineEditor({ flightLineId: parentFl.id, initialStep: 3 }); }
-                      }
-                      className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-                    >
-                      {t('flightLine.editParentFlightLine')}
-                    </button>
                   )}
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    ({row.legCount} {t('flightLine.legsShort')})
+                  </span>
+                  <StatusBadge
+                    tone={
+                      row.status === 'active'
+                        ? 'success'
+                        : row.status === 'pending_plane'
+                          ? 'info'
+                          : 'warning'
+                    }
+                    label={t(`flightLine.throughStatus.${row.status}`)}
+                  />
+                  <span className="font-mono font-semibold text-[var(--text-primary)]">
+                    {formatUsdCents(row.fareCents, locale)}
+                  </span>
+                  <span className="text-[10px] text-[var(--text-muted)]">
+                    {t('flightLine.throughAutoSumTag')}
+                  </span>
                 </div>
-              );
-            })}
+                {row.flightLineId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openFlightLineEditor({ flightLineId: row.flightLineId, initialStep: 3 });
+                    }}
+                    className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    {t('flightLine.editParentFlightLine')}
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
         </PanelCard>
       )}

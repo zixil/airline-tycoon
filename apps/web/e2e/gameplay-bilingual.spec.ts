@@ -447,7 +447,7 @@ async function completeFlightLineModal(
 
   // Timing & Pricing (already visible on single-page workspace once Stop 2 is selected)
   if (options.departureTime) {
-    await page.getByTestId('fl-departure-time-input').fill(options.departureTime);
+    await page.getByTestId('fl-leg-dep-0').fill(options.departureTime);
   }
   if (options.dwellMinutes) {
     await page.getByTestId('fl-leg-dwell-0').fill(options.dwellMinutes);
@@ -819,14 +819,14 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('fl-model-picker-toggle').click();
       await page.getByTestId('fl-model-card-AC_NB_180').click();
 
-      // Verify >180m dwell disables through-service eligibility and restoring 45m enables apex-safe WST->TXH & TXH->WST
+      // Verify >180m dwell disables through-service eligibility and restoring 45m enables auto-summed apex-safe WST->TXH & TXH->WST
       await page.getByTestId('fl-leg-dwell-0').fill('200');
       await expect(page.getByTestId('fl-leg-row-0')).toContainText('>180m');
       await page.getByTestId('fl-leg-dwell-0').fill('45');
-      // Collapsible Through-Service Fares section expands cleanly on click
-      await page.getByTestId('fl-through-toggle').click();
-      await expect(page.getByTestId('fl-through-offers-section')).toContainText('WST → TXH');
-      await expect(page.getByTestId('fl-through-offers-section')).toContainText('TXH → WST');
+      // P1-1.6c: Manual Through-Service Fares inputs are removed; set component leg fares to verify exact auto-sum ($140 + $210 = $350)
+      await expect(page.getByTestId('fl-through-toggle')).toHaveCount(0);
+      await page.getByTestId('fl-leg-fare-0').fill('140');
+      await page.getByTestId('fl-leg-fare-1').fill('210');
 
       // Assign All Fit Days on planned AC_NB_180 and save directly from single-page workspace
       await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
@@ -840,17 +840,24 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 30_000 });
       await expect(page.getByTestId('overview-kpi-fleet-routes')).toContainText('1 / 4');
 
-      // Verify active services & through-services persisted in UI
+      // Verify active services & read-only auto-summed through-services persisted in UI ($140 + $210 = $350)
       await page.getByTestId('nav-routes').click();
       await expect(page.getByTestId('routes-portfolio-screen')).toContainText('PAC → TXH');
-      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('THRU_FL01_WST_PAC_TXH');
+      await expect(page.getByTestId('routes-through-summary')).toBeVisible();
+      await expect(page.getByTestId('routes-through-row-THRU_FL01_WST_PAC_TXH')).toContainText(
+        '$350.00',
+      );
 
-      // Verify via API read models that BOTH non-base leg (PAC -> TXH) and WST -> TXH through-service carried passengers and earned revenue
+      // Verify via API read models that BOTH non-base leg (PAC -> TXH) and auto-summed WST -> TXH through-service carried passengers and earned revenue
       const routesResp = await fetch(
         `${harness.baseUrl}/api/v1/worlds/${encodeURIComponent(worldId)}/routes?scope=own`,
       );
       const routesJson = (await routesResp.json()) as {
-        readonly throughServices: readonly { readonly id: string; readonly lifecycle: string }[];
+        readonly throughServices: readonly {
+          readonly id: string;
+          readonly lifecycle: string;
+          readonly fareCents: string;
+        }[];
         readonly occurrences: readonly {
           readonly serviceId: string;
           readonly originId: string;
@@ -860,7 +867,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       };
       expect(
         routesJson.throughServices.some(
-          (ts) => ts.id === 'THRU_FL01_WST_PAC_TXH' && ts.lifecycle === 'active',
+          (ts) =>
+            ts.id === 'THRU_FL01_WST_PAC_TXH' &&
+            ts.lifecycle === 'active' &&
+            ts.fareCents === '35000',
         ),
       ).toBe(true);
       const nonBaseLegBooked = routesJson.occurrences
@@ -2682,11 +2692,11 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       // Switch display timezone UTC <-> Base Local and nudge departure (+60m / -60m) without auto-committing
       await page.getByTestId('fl-time-ref-utc').click();
       await page.getByTestId('fl-time-ref-local').click();
-      const depBefore = await page.getByTestId('fl-departure-time-input').inputValue();
+      const depBefore = await page.getByTestId('fl-leg-dep-0').inputValue();
       await page.getByTestId('fl-nudge-plus60').click();
-      expect(await page.getByTestId('fl-departure-time-input').inputValue()).not.toBe(depBefore);
+      expect(await page.getByTestId('fl-leg-dep-0').inputValue()).not.toBe(depBefore);
       await page.getByTestId('fl-nudge-minus60').click();
-      expect(await page.getByTestId('fl-departure-time-input').inputValue()).toBe(depBefore);
+      expect(await page.getByTestId('fl-leg-dep-0').inputValue()).toBe(depBefore);
 
       // Assign All Fit Days on planned AC_NB_180 & save, then advance Week 1 -> Week 2
       await page.locator('[data-testid^="fl-assign-all-fit-"]').first().click();
@@ -2959,9 +2969,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('fl-save-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
 
-      // 4b. P1-1.6b Zero-Layout-Shift Ghost Hover Check in FlightLineEditorModal:
+      // 4b. P1-1.6b/d Zero-Layout-Shift + Unclipped Ghost Hover Check in FlightLineEditorModal:
       // Open FL_02 (where tail1 already owns FL_01 Mon/Wed/Fri), hover tail1 to populate Ghost Overlay,
-      // and verify the candidate tail card bounding box stays completely stationary (Δy < 0.5px, Δh < 0.5px).
+      // and verify the candidate tail card & weekday row stay completely stationary (Δy < 0.5px, Δh < 0.5px)
+      // while the rendered ghost bar lies strictly inside its parent weekday row without vertical clipping.
       await page.getByTestId('route-assign-fl-SVC_FL02_WST_PAC').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveAttribute(
@@ -2972,18 +2983,38 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(flEditorTailCard).toBeVisible();
       await flEditorTailCard.scrollIntoViewIfNeeded();
       const tailBoxBeforeHover = await flEditorTailCard.boundingBox();
+      const day0RowTrack = page.getByTestId('fl-main-gantt-day-track-0');
+      const day0RowBoxBeforeHover = await day0RowTrack.boundingBox();
       expect(tailBoxBeforeHover).not.toBeNull();
+      expect(day0RowBoxBeforeHover).not.toBeNull();
       await flEditorTailCard.hover();
       await expect(page.getByTestId('fl-main-gantt-ghost-track-0')).toHaveAttribute(
         'data-ghost-active',
         'true',
       );
-      await expect(page.locator('[data-testid^="fl-main-gantt-ghost-ghost_"]').first()).toBeVisible();
+      const firstMonGhostBar = day0RowTrack
+        .locator('[data-testid^="fl-main-gantt-ghost-ghost_"]')
+        .first();
+      await expect(firstMonGhostBar).toBeVisible();
       const tailBoxDuringHover = await flEditorTailCard.boundingBox();
+      const day0RowBoxDuringHover = await day0RowTrack.boundingBox();
+      const firstMonGhostBox = await firstMonGhostBar.boundingBox();
       expect(tailBoxDuringHover).not.toBeNull();
+      expect(day0RowBoxDuringHover).not.toBeNull();
+      expect(firstMonGhostBox).not.toBeNull();
       if (tailBoxBeforeHover && tailBoxDuringHover) {
         expect(Math.abs(tailBoxDuringHover.y - tailBoxBeforeHover.y)).toBeLessThan(0.5);
         expect(Math.abs(tailBoxDuringHover.height - tailBoxBeforeHover.height)).toBeLessThan(0.5);
+      }
+      if (day0RowBoxBeforeHover && day0RowBoxDuringHover && firstMonGhostBox) {
+        expect(Math.abs(day0RowBoxDuringHover.height - day0RowBoxBeforeHover.height)).toBeLessThan(
+          0.5,
+        );
+        expect(firstMonGhostBox.height).toBeGreaterThanOrEqual(14);
+        expect(firstMonGhostBox.y).toBeGreaterThanOrEqual(day0RowBoxDuringHover.y);
+        expect(firstMonGhostBox.y + firstMonGhostBox.height).toBeLessThanOrEqual(
+          day0RowBoxDuringHover.y + day0RowBoxDuringHover.height - 2,
+        );
       }
       await page.getByTestId('fl-close-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
@@ -3015,10 +3046,55 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
 
-      // Switch to zh-CN at 1280x720 and verify zero overflow on single-page FlightLineEditorModal
+      // Switch to zh-CN at 1280x720 and verify zero overflow + docked Gantt & Compatible Tails stay visible together on 5-stop (8-leg) route
+      await page.setViewportSize({ width: 1280, height: 720 });
       await switchInGameLocale(page, 'zh-CN', 'nav-routes');
-      await page.getByTestId('route-edit-fl-SVC_FL01_WST_PAC').click();
+      await page.getByTestId('routes-create-flight-line-btn').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await selectAirportFromPicker(page, 'fl-stop-picker-2', 'PAC', 'APT_PAC');
+      await page.getByTestId('fl-add-stop-btn').click();
+      await selectAirportFromPicker(page, 'fl-stop-picker-3', 'TXH', 'APT_TXH');
+      await page.getByTestId('fl-add-stop-btn').click();
+      await selectAirportFromPicker(page, 'fl-stop-picker-4', 'LKS', 'APT_LKS');
+      await page.getByTestId('fl-add-stop-btn').click();
+      await selectAirportFromPicker(page, 'fl-stop-picker-5', 'EST', 'APT_EST');
+
+      // Verify 8 leg rows rendered inside independently scrollable table while BOTH Compatible Tails & 7-Day Gantt stay visible inside 1280x720
+      await expect(page.locator('[data-testid^="fl-leg-row-"]')).toHaveCount(8);
+      const tailsBox = await page.getByTestId('fl-compatible-tails-pane').boundingBox();
+      const ganttBox = await page.getByTestId('fl-docked-gantt-region').boundingBox();
+      expect(tailsBox).not.toBeNull();
+      expect(ganttBox).not.toBeNull();
+      if (tailsBox && ganttBox) {
+        expect(tailsBox.y).toBeGreaterThanOrEqual(0);
+        expect(tailsBox.height).toBeGreaterThan(80);
+        expect(ganttBox.y).toBeGreaterThanOrEqual(tailsBox.y + tailsBox.height - 2);
+        expect(ganttBox.y + ganttBox.height).toBeLessThanOrEqual(720);
+      }
+
+      // Verify dual timezones on cross-timezone leg PAC (UTC-08:00) -> TXH (UTC-06:00)
+      await expect(page.getByTestId('fl-leg-arr-local-1')).toContainText('UTC-06:00');
+      await expect(page.getByTestId('fl-leg-arr-ref-1')).toContainText('WST');
+
+      // Stretch Leg 1 arrival by +20m and verify stretched arrival badge appears
+      const leg0ArrVal = await page.getByTestId('fl-leg-arr-0').inputValue();
+      const [lhStr, lmStr] = leg0ArrVal.split(':');
+      const stretchedMin = (Number(lhStr) * 60 + Number(lmStr) + 20) % 1440;
+      const stretchedVal = `${String(Math.floor(stretchedMin / 60)).padStart(2, '0')}:${String(stretchedMin % 60).padStart(2, '0')}`;
+      await page.getByTestId('fl-leg-arr-0').fill(stretchedVal);
+      await expect(page.getByTestId('fl-leg-extra-badge-0')).toContainText('+20m');
+
+      // Verify unified 7-day cycle strip presets (TTS, Off, Daily)
+      await page.getByTestId('fl-preset-tts').click();
+      await expect(page.getByTestId('fl-cycle-slot-0')).toHaveAttribute('data-cycle-state', 'off');
+      await expect(page.getByTestId('fl-cycle-slot-1')).toHaveAttribute(
+        'data-cycle-state',
+        'unassigned',
+      );
+      await page.getByTestId('fl-preset-off').click();
+      await expect(page.getByTestId('fl-save-btn')).toBeDisabled();
+      await page.getByTestId('fl-preset-daily').click();
+
       const modalOverflowZh = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );

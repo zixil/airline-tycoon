@@ -9,19 +9,26 @@ import {
   asCommandId,
   asDistanceMeters,
   asFlightLineId,
+  asRevisionId,
+  asRotationId,
   asServiceId,
   asSimMinute,
   asThroughServiceId,
   asWorldId,
+  computeMaxExtraFlightMinutes,
   type CommandBatch,
 } from '@airline-tycoon/shared';
 import {
   applyCommandBatch,
+  computeLegBlockMinutes,
+  computeLegOperatingCost,
   computeWorldStateHash,
   createCatalogIndex,
   createInitialWorldState,
   deserializeWorldStateFromJson,
+  materializeAircraftOccurrences,
   projectWorldStateForActor,
+  serializeCanonicalWorldState,
   serializeWorldStateToJson,
   validateWorldStateInvariants,
 } from '../index.js';
@@ -527,6 +534,223 @@ describe('Flight Line commands, canonicalization, invariants, and isolation (ADR
     expect(badBase.ok).toBe(false);
     if (!badBase.ok) {
       expect(badBase.error.details?.reason).toBe('BASE_NOT_OPERATING');
+    }
+  });
+
+  it('P1-1.6c: validates extraFlightMinutes bounds, omits zero values from canonical JSON, extends occurrences, and keeps fuel burn unchanged', () => {
+    // 1. Verify computeMaxExtraFlightMinutes formula bounds across short, medium, and ultra-long legs
+    expect(computeMaxExtraFlightMinutes(30)).toBe(25); // round(5.4)+15=20 -> clamped to 25
+    expect(computeMaxExtraFlightMinutes(60)).toBe(26); // round(10.8)+15=26
+    expect(computeMaxExtraFlightMinutes(100)).toBe(33); // round(18)+15=33
+    expect(computeMaxExtraFlightMinutes(600)).toBe(120); // round(108)+15=123 -> capped at 120
+
+    const initial = makeWorld();
+    const baseDist = catalog.getPairDistanceMeters(asAirportId('APT_BASE'), asAirportId('APT_MID'));
+    const acType = catalog.aircraftTypes.get(asAircraftTypeId('AC_NB'));
+    expect(acType).toBeDefined();
+    if (!acType) return;
+    const minBlock = computeLegBlockMinutes(baseDist, acType.cruiseKmh);
+    const maxExtra = computeMaxExtraFlightMinutes(minBlock);
+
+    // 2. Fuel burn is strictly unchanged by extraFlightMinutes, while crew & maintenance scale with blockMinutes
+    const originAp = catalog.airports.get(asAirportId('APT_BASE'));
+    const destAp = catalog.airports.get(asAirportId('APT_MID'));
+    expect(originAp && destAp).toBeTruthy();
+    if (!originAp || !destAp) return;
+
+    const baseCost = computeLegOperatingCost({
+      aircraftType: acType,
+      origin: originAp,
+      destination: destAp,
+      distanceMeters: baseDist,
+      blockMinutes: minBlock,
+      boardedPassengers: 120,
+    });
+    const stretchedCost = computeLegOperatingCost({
+      aircraftType: acType,
+      origin: originAp,
+      destination: destAp,
+      distanceMeters: baseDist,
+      blockMinutes: minBlock + 20,
+      boardedPassengers: 120,
+    });
+    expect(stretchedCost.totalFuelMicroKg).toBe(baseCost.totalFuelMicroKg);
+    expect(stretchedCost.fuelCostCents).toBe(baseCost.fuelCostCents);
+    expect(stretchedCost.airportFeeCents).toBe(baseCost.airportFeeCents);
+    expect(stretchedCost.passengerServiceCostCents).toBe(baseCost.passengerServiceCostCents);
+    expect(stretchedCost.crewCostCents).toBeGreaterThan(baseCost.crewCostCents);
+    expect(stretchedCost.maintenanceCostCents).toBeGreaterThan(baseCost.maintenanceCostCents);
+
+    // 3. Explicit extraFlightMinutes: 0 produces bit-identical canonical JSON & hash as omitted
+    const makeScheduleBatch = (batchId: string, extraL1?: number): CommandBatch => ({
+      id: asBatchId(batchId),
+      commands: [
+        {
+          id: asCommandId(`CMD_BUY_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'BuyAircraft',
+            ref: 'tail-1',
+            typeId: asAircraftTypeId('AC_NB'),
+            baseId: asAirportId('APT_BASE'),
+          },
+        },
+        {
+          id: asCommandId(`CMD_S1_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_BM'),
+            originId: asAirportId('APT_BASE'),
+            destinationId: asAirportId('APT_MID'),
+            fareCents: 18_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_S2_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_MB'),
+            originId: asAirportId('APT_MID'),
+            destinationId: asAirportId('APT_BASE'),
+            fareCents: 18_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_FL_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertFlightLine',
+            flightLine: {
+              id: asFlightLineId('FL_01'),
+              flightNumberPrefix: 'PA100',
+              legFlightNumbers: ['PA101', 'PA102'],
+              baseId: asAirportId('APT_BASE'),
+              stopAirportIds: [asAirportId('APT_BASE'), asAirportId('APT_MID')],
+              aircraftTypeId: asAircraftTypeId('AC_NB'),
+              timeReference: 'base_local',
+              departureMinute: 480,
+              legDwellMinutes: [45, 45],
+              ...(extraL1 !== undefined ? { legExtraFlightMinutes: [extraL1, 0] } : {}),
+              activeWeekdays: [0],
+              legServiceIds: [asServiceId('SVC_BM'), asServiceId('SVC_MB')],
+              throughDraftFares: [],
+            },
+          },
+        },
+        {
+          id: asCommandId(`CMD_SCH_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'SetAircraftSchedule',
+            aircraft: { batchRef: 'tail-1' },
+            revision: {
+              revisionId: asRevisionId('REV_1'),
+              effectiveFromMinute: 0,
+              rotations: [
+                {
+                  rotationId: asRotationId('ROT_FL_01_D1'),
+                  aircraft: { batchRef: 'tail-1' },
+                  departureMinuteOfWeek: 480,
+                  legs: [
+                    {
+                      legId: 'L1',
+                      serviceId: asServiceId('SVC_BM'),
+                      dwellAfterArrivalMinutes: 45,
+                      ...(extraL1 !== undefined ? { extraFlightMinutes: extraL1 } : {}),
+                    },
+                    {
+                      legId: 'L2',
+                      serviceId: asServiceId('SVC_MB'),
+                      dwellAfterArrivalMinutes: 45,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+
+    const omittedRes = applyCommandBatch({
+      state: initial,
+      batch: makeScheduleBatch('B_OMIT'),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    const zeroRes = applyCommandBatch({
+      state: initial,
+      batch: makeScheduleBatch('B_ZERO', 0),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(omittedRes.ok).toBe(true);
+    expect(zeroRes.ok).toBe(true);
+    if (!omittedRes.ok || !zeroRes.ok) return;
+
+    expect(computeWorldStateHash(zeroRes.state)).toBe(computeWorldStateHash(omittedRes.state));
+    const canonicalJsonZero = serializeCanonicalWorldState(zeroRes.state);
+    expect(canonicalJsonZero).not.toContain('extraFlightMinutes');
+    expect(canonicalJsonZero).not.toContain('legExtraFlightMinutes');
+
+    // 4. Valid stretched arrival (extra = maxExtra) extends materialized occurrence duration & round-trips cleanly
+    const stretchedRes = applyCommandBatch({
+      state: initial,
+      batch: makeScheduleBatch('B_STRETCH', maxExtra),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(stretchedRes.ok).toBe(true);
+    if (!stretchedRes.ok) return;
+    expect(validateWorldStateInvariants({ state: stretchedRes.state, catalog }).ok).toBe(true);
+    const acId = stretchedRes.resolvedAircraftRefs['tail-1'];
+    expect(acId).toBeDefined();
+    if (!acId) return;
+    const occs = materializeAircraftOccurrences({
+      state: stretchedRes.state,
+      aircraftId: acId,
+      catalog,
+      fromMinute: 0,
+      toMinute: 10_080,
+    });
+    const leg1Occ = occs.find((o) => o.legId === 'L1');
+    const leg2Occ = occs.find((o) => o.legId === 'L2');
+    expect(leg1Occ).toBeDefined();
+    expect(leg2Occ).toBeDefined();
+    if (!leg1Occ || !leg2Occ) return;
+    expect(Number(leg1Occ.arrivalMinute) - Number(leg1Occ.departureMinute)).toBe(
+      minBlock + maxExtra,
+    );
+    expect(Number(leg2Occ.arrivalMinute) - Number(leg2Occ.departureMinute)).toBe(minBlock);
+    expect(Number(leg2Occ.departureMinute)).toBe(Number(leg1Occ.arrivalMinute) + 45);
+
+    const rtStretched = deserializeWorldStateFromJson(
+      serializeWorldStateToJson(stretchedRes.state),
+    );
+    expect(computeWorldStateHash(rtStretched)).toBe(computeWorldStateHash(stretchedRes.state));
+
+    // 5. Exceeding maxExtraMinutes is rejected on UpsertFlightLine & SetAircraftSchedule
+    const tooHighRes = applyCommandBatch({
+      state: initial,
+      batch: makeScheduleBatch('B_HIGH', maxExtra + 1),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(tooHighRes.ok).toBe(false);
+    if (!tooHighRes.ok) {
+      expect(tooHighRes.error.details?.reason).toBe('EXTRA_FLIGHT_MINUTES_OUT_OF_RANGE');
     }
   });
 });

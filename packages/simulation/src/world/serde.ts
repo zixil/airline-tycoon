@@ -421,6 +421,9 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
             `Airline "${key}" flightLine record key "${flKey}" does not match id "${parsedFl.id}"`,
           );
         }
+        const hasNonZeroExtra =
+          parsedFl.legExtraFlightMinutes !== undefined &&
+          parsedFl.legExtraFlightMinutes.some((m) => m > 0);
         parsedMap[flKey] = {
           id: parsedFl.id,
           flightNumberPrefix: parsedFl.flightNumberPrefix,
@@ -431,6 +434,9 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           timeReference: parsedFl.timeReference,
           departureMinute: parsedFl.departureMinute,
           legDwellMinutes: [...parsedFl.legDwellMinutes],
+          ...(hasNonZeroExtra && parsedFl.legExtraFlightMinutes
+            ? { legExtraFlightMinutes: [...parsedFl.legExtraFlightMinutes] }
+            : {}),
           activeWeekdays: [...parsedFl.activeWeekdays].sort((a, b) => a - b),
           legServiceIds: [...parsedFl.legServiceIds],
           throughDraftFares: [...(parsedFl.throughDraftFares ?? [])].sort((a, b) =>
@@ -587,11 +593,28 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     if (!Array.isArray(obj.pendingRevisions)) {
       throw new TypeError(`schedules.${key}.pendingRevisions must be an array`);
     }
+    const normalizeParsedRevision = (rawRev: unknown) => {
+      const parsed = ScheduleRevisionSchema.parse(rawRev);
+      return {
+        ...parsed,
+        rotations: parsed.rotations.map((rot) => ({
+          ...rot,
+          legs: rot.legs.map((leg) => ({
+            legId: leg.legId,
+            serviceId: leg.serviceId,
+            dwellAfterArrivalMinutes: leg.dwellAfterArrivalMinutes,
+            ...(leg.extraFlightMinutes !== undefined && leg.extraFlightMinutes > 0
+              ? { extraFlightMinutes: leg.extraFlightMinutes }
+              : {}),
+          })),
+        })),
+      };
+    };
     const archivedRevisions =
       obj.archivedRevisions === undefined
         ? undefined
         : Array.isArray(obj.archivedRevisions)
-          ? obj.archivedRevisions.map((r) => ScheduleRevisionSchema.parse(r))
+          ? obj.archivedRevisions.map(normalizeParsedRevision)
           : (() => {
               throw new TypeError(`schedules.${key}.archivedRevisions must be an array`);
             })();
@@ -599,8 +622,8 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     schedules[key] = {
       aircraftId,
       activeRevision:
-        obj.activeRevision === null ? null : ScheduleRevisionSchema.parse(obj.activeRevision),
-      pendingRevisions: obj.pendingRevisions.map((r) => ScheduleRevisionSchema.parse(r)),
+        obj.activeRevision === null ? null : normalizeParsedRevision(obj.activeRevision),
+      pendingRevisions: obj.pendingRevisions.map(normalizeParsedRevision),
       ...(archivedRevisions !== undefined && archivedRevisions.length > 0
         ? { archivedRevisions }
         : {}),

@@ -8,6 +8,7 @@ import {
   compareCodepoint,
   computeCabinRefitCostCents,
   computeConfiguredCabinStats,
+  computeMaxExtraFlightMinutes,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
   type AircraftCabinConfig,
@@ -63,6 +64,7 @@ import {
   type WorldState,
 } from '../world/index.js';
 import {
+  computeLegBlockMinutes,
   validateAirportAircraftCompatibility,
   type DomainValidationError,
   type ValidationResult,
@@ -1388,6 +1390,14 @@ export function applySetAircraftSchedule(params: {
     resolvedRotations.push({
       ...rot,
       aircraft: { aircraftId },
+      legs: rot.legs.map((leg) => ({
+        legId: leg.legId,
+        serviceId: leg.serviceId,
+        dwellAfterArrivalMinutes: leg.dwellAfterArrivalMinutes,
+        ...(leg.extraFlightMinutes !== undefined && leg.extraFlightMinutes > 0
+          ? { extraFlightMinutes: leg.extraFlightMinutes }
+          : {}),
+      })),
     });
   }
 
@@ -2194,7 +2204,9 @@ export function applyUpsertFlightLine(params: {
   if (
     flightLine.legServiceIds.length !== expectedLegCount ||
     flightLine.legDwellMinutes.length !== expectedLegCount ||
-    flightLine.legFlightNumbers.length !== expectedLegCount
+    flightLine.legFlightNumbers.length !== expectedLegCount ||
+    (flightLine.legExtraFlightMinutes !== undefined &&
+      flightLine.legExtraFlightMinutes.length !== expectedLegCount)
   ) {
     return {
       ok: false,
@@ -2303,6 +2315,30 @@ export function applyUpsertFlightLine(params: {
         },
       };
     }
+
+    if (flightLine.legExtraFlightMinutes !== undefined) {
+      const extra = flightLine.legExtraFlightMinutes[i];
+      const dist = catalog.getPairDistanceMeters(endpoints[0], endpoints[1]);
+      const minBlock = computeLegBlockMinutes(dist, aircraftType.cruiseKmh);
+      const maxExtra = computeMaxExtraFlightMinutes(minBlock);
+      if (extra === undefined || !Number.isInteger(extra) || extra < 0 || extra > maxExtra) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Flight Line "${flightLine.id}" leg ${String(i)} extraFlightMinutes (${String(extra)}m) must be in [0, ${String(maxExtra)}m]`,
+            details: {
+              reason: 'EXTRA_FLIGHT_MINUTES_OUT_OF_RANGE',
+              flightLineId: flightLine.id,
+              legIndex: i,
+              extraFlightMinutes: extra,
+              maxExtraMinutes: maxExtra,
+              minBlockMinutes: minBlock,
+            },
+          },
+        };
+      }
+    }
   }
 
   for (const draft of flightLine.throughDraftFares ?? []) {
@@ -2334,6 +2370,10 @@ export function applyUpsertFlightLine(params: {
     }
   }
 
+  const hasNonZeroExtra =
+    flightLine.legExtraFlightMinutes !== undefined &&
+    flightLine.legExtraFlightMinutes.some((m) => m > 0);
+
   const normalizedFlightLine: FlightLineState = {
     id: flightLine.id,
     flightNumberPrefix: flightLine.flightNumberPrefix.trim(),
@@ -2344,6 +2384,9 @@ export function applyUpsertFlightLine(params: {
     timeReference: flightLine.timeReference,
     departureMinute: flightLine.departureMinute,
     legDwellMinutes: [...flightLine.legDwellMinutes],
+    ...(hasNonZeroExtra && flightLine.legExtraFlightMinutes
+      ? { legExtraFlightMinutes: [...flightLine.legExtraFlightMinutes] }
+      : {}),
     activeWeekdays: [...seenDays].sort((a, b) => a - b),
     legServiceIds: [...flightLine.legServiceIds],
     throughDraftFares: (flightLine.throughDraftFares ?? []).map((draft) => ({

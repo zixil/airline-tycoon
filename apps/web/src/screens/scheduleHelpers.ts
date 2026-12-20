@@ -946,7 +946,9 @@ export function computeAircraftScheduledUtilization(params: {
   let turnaroundMinutes = 0;
   for (const rot of params.rotations) {
     for (const leg of rot.legs) {
-      const blk = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
+      const blk =
+        (params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes) +
+        (leg.extraFlightMinutes ?? 0);
       const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
       blockMinutes += blk;
       turnaroundMinutes += dwell;
@@ -1152,7 +1154,9 @@ export function computeGanttLayout(params: {
     for (let i = 0; i < rot.legs.length; i += 1) {
       const leg = rot.legs[i];
       if (!leg) continue;
-      const block = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
+      const block =
+        (params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes) +
+        (leg.extraFlightMinutes ?? 0);
       const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
       lastDwell = dwell;
       totalBlockMinutes += block;
@@ -1580,7 +1584,9 @@ export function computeGanttLayout(params: {
       if (!rot) continue;
       let cursor = rot.departureMinuteOfWeek;
       for (const leg of rot.legs) {
-        const blk = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
+        const blk =
+        (params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes) +
+        (leg.extraFlightMinutes ?? 0);
         const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
         pushSegments(
           splitIntoDisplaySegments({
@@ -2745,7 +2751,9 @@ function compileOtherRotationsToOccupancySpans(params: {
     for (let i = 0; i < rot.legs.length; i += 1) {
       const leg = rot.legs[i];
       if (!leg) continue;
-      const blk = params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes;
+      const blk =
+        (params.blockMinutesByServiceId.get(leg.serviceId) ?? params.fallbackBlockMinutes) +
+        (leg.extraFlightMinutes ?? 0);
       const dwell = Math.max(params.minTurnaroundMinutes, leg.dwellAfterArrivalMinutes);
       duration += blk + dwell;
       lastDest = params.destinationByServiceId.get(leg.serviceId);

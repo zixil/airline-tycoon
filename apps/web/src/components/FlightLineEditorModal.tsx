@@ -44,6 +44,8 @@ import type { SupportedLocale } from '../i18n/index.js';
 import { findMaxLegalBoardedPassengers } from '../screens/aircraftPhysicsUi.js';
 import {
   allocateFlightLineIdentifiers,
+  applyFlightLineLegArrEdit,
+  applyFlightLineLegDepEdit,
   buildCandidateTailGhostLayer,
   buildEffectiveTailSnapshots,
   computeFlightLineCycleUtcDeparture,
@@ -51,12 +53,14 @@ import {
   computeGreedyAssignAllFitDays,
   deriveApexSafeThroughCandidates,
   evaluateTailForFlightLine,
+  formatDayOffsetBadge,
   formatDurationMinutes,
   formatMinuteOfDayHHMM,
   formatTailConflictOneLine,
   formatUtcOffsetLabel,
   resolveFlightLineCycleAssignments,
   synthesizeLegacyFlightLines,
+  type FlightLineInputTimeMode,
   type FlightLineLegDraftOverride,
 } from '../screens/flightLineHelpers.js';
 import {
@@ -295,17 +299,15 @@ export function FlightLineEditorModal({
   const [modelSearch, setModelSearch] = useState('');
   const [modelChangeNotice, setModelChangeNotice] = useState<string | null>(null);
   const [timeReference, setTimeReference] = useState<FlightLineTimeReference>('base_local');
+  const [inputTimeMode, setInputTimeMode] = useState<FlightLineInputTimeMode>('airport_local');
   const [departureMinute, setDepartureMinute] = useState<number>(480); // 08:00
   const [activeWeekdays, setActiveWeekdays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
   const [legDwellMinutes, setLegDwellMinutes] = useState<number[]>([45, 45]);
+  const [legExtraFlightMinutes, setLegExtraFlightMinutes] = useState<number[]>([0, 0]);
   const [cascadeDwells, setCascadeDwells] = useState<boolean>(true);
   const [flightNumberPrefix, setFlightNumberPrefix] = useState<string>('');
   const [legFlightNumbers, setLegFlightNumbers] = useState<string[]>([]);
   const [legOverrides, setLegOverrides] = useState<Record<number, FlightLineLegDraftOverride>>({});
-  const [throughOverrides, setThroughOverrides] = useState<
-    Record<string, { readonly enabled?: boolean; readonly fareDollars?: string }>
-  >({});
-  const [throughExpanded, setThroughExpanded] = useState(false);
   const [ownerTailKeyByWeekday, setOwnerTailKeyByWeekday] = useState<
     Record<number, string | null>
   >({});
@@ -346,7 +348,6 @@ export function FlightLineEditorModal({
     setModelChangeNotice(null);
     setModelPopoverOpen(false);
     setModelSearch('');
-    setThroughExpanded(false);
     setConfirmDeleteOpen(false);
     setHoveredTailKey(null);
     setPinnedTailKey(null);
@@ -357,13 +358,18 @@ export function FlightLineEditorModal({
       setStopSlots([...editingFlightLine.stopAirportIds]);
       setAircraftTypeId(editingFlightLine.aircraftTypeId);
       setTimeReference(editingFlightLine.timeReference);
+      setInputTimeMode('airport_local');
       setDepartureMinute(editingFlightLine.departureMinute);
       setActiveWeekdays([...editingFlightLine.activeWeekdays]);
       setLegDwellMinutes([...editingFlightLine.legDwellMinutes]);
+      setLegExtraFlightMinutes(
+        editingFlightLine.legExtraFlightMinutes
+          ? [...editingFlightLine.legExtraFlightMinutes]
+          : Array.from({ length: editingFlightLine.legDwellMinutes.length }, () => 0),
+      );
       setFlightNumberPrefix(editingFlightLine.flightNumberPrefix);
       setLegFlightNumbers([...editingFlightLine.legFlightNumbers]);
       setLegOverrides({});
-      setThroughOverrides({});
       const ownership = cycleAssignmentsByFlId.get(editingFlightLine.id);
       const nextOwners: Record<number, string | null> = {};
       for (const d of editingFlightLine.activeWeekdays) {
@@ -437,13 +443,14 @@ export function FlightLineEditorModal({
       const minTurn = chosenType?.turnaroundMinutes ?? 45;
       const legCount = Math.max(2, (initSlots.length - 1) * 2);
       setLegDwellMinutes(Array.from({ length: legCount }, () => minTurn));
+      setLegExtraFlightMinutes(Array.from({ length: legCount }, () => 0));
       setTimeReference('base_local');
+      setInputTimeMode('airport_local');
       setDepartureMinute(480);
       setActiveWeekdays([...ALL_WEEKDAYS]);
       setFlightNumberPrefix('');
       setLegFlightNumbers([]);
       setLegOverrides({});
-      setThroughOverrides({});
       setOwnerTailKeyByWeekday({});
     }
   }
@@ -492,6 +499,14 @@ export function FlightLineEditorModal({
     return arr;
   }, [expectedLegCount, legDwellMinutes, minTurnaround]);
 
+  const normalizedExtraInput = useMemo(() => {
+    const arr: number[] = [];
+    for (let i = 0; i < expectedLegCount; i += 1) {
+      arr.push(Math.max(0, Math.trunc(legExtraFlightMinutes[i] ?? 0)));
+    }
+    return arr;
+  }, [expectedLegCount, legExtraFlightMinutes]);
+
   const allocatedIds = useMemo(
     () =>
       allocateFlightLineIdentifiers({
@@ -533,6 +548,7 @@ export function FlightLineEditorModal({
         timeReference,
         departureMinute,
         legDwellMinutes: normalizedDwells,
+        legExtraFlightMinutes: normalizedExtraInput,
         legFlightNumbers: allocatedIds.legFlightNumbers,
         legServiceIds: allocatedIds.legServiceIds,
         existingServices: effectiveServicesBundle.services,
@@ -546,6 +562,7 @@ export function FlightLineEditorModal({
       effectiveServicesBundle.services,
       legOverrides,
       normalizedDwells,
+      normalizedExtraInput,
       selectedAircraftType,
       stopAirportIds,
       timeReference,
@@ -561,7 +578,6 @@ export function FlightLineEditorModal({
         legs: timings.legs,
         existingThroughServices: effectiveServicesBundle.throughServices,
         ...(savedDraftFares ? { savedDraftFares } : {}),
-        overrides: throughOverrides,
         airportById,
       }),
     [
@@ -570,7 +586,6 @@ export function FlightLineEditorModal({
       effectiveServicesBundle.throughServices,
       savedDraftFares,
       stopAirportIds,
-      throughOverrides,
       timings.legs,
     ],
   );
@@ -630,6 +645,8 @@ export function FlightLineEditorModal({
   const draftFlightLineTemplate: FlightLineTemplate | null = useMemo(() => {
     if (!stop1Valid || !selectedAircraftType || activeWeekdays.length === 0) return null;
     const sortedDays = [...new Set(activeWeekdays)].sort((a, b) => a - b);
+    const clampedExtras = timings.legs.map((l) => l.extraFlightMinutes);
+    const hasNonZeroExtra = clampedExtras.some((m) => m > 0);
     return {
       id: allocatedIds.flightLineId,
       flightNumberPrefix: allocatedIds.flightNumberPrefix,
@@ -640,6 +657,7 @@ export function FlightLineEditorModal({
       timeReference,
       departureMinute,
       legDwellMinutes: [...normalizedDwells],
+      ...(hasNonZeroExtra ? { legExtraFlightMinutes: clampedExtras } : {}),
       activeWeekdays: sortedDays,
       legServiceIds: [...allocatedIds.legServiceIds],
       throughDraftFares: throughOffers
@@ -666,6 +684,7 @@ export function FlightLineEditorModal({
     stopAirportIds,
     throughOffers,
     timeReference,
+    timings.legs,
   ]);
 
   // Evaluate feasibility for every compatible tail
@@ -1102,7 +1121,6 @@ export function FlightLineEditorModal({
     markDirty();
     const exists = activeWeekdays.includes(day);
     if (exists) {
-      if (activeWeekdays.length <= 1) return;
       setActiveWeekdays(activeWeekdays.filter((d) => d !== day));
       setOwnerTailKeyByWeekday((prev) => {
         const next: Record<number, string | null> = {};
@@ -1138,6 +1156,64 @@ export function FlightLineEditorModal({
     const curMin = departureMinute % 60;
     const nudged = nudgeLocalTime(curHour, curMin, deltaMin);
     setDepartureMinute(nudged.hour * 60 + nudged.minute);
+  };
+
+  const handleLegDepChange = (legIdx: number, hhmmValue: string) => {
+    const [hhStr, mmStr] = hhmmValue.split(':');
+    const hh = Number(hhStr);
+    const mm = Number(mmStr);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return;
+    markDirty();
+    const res = applyFlightLineLegDepEdit({
+      legIndex: legIdx,
+      targetMinuteOfDay: hh * 60 + mm,
+      inputTimeMode,
+      timeReference,
+      baseUtcOffsetMinutes,
+      departureMinute,
+      legDwellMinutes: normalizedDwells,
+      legs: timings.legs,
+      minTurnaroundMinutes: minTurnaround,
+      cascadeDwells,
+    });
+    setDepartureMinute(res.departureMinute);
+    setLegDwellMinutes([...res.legDwellMinutes]);
+  };
+
+  const handleLegArrChange = (legIdx: number, hhmmValue: string) => {
+    const [hhStr, mmStr] = hhmmValue.split(':');
+    const hh = Number(hhStr);
+    const mm = Number(mmStr);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm)) return;
+    markDirty();
+    const res = applyFlightLineLegArrEdit({
+      legIndex: legIdx,
+      targetMinuteOfDay: hh * 60 + mm,
+      inputTimeMode,
+      legExtraFlightMinutes: timings.legs.map((l) => l.extraFlightMinutes),
+      legDwellMinutes: normalizedDwells,
+      legs: timings.legs,
+      minTurnaroundMinutes: minTurnaround,
+      cascadeDwells,
+    });
+    setLegExtraFlightMinutes([...res.legExtraFlightMinutes]);
+    setLegDwellMinutes([...res.legDwellMinutes]);
+  };
+
+  const handleResetLegExtra = (legIdx: number) => {
+    const leg = timings.legs[legIdx];
+    if (!leg || leg.extraFlightMinutes <= 0) return;
+    markDirty();
+    const prevExtra = leg.extraFlightMinutes;
+    const nextExtras = timings.legs.map((l, idx) => (idx === legIdx ? 0 : l.extraFlightMinutes));
+    setLegExtraFlightMinutes(nextExtras);
+    if (!cascadeDwells) {
+      setLegDwellMinutes((prev) => {
+        const next = Array.from({ length: expectedLegCount }, (_, i) => prev[i] ?? minTurnaround);
+        next[legIdx] = Math.min(2880, (next[legIdx] ?? minTurnaround) + prevExtra);
+        return next;
+      });
+    }
   };
 
   const handleDwellChange = (legIdx: number, nextDwell: number) => {
@@ -1427,9 +1503,13 @@ export function FlightLineEditorModal({
   const symmetricChainLabel = filledStopAirportIds
     .map((id) => airportById.get(id)?.iataCode ?? String(id))
     .join(' ↔ ');
-  const enabledThroughCount = throughOffers.filter((o) => o.enabled).length;
+  const refAxisShortLabel =
+    timeReference === 'utc' ? 'UTC' : (baseAirport?.iataCode ?? String(baseId));
+  const refAxisFullLabel =
+    timeReference === 'utc'
+      ? 'UTC'
+      : `${baseAirport?.iataCode ?? String(baseId)} (${formatUtcOffsetLabel(baseUtcOffsetMinutes)})`;
 
-  const depHHMM = formatMinuteOfDayHHMM(departureMinute);
   const canSave =
     step2Valid &&
     activeWeekdays.length > 0 &&
@@ -1451,6 +1531,13 @@ export function FlightLineEditorModal({
         })
     : undefined;
 
+  const selectedModelCompat = selectedAircraftType
+    ? evaluateModelRouteCompat(selectedAircraftType)
+    : null;
+  const selectedModelCounts = selectedAircraftType
+    ? stationedModelCounts.get(selectedAircraftType.id)
+    : undefined;
+
   return (
     <GameDialog
       open={open}
@@ -1458,16 +1545,21 @@ export function FlightLineEditorModal({
       titleId="flight-line-editor-title"
       testId="flight-line-editor-modal"
       maxWidthClass="max-w-6xl"
+      panelHeightClass="h-[min(95vh,880px)]"
+      overlayPaddingClass="items-start px-3 py-2"
       verticalAlign="top"
       onClose={onClose}
     >
-      <div className="flex max-h-[calc(100dvh-2rem)] min-w-0 flex-col overflow-hidden">
-        {/* Compact Header */}
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
-          <div className="min-w-0">
+      <div
+        data-testid="fl-console-root"
+        className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
+      >
+        {/* Compact Single-Line Header */}
+        <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5">
+          <div className="flex min-w-0 items-baseline gap-2">
             <h2
               id="flight-line-editor-title"
-              className="truncate text-sm font-bold text-[var(--text-primary)]"
+              className="shrink-0 text-xs font-bold text-[var(--text-primary)]"
             >
               {editingFlightLine
                 ? t('common:flightLine.editTitle', {
@@ -1476,268 +1568,172 @@ export function FlightLineEditorModal({
                   })
                 : t('common:flightLine.createTitle')}
             </h2>
-            <p className="truncate text-[11px] text-[var(--text-secondary)]">
+            <span className="truncate text-[11px] text-[var(--text-secondary)]">
               {stop1Valid ? symmetricChainLabel : t('common:flightLine.selectStopsHint')}
               {selectedAircraftType ? ` · ${selectedAircraftType.name}` : ''}
               {stop1Valid && timings.totalCycleMinutes > 0
                 ? ` · ${formatDurationMinutes(timings.totalCycleMinutes)} (${String(timings.legs.length)} ${t('common:flightLine.legsShort')})`
                 : ''}
-            </p>
+            </span>
           </div>
           <button
             type="button"
             data-testid="fl-close-btn"
             aria-label={t('common:saves.closeAction')}
             onClick={onClose}
-            className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            className="shrink-0 rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
             ✕
           </button>
         </div>
 
-        {/* Single-Page Scrollable Workspace */}
-        <div
-          data-testid="fl-single-page-body"
-          className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-2.5 space-y-2.5"
-        >
-          {modelChangeNotice && (
-            <div
-              data-testid="fl-model-change-notice"
-              className="flex items-center justify-between gap-2 rounded-lg border border-[#F59E0B]/50 bg-[#F59E0B]/10 px-3 py-1.5 text-xs text-[#FDE68A]"
+        {modelChangeNotice && (
+          <div
+            data-testid="fl-model-change-notice"
+            className="shrink-0 mx-3.5 mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-[#F59E0B]/50 bg-[#F59E0B]/10 px-2.5 py-1 text-[11px] text-[#FDE68A]"
+          >
+            <span>{modelChangeNotice}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setModelChangeNotice(null);
+              }}
+              className="text-[10px] underline"
             >
-              <span>{modelChangeNotice}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setModelChangeNotice(null);
-                }}
-                className="text-[11px] underline"
-              >
-                {t('common:actions.dismiss')}
-              </button>
-            </div>
-          )}
+              {t('common:actions.dismiss')}
+            </button>
+          </div>
+        )}
 
-          {/* TOP COMPACT STRIP: Stop Chain (Left) + Aircraft Model Selector (Right) */}
-          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
-            {/* Left: Stop 1 Operating Base + Inline Stop 2..K Chain */}
+        {/* SLIM TOP BAR: Inline Base + Stop Pills (Left) & Compact Aircraft Model Selector Pill (Right) */}
+        <div
+          data-testid="fl-top-bar"
+          className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3.5 py-1.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Left: Inline Operating Base + Stop 2..K Pills + Add Stop + Pick on Map */}
             <div
               data-testid="fl-top-path-strip"
-              className="lg:col-span-7 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5 space-y-2"
+              className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                    {t('common:flightLine.stop1BaseLabel')}:
-                  </span>
-                  {eligibleBaseIds.map((bId) => {
-                    const ap = airportById.get(bId);
-                    const selected = stopSlots[0] === bId;
-                    const isPlannedOnly = !committedBaseSet.has(bId);
-                    return (
-                      <button
-                        key={bId}
-                        type="button"
-                        data-testid={`fl-stop1-base-${bId}`}
-                        onClick={() => {
-                          handleSelectBase(bId);
-                        }}
-                        className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
-                          selected
-                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
-                        }`}
-                      >
-                        <span>{ap ? `${ap.iataCode} · ${ap.city}` : bId}</span>
-                        {isPlannedOnly && (
-                          <span className="ml-1 rounded bg-[#0EA5E9]/20 px-1 text-[9px] text-[#7DD3FC]">
-                            {t('common:flightLine.plannedBaseBadge')}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  {stopSlots.length < 5 && (
-                    <button
-                      type="button"
-                      data-testid="fl-add-stop-btn"
-                      onClick={handleAddStop}
-                      className="rounded-md border border-dashed border-[var(--border-subtle)] px-2 py-1 text-[11px] font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
-                    >
-                      + {t('common:flightLine.addStopButton')} ({stopSlots.length}/5)
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="fl-pick-chain-map-btn"
-                    onClick={handlePickChainOnMap}
-                    className="rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
-                  >
-                    {t('common:flightLine.pickChainOnMap')}
-                  </button>
-                </div>
-              </div>
-
-              {/* Inline Stop 2..K pickers */}
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {stopSlots.slice(1).map((stopId, relIdx) => {
-                  const stopIdx = relIdx + 1;
-                  const usedElsewhere = new Set(
-                    stopSlots.filter((s, idx) => idx !== stopIdx && s.length > 0),
-                  );
+              <div className="flex flex-wrap items-center gap-1">
+                {eligibleBaseIds.map((bId) => {
+                  const ap = airportById.get(bId);
+                  const selected = stopSlots[0] === bId;
+                  const isPlannedOnly = !committedBaseSet.has(bId);
                   return (
-                    <div
-                      key={`stop-${String(stopIdx)}`}
-                      className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/60 px-2 py-1"
+                    <button
+                      key={bId}
+                      type="button"
+                      data-testid={`fl-stop1-base-${bId}`}
+                      onClick={() => {
+                        handleSelectBase(bId);
+                      }}
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                        selected
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+                      }`}
                     >
-                      <span className="shrink-0 text-[11px] font-semibold text-[var(--text-secondary)]">
-                        {t('common:flightLine.stopNumber', { n: stopIdx + 1 })}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <AirportPicker
-                          testId={`fl-stop-picker-${String(stopIdx + 1)}`}
-                          airports={airports}
-                          value={stopId}
-                          onChange={(val) => {
-                            handleChangeStop(stopIdx, val);
-                          }}
-                          locale={locale}
-                          compact
-                          placeholder={t('common:flightLine.selectDestinationPlaceholder')}
-                          ownedBaseIds={committedOperatingBaseIds}
-                          recentAirportIds={recentAirportIds}
-                          evaluateEligibility={(ap) => {
-                            if (usedElsewhere.has(ap.id)) {
-                              return {
-                                eligible: false,
-                                reason: t('common:flightLine.duplicateStopReason'),
-                              };
-                            }
-                            if (ap.movementsPerHour <= 0 || ap.runwayCount <= 0) {
-                              return {
-                                eligible: false,
-                                reason: t('common:flightLine.zeroSlotsReason'),
-                              };
-                            }
-                            return { eligible: true };
-                          }}
-                        />
-                      </div>
-                      {stopSlots.length > 2 && (
-                        <button
-                          type="button"
-                          data-testid={`fl-remove-stop-${String(stopIdx + 1)}`}
-                          aria-label={t('common:actions.remove')}
-                          onClick={() => {
-                            handleRemoveStop(stopIdx);
-                          }}
-                          className="shrink-0 rounded border border-[#EF4444]/40 px-1.5 py-0.5 text-[11px] text-[#FCA5A5] hover:bg-[#EF4444]/15"
-                        >
-                          ✕
-                        </button>
+                      <span>{ap ? ap.iataCode : bId}</span>
+                      {isPlannedOnly && (
+                        <span className="ml-1 rounded bg-[#0EA5E9]/20 px-1 text-[9px] text-[#7DD3FC]">
+                          {t('common:flightLine.plannedBaseBadge')}
+                        </span>
                       )}
-                    </div>
+                    </button>
                   );
                 })}
               </div>
 
-              {stop1Valid && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
-                  <span className="font-semibold text-[var(--text-muted)]">
-                    {t('common:flightLine.symmetricPreviewLabel', {
-                      count: (stopAirportIds.length - 1) * 2,
-                    })}
-                    :
-                  </span>
-                  {timings.legs.map((leg) => (
-                    <span
-                      key={leg.legId}
-                      className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
-                    >
-                      {leg.originIata}→{leg.destinationIata} (
-                      {Math.round(leg.distanceMeters / 1000).toLocaleString()}km)
-                    </span>
-                  ))}
-                </div>
+              {stopSlots.slice(1).map((stopId, relIdx) => {
+                const stopIdx = relIdx + 1;
+                const usedElsewhere = new Set(
+                  stopSlots.filter((s, idx) => idx !== stopIdx && s.length > 0),
+                );
+                return (
+                  <div
+                    key={`stop-${String(stopIdx)}`}
+                    className="flex items-center gap-1 rounded-md border border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/70 px-1.5 py-0.5"
+                  >
+                    <span className="text-[10px] text-[var(--text-muted)]">↔</span>
+                    <div className="w-[126px] min-w-0">
+                      <AirportPicker
+                        testId={`fl-stop-picker-${String(stopIdx + 1)}`}
+                        airports={airports}
+                        value={stopId}
+                        onChange={(val) => {
+                          handleChangeStop(stopIdx, val);
+                        }}
+                        locale={locale}
+                        compact
+                        placeholder={t('common:flightLine.stopNumber', { n: stopIdx + 1 })}
+                        ownedBaseIds={committedOperatingBaseIds}
+                        recentAirportIds={recentAirportIds}
+                        evaluateEligibility={(ap) => {
+                          if (usedElsewhere.has(ap.id)) {
+                            return {
+                              eligible: false,
+                              reason: t('common:flightLine.duplicateStopReason'),
+                            };
+                          }
+                          if (ap.movementsPerHour <= 0 || ap.runwayCount <= 0) {
+                            return {
+                              eligible: false,
+                              reason: t('common:flightLine.zeroSlotsReason'),
+                            };
+                          }
+                          return { eligible: true };
+                        }}
+                      />
+                    </div>
+                    {stopSlots.length > 2 && (
+                      <button
+                        type="button"
+                        data-testid={`fl-remove-stop-${String(stopIdx + 1)}`}
+                        aria-label={t('common:actions.remove')}
+                        onClick={() => {
+                          handleRemoveStop(stopIdx);
+                        }}
+                        className="shrink-0 rounded px-1 text-[10px] text-[#FCA5A5] hover:bg-[#EF4444]/15"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {stopSlots.length < 5 && (
+                <button
+                  type="button"
+                  data-testid="fl-add-stop-btn"
+                  onClick={handleAddStop}
+                  className="rounded-md border border-dashed border-[var(--border-subtle)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                >
+                  + {t('common:flightLine.addStopButton')} ({stopSlots.length}/5)
+                </button>
               )}
+
+              <button
+                type="button"
+                data-testid="fl-pick-chain-map-btn"
+                onClick={handlePickChainOnMap}
+                className="rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
+              >
+                {t('common:flightLine.pickChainOnMap')}
+              </button>
             </div>
 
-            {/* Right: Compact Aircraft Model Selector + Inline 144-Model Searchable Popover */}
+            {/* Right: Compact Aircraft Model Selector Pill + Inline 144-Model Searchable Popover */}
             <div
               ref={modelPopoverRef}
               data-testid="fl-top-model-strip"
-              className="relative lg:col-span-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5 space-y-2"
+              className="relative flex shrink-0 items-center gap-1.5"
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                  {t('common:flightLine.step2Heading')}
-                </span>
-                <button
-                  type="button"
-                  data-testid="fl-model-picker-toggle"
-                  aria-expanded={modelPopoverOpen}
-                  onClick={() => {
-                    setModelPopoverOpen((prev) => !prev);
-                  }}
-                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--bg-surface-hover)]"
-                >
-                  {modelPopoverOpen
-                    ? t('common:saves.closeAction')
-                    : t('common:flightLine.browseAllModelsButton', {
-                        count: aircraftTypes.length,
-                      })}
-                </button>
-              </div>
-
-              {/* Active Model Summary */}
-              {selectedAircraftType && (() => {
-                const counts = stationedModelCounts.get(selectedAircraftType.id);
-                const compat = evaluateModelRouteCompat(selectedAircraftType);
-                return (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--accent)]/60 bg-[var(--accent-soft)]/70 px-2.5 py-1.5">
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-bold text-[var(--text-primary)]">
-                        {selectedAircraftType.name}
-                      </div>
-                      <div className="truncate text-[10px] text-[var(--text-secondary)]">
-                        {selectedAircraftType.economySeats} {t('common:flightLine.seatsShort')} ·{' '}
-                        {Math.round(selectedAircraftType.rangeMeters / 1000).toLocaleString()} km ·{' '}
-                        {selectedAircraftType.turnaroundMinutes}m
-                        {counts && counts.owned + counts.planned > 0
-                          ? ` · ${t('common:flightLine.stationedCount', {
-                              owned: counts.owned,
-                              planned: counts.planned,
-                            })}`
-                          : ''}
-                      </div>
-                    </div>
-                    {stop1Valid &&
-                      (compat.worstIssue ? (
-                        <span className="shrink-0 rounded bg-[#EF4444]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#FCA5A5]">
-                          {compat.worstIssue}
-                        </span>
-                      ) : (
-                        <span className="shrink-0 rounded bg-[#10B981]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#6EE7B7]">
-                          {t('common:flightLine.fitsRouteBadge')}
-                        </span>
-                      ))}
-                  </div>
-                );
-              })()}
-
-              {/* Quick-select chips for models stationed/planned at Stop 1 */}
-              {stationedModels.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[10px] text-[var(--text-muted)]">
-                    {t('common:flightLine.stationedAtBaseLabel', {
-                      base: baseAirport?.iataCode ?? String(baseId),
-                    })}
-                    :
-                  </span>
-                  {stationedModels.map((model) => {
+              {stationedModels.length > 1 && (
+                <div className="hidden xl:flex items-center gap-1">
+                  {stationedModels.slice(0, 3).map((model) => {
                     const counts = stationedModelCounts.get(model.id);
                     const selected = model.id === aircraftTypeId;
                     return (
@@ -1754,18 +1750,59 @@ export function FlightLineEditorModal({
                             : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        {model.name} ({(counts?.owned ?? 0) + (counts?.planned ?? 0)})
+                        {model.modelCode} ({(counts?.owned ?? 0) + (counts?.planned ?? 0)})
                       </button>
                     );
                   })}
                 </div>
               )}
 
-              {/* Inline Searchable 144-Model Popover (never leaves modal) */}
+              <button
+                type="button"
+                data-testid="fl-model-picker-toggle"
+                aria-expanded={modelPopoverOpen}
+                onClick={() => {
+                  setModelPopoverOpen((prev) => !prev);
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/60 bg-[var(--accent-soft)]/70 px-2.5 py-1 text-left transition hover:brightness-110"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--text-primary)]">
+                    <span className="max-w-[160px] truncate">
+                      {selectedAircraftType?.name ?? t('common:flightLine.step2Heading')}
+                    </span>
+                    {selectedAircraftType && (
+                      <span className="font-normal text-[10px] text-[var(--text-secondary)]">
+                        {selectedAircraftType.economySeats}s · {selectedAircraftType.turnaroundMinutes}m
+                        {selectedModelCounts &&
+                        selectedModelCounts.owned + selectedModelCounts.planned > 0
+                          ? ` · ${String(selectedModelCounts.owned + selectedModelCounts.planned)}×`
+                          : ''}
+                      </span>
+                    )}
+                    {stop1Valid &&
+                      selectedModelCompat &&
+                      (selectedModelCompat.worstIssue ? (
+                        <span className="rounded bg-[#EF4444]/20 px-1 py-0.2 text-[9px] font-semibold text-[#FCA5A5]">
+                          {selectedModelCompat.worstIssue}
+                        </span>
+                      ) : (
+                        <span className="rounded bg-[#10B981]/20 px-1 py-0.2 text-[9px] font-semibold text-[#6EE7B7]">
+                          {t('common:flightLine.fitsRouteBadge')}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+                <span className="text-[10px] text-[var(--text-secondary)]">
+                  {modelPopoverOpen ? '▴' : '▾'}
+                </span>
+              </button>
+
+              {/* Inline Searchable 144-Model Popover */}
               {modelPopoverOpen && (
                 <div
                   data-testid="fl-model-picker-popover"
-                  className="absolute right-0 top-full z-30 mt-1 w-full min-w-[300px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 shadow-2xl space-y-2"
+                  className="absolute right-0 top-full z-30 mt-1 w-[340px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] p-2.5 shadow-2xl space-y-2"
                 >
                   <input
                     type="search"
@@ -1778,6 +1815,37 @@ export function FlightLineEditorModal({
                     placeholder={t('common:flightLine.searchModelsPlaceholder')}
                     className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
+                  {stationedModels.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[10px] text-[var(--text-muted)]">
+                        {t('common:flightLine.stationedAtBaseLabel', {
+                          base: baseAirport?.iataCode ?? String(baseId),
+                        })}
+                        :
+                      </span>
+                      {stationedModels.map((model) => {
+                        const counts = stationedModelCounts.get(model.id);
+                        const selected = model.id === aircraftTypeId;
+                        return (
+                          <button
+                            key={model.id}
+                            type="button"
+                            data-testid={`fl-stationed-model-pop-${model.id}`}
+                            onClick={() => {
+                              handleSelectModel(model.id);
+                            }}
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                              selected
+                                ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {model.name} ({(counts?.owned ?? 0) + (counts?.planned ?? 0)})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <div className="max-h-60 space-y-1 overflow-y-auto pr-1">
                     {filteredModels.map((model) => {
                       const counts = stationedModelCounts.get(model.id);
@@ -1836,12 +1904,17 @@ export function FlightLineEditorModal({
               )}
             </div>
           </div>
+        </div>
 
-          {/* CALM PROMPT UNTIL STOP 2 IS CHOSEN */}
+        {/* MIDDLE TWO-COLUMN INDEPENDENTLY SCROLLABLE WORKSPACE */}
+        <div
+          data-testid="fl-single-page-body"
+          className="flex min-h-0 flex-1 flex-col overflow-hidden px-3.5 py-1.5"
+        >
           {!stop1Valid ? (
             <div
               data-testid="fl-select-stop2-prompt"
-              className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/55 px-4 py-8 text-center"
+              className="my-auto rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/55 px-4 py-8 text-center"
             >
               <div className="text-xs font-semibold text-[var(--text-primary)]">
                 {t('common:flightLine.selectStop2PromptTitle')}
@@ -1851,555 +1924,611 @@ export function FlightLineEditorModal({
               </p>
             </div>
           ) : (
-            <>
-              {/* MIDDLE TWO-COLUMN WORKSPACE */}
-              <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
-                {/* Left Column: Departure Time, Active Cycles, Compact Leg Table, Collapsible Through Fares */}
-                <div className="lg:col-span-7 space-y-2.5">
-                  {/* Departure Time + Active Weekday Cycles */}
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                          {t('common:flightLine.departureTimeLabel')}
-                        </span>
-                        <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[10px]">
-                          <button
-                            type="button"
-                            data-testid="fl-time-ref-local"
-                            onClick={() => {
-                              markDirty();
-                              setTimeReference('base_local');
-                            }}
-                            className={`rounded px-1.5 py-0.5 font-medium ${
-                              timeReference === 'base_local'
-                                ? 'bg-[var(--accent)] text-white'
-                                : 'text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            {baseAirport?.iataCode ?? baseId} (
-                            {formatUtcOffsetLabel(baseUtcOffsetMinutes)})
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="fl-time-ref-utc"
-                            onClick={() => {
-                              markDirty();
-                              setTimeReference('utc');
-                            }}
-                            className={`rounded px-1.5 py-0.5 font-medium ${
-                              timeReference === 'utc'
-                                ? 'bg-[var(--accent)] text-white'
-                                : 'text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            UTC
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1">
-                        <input
-                          type="time"
-                          data-testid="fl-departure-time-input"
-                          value={depHHMM}
-                          onChange={(e) => {
-                            const [hhStr, mmStr] = e.target.value.split(':');
-                            const hh = Number(hhStr);
-                            const mm = Number(mmStr);
-                            if (Number.isFinite(hh) && Number.isFinite(mm)) {
-                              markDirty();
-                              setDepartureMinute(hh * 60 + mm);
-                            }
+            <div className="grid h-full min-h-0 grid-cols-1 gap-2.5 overflow-hidden lg:grid-cols-12">
+              {/* Left Pane: Timing Toolbar + Independently Scrollable Per-Leg Table */}
+              <div
+                data-testid="fl-left-legs-pane"
+                className="lg:col-span-7 flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70"
+              >
+                {/* Compact Timing / Dual-Timezone / Cascade Toolbar */}
+                <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 py-1.5 text-[10px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Reference Axis (matches Gantt ticks) */}
+                    <div className="flex items-center gap-1">
+                      <span className="font-semibold text-[var(--text-muted)]">
+                        {t('common:flightLine.refAxisLabel')}:
+                      </span>
+                      <div className="inline-flex rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                        <button
+                          type="button"
+                          data-testid="fl-time-ref-local"
+                          onClick={() => {
+                            markDirty();
+                            setTimeReference('base_local');
                           }}
-                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-xs font-semibold text-[var(--text-primary)]"
-                        />
-                        {([-60, -15, 15, 60] as const).map((delta) => (
-                          <button
-                            key={delta}
-                            type="button"
-                            data-testid={`fl-nudge-${delta > 0 ? 'plus' : 'minus'}${String(Math.abs(delta))}`}
-                            onClick={() => {
-                              handleNudgeDeparture(delta);
-                            }}
-                            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                          >
-                            {delta > 0 ? `+${String(delta)}m` : `${String(delta)}m`}
-                          </button>
-                        ))}
-                      </div>
-                      <label className="flex items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
-                        <input
-                          type="checkbox"
-                          checked={cascadeDwells}
-                          onChange={(e) => {
-                            setCascadeDwells(e.target.checked);
+                          className={`rounded px-1.5 py-0.5 font-medium ${
+                            timeReference === 'base_local'
+                              ? 'bg-[var(--accent)] text-white'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {baseAirport?.iataCode ?? baseId} (
+                          {formatUtcOffsetLabel(baseUtcOffsetMinutes)})
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="fl-time-ref-utc"
+                          onClick={() => {
+                            markDirty();
+                            setTimeReference('utc');
                           }}
-                        />
-                        <span>{t('common:flightLine.cascadeDwellsLabel')}</span>
-                      </label>
+                          className={`rounded px-1.5 py-0.5 font-medium ${
+                            timeReference === 'utc'
+                              ? 'bg-[var(--accent)] text-white'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          UTC
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                          {t('common:flightLine.activeWeekdaysLabel')} ({activeWeekdays.length}/7)
-                        </span>
-                        <div className="flex flex-wrap gap-1 text-[10px]">
-                          <button
-                            type="button"
-                            data-testid="fl-preset-daily"
-                            onClick={() => {
-                              handleApplyWeekdayPreset([0, 1, 2, 3, 4, 5, 6]);
-                            }}
-                            className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)]"
-                          >
-                            {t('common:flightLine.presets.daily')}
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="fl-preset-weekdays"
-                            onClick={() => {
-                              handleApplyWeekdayPreset([0, 1, 2, 3, 4]);
-                            }}
-                            className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)]"
-                          >
-                            {t('common:flightLine.presets.weekdays')}
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="fl-preset-mwf"
-                            onClick={() => {
-                              handleApplyWeekdayPreset([0, 2, 4]);
-                            }}
-                            className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)]"
-                          >
-                            {t('common:flightLine.presets.mwf')}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-7 gap-1">
-                        {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
-                          const active = activeWeekdays.includes(dayIdx);
-                          return (
-                            <button
-                              key={dayKey}
-                              type="button"
-                              data-testid={`fl-active-day-${String(dayIdx)}`}
-                              onClick={() => {
-                                handleToggleActiveWeekday(dayIdx);
-                              }}
-                              className={`rounded-md border py-1 text-[11px] font-semibold transition ${
-                                active
-                                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                                  : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
-                              }`}
-                            >
-                              {t(`common:schedule.weekdays.${dayKey}`)}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {timings.isLongHaulOver24h && (
-                        <div
-                          data-testid="fl-long-haul-notice"
-                          className="rounded bg-[#0EA5E9]/12 px-2 py-1 text-[10px] text-[#7DD3FC]"
+                    {/* Input Edit Timezone Toggle */}
+                    <div className="flex items-center gap-1">
+                      <span className="font-semibold text-[var(--text-muted)]">
+                        {t('common:flightLine.inputTimezoneLabel')}:
+                      </span>
+                      <div className="inline-flex rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                        <button
+                          type="button"
+                          data-testid="fl-input-tz-local"
+                          onClick={() => {
+                            setInputTimeMode('airport_local');
+                          }}
+                          className={`rounded px-1.5 py-0.5 font-medium ${
+                            inputTimeMode === 'airport_local'
+                              ? 'bg-[var(--accent)] text-white'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
                         >
-                          {t('common:flightLine.longHaulDailyHint', {
-                            duration: formatDurationMinutes(timings.totalCycleMinutes),
-                          })}
-                        </div>
-                      )}
+                          {t('common:flightLine.inputTimezoneAirportLocal')}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="fl-input-tz-ref"
+                          onClick={() => {
+                            setInputTimeMode('reference');
+                          }}
+                          className={`rounded px-1.5 py-0.5 font-medium ${
+                            inputTimeMode === 'reference'
+                              ? 'bg-[var(--accent)] text-white'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {t('common:flightLine.inputTimezoneReference')}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
-                  {/* Compact Per-Leg Timing, Turnaround, Fare & Cap Table */}
-                  <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
-                    <table className="w-full min-w-[540px] text-left text-[11px]">
-                      <thead className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 text-[10px] text-[var(--text-muted)]">
-                        <tr>
-                          <th className="px-2 py-1.5">{t('common:flightLine.colFlightNumber')}</th>
-                          <th className="px-2 py-1.5">{t('common:flightLine.colLeg')}</th>
-                          <th className="px-2 py-1.5">{t('common:flightLine.colSchedule')}</th>
-                          <th className="px-2 py-1.5">{t('common:flightLine.colDwell')}</th>
-                          <th className="px-2 py-1.5">{t('common:flightLine.colFare')}</th>
-                          <th className="px-2 py-1.5">{t('common:flightLine.colPaxCap')}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-subtle)]/60">
-                        {timings.legs.map((leg) => {
-                          const origAp = airportById.get(leg.originId);
-                          const destAp = airportById.get(leg.destinationId);
-                          const recommendedCap =
-                            leg.dispatchTelemetry &&
-                            !leg.dispatchTelemetry.feasible &&
-                            selectedAircraftType &&
-                            hasRealAircraftPhysics(selectedAircraftType) &&
-                            origAp &&
-                            destAp
-                              ? (() => {
-                                  const autoCap = findMaxLegalBoardedPassengers({
-                                    aircraftType: selectedAircraftType,
-                                    origin: origAp,
-                                    destination: destAp,
-                                    distanceMeters: leg.distanceMeters,
-                                  });
-                                  return autoCap.feasible && autoCap.maxPassengers > 0
-                                    ? autoCap.maxPassengers
-                                    : null;
-                                })()
-                              : null;
-                          return (
-                            <tr key={leg.legId} data-testid={`fl-leg-row-${String(leg.legIndex)}`}>
-                              <td className="px-2 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center gap-0.5">
+                      {([-60, -15, 15, 60] as const).map((delta) => (
+                        <button
+                          key={delta}
+                          type="button"
+                          data-testid={`fl-nudge-${delta > 0 ? 'plus' : 'minus'}${String(Math.abs(delta))}`}
+                          onClick={() => {
+                            handleNudgeDeparture(delta);
+                          }}
+                          className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[9px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          {delta > 0 ? `+${String(delta)}m` : `${String(delta)}m`}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]">
+                      <input
+                        type="checkbox"
+                        data-testid="fl-cascade-dwells-toggle"
+                        checked={cascadeDwells}
+                        onChange={(e) => {
+                          setCascadeDwells(e.target.checked);
+                        }}
+                      />
+                      <span>{t('common:flightLine.cascadeDwellsLabel')}</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Independently Scrollable Per-Leg Table */}
+                <div
+                  data-testid="fl-legs-table-scroll"
+                  className="min-h-0 flex-1 overflow-y-auto overflow-x-auto"
+                >
+                  <table className="w-full min-w-[610px] text-left text-[11px]">
+                    <thead className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)]">
+                      <tr>
+                        <th className="px-2 py-1">{t('common:flightLine.colFlightNumber')}</th>
+                        <th className="px-2 py-1">{t('common:flightLine.colLeg')}</th>
+                        <th className="px-2 py-1">{t('common:flightLine.colDep')}</th>
+                        <th className="px-2 py-1">{t('common:flightLine.colArr')}</th>
+                        <th className="px-2 py-1">{t('common:flightLine.colDwell')}</th>
+                        <th className="px-2 py-1">{t('common:flightLine.colFare')}</th>
+                        <th className="px-2 py-1">{t('common:flightLine.colPaxCap')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                      {timings.legs.map((leg) => {
+                        const origAp = airportById.get(leg.originId);
+                        const destAp = airportById.get(leg.destinationId);
+                        const outboundCount = Math.max(1, stopAirportIds.length - 1);
+                        const isIntermediateSameDirection =
+                          stopAirportIds.length >= 3 &&
+                          leg.legIndex !== outboundCount - 1 &&
+                          leg.legIndex !== timings.legs.length - 1;
+                        const recommendedCap =
+                          leg.dispatchTelemetry &&
+                          !leg.dispatchTelemetry.feasible &&
+                          selectedAircraftType &&
+                          hasRealAircraftPhysics(selectedAircraftType) &&
+                          origAp &&
+                          destAp
+                            ? (() => {
+                                const autoCap = findMaxLegalBoardedPassengers({
+                                  aircraftType: selectedAircraftType,
+                                  origin: origAp,
+                                  destination: destAp,
+                                  distanceMeters: leg.distanceMeters,
+                                });
+                                return autoCap.feasible && autoCap.maxPassengers > 0
+                                  ? autoCap.maxPassengers
+                                  : null;
+                              })()
+                            : null;
+
+                        const depInputValue = formatMinuteOfDayHHMM(
+                          inputTimeMode === 'airport_local'
+                            ? leg.depLocalMinuteOfDay
+                            : leg.depRefMinuteOfDay,
+                        );
+                        const depPrimaryDayBadge = formatDayOffsetBadge(
+                          inputTimeMode === 'airport_local'
+                            ? leg.depLocalDayOffset
+                            : leg.depRefDayOffset,
+                        );
+                        const arrInputValue = formatMinuteOfDayHHMM(
+                          inputTimeMode === 'airport_local'
+                            ? leg.arrLocalMinuteOfDay
+                            : leg.arrRefMinuteOfDay,
+                        );
+                        const arrPrimaryDayBadge = formatDayOffsetBadge(
+                          inputTimeMode === 'airport_local'
+                            ? leg.arrLocalDayOffset
+                            : leg.arrRefDayOffset,
+                        );
+                        const origOffsetLabel = formatUtcOffsetLabel(leg.originUtcOffsetMinutes);
+                        const destOffsetLabel = formatUtcOffsetLabel(
+                          leg.destinationUtcOffsetMinutes,
+                        );
+
+                        return (
+                          <tr key={leg.legId} data-testid={`fl-leg-row-${String(leg.legIndex)}`}>
+                            <td className="px-2 py-1.5 align-top">
+                              <input
+                                type="text"
+                                data-testid={`fl-leg-flightnum-${String(leg.legIndex)}`}
+                                value={leg.flightNumber}
+                                onChange={(e) => {
+                                  markDirty();
+                                  const next = [...allocatedIds.legFlightNumbers];
+                                  next[leg.legIndex] = e.target.value;
+                                  setLegFlightNumbers(next);
+                                }}
+                                className="w-14 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
+                              />
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <div className="font-semibold text-[var(--text-primary)] whitespace-nowrap">
+                                {leg.originIata}→{leg.destinationIata}
+                              </div>
+                              <div className="text-[9px] text-[var(--text-muted)] whitespace-nowrap">
+                                {formatDurationMinutes(leg.blockMinutes)} ·{' '}
+                                {Math.round(leg.distanceMeters / 1000).toLocaleString()}km
+                              </div>
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <div className="flex items-center gap-1">
                                 <input
-                                  type="text"
-                                  data-testid={`fl-leg-flightnum-${String(leg.legIndex)}`}
-                                  value={leg.flightNumber}
+                                  type="time"
+                                  data-testid={`fl-leg-dep-${String(leg.legIndex)}`}
+                                  aria-label={`${leg.originIata} ${t('common:flightLine.colDep')}`}
+                                  value={depInputValue}
                                   onChange={(e) => {
-                                    markDirty();
-                                    const next = [...allocatedIds.legFlightNumbers];
-                                    next[leg.legIndex] = e.target.value;
-                                    setLegFlightNumbers(next);
+                                    handleLegDepChange(leg.legIndex, e.target.value);
                                   }}
-                                  className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+                                  className="w-[74px] rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]"
                                 />
-                              </td>
-                              <td className="px-2 py-1.5">
-                                <div className="font-semibold text-[var(--text-primary)] whitespace-nowrap">
-                                  {leg.originIata}→{leg.destinationIata}
-                                </div>
-                                <div className="text-[10px] text-[var(--text-muted)] whitespace-nowrap">
-                                  {formatDurationMinutes(leg.blockMinutes)} ·{' '}
-                                  {Math.round(leg.distanceMeters / 1000).toLocaleString()}km
-                                </div>
-                              </td>
-                              <td className="px-2 py-1.5 font-mono text-[10px] text-[var(--text-primary)] whitespace-nowrap">
-                                {formatMinuteOfDayHHMM(leg.depDisplayMinuteOfDay)}
-                                {leg.depDayOffset > 0 ? `+${String(leg.depDayOffset)}` : ''}→
-                                {formatMinuteOfDayHHMM(leg.arrDisplayMinuteOfDay)}
-                                {leg.arrDayOffset > 0 ? `+${String(leg.arrDayOffset)}` : ''}
-                              </td>
-                              <td className="px-2 py-1.5">
-                                <div className="flex items-center gap-1">
-                                  <input
-                                    type="number"
-                                    min={minTurnaround}
-                                    max={2880}
-                                    step={5}
-                                    data-testid={`fl-leg-dwell-${String(leg.legIndex)}`}
-                                    value={leg.dwellAfterArrivalMinutes}
-                                    onChange={(e) => {
-                                      handleDwellChange(leg.legIndex, Number(e.target.value));
-                                    }}
-                                    className="w-14 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
-                                  />
-                                  <span className="text-[10px] text-[var(--text-muted)]">m</span>
-                                  {stopAirportIds.length >= 3 && !leg.throughEligibleAfterLeg && (
-                                    <span className="rounded bg-[#F59E0B]/15 px-1 py-0.5 text-[9px] font-medium text-[#FDE68A] whitespace-nowrap">
-                                      {t('common:flightLine.throughTooLongBadge')}
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                              <td className="px-2 py-1.5">
-                                <div className="flex items-center gap-0.5">
-                                  <span className="text-[var(--text-muted)]">$</span>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    step={5}
-                                    data-testid={`fl-leg-fare-${String(leg.legIndex)}`}
-                                    value={leg.fareDollars}
-                                    onChange={(e) => {
-                                      markDirty();
-                                      setLegOverrides((prev) => ({
-                                        ...prev,
-                                        [leg.legIndex]: {
-                                          ...prev[leg.legIndex],
-                                          fareDollars: e.target.value,
-                                        },
-                                      }));
-                                    }}
-                                    className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
-                                  />
-                                </div>
-                                <div className="text-[9px] text-[var(--text-muted)] whitespace-nowrap">
-                                  {t('common:flightLine.refFareHint', {
-                                    fare: formatUsdCents(BigInt(leg.referenceFareCents), locale),
+                                {depPrimaryDayBadge && (
+                                  <span className="font-mono text-[9px] font-semibold text-[#FDE68A]">
+                                    {depPrimaryDayBadge}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                data-testid={`fl-leg-dep-local-${String(leg.legIndex)}`}
+                                className="mt-0.5 font-mono text-[9px] leading-tight text-[var(--text-secondary)] whitespace-nowrap"
+                              >
+                                {leg.originIata}{' '}
+                                {formatMinuteOfDayHHMM(leg.depLocalMinuteOfDay)}
+                                {formatDayOffsetBadge(leg.depLocalDayOffset)} ({origOffsetLabel})
+                              </div>
+                              <div
+                                data-testid={`fl-leg-dep-ref-${String(leg.legIndex)}`}
+                                className="font-mono text-[9px] leading-tight text-[var(--text-muted)] whitespace-nowrap"
+                              >
+                                {refAxisShortLabel}{' '}
+                                {formatMinuteOfDayHHMM(leg.depRefMinuteOfDay)}
+                                {formatDayOffsetBadge(leg.depRefDayOffset)}
+                              </div>
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="time"
+                                  data-testid={`fl-leg-arr-${String(leg.legIndex)}`}
+                                  aria-label={`${leg.destinationIata} ${t('common:flightLine.colArr')}`}
+                                  title={t('common:flightLine.stretchedArrivalTooltip', {
+                                    min: formatDurationMinutes(leg.minBlockMinutes),
+                                    maxExtra: leg.maxExtraFlightMinutes,
                                   })}
-                                </div>
-                              </td>
-                              <td className="px-2 py-1.5">
-                                <div className="flex flex-wrap items-center gap-1">
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={selectedAircraftType?.economySeats ?? 999}
-                                    placeholder={t('common:flightLine.uncappedPlaceholder')}
-                                    data-testid={`fl-leg-cap-${String(leg.legIndex)}`}
-                                    value={leg.maxBoardedPassengers ?? ''}
-                                    onChange={(e) => {
-                                      markDirty();
-                                      const raw = e.target.value.trim();
-                                      const parsed =
-                                        raw === '' ? null : Math.max(1, Math.trunc(Number(raw)));
-                                      setLegOverrides((prev) => ({
-                                        ...prev,
-                                        [leg.legIndex]: {
-                                          ...prev[leg.legIndex],
-                                          maxBoardedPassengers: parsed,
-                                        },
-                                      }));
-                                    }}
-                                    className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
-                                  />
-                                  {recommendedCap !== null && recommendedCap > 0 && (
+                                  value={arrInputValue}
+                                  onChange={(e) => {
+                                    handleLegArrChange(leg.legIndex, e.target.value);
+                                  }}
+                                  className="w-[74px] rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]"
+                                />
+                                {arrPrimaryDayBadge && (
+                                  <span className="font-mono text-[9px] font-semibold text-[#FDE68A]">
+                                    {arrPrimaryDayBadge}
+                                  </span>
+                                )}
+                                {leg.extraFlightMinutes > 0 && (
+                                  <span
+                                    data-testid={`fl-leg-extra-badge-${String(leg.legIndex)}`}
+                                    title={t('common:flightLine.constantFuelNote')}
+                                    className="inline-flex items-center gap-0.5 rounded bg-[#0EA5E9]/20 px-1 py-0.5 font-mono text-[9px] font-semibold text-[#7DD3FC] whitespace-nowrap"
+                                  >
+                                    +{String(leg.extraFlightMinutes)}m
                                     <button
                                       type="button"
-                                      data-testid={`fl-auto-cap-${String(leg.legIndex)}`}
+                                      data-testid={`fl-leg-extra-reset-${String(leg.legIndex)}`}
+                                      aria-label={t('common:flightLine.resetExtraFlightMinutes')}
                                       onClick={() => {
-                                        markDirty();
-                                        setLegOverrides((prev) => ({
-                                          ...prev,
-                                          [leg.legIndex]: {
-                                            ...prev[leg.legIndex],
-                                            maxBoardedPassengers: recommendedCap,
-                                          },
-                                        }));
+                                        handleResetLegExtra(leg.legIndex);
                                       }}
-                                      className="rounded bg-[#F59E0B]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#FDE68A] hover:bg-[#F59E0B]/30"
+                                      className="ml-0.5 text-[#BAE6FD] hover:text-white"
                                     >
-                                      {t('common:flightLine.autoCapButton', {
-                                        pax: recommendedCap,
-                                      })}
+                                      ×
                                     </button>
-                                  )}
-                                </div>
-                                {leg.issues[0] && (
-                                  <div className="mt-0.5 text-[10px] text-[#FCA5A5]">
-                                    {leg.issues[0].kind}
-                                  </div>
+                                  </span>
                                 )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Collapsible Apex-Safe Through-Service Fares (3+ stops) */}
-                  {throughOffers.length > 0 && (
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
-                      <button
-                        type="button"
-                        data-testid="fl-through-toggle"
-                        aria-expanded={throughExpanded}
-                        onClick={() => {
-                          setThroughExpanded((prev) => !prev);
-                        }}
-                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]/60"
-                      >
-                        <span>
-                          {throughExpanded ? '▾' : '▸'} {t('common:flightLine.throughFaresHeading')}{' '}
-                          <span className="font-normal text-[var(--text-secondary)]">
-                            ({String(enabledThroughCount)}/{String(throughOffers.length)})
-                          </span>
-                        </span>
-                        {assignedCycleCount === 0 && (
-                          <span className="text-[10px] font-normal text-[#7DD3FC]">
-                            {t('common:flightLine.throughDraftZeroTailsNote')}
-                          </span>
-                        )}
-                      </button>
-
-                      {throughExpanded && (
-                        <div
-                          data-testid="fl-through-offers-section"
-                          className="border-t border-[var(--border-subtle)]/70 p-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2"
-                        >
-                          {throughOffers.map((offer) => (
-                            <div
-                              key={offer.chainKey}
-                              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2 py-1.5 text-xs"
-                            >
-                              <label className="flex items-center gap-1.5 min-w-0">
+                              </div>
+                              <div
+                                data-testid={`fl-leg-arr-local-${String(leg.legIndex)}`}
+                                className="mt-0.5 font-mono text-[9px] leading-tight text-[var(--text-secondary)] whitespace-nowrap"
+                              >
+                                {leg.destinationIata}{' '}
+                                {formatMinuteOfDayHHMM(leg.arrLocalMinuteOfDay)}
+                                {formatDayOffsetBadge(leg.arrLocalDayOffset)} ({destOffsetLabel})
+                              </div>
+                              <div
+                                data-testid={`fl-leg-arr-ref-${String(leg.legIndex)}`}
+                                className="font-mono text-[9px] leading-tight text-[var(--text-muted)] whitespace-nowrap"
+                              >
+                                {refAxisShortLabel}{' '}
+                                {formatMinuteOfDayHHMM(leg.arrRefMinuteOfDay)}
+                                {formatDayOffsetBadge(leg.arrRefDayOffset)}
+                              </div>
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <div className="flex items-center gap-0.5">
                                 <input
-                                  type="checkbox"
-                                  disabled={!offer.detourValid || !offer.dwellValid}
-                                  checked={offer.enabled}
+                                  type="number"
+                                  min={minTurnaround}
+                                  max={2880}
+                                  step={5}
+                                  data-testid={`fl-leg-dwell-${String(leg.legIndex)}`}
+                                  value={leg.dwellAfterArrivalMinutes}
                                   onChange={(e) => {
-                                    markDirty();
-                                    setThroughOverrides((prev) => ({
-                                      ...prev,
-                                      [offer.chainKey]: {
-                                        ...prev[offer.chainKey],
-                                        enabled: e.target.checked,
-                                      },
-                                    }));
+                                    handleDwellChange(leg.legIndex, Number(e.target.value));
                                   }}
+                                  className="w-12 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
                                 />
-                                <div className="min-w-0">
-                                  <div className="truncate font-semibold text-[var(--text-primary)]">
-                                    {offer.originIata} → {offer.destinationIata}{' '}
-                                    <span className="font-normal text-[var(--text-muted)]">
-                                      (
-                                      {t('common:flightLine.viaLabel', {
-                                        via: offer.viaIatas.join('/'),
-                                      })}
-                                      )
-                                    </span>
-                                  </div>
-                                  <div className="text-[10px] text-[var(--text-muted)]">
-                                    {offer.detourRatio.toFixed(2)}×
-                                    {!offer.dwellValid
-                                      ? ` · ${t('common:flightLine.throughTooLongBadge')}`
-                                      : ''}
-                                  </div>
-                                </div>
-                              </label>
-                              <div className="flex items-center gap-0.5 shrink-0">
+                                <span className="text-[9px] text-[var(--text-muted)]">m</span>
+                              </div>
+                              {isIntermediateSameDirection && !leg.throughEligibleAfterLeg && (
+                                <span className="mt-0.5 inline-block rounded bg-[#F59E0B]/15 px-1 py-0.5 text-[9px] font-medium text-[#FDE68A] whitespace-nowrap">
+                                  {t('common:flightLine.throughTooLongBadge')}
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <div className="flex items-center gap-0.5">
                                 <span className="text-[var(--text-muted)]">$</span>
                                 <input
                                   type="number"
                                   min={1}
                                   step={5}
-                                  disabled={!offer.enabled}
-                                  value={offer.fareDollars}
+                                  data-testid={`fl-leg-fare-${String(leg.legIndex)}`}
+                                  value={leg.fareDollars}
                                   onChange={(e) => {
                                     markDirty();
-                                    setThroughOverrides((prev) => ({
+                                    setLegOverrides((prev) => ({
                                       ...prev,
-                                      [offer.chainKey]: {
-                                        ...prev[offer.chainKey],
+                                      [leg.legIndex]: {
+                                        ...prev[leg.legIndex],
                                         fareDollars: e.target.value,
                                       },
                                     }));
                                   }}
-                                  className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-primary)] disabled:opacity-50"
+                                  className="w-14 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
                                 />
                               </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Right Column: Weekday Cycle Ownership + Compatible Tails + Inline 1-Click Buy */}
-                <div className="lg:col-span-5 space-y-2.5">
-                  {/* Weekday Cycle Ownership Strip */}
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
-                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-[11px]">
-                      <span className="font-semibold text-[var(--text-primary)]">
-                        {t('common:flightLine.cycleOwnershipHeading', {
-                          assigned: assignedCycleCount,
-                          total: activeWeekdays.length,
-                        })}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-secondary)]">
-                        {t('common:flightLine.unassignedAllowedHint')}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-7 gap-1">
-                      {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
-                        const isActive = activeWeekdays.includes(dayIdx);
-                        const ownerKey = ownerTailKeyByWeekday[dayIdx] ?? null;
-                        const ownerTail = ownerKey ? tailByKey.get(ownerKey) : null;
-                        return (
-                          <div
-                            key={dayKey}
-                            data-testid={`fl-cycle-slot-${String(dayIdx)}`}
-                            className={`rounded-md border px-1 py-1 text-center text-[10px] ${
-                              !isActive
-                                ? 'border-[var(--border-subtle)]/40 bg-[var(--bg-canvas)]/30 text-[var(--text-muted)] opacity-50'
-                                : ownerTail
-                                  ? 'border-[#3B82F6]/60 bg-[#3B82F6]/15 text-[var(--text-primary)]'
-                                  : 'border-dashed border-[#94A3B8]/60 bg-[#64748B]/12 text-[#CBD5E1]'
-                            }`}
-                          >
-                            <div className="font-semibold">
-                              {t(`common:schedule.weekdays.${dayKey}`)}
-                            </div>
-                            <div className="mt-0.5 truncate text-[9px]">
-                              {!isActive
-                                ? '—'
-                                : ownerTail
-                                  ? ownerTail.label
-                                  : t('common:flightLine.noPlaneShort')}
-                            </div>
-                            {isActive && ownerTail && (
-                              <button
-                                type="button"
-                                data-testid={`fl-unassign-day-${String(dayIdx)}`}
-                                onClick={() => {
-                                  markDirty();
-                                  setOwnerTailKeyByWeekday((prev) => ({
-                                    ...prev,
-                                    [dayIdx]: null,
-                                  }));
-                                }}
-                                className="mt-0.5 text-[9px] text-[#FCA5A5] hover:underline"
-                              >
-                                {t('common:flightLine.unassignShort')}
-                              </button>
-                            )}
-                          </div>
+                              <div className="text-[9px] text-[var(--text-muted)] whitespace-nowrap">
+                                {t('common:flightLine.refFareHint', {
+                                  fare: formatUsdCents(BigInt(leg.referenceFareCents), locale),
+                                })}
+                              </div>
+                            </td>
+                            <td className="px-2 py-1.5 align-top">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={selectedAircraftType?.economySeats ?? 999}
+                                  placeholder={t('common:flightLine.uncappedPlaceholder')}
+                                  data-testid={`fl-leg-cap-${String(leg.legIndex)}`}
+                                  value={leg.maxBoardedPassengers ?? ''}
+                                  onChange={(e) => {
+                                    markDirty();
+                                    const raw = e.target.value.trim();
+                                    const parsed =
+                                      raw === '' ? null : Math.max(1, Math.trunc(Number(raw)));
+                                    setLegOverrides((prev) => ({
+                                      ...prev,
+                                      [leg.legIndex]: {
+                                        ...prev[leg.legIndex],
+                                        maxBoardedPassengers: parsed,
+                                      },
+                                    }));
+                                  }}
+                                  className="w-14 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
+                                />
+                                {recommendedCap !== null && recommendedCap > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid={`fl-auto-cap-${String(leg.legIndex)}`}
+                                    onClick={() => {
+                                      markDirty();
+                                      setLegOverrides((prev) => ({
+                                        ...prev,
+                                        [leg.legIndex]: {
+                                          ...prev[leg.legIndex],
+                                          maxBoardedPassengers: recommendedCap,
+                                        },
+                                      }));
+                                    }}
+                                    className="rounded bg-[#F59E0B]/20 px-1 py-0.5 text-[9px] font-semibold text-[#FDE68A] hover:bg-[#F59E0B]/30"
+                                  >
+                                    {t('common:flightLine.autoCapButton', {
+                                      pax: recommendedCap,
+                                    })}
+                                  </button>
+                                )}
+                              </div>
+                              {leg.issues[0] && (
+                                <div className="mt-0.5 text-[9px] text-[#FCA5A5]">
+                                  {leg.issues[0].kind}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
                         );
                       })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Right Pane: Unified 7-Day Cycle Strip + Independently Scrollable Compatible Tails */}
+              <div
+                data-testid="fl-right-assign-pane"
+                className="lg:col-span-5 flex min-h-0 flex-col gap-1.5 overflow-hidden"
+              >
+                {/* Unified 7-Day Cycle Strip (3 states: Off | Active · No Plane | Active · <tail> with ×) */}
+                <div
+                  data-testid="fl-unified-cycle-strip"
+                  className="shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-1.5"
+                >
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {t('common:flightLine.unifiedCyclesHeading', {
+                        assigned: assignedCycleCount,
+                        total: activeWeekdays.length,
+                      })}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        data-testid="fl-preset-daily"
+                        onClick={() => {
+                          handleApplyWeekdayPreset([0, 1, 2, 3, 4, 5, 6]);
+                        }}
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        {t('common:flightLine.presets.daily')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="fl-preset-weekdays"
+                        onClick={() => {
+                          handleApplyWeekdayPreset([0, 1, 2, 3, 4]);
+                        }}
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        {t('common:flightLine.presets.weekdays')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="fl-preset-mwf"
+                        onClick={() => {
+                          handleApplyWeekdayPreset([0, 2, 4]);
+                        }}
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        {t('common:flightLine.presets.mwf')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="fl-preset-tts"
+                        onClick={() => {
+                          handleApplyWeekdayPreset([1, 3, 5]);
+                        }}
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        {t('common:flightLine.presets.tts')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="fl-preset-off"
+                        onClick={() => {
+                          handleApplyWeekdayPreset([]);
+                        }}
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        {t('common:flightLine.presets.off')}
+                      </button>
                     </div>
                   </div>
-
-                  {/* Compatible Tails at <Base> (<Model>) + Inline 1-Click Buy */}
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="min-w-0 text-[11px] font-semibold text-[var(--text-primary)] truncate">
-                        {t('common:flightLine.compatibleTailsHeading', {
-                          base: baseAirport?.iataCode ?? baseId,
-                          model: selectedAircraftType?.name ?? aircraftTypeId,
-                        })}
-                      </div>
-                      {selectedAircraftType && (
-                        <button
-                          type="button"
-                          data-testid="fl-inline-buy-aircraft-btn"
-                          disabled={
-                            isBuyingInline || isSubmitting || inlineBuyInsufficientCash
-                          }
-                          title={inlineBuyTooltip}
-                          onClick={() => {
-                            void handleInlineBuyAircraft();
-                          }}
-                          className="rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-1 text-[10px] font-semibold text-[var(--text-primary)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+                  <div className="grid grid-cols-7 gap-1">
+                    {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
+                      const isActive = activeWeekdays.includes(dayIdx);
+                      const ownerKey = ownerTailKeyByWeekday[dayIdx] ?? null;
+                      const ownerTail = ownerKey ? tailByKey.get(ownerKey) : null;
+                      const cycleState = !isActive
+                        ? 'off'
+                        : ownerTail
+                          ? 'assigned'
+                          : 'unassigned';
+                      return (
+                        <div
+                          key={dayKey}
+                          data-testid={`fl-cycle-slot-${String(dayIdx)}`}
+                          data-cycle-state={cycleState}
+                          className={`relative flex flex-col items-stretch rounded-md border text-center text-[10px] transition ${
+                            !isActive
+                              ? 'border-[var(--border-subtle)]/40 bg-[var(--bg-canvas)]/35 text-[var(--text-muted)] opacity-60 hover:opacity-90'
+                              : ownerTail
+                                ? 'border-[#3B82F6]/70 bg-[#3B82F6]/15 text-[var(--text-primary)]'
+                                : 'border-dashed border-[#94A3B8]/65 bg-[#64748B]/14 text-[#CBD5E1]'
+                          }`}
                         >
-                          {isBuyingInline
-                            ? t('common:fleet.buying')
-                            : inlineBuyInsufficientCash
-                              ? t('common:fleet.insufficientCashShort')
-                              : t('common:flightLine.inlineBuyButton', {
-                                  model: selectedAircraftType.name,
-                                  price: formatDecimalCentsString(
-                                    selectedAircraftType.purchasePriceCents,
-                                    locale,
-                                  ),
-                                })}
-                        </button>
-                      )}
-                    </div>
+                          <button
+                            type="button"
+                            data-testid={`fl-active-day-${String(dayIdx)}`}
+                            onClick={() => {
+                              handleToggleActiveWeekday(dayIdx);
+                            }}
+                            className="w-full px-1 py-1 text-center focus:outline-none"
+                          >
+                            <div className="font-semibold leading-tight">
+                              {t(`common:schedule.weekdays.${dayKey}`)}
+                            </div>
+                            <div className="mt-0.5 truncate text-[9px] leading-tight">
+                              {!isActive
+                                ? t('common:flightLine.cycleOffShort')
+                                : ownerTail
+                                  ? ownerTail.label.replace(/^AC_/, '')
+                                  : t('common:flightLine.noPlaneShort')}
+                            </div>
+                          </button>
+                          {isActive && ownerTail && (
+                            <button
+                              type="button"
+                              data-testid={`fl-unassign-day-${String(dayIdx)}`}
+                              aria-label={t('common:flightLine.unassignShort')}
+                              title={t('common:flightLine.unassignShort')}
+                              onClick={() => {
+                                markDirty();
+                                setOwnerTailKeyByWeekday((prev) => ({
+                                  ...prev,
+                                  [dayIdx]: null,
+                                }));
+                              }}
+                              className="absolute right-0.5 top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded text-[10px] leading-none text-[#FCA5A5] hover:bg-[#EF4444]/25 hover:text-white"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
 
-                    {compatibleTails.length === 0 ? (
-                      <div
-                        data-testid="fl-no-compatible-tails"
-                        className="rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-3 text-center text-[11px] text-[var(--text-secondary)]"
+                {/* Compatible Tails at <Base> (<Model>) + Inline 1-Click Buy */}
+                <div
+                  data-testid="fl-compatible-tails-pane"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-1.5"
+                >
+                  <div className="mb-1 shrink-0 flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="min-w-0 text-[11px] font-semibold text-[var(--text-primary)] truncate">
+                      {t('common:flightLine.compatibleTailsHeading', {
+                        base: baseAirport?.iataCode ?? baseId,
+                        model: selectedAircraftType?.name ?? aircraftTypeId,
+                      })}
+                    </div>
+                    {selectedAircraftType && (
+                      <button
+                        type="button"
+                        data-testid="fl-inline-buy-aircraft-btn"
+                        disabled={
+                          isBuyingInline || isSubmitting || inlineBuyInsufficientCash
+                        }
+                        title={inlineBuyTooltip}
+                        onClick={() => {
+                          void handleInlineBuyAircraft();
+                        }}
+                        className="rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
                       >
-                        {t('common:flightLine.noCompatibleTailsBody', {
-                          base: baseAirport?.iataCode ?? baseId,
-                          model: selectedAircraftType?.name ?? aircraftTypeId,
-                        })}
-                      </div>
-                    ) : (
-                      <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
+                        {isBuyingInline
+                          ? t('common:fleet.buying')
+                          : inlineBuyInsufficientCash
+                            ? t('common:fleet.insufficientCashShort')
+                            : t('common:flightLine.inlineBuyButton', {
+                                model: selectedAircraftType.name,
+                                price: formatDecimalCentsString(
+                                  selectedAircraftType.purchasePriceCents,
+                                  locale,
+                                ),
+                              })}
+                      </button>
+                    )}
+                  </div>
+
+                  {compatibleTails.length === 0 ? (
+                    <div
+                      data-testid="fl-no-compatible-tails"
+                      className="rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 p-3 text-center text-[11px] text-[var(--text-secondary)]"
+                    >
+                      {t('common:flightLine.noCompatibleTailsBody', {
+                        base: baseAirport?.iataCode ?? baseId,
+                        model: selectedAircraftType?.name ?? aircraftTypeId,
+                      })}
+                    </div>
+                  ) : (
+                    <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
                         {compatibleTails.map((tail) => {
                           const evalRes = feasibilityByTailKey.get(tail.tailKey);
                           const isPinned = pinnedTailKey === tail.tailKey;
@@ -2461,13 +2590,13 @@ export function FlightLineEditorModal({
                                   prev?.tailKey === tail.tailKey ? null : prev,
                                 );
                               }}
-                              className={`rounded-lg border p-2 transition ${
+                              className={`rounded-lg border p-1.5 transition ${
                                 isPinned || hoveredTailKey === tail.tailKey
                                   ? 'border-[var(--accent)] bg-[var(--bg-surface-hover)]/70'
                                   : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60'
                               }`}
                             >
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-1">
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                   <span className="font-mono font-bold text-[var(--text-primary)]">
                                     {tail.label}
@@ -2523,7 +2652,7 @@ export function FlightLineEditorModal({
                               </div>
 
                               {/* Mon..Sun per-cycle assignment buttons */}
-                              <div className="mt-1.5 grid grid-cols-7 gap-1">
+                              <div className="mt-1 grid grid-cols-7 gap-1">
                                 {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
                                   const isActive = activeWeekdays.includes(dayIdx);
                                   const isAssignedHere =
@@ -2636,49 +2765,53 @@ export function FlightLineEditorModal({
                   </div>
                 </div>
               </div>
-
-              {/* BOTTOM FULL-WIDTH LIVE 7-DAY FLIGHT LINE MAIN GANTT */}
-              <MainGanttWithGhost
-                testId="fl-main-gantt"
-                title={t('common:flightLine.mainGanttTitle')}
-                subtitle={
-                  activeGhostTail
-                    ? t('common:flightLine.ghostOverlayActiveSubtitle', {
-                        tail: activeGhostTail.label,
-                      })
-                    : t('common:flightLine.mainGanttSubtitle')
-                }
-                primaryBars={mainGanttPrimaryBars}
-                ghostBars={ghostBars}
-                compact
-                reserveGhostSpace
-                headerRight={
-                  pinnedTailKey ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPinnedTailKey(null);
-                      }}
-                      className="rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)]"
-                    >
-                      {t('common:flightLine.unpinGhostButton', {
-                        tail: tailByKey.get(pinnedTailKey)?.label ?? pinnedTailKey,
-                      })}
-                    </button>
-                  ) : null
-                }
-              />
-            </>
           )}
         </div>
 
-        {/* Pinned Footer: Inline Error / Notice / Forecast Banner + Save Actions */}
-        <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 space-y-2">
+        {/* DOCKED BOTTOM 7-DAY FLIGHT LINE MAIN GANTT (always visible above footer) */}
+        {stop1Valid && (
+          <div data-testid="fl-docked-gantt-region" className="shrink-0 px-3.5 pb-1.5">
+            <MainGanttWithGhost
+              testId="fl-main-gantt"
+              title={`${t('common:flightLine.mainGanttTitle')} · ${refAxisFullLabel}`}
+              subtitle={
+                activeGhostTail
+                  ? t('common:flightLine.ghostOverlayActiveSubtitle', {
+                      tail: activeGhostTail.label,
+                    })
+                  : t('common:flightLine.mainGanttSubtitle')
+              }
+              primaryBars={mainGanttPrimaryBars}
+              ghostBars={ghostBars}
+              compact
+              docked
+              reserveGhostSpace
+              headerRight={
+                pinnedTailKey ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinnedTailKey(null);
+                    }}
+                    className="rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)]"
+                  >
+                    {t('common:flightLine.unpinGhostButton', {
+                      tail: tailByKey.get(pinnedTailKey)?.label ?? pinnedTailKey,
+                    })}
+                  </button>
+                ) : null
+              }
+            />
+          </div>
+        )}
+
+        {/* Pinned Footer: Inline Error / Notice / Forecast Pill + Save Actions */}
+        <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 space-y-1.5">
           {submitError && (
             <div
               data-testid="fl-submit-error"
               role="alert"
-              className="rounded-lg border border-[#EF4444]/60 bg-[#EF4444]/14 px-3 py-1.5 text-xs text-[#FCA5A5]"
+              className="rounded-lg border border-[#EF4444]/60 bg-[#EF4444]/14 px-3 py-1 text-xs text-[#FCA5A5]"
             >
               ✕ {submitError}
             </div>
@@ -2688,52 +2821,14 @@ export function FlightLineEditorModal({
             <div
               data-testid="fl-inline-buy-notice"
               role="status"
-              className="rounded-lg border border-[#10B981]/50 bg-[#10B981]/12 px-3 py-1.5 text-xs text-[#A7F3D0]"
+              className="rounded-lg border border-[#10B981]/50 bg-[#10B981]/12 px-3 py-1 text-xs text-[#A7F3D0]"
             >
               ✓ {inlineBuyNotice}
             </div>
           )}
 
-          {forecastData && compiledPlan && stop1Valid && (
-            <div
-              data-testid="fl-forecast-summary"
-              className={`rounded-lg border px-3 py-1.5 text-[11px] ${
-                forecastData.valid
-                  ? 'border-[#10B981]/50 bg-[#10B981]/10 text-[#A7F3D0]'
-                  : 'border-[#EF4444]/50 bg-[#EF4444]/12 text-[#FCA5A5]'
-              }`}
-            >
-              {forecastData.valid ? (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    ✓{' '}
-                    {t('common:flightLine.forecastValidSummary', {
-                      occurrences: forecastData.occurrences.length,
-                    })}
-                  </span>
-                  <span>
-                    {t('common:flightLine.forecastDemandSummary', {
-                      pax: forecastData.totals.estimatedPassengers,
-                      lf: formatDecimalCentsString(
-                        forecastData.totals.estimatedContributionCents,
-                        locale,
-                      ),
-                    })}
-                  </span>
-                </div>
-              ) : (
-                <div>
-                  ✕{' '}
-                  {forecastData.conflicts
-                    .map((c) => translateApiError(t, c, locale))
-                    .join(' · ')}
-                </div>
-              )}
-            </div>
-          )}
-
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               {editingFlightLine && !confirmDeleteOpen && (
                 <button
                   type="button"
@@ -2742,7 +2837,7 @@ export function FlightLineEditorModal({
                   onClick={() => {
                     setConfirmDeleteOpen(true);
                   }}
-                  className="rounded-lg border border-[#EF4444]/50 px-3 py-1.5 text-xs font-semibold text-[#FCA5A5] hover:bg-[#EF4444]/15 disabled:opacity-45"
+                  className="shrink-0 rounded-lg border border-[#EF4444]/50 px-2.5 py-1 text-xs font-semibold text-[#FCA5A5] hover:bg-[#EF4444]/15 disabled:opacity-45"
                 >
                   {t('common:flightLine.deleteFlightLine')}
                 </button>
@@ -2774,14 +2869,49 @@ export function FlightLineEditorModal({
                   </button>
                 </div>
               )}
+
+              {forecastData && compiledPlan && stop1Valid && (
+                <div
+                  data-testid="fl-forecast-summary"
+                  className={`truncate rounded-md border px-2 py-1 text-[10px] ${
+                    forecastData.valid
+                      ? 'border-[#10B981]/50 bg-[#10B981]/10 text-[#A7F3D0]'
+                      : 'border-[#EF4444]/50 bg-[#EF4444]/12 text-[#FCA5A5]'
+                  }`}
+                >
+                  {forecastData.valid ? (
+                    <span>
+                      ✓{' '}
+                      {t('common:flightLine.forecastValidSummary', {
+                        occurrences: forecastData.occurrences.length,
+                      })}{' '}
+                      ·{' '}
+                      {t('common:flightLine.forecastDemandSummary', {
+                        pax: forecastData.totals.estimatedPassengers,
+                        lf: formatDecimalCentsString(
+                          forecastData.totals.estimatedContributionCents,
+                          locale,
+                        ),
+                      })}
+                    </span>
+                  ) : (
+                    <span>
+                      ✕{' '}
+                      {forecastData.conflicts
+                        .map((c) => translateApiError(t, c, locale))
+                        .join(' · ')}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
                 data-testid="fl-cancel-btn"
                 onClick={onClose}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 {t('common:actions.cancel')}
               </button>
@@ -2792,7 +2922,7 @@ export function FlightLineEditorModal({
                 onClick={() => {
                   void handleSave();
                 }}
-                className="at-accent-btn rounded-lg px-4 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+                className="at-accent-btn rounded-lg px-3.5 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {isSubmitting
                   ? t('common:states.saving')

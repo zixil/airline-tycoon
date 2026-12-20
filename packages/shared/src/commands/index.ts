@@ -15,7 +15,11 @@ import {
   ThroughServiceIdSchema,
   WorldIdSchema,
 } from '../ids/index.js';
-import { MINUTES_PER_DAY, MINUTES_PER_WEEK } from '../units/index.js';
+import {
+  MAX_EXTRA_FLIGHT_MINUTES_CAP,
+  MINUTES_PER_DAY,
+  MINUTES_PER_WEEK,
+} from '../units/index.js';
 
 export const AircraftRefSchema = z.union([
   z.object({ aircraftId: AircraftIdSchema }),
@@ -28,6 +32,7 @@ export const RotationLegTemplateSchema = z.object({
   legId: z.string().trim().min(1).max(64),
   serviceId: ServiceIdSchema,
   dwellAfterArrivalMinutes: z.number().int().min(0).max(MINUTES_PER_WEEK),
+  extraFlightMinutes: z.number().int().min(0).max(MAX_EXTRA_FLIGHT_MINUTES_CAP).optional(),
 });
 
 export type RotationLegTemplate = z.infer<typeof RotationLegTemplateSchema>;
@@ -71,6 +76,11 @@ export const FlightLineTemplateObjectSchema = z.object({
   timeReference: FlightLineTimeReferenceSchema,
   departureMinute: z.number().int().min(0).max(MINUTES_PER_DAY - 1),
   legDwellMinutes: z.array(z.number().int().min(1).max(MINUTES_PER_WEEK)).min(2).max(8),
+  legExtraFlightMinutes: z
+    .array(z.number().int().min(0).max(MAX_EXTRA_FLIGHT_MINUTES_CAP))
+    .min(2)
+    .max(8)
+    .optional(),
   activeWeekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
   legServiceIds: z.array(ServiceIdSchema).min(2).max(8),
   throughDraftFares: z.array(FlightLineThroughDraftFareSchema).max(16).optional(),
@@ -103,6 +113,13 @@ export const FlightLineTemplateSchema = FlightLineTemplateObjectSchema.superRefi
       code: 'custom',
       path: ['legDwellMinutes'],
       message: `FlightLine "${fl.id}" legDwellMinutes length (${String(fl.legDwellMinutes.length)}) must equal ${String(expectedLegs)}`,
+    });
+  }
+  if (fl.legExtraFlightMinutes !== undefined && fl.legExtraFlightMinutes.length !== expectedLegs) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['legExtraFlightMinutes'],
+      message: `FlightLine "${fl.id}" legExtraFlightMinutes length (${String(fl.legExtraFlightMinutes.length)}) must equal ${String(expectedLegs)}`,
     });
   }
   if (fl.legServiceIds.length !== expectedLegs) {

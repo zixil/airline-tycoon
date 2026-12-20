@@ -21,6 +21,8 @@ import {
 import { describe, expect, it } from 'vitest';
 import {
   allocateFlightLineIdentifiers,
+  applyFlightLineLegArrEdit,
+  applyFlightLineLegDepEdit,
   buildCandidateTailGhostLayer,
   buildFlightLineCycleRotation,
   buildFlightLineGhostOverlayOnTail,
@@ -630,5 +632,183 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
     // Today's outbound legs all stay cleanly aligned on lower Sub-Lane 1
     expect(laneById.get('PA101')).toBe(1);
     expect(laneById.get('PA102')).toBe(1);
+  });
+
+  it('P1-1.6c: edits per-leg Dep & Arr independently with dual timezones, cascade toggle, and auto-summed through-fares', () => {
+    const flId = asFlightLineId('FL_01');
+    const svcs = [
+      asServiceId('SVC_FL01_PEK_SHA'),
+      asServiceId('SVC_FL01_SHA_CAN'),
+      asServiceId('SVC_FL01_CAN_SHA'),
+      asServiceId('SVC_FL01_SHA_PEK'),
+    ];
+    const baseTimings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 480, // 08:00 PEK
+      legDwellMinutes: [75, 60, 45, 45],
+      legExtraFlightMinutes: [0, 0, 0, 0],
+      legFlightNumbers: ['PA101', 'PA102', 'PA103', 'PA104'],
+      legServiceIds: svcs,
+      existingServices: [],
+      legOverrides: {
+        0: { fareDollars: '150' },
+        1: { fareDollars: '180' },
+        2: { fareDollars: '190' },
+        3: { fareDollars: '160' },
+      },
+    });
+    const leg0 = baseTimings.legs[0];
+    const leg1 = baseTimings.legs[1];
+    expect(leg0).toBeDefined();
+    expect(leg1).toBeDefined();
+    if (!leg0 || !leg1) return;
+
+    // 1. Editing Leg 1 Dep shifts Flight Line departureMinute
+    const dep0Res = applyFlightLineLegDepEdit({
+      legIndex: 0,
+      targetMinuteOfDay: 540, // 09:00
+      inputTimeMode: 'airport_local',
+      timeReference: 'base_local',
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      departureMinute: 480,
+      legDwellMinutes: [75, 60, 45, 45],
+      legs: baseTimings.legs,
+      minTurnaroundMinutes: NB_TYPE.turnaroundMinutes,
+      cascadeDwells: true,
+    });
+    expect(dep0Res.departureMinute).toBe(540);
+    expect(dep0Res.legDwellMinutes).toEqual([75, 60, 45, 45]);
+
+    // 2. Editing Leg 2 Dep adjusts preceding turnaround dwell (clamped to >= minTurnaroundMinutes)
+    const dep1EarlierRes = applyFlightLineLegDepEdit({
+      legIndex: 1,
+      targetMinuteOfDay: leg1.depLocalMinuteOfDay - 60, // tries to drop 75m dwell -> 15m -> clamped to 45m
+      inputTimeMode: 'airport_local',
+      timeReference: 'base_local',
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      departureMinute: 480,
+      legDwellMinutes: [75, 60, 45, 45],
+      legs: baseTimings.legs,
+      minTurnaroundMinutes: NB_TYPE.turnaroundMinutes,
+      cascadeDwells: true,
+    });
+    expect(dep1EarlierRes.departureMinute).toBe(480);
+    expect(dep1EarlierRes.legDwellMinutes[0]).toBe(45);
+
+    // 3. Editing Leg 1 Arr with cascadeDwells=OFF stretches extraFlightMinutes & absorbs slack from legDwellMinutes[0]
+    const arr0AbsorbRes = applyFlightLineLegArrEdit({
+      legIndex: 0,
+      targetMinuteOfDay: leg0.arrLocalMinuteOfDay + 20,
+      inputTimeMode: 'airport_local',
+      legExtraFlightMinutes: [0, 0, 0, 0],
+      legDwellMinutes: [75, 60, 45, 45],
+      legs: baseTimings.legs,
+      minTurnaroundMinutes: NB_TYPE.turnaroundMinutes,
+      cascadeDwells: false,
+    });
+    expect(arr0AbsorbRes.legExtraFlightMinutes[0]).toBe(20);
+    expect(arr0AbsorbRes.legDwellMinutes[0]).toBe(55); // 75 - 20 = 55 >= 45m turnaround -> Leg 2 dep stays fixed!
+
+    // 4. Editing Leg 1 Arr with cascadeDwells=ON keeps dwell unchanged (shifting downstream legs) and clamps to maxExtraFlightMinutes
+    const arr0CascadeRes = applyFlightLineLegArrEdit({
+      legIndex: 0,
+      targetMinuteOfDay: leg0.arrLocalMinuteOfDay + 200,
+      inputTimeMode: 'airport_local',
+      legExtraFlightMinutes: [0, 0, 0, 0],
+      legDwellMinutes: [75, 60, 45, 45],
+      legs: baseTimings.legs,
+      minTurnaroundMinutes: NB_TYPE.turnaroundMinutes,
+      cascadeDwells: true,
+    });
+    expect(arr0CascadeRes.legExtraFlightMinutes[0]).toBe(leg0.maxExtraFlightMinutes);
+    expect(arr0CascadeRes.legDwellMinutes[0]).toBe(75);
+
+    // 5. Dual timezones on cross-timezone PEK (UTC+08:00) -> JFK (UTC-05:00)
+    const lhTimings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, JFK.id],
+      aircraftType: WB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 600, // 10:00 PEK = 02:00 UTC
+      legDwellMinutes: [90, 90],
+      legExtraFlightMinutes: [15, 0],
+      legFlightNumbers: ['PA501', 'PA502'],
+      legServiceIds: [asServiceId('SVC_PJ'), asServiceId('SVC_JP')],
+      existingServices: [],
+    });
+    const pj = lhTimings.legs[0];
+    expect(pj).toBeDefined();
+    if (!pj) return;
+    expect(pj.extraFlightMinutes).toBe(15);
+    expect(pj.blockMinutes).toBe(pj.minBlockMinutes + 15);
+    expect(pj.originUtcOffsetMinutes).toBe(480);
+    expect(pj.destinationUtcOffsetMinutes).toBe(-300);
+    // Ref Axis (PEK +480m) vs Airport Local (JFK -300m) differ by exactly 13 hours (780m)
+    const refArrTotal = pj.arrRefDayOffset * 1440 + pj.arrRefMinuteOfDay;
+    const localArrTotal = pj.arrLocalDayOffset * 1440 + pj.arrLocalMinuteOfDay;
+    expect(refArrTotal - localArrTotal).toBe(780);
+
+    // 6. Auto-summed through-fares: outbound = $150 + $180 = $330 (33000c); inbound = $190 + $160 = $350 (35000c)
+    const throughOffers = deriveApexSafeThroughCandidates({
+      flightLineId: flId,
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      legs: baseTimings.legs,
+      existingThroughServices: [],
+      airportById: AIRPORT_BY_ID,
+    });
+    expect(throughOffers.find((o) => o.direction === 'outbound')?.fareCents).toBe(33_000);
+    expect(throughOffers.find((o) => o.direction === 'inbound')?.fareCents).toBe(35_000);
+
+    const tail = makeTail({ aircraftId: asAircraftId('AC_0001') });
+    const compiled = compileFlightLineSubmissionPlan({
+      flightLine: {
+        id: flId,
+        flightNumberPrefix: 'PA100',
+        legFlightNumbers: ['PA101', 'PA102', 'PA103', 'PA104'],
+        baseId: PEK.id,
+        stopAirportIds: [PEK.id, SHA.id, CAN.id],
+        aircraftTypeId: NB_TYPE.id,
+        timeReference: 'base_local',
+        departureMinute: 480,
+        legDwellMinutes: [75, 60, 45, 45],
+        legExtraFlightMinutes: [20, 0, 0, 0],
+        activeWeekdays: [0],
+        legServiceIds: svcs,
+        throughDraftFares: [],
+      },
+      previousFlightLine: null,
+      legs: baseTimings.legs,
+      throughOffers,
+      allTails: [tail],
+      ownerTailKeyByWeekday: { 0: tail.tailKey },
+      pendingPlans: [],
+      existingThroughServices: [],
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      nextBoundaryMinute: 10_080,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 1,
+      batchTag: 'p116c',
+    });
+    const cmds = compiled.trailingBatch?.commands ?? [];
+    const thruCmds = cmds.filter((c) => c.command.kind === 'UpsertThroughService');
+    expect(thruCmds).toHaveLength(2);
+    expect(
+      thruCmds
+        .map((c) => (c.command.kind === 'UpsertThroughService' ? c.command.fareCents : 0))
+        .sort((a, b) => a - b),
+    ).toEqual([33_000, 35_000]);
+    const schedCmd = cmds.find((c) => c.command.kind === 'SetAircraftSchedule');
+    expect(
+      schedCmd?.command.kind === 'SetAircraftSchedule' &&
+        schedCmd.command.revision.rotations[0]?.legs[0]?.extraFlightMinutes,
+    ).toBe(20);
+    expect(
+      schedCmd?.command.kind === 'SetAircraftSchedule' &&
+        schedCmd.command.revision.rotations[0]?.legs[1]?.extraFlightMinutes,
+    ).toBeUndefined();
   });
 });

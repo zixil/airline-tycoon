@@ -19,6 +19,8 @@ import {
   type PlannedAircraftView,
   type PublicAirportView,
   type RoutePairDetailResponse,
+  type RouteServiceView,
+  type RouteThroughServiceView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -224,6 +226,8 @@ function mockBaseApis(overrides?: {
   pendingPlans?: readonly PendingPlanSummaryView[];
   flightLines?: readonly FlightLineView[];
   plannedFlightLines?: readonly FlightLineView[];
+  services?: readonly RouteServiceView[];
+  throughServices?: readonly RouteThroughServiceView[];
 }) {
   vi.spyOn(apiClient, 'listAirports').mockResolvedValue({
     stateVersion: 1,
@@ -247,27 +251,29 @@ function mockBaseApis(overrides?: {
     total: 2,
     page: 1,
     pageSize: 200,
-    services: [
-      {
-        id: asServiceId('SVC_FL01_HKG_JFK'),
-        airlineId: WORLD.playerAirlineId,
-        originId: HKG.id,
-        destinationId: JFK.id,
-        fareCents: '125000',
-        lifecycle: 'active',
-        discontinueEffectiveMinute: null,
-      },
-      {
-        id: asServiceId('SVC_FL01_JFK_HKG'),
-        airlineId: WORLD.playerAirlineId,
-        originId: JFK.id,
-        destinationId: HKG.id,
-        fareCents: '125000',
-        lifecycle: 'active',
-        discontinueEffectiveMinute: null,
-      },
-    ],
-    throughServices: [],
+    services: overrides?.services
+      ? [...overrides.services]
+      : [
+          {
+            id: asServiceId('SVC_FL01_HKG_JFK'),
+            airlineId: WORLD.playerAirlineId,
+            originId: HKG.id,
+            destinationId: JFK.id,
+            fareCents: '125000',
+            lifecycle: 'active',
+            discontinueEffectiveMinute: null,
+          },
+          {
+            id: asServiceId('SVC_FL01_JFK_HKG'),
+            airlineId: WORLD.playerAirlineId,
+            originId: JFK.id,
+            destinationId: HKG.id,
+            fareCents: '125000',
+            lifecycle: 'active',
+            discontinueEffectiveMinute: null,
+          },
+        ],
+    throughServices: [...(overrides?.throughServices ?? [])],
     occurrences: [],
     flightLines: [...(overrides?.flightLines ?? [SAMPLE_FL])],
   });
@@ -451,7 +457,9 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       );
       expect(screen.getByTestId('fl-single-page-body')).toBeTruthy();
       expect(screen.queryByTestId('fl-step-tab-1')).toBeNull();
-      expect(screen.getByTestId('fl-long-haul-notice')).toBeTruthy();
+      expect(screen.queryByTestId('fl-long-haul-notice')).toBeNull();
+      expect(screen.getByTestId('fl-docked-gantt-region')).toBeTruthy();
+      expect(screen.getByTestId('fl-unified-cycle-strip')).toBeTruthy();
       expect(screen.getByTestId('fl-candidate-tail-AC_0001')).toBeTruthy();
       expect(screen.getByTestId(`fl-candidate-tail-planned:${plannedWb2.planningKey}`)).toBeTruthy();
       expect(screen.getByTestId('fl-main-gantt')).toBeTruthy();
@@ -1253,5 +1261,300 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       expect(forecastCalls).toHaveLength(2);
     });
     expect(forecastCalls[1]?.expectedQueueRevision).toBe(3);
+  });
+
+  it('P1-1.6c: renders docked single-viewport console, independent per-leg Dep/Arr with dual timezones & extraFlightMinutes, unified 7-day cycle strip (3 states + 5 presets), and read-only auto-summed through-fares', async () => {
+    const fl3Stop: FlightLineView = {
+      id: asFlightLineId('FL_3S'),
+      airlineId: WORLD.playerAirlineId,
+      flightNumberPrefix: 'PH200',
+      legFlightNumbers: ['PH201', 'PH202', 'PH203', 'PH204'],
+      baseId: HKG.id,
+      stopAirportIds: [HKG.id, TPE.id, JFK.id],
+      aircraftTypeId: WB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 600, // 10:00 HKG (UTC+08:00)
+      legDwellMinutes: [120, 90, 90, 90],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [
+        asServiceId('SVC_3S_1'),
+        asServiceId('SVC_3S_2'),
+        asServiceId('SVC_3S_3'),
+        asServiceId('SVC_3S_4'),
+      ],
+      throughDraftFares: [],
+    };
+    const services3Stop: RouteServiceView[] = [
+      {
+        id: asServiceId('SVC_3S_1'),
+        airlineId: WORLD.playerAirlineId,
+        originId: HKG.id,
+        destinationId: TPE.id,
+        fareCents: '20000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+      {
+        id: asServiceId('SVC_3S_2'),
+        airlineId: WORLD.playerAirlineId,
+        originId: TPE.id,
+        destinationId: JFK.id,
+        fareCents: '90000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+      {
+        id: asServiceId('SVC_3S_3'),
+        airlineId: WORLD.playerAirlineId,
+        originId: JFK.id,
+        destinationId: TPE.id,
+        fareCents: '88000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+      {
+        id: asServiceId('SVC_3S_4'),
+        airlineId: WORLD.playerAirlineId,
+        originId: TPE.id,
+        destinationId: HKG.id,
+        fareCents: '21000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+    ];
+    mockBaseApis({
+      flightLines: [fl3Stop],
+      services: services3Stop,
+      throughServices: [],
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: fl3Stop.id }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Docked console layout + removed redundant cards (no Outbound Departure card, no manual Through Fares, no Long-Haul callout)
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-console-root')).toBeTruthy();
+      expect(screen.getByTestId('fl-top-bar')).toBeTruthy();
+      expect(screen.getByTestId('fl-left-legs-pane')).toBeTruthy();
+      expect(screen.getByTestId('fl-right-assign-pane')).toBeTruthy();
+      expect(screen.getByTestId('fl-docked-gantt-region')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('fl-departure-time-input')).toBeNull();
+    expect(screen.queryByTestId('fl-through-toggle')).toBeNull();
+    expect(screen.queryByTestId('fl-through-offers-section')).toBeNull();
+    expect(screen.queryByTestId('fl-long-haul-notice')).toBeNull();
+    // Docked Gantt lives outside the middle scrollable workspace
+    expect(
+      screen.getByTestId('fl-single-page-body').contains(screen.getByTestId('fl-docked-gantt-region')),
+    ).toBe(false);
+
+    // 2. Dual-timezone readouts on cross-timezone TPE (UTC+08:00) -> JFK (UTC-05:00) leg
+    expect(screen.getByTestId('fl-leg-arr-local-1').textContent).toContain('JFK');
+    expect(screen.getByTestId('fl-leg-arr-local-1').textContent).toContain('UTC-05:00');
+    expect(screen.getByTestId('fl-leg-arr-ref-1').textContent).toContain('HKG');
+    // Switching input timezone toggle between Airport Local and Ref Axis changes input value on JFK arrival
+    const jfkArrInput = screen.getByTestId<HTMLInputElement>('fl-leg-arr-1');
+    const jfkLocalVal = jfkArrInput.value;
+    fireEvent.click(screen.getByTestId('fl-input-tz-ref'));
+    expect(jfkArrInput.value).not.toBe(jfkLocalVal);
+    fireEvent.click(screen.getByTestId('fl-input-tz-local'));
+    expect(jfkArrInput.value).toBe(jfkLocalVal);
+
+    // 3. Independent Arr edit stretches extraFlightMinutes & absorbs slack when Cascade is OFF
+    fireEvent.click(screen.getByTestId('fl-cascade-dwells-toggle')); // OFF
+    const leg0ArrInput = screen.getByTestId<HTMLInputElement>('fl-leg-arr-0');
+    const [h0Str, m0Str] = leg0ArrInput.value.split(':');
+    const plus20Total = (Number(h0Str) * 60 + Number(m0Str) + 20) % 1440;
+    const plus20Val = `${String(Math.floor(plus20Total / 60)).padStart(2, '0')}:${String(plus20Total % 60).padStart(2, '0')}`;
+    fireEvent.change(leg0ArrInput, { target: { value: plus20Val } });
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-leg-extra-badge-0').textContent).toContain('+20m');
+    });
+    // Dwell 0 absorbed 20m (120 -> 100 >= 90m turnaround)
+    expect(screen.getByTestId<HTMLInputElement>('fl-leg-dwell-0').value).toBe('100');
+    // Resetting stretched arrival restores dwell & removes badge
+    fireEvent.click(screen.getByTestId('fl-leg-extra-reset-0'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('fl-leg-extra-badge-0')).toBeNull();
+    });
+    expect(screen.getByTestId<HTMLInputElement>('fl-leg-dwell-0').value).toBe('120');
+
+    // 4. Unified 7-day cycle strip: TTS preset, Off preset, and 3 states (Off -> Active No Plane -> Active Tail -> × Unassign)
+    fireEvent.click(screen.getByTestId('fl-preset-tts'));
+    expect(screen.getByTestId('fl-cycle-slot-0').getAttribute('data-cycle-state')).toBe('off');
+    expect(screen.getByTestId('fl-cycle-slot-1').getAttribute('data-cycle-state')).toBe('unassigned');
+    expect(screen.getByTestId('fl-cycle-slot-3').getAttribute('data-cycle-state')).toBe('unassigned');
+    expect(screen.getByTestId('fl-cycle-slot-5').getAttribute('data-cycle-state')).toBe('unassigned');
+
+    fireEvent.click(screen.getByTestId('fl-preset-off'));
+    expect(screen.getByTestId('fl-cycle-slot-1').getAttribute('data-cycle-state')).toBe('off');
+    expect(screen.getByTestId<HTMLButtonElement>('fl-save-btn').disabled).toBe(true);
+
+    // Activate Mon (Off -> Active · No Plane), assign AC_0001 (Active · <tail>), then click × to unassign
+    fireEvent.click(screen.getByTestId('fl-active-day-0'));
+    expect(screen.getByTestId('fl-cycle-slot-0').getAttribute('data-cycle-state')).toBe('unassigned');
+    fireEvent.click(screen.getByTestId('fl-assign-day-AC_0001-0'));
+    expect(screen.getByTestId('fl-cycle-slot-0').getAttribute('data-cycle-state')).toBe('assigned');
+    fireEvent.click(screen.getByTestId('fl-unassign-day-0'));
+    expect(screen.getByTestId('fl-cycle-slot-0').getAttribute('data-cycle-state')).toBe('unassigned');
+
+    unmount();
+
+    // 5. RoutesPortfolioScreen displays compact read-only auto-summed through-fares ($200 + $900 = $1,100)
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <RoutesPortfolioScreen world={WORLD} locale="en" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('routes-through-summary')).toBeTruthy();
+    });
+    expect(screen.getByTestId('routes-through-row-THRU_FL3S_HKG_TPE_JFK').textContent).toContain(
+      '$1,100',
+    );
+    expect(screen.getByTestId('routes-through-row-THRU_FL3S_JFK_TPE_HKG').textContent).toContain(
+      '$1,090',
+    );
+  });
+
+  it('P1-1.6d: keeps every ghost bar unclipped with >= 2px bottom clearance inside border-box weekday rows across docked/compact/regular/multi-lane modes and 0px Δheight on hover', async () => {
+    const { i18n } = await makeTestWrapper();
+    const primaryBars = [
+      {
+        id: 'p-mon-1',
+        dayIndex: 0,
+        startMinOfDay: 480,
+        endMinOfDay: 720,
+        label: 'AT101 WST→PAC',
+        style: 'assigned' as const,
+        laneGroup: 10,
+      },
+      {
+        id: 'p-mon-carry',
+        dayIndex: 0,
+        startMinOfDay: 0,
+        endMinOfDay: 600,
+        label: 'AT102 PAC→WST',
+        style: 'assigned' as const,
+        laneGroup: 9,
+      },
+    ];
+    const ghostBars: readonly MainGanttGhostBar[] = [
+      {
+        id: 'g-flight',
+        dayIndex: 0,
+        startMinOfDay: 120,
+        endMinOfDay: 420,
+        kind: 'ghost_flight',
+        label: 'WST→TXH',
+      },
+      {
+        id: 'g-maint',
+        dayIndex: 0,
+        startMinOfDay: 780,
+        endMinOfDay: 1200,
+        kind: 'ghost_maintenance',
+        label: '420m',
+      },
+      {
+        id: 'g-frozen-overlap',
+        dayIndex: 0,
+        startMinOfDay: 180,
+        endMinOfDay: 360,
+        kind: 'ghost_frozen',
+        label: 'Frozen WST→PAC',
+      },
+    ];
+
+    const assertGeometry = (
+      modeLabel: string,
+      props: { readonly compact?: boolean; readonly docked?: boolean; readonly reserveGhostSpace?: boolean },
+    ) => {
+      const { rerender, unmount } = render(
+        <I18nextProvider i18n={i18n}>
+          <MainGanttWithGhost
+            testId={`gantt-p116d-${modeLabel}`}
+            title="Test Gantt"
+            subtitle="Idle"
+            primaryBars={primaryBars}
+            ghostBars={[]}
+            {...props}
+          />
+        </I18nextProvider>,
+      );
+
+      const idleHeights = Array.from({ length: 7 }, (_, d) =>
+        Number(screen.getByTestId(`gantt-p116d-${modeLabel}-day-${String(d)}`).getAttribute('data-row-height')),
+      );
+
+      rerender(
+        <I18nextProvider i18n={i18n}>
+          <MainGanttWithGhost
+            testId={`gantt-p116d-${modeLabel}`}
+            title="Test Gantt"
+            subtitle="Ghost active"
+            primaryBars={primaryBars}
+            ghostBars={ghostBars}
+            {...props}
+          />
+        </I18nextProvider>,
+      );
+
+      for (let d = 0; d < 7; d += 1) {
+        const dayTrack = screen.getByTestId(`gantt-p116d-${modeLabel}-day-track-${String(d)}`);
+        const outerRowHeightPx = Number.parseFloat(dayTrack.style.height);
+        // Under border-box, outer border (1px top + 1px bottom) consumes 2px from dayTrack.style.height
+        const innerClientHeightPx = outerRowHeightPx - 2;
+        expect(Number(dayTrack.getAttribute('data-inner-height'))).toBe(innerClientHeightPx);
+
+        if (props.reserveGhostSpace) {
+          expect(outerRowHeightPx).toBe(idleHeights[d]);
+        }
+
+        const ghostTrack = screen.queryByTestId(`gantt-p116d-${modeLabel}-ghost-track-${String(d)}`);
+        if (!ghostTrack) continue;
+
+        const ghostTrackTop = Number.parseFloat(ghostTrack.style.top);
+        const ghostTrackHeight = Number.parseFloat(ghostTrack.style.height);
+        expect(ghostTrackTop + ghostTrackHeight).toBeLessThanOrEqual(innerClientHeightPx);
+
+        const bars = Array.from(
+          ghostTrack.querySelectorAll<HTMLElement>('[data-testid*="-ghost-ghost_"]'),
+        );
+        for (const bar of bars) {
+          const barTopInGhost = Number.parseFloat(bar.style.top);
+          const barHeight = Number.parseFloat(bar.style.height);
+          expect(barHeight).toBeGreaterThanOrEqual(14);
+          // 1px dashed border-t on ghostTrack + barTopInGhost + barHeight inside outer day-track inner box
+          const barBottomInRowInner = ghostTrackTop + 1 + barTopInGhost + barHeight;
+          expect(barBottomInRowInner).toBeLessThanOrEqual(innerClientHeightPx - 2);
+          // Also >= 2px bottom clearance inside ghostTrack's own inner client height (ghostTrackHeight - 1)
+          expect(barTopInGhost + barHeight).toBeLessThanOrEqual(ghostTrackHeight - 1 - 2);
+        }
+      }
+
+      unmount();
+    };
+
+    assertGeometry('docked', { compact: true, docked: true, reserveGhostSpace: true });
+    assertGeometry('compact', { compact: true, docked: false, reserveGhostSpace: true });
+    assertGeometry('regular', { compact: false, docked: false, reserveGhostSpace: true });
+    assertGeometry('compact-multilane', { compact: true, docked: false, reserveGhostSpace: false });
   });
 });

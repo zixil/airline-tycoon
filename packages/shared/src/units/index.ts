@@ -383,3 +383,16 @@ export function compareCodepoint(a: string, b: string): number {
   if (a === b) return 0;
   return a < b ? -1 : 1;
 }
+
+export const MAX_EXTRA_FLIGHT_MINUTES_CAP = 120;
+
+/**
+ * Deterministic maximum stretched arrival padding (`extraFlightMinutes`) permitted for a leg
+ * with minimum cruise block time `minBlockMinutes`:
+ * `min(120, max(25, round(0.18 * minBlockMinutes) + 15))` using exact integer half-up arithmetic.
+ */
+export function computeMaxExtraFlightMinutes(minBlockMinutes: number): number {
+  const safeMin = Math.max(1, Math.trunc(minBlockMinutes));
+  const scaled = Number(divRoundHalfAwayFromZero(BigInt(safeMin) * 18n, 100n)) + 15;
+  return Math.min(MAX_EXTRA_FLIGHT_MINUTES_CAP, Math.max(25, scaled));
+}

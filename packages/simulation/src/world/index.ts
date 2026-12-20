@@ -101,6 +101,7 @@ export interface FlightLineState {
   readonly timeReference: FlightLineTimeReference;
   readonly departureMinute: number;
   readonly legDwellMinutes: readonly number[];
+  readonly legExtraFlightMinutes?: readonly number[];
   readonly activeWeekdays: readonly number[];
   readonly legServiceIds: readonly ServiceId[];
   readonly throughDraftFares: readonly FlightLineThroughDraftFare[];

@@ -463,6 +463,7 @@ export function RouteEditorScreen({
         timeReference: fl.timeReference,
         departureMinute: fl.departureMinute,
         legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
         legFlightNumbers: fl.legFlightNumbers,
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,
@@ -591,6 +592,7 @@ export function RouteEditorScreen({
         departureMinuteOfWeek: depUtc,
         legServiceIds: fl.legServiceIds,
         legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
       });
       updateSelectedTailRotations([...selectedTail.rotations, added]);
     }
@@ -636,6 +638,7 @@ export function RouteEditorScreen({
         }),
         legServiceIds: fl.legServiceIds,
         legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
       }),
     );
     updateSelectedTailRotations([...selectedTail.rotations, ...addedRots]);
@@ -680,6 +683,7 @@ export function RouteEditorScreen({
         timeReference: fl.timeReference,
         departureMinute: fl.departureMinute,
         legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
         legFlightNumbers: fl.legFlightNumbers,
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,

@@ -29,6 +29,8 @@ export interface GameDialogProps {
   readonly ariaLabel?: string;
   readonly testId: string;
   readonly maxWidthClass?: string;
+  readonly panelHeightClass?: string;
+  readonly overlayPaddingClass?: string;
   readonly borderClass?: string;
   readonly verticalAlign?: 'center' | 'top';
   readonly dismissible?: boolean;
@@ -55,6 +57,8 @@ export function GameDialog({
   ariaLabel,
   testId,
   maxWidthClass = 'max-w-lg',
+  panelHeightClass = 'max-h-[88dvh]',
+  overlayPaddingClass,
   borderClass = 'border-[var(--border-subtle)]',
   verticalAlign = 'center',
   dismissible = true,
@@ -173,7 +177,7 @@ export function GameDialog({
         className="pointer-events-none invisible fixed inset-0 z-0 opacity-0"
       >
         <div
-          className={`flex max-h-[88dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border ${borderClass} bg-[var(--bg-surface-elevated)]`}
+          className={`flex ${panelHeightClass} w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border ${borderClass} bg-[var(--bg-surface-elevated)]`}
         >
           {children}
         </div>
@@ -200,13 +204,14 @@ export function GameDialog({
         }
       }}
       className={`fixed inset-0 z-50 flex justify-center bg-black/70 ${
-        verticalAlign === 'top' ? 'items-start px-4 pb-4 pt-6' : 'items-center p-4'
+        overlayPaddingClass ??
+        (verticalAlign === 'top' ? 'items-start px-4 pb-4 pt-6' : 'items-center p-4')
       }`}
     >
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`flex max-h-[88dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border ${borderClass} bg-[var(--bg-surface-elevated)] shadow-2xl focus:outline-none`}
+        className={`flex ${panelHeightClass} w-full ${maxWidthClass} flex-col overflow-hidden rounded-xl border ${borderClass} bg-[var(--bg-surface-elevated)] shadow-2xl focus:outline-none`}
       >
         {children}
       </div>

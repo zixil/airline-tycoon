@@ -3,6 +3,7 @@ import {
   asOccurrenceId,
   asSimMinute,
   compareCodepoint,
+  computeMaxExtraFlightMinutes,
   floorDiv,
   floorMod,
   resolveEffectiveLegSeatCapacity,
@@ -263,7 +264,32 @@ export function validateCircularScheduleRevision(params: {
         };
       }
 
-      const blockMinutes = feasibility.value.blockMinutes;
+      const minBlockMinutes = feasibility.value.blockMinutes;
+      const maxExtraMinutes = computeMaxExtraFlightMinutes(minBlockMinutes);
+      const extraFlightMinutes = leg.extraFlightMinutes ?? 0;
+      if (
+        !Number.isSafeInteger(extraFlightMinutes) ||
+        extraFlightMinutes < 0 ||
+        extraFlightMinutes > maxExtraMinutes
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Leg "${leg.legId}" extraFlightMinutes (${String(extraFlightMinutes)}m) must be in [0, ${String(maxExtraMinutes)}m] for min block ${String(minBlockMinutes)}m`,
+            details: {
+              reason: 'EXTRA_FLIGHT_MINUTES_OUT_OF_RANGE',
+              rotationId: rot.rotationId,
+              legId: leg.legId,
+              extraFlightMinutes,
+              maxExtraMinutes,
+              minBlockMinutes,
+            },
+          },
+        };
+      }
+
+      const blockMinutes = minBlockMinutes + extraFlightMinutes;
       const departureOffsetMinutes = offsetMinutes;
       const arrivalOffsetMinutes = departureOffsetMinutes + blockMinutes;
       offsetMinutes = arrivalOffsetMinutes + leg.dwellAfterArrivalMinutes;
@@ -553,7 +579,9 @@ function materializeSingleRotationInstance(params: {
     const distance = catalog.getPairDistanceMeters(service.originId, service.destinationId);
     const num = BigInt(distance) * 60n;
     const den = BigInt(aircraftType.cruiseKmh) * 1_000n;
-    const blockMinutes = Number((num + den - 1n) / den + 20n);
+    const minBlockMinutes = Number((num + den - 1n) / den + 20n);
+    const extraFlightMinutes = leg.extraFlightMinutes ?? 0;
+    const blockMinutes = minBlockMinutes + extraFlightMinutes;
     const depMinute = cursor;
     const arrMinute = depMinute + blockMinutes;
     cursor = arrMinute + leg.dwellAfterArrivalMinutes;
