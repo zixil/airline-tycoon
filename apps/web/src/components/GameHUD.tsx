@@ -83,6 +83,36 @@ export function GameHUD({
       ? baseIataList.join(', ')
       : `${baseIataList.slice(0, 2).join(', ')} +${String(baseIataList.length - 2)}`;
 
+  const pendingBaseBadgeText = useMemo(() => {
+    const ownedSet = new Set<string>(ownedBaseIds);
+    const tokens: string[] = [];
+    const seen = new Set<string>();
+    for (const change of world.pendingBaseChanges) {
+      const code = iataByAirportId.get(change.airportId) ?? change.airportId;
+      const prefix = change.kind === 'EstablishBase' ? '+' : '-';
+      const token = `${prefix}${code}`;
+      if (!seen.has(token)) {
+        seen.add(token);
+        tokens.push(token);
+      }
+    }
+    for (const plannedId of planProjection?.plannedOperatingBaseIds ?? []) {
+      if (ownedSet.has(plannedId)) continue;
+      const code = iataByAirportId.get(plannedId) ?? plannedId;
+      const token = `+${code}`;
+      if (!seen.has(token)) {
+        seen.add(token);
+        tokens.push(token);
+      }
+    }
+    return tokens.join(', ');
+  }, [
+    iataByAirportId,
+    ownedBaseIds,
+    planProjection?.plannedOperatingBaseIds,
+    world.pendingBaseChanges,
+  ]);
+
   const pendingPlanCount =
     planProjection?.pendingPlans.length ??
     world.recentBatches.filter(
@@ -181,12 +211,12 @@ export function GameHUD({
             <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
               {baseSummaryText}
             </span>
-            {world.pendingBaseChanges.length > 0 && (
+            {pendingBaseBadgeText.length > 0 && (
               <span
                 data-testid="hud-pending-bases-badge"
-                className="rounded-[4px] border border-[var(--status-warning)]/50 bg-[var(--status-warning)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#EDD49F] tabular-nums"
+                className="rounded-[4px] border border-[#EAB308]/60 bg-[#EAB308]/18 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FDE047] tabular-nums"
               >
-                {t('hud.pendingBaseChangesCue', { count: world.pendingBaseChanges.length })}
+                {pendingBaseBadgeText}
               </span>
             )}
           </button>

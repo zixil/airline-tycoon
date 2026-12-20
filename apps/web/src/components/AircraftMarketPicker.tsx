@@ -1,4 +1,4 @@
-import { type AircraftTypeFixture } from '@airline-tycoon/shared';
+import { type AircraftTypeFixture, type PublicAirportView } from '@airline-tycoon/shared';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -11,11 +11,13 @@ import {
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   AIRCRAFT_MARKET_CATEGORIES,
+  checkBaseAirportAircraftCompatibility,
   filterAircraftCatalog,
   hasExtendedAircraftCatalogMetadata,
   type AircraftMarketCategoryFilter,
   type AircraftMarketEraFilter,
 } from '../screens/aircraftPhysicsUi.js';
+import { AviationGlyphSvg, AviationStatusIcon } from './AviationStatusIcon.js';
 import { StatusBadge } from './UiPrimitives.js';
 
 export interface AircraftMarketPickerProps {
@@ -27,6 +29,8 @@ export interface AircraftMarketPickerProps {
   readonly actionPending?: boolean;
   /** Available projected cash in cents (decimal string or bigint); gates Buy buttons when price exceeds available cash. */
   readonly availableCashCents?: string | bigint | null;
+  /** Optional delivery base airport; when provided in `buy` mode, blocks uncertified High-Plateau / short-runway purchases ahead of cash checks. */
+  readonly deliveryBaseAirport?: PublicAirportView | null | undefined;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
   readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
   readonly maxHeightClassName?: string;
@@ -42,11 +46,11 @@ type PropulsionTypeKey = NonNullable<AircraftTypeFixture['propulsionType']>;
 
 interface AircraftRowStaticLabels {
   readonly highPlateauCertifiedShort: string;
+  readonly highPlateauCertifiedDetail: string;
   readonly statusInProduction: string;
   readonly statusOutOfProduction: string;
   readonly buyAction: string;
   readonly buying: string;
-  readonly insufficientCashShort: string;
   readonly selectAction: string;
   readonly selectedAction: string;
   readonly propulsionNames: Readonly<Record<PropulsionTypeKey, string>>;
@@ -62,6 +66,7 @@ interface AircraftCatalogRowProps {
   readonly isInspected: boolean;
   readonly actionPending: boolean;
   readonly availableCashBigInt: bigint | null;
+  readonly deliveryBaseAirport?: PublicAirportView | null | undefined;
   readonly labels: AircraftRowStaticLabels;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
   readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
@@ -76,6 +81,7 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
   isInspected,
   actionPending,
   availableCashBigInt,
+  deliveryBaseAirport,
   labels,
   onAction,
   onInspect,
@@ -83,16 +89,15 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
   const { t } = labels;
   const hourlyTotal = acType.crewCentsPerBlockHour + acType.maintenanceCentsPerBlockHour;
   const highlighted = isSelected || isInspected;
+  const baseCompat =
+    actionMode === 'buy' && deliveryBaseAirport
+      ? checkBaseAirportAircraftCompatibility(deliveryBaseAirport, acType)
+      : null;
+  const baseBlocked = baseCompat !== null && !baseCompat.compatible;
+  const priceBigInt = actionMode === 'buy' ? parseDecimalBigInt(acType.purchasePriceCents) : 0n;
   const insufficientCash =
-    actionMode === 'buy' &&
-    availableCashBigInt !== null &&
-    parseDecimalBigInt(acType.purchasePriceCents) > availableCashBigInt;
-  const insufficientCashTooltip = insufficientCash
-    ? t('fleet.insufficientCashTooltip', {
-        required: formatDecimalCentsString(acType.purchasePriceCents, locale),
-        available: formatDecimalCentsString(availableCashBigInt, locale),
-      })
-    : undefined;
+    actionMode === 'buy' && availableCashBigInt !== null && priceBigInt > availableCashBigInt;
+  const cashShortfallBigInt = insufficientCash ? priceBigInt - availableCashBigInt : 0n;
 
   return (
     <tr
@@ -118,7 +123,14 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
             </span>
           )}
           {acType.highPlateauCertified && (
-            <StatusBadge tone="info" label={labels.highPlateauCertifiedShort} />
+            <AviationStatusIcon
+              category="high_plateau"
+              variant="certified"
+              size={14}
+              title={labels.highPlateauCertifiedShort}
+              detail={labels.highPlateauCertifiedDetail}
+              testId={`aircraft-hp-certified-icon-${acType.id}`}
+            />
           )}
         </div>
         <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
@@ -220,25 +232,94 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
 
       <td className="py-2 whitespace-nowrap">
         {actionMode === 'buy' ? (
-          <button
-            type="button"
-            data-testid={`buy-aircraft-${acType.id}`}
-            disabled={actionPending || insufficientCash}
-            title={insufficientCashTooltip}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (!insufficientCash) {
+          baseBlocked || insufficientCash ? (
+            <div
+              data-testid={`aircraft-buy-blocked-${acType.id}`}
+              className="inline-flex items-center gap-1.5"
+              onClick={(e) => {
+                e.stopPropagation();
+              }}
+            >
+              {baseBlocked && deliveryBaseAirport && (
+                <AviationStatusIcon
+                  category={
+                    baseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                      ? 'high_plateau'
+                      : 'runway_short'
+                  }
+                  variant="blocked"
+                  size={15}
+                  title={
+                    baseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                      ? t('envelopeIssues.highPlateauTitle')
+                      : t('envelopeIssues.runwayTitle')
+                  }
+                  detail={
+                    baseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                      ? t('envelopeIssues.highPlateauDetail', {
+                          airport: `${deliveryBaseAirport.iataCode} (${deliveryBaseAirport.name})`,
+                          elevation: formatIntegerCount(
+                            deliveryBaseAirport.elevationMeters,
+                            locale,
+                          ),
+                        })
+                      : baseCompat.requiredRunwayMeters !== undefined
+                        ? t('envelopeIssues.runwayRequiredDetail', {
+                            airport: `${deliveryBaseAirport.iataCode} (${deliveryBaseAirport.name})`,
+                            runway: formatIntegerCount(
+                              deliveryBaseAirport.longestRunwayMeters,
+                              locale,
+                            ),
+                            requiredRunway: formatIntegerCount(
+                              baseCompat.requiredRunwayMeters,
+                              locale,
+                            ),
+                          })
+                        : t('envelopeIssues.runwayDetail', {
+                            airport: `${deliveryBaseAirport.iataCode} (${deliveryBaseAirport.name})`,
+                            runway: formatIntegerCount(
+                              deliveryBaseAirport.longestRunwayMeters,
+                              locale,
+                            ),
+                          })
+                  }
+                  testId={`aircraft-buy-base-icon-${acType.id}`}
+                  dataIssueKind={baseCompat.reason}
+                  dataIssueSeverity="error"
+                />
+              )}
+              {insufficientCash && (
+                <AviationStatusIcon
+                  category="insufficient_cash"
+                  variant="blocked"
+                  size={15}
+                  title={t('fleet.insufficientCashShort')}
+                  detail={t('fleet.insufficientCashShortfallDetail', {
+                    required: formatDecimalCentsString(acType.purchasePriceCents, locale),
+                    available: formatDecimalCentsString(availableCashBigInt, locale),
+                    shortfall: formatDecimalCentsString(cashShortfallBigInt, locale),
+                  })}
+                  testId={`aircraft-buy-cash-icon-${acType.id}`}
+                  dataIssueKind="INSUFFICIENT_CASH"
+                  dataIssueSeverity="error"
+                />
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid={`buy-aircraft-${acType.id}`}
+              disabled={actionPending}
+              onClick={(e) => {
+                e.stopPropagation();
                 onAction(acType);
-              }
-            }}
-            className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            {actionPending
-              ? labels.buying
-              : insufficientCash
-                ? labels.insufficientCashShort
-                : labels.buyAction}
-          </button>
+              }}
+              className="at-accent-btn inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <AviationGlyphSvg category="cash" size={13} />
+              <span>{actionPending ? labels.buying : labels.buyAction}</span>
+            </button>
+          )
         ) : (
           <button
             type="button"
@@ -269,6 +350,7 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
   inspectedTypeId,
   actionPending = false,
   availableCashCents,
+  deliveryBaseAirport,
   onAction,
   onInspect,
   maxHeightClassName = 'max-h-[540px]',
@@ -333,11 +415,11 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
   const rowLabels = useMemo<AircraftRowStaticLabels>(
     () => ({
       highPlateauCertifiedShort: t('fleet.highPlateauCertifiedShort'),
+      highPlateauCertifiedDetail: t('fleet.inspectorPlateauNoteCertified'),
       statusInProduction: t('fleet.statusInProduction'),
       statusOutOfProduction: t('fleet.statusOutOfProduction'),
       buyAction: t('fleet.buyAction'),
       buying: t('fleet.buying'),
-      insufficientCashShort: t('fleet.insufficientCashShort'),
       selectAction: t('fleet.selectAction'),
       selectedAction: t('fleet.selectedAction'),
       propulsionNames: {
@@ -564,6 +646,7 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
                   isInspected={inspectedTypeId === acType.id}
                   actionPending={actionPending}
                   availableCashBigInt={availableCashBigInt}
+                  deliveryBaseAirport={deliveryBaseAirport}
                   labels={rowLabels}
                   onAction={onAction}
                   {...(onInspect ? { onInspect } : {})}

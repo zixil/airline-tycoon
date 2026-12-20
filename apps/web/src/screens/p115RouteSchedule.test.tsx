@@ -29,10 +29,16 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as apiClient from '../api/client.js';
 import { AircraftMarketPicker } from '../components/AircraftMarketPicker.js';
+import { AirportModal } from '../components/AirportModal.js';
+import { AviationStatusIcon } from '../components/AviationStatusIcon.js';
+import { DurationStepInput } from '../components/DurationStepInput.js';
+import { EnvelopeIssueIcon } from '../components/EnvelopeIssueIcon.js';
 import { FlightLineEditorModal } from '../components/FlightLineEditorModal.js';
+import { GameHUD } from '../components/GameHUD.js';
 import { MainGanttWithGhost } from '../components/MainGanttWithGhost.js';
 import { QueuedPlansModal } from '../components/QueuedPlansModal.js';
 import { SinglePairModal } from '../components/SinglePairModal.js';
+import { TimeStepInput } from '../components/TimeStepInput.js';
 import { createWebI18n } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import type { MainGanttGhostBar } from './flightLineHelpers.js';
@@ -221,6 +227,8 @@ async function makeTestWrapper() {
 }
 
 function mockBaseApis(overrides?: {
+  airports?: readonly PublicAirportView[];
+  aircraftTypes?: readonly AircraftTypeFixture[];
   fleet?: readonly OwnAircraftView[];
   plannedFleet?: readonly PlannedAircraftView[];
   pendingPlans?: readonly PendingPlanSummaryView[];
@@ -229,20 +237,22 @@ function mockBaseApis(overrides?: {
   services?: readonly RouteServiceView[];
   throughServices?: readonly RouteThroughServiceView[];
 }) {
+  const airports = [...(overrides?.airports ?? [HKG, TPE, JFK])];
+  const aircraftTypes = [...(overrides?.aircraftTypes ?? [WB_TYPE, NB_TYPE])];
   vi.spyOn(apiClient, 'listAirports').mockResolvedValue({
     stateVersion: 1,
     catalogId: WORLD.catalogId,
     catalogVersion: WORLD.catalogVersion,
-    total: 3,
+    total: airports.length,
     page: 1,
     pageSize: 5000,
-    airports: [HKG, TPE, JFK],
+    airports,
   });
   vi.spyOn(apiClient, 'getFleet').mockResolvedValue({
     stateVersion: 1,
     airlineId: WORLD.playerAirlineId,
     nextBoundaryMinute: 20_160,
-    aircraftTypes: [WB_TYPE, NB_TYPE],
+    aircraftTypes,
     fleet: [...(overrides?.fleet ?? [COMMITTED_AC1])],
   });
   vi.spyOn(apiClient, 'listRoutes').mockResolvedValue({
@@ -814,11 +824,18 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     });
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByTestId<HTMLInputElement>('fl-leg-fare-0').value).toBe('333');
-    // Projected cash dropped from $250M to $110M < $140M WB_TYPE price -> inline Buy button now disabled!
-    expect(screen.getByTestId<HTMLButtonElement>('fl-inline-buy-aircraft-btn').disabled).toBe(true);
+    // P1-1.6g: Projected cash dropped from $250M to $110M < $140M WB_TYPE price ->
+    // inline Buy button is removed and replaced with insufficient_cash SVG icon + tooltip!
+    expect(screen.queryByTestId('fl-inline-buy-aircraft-btn')).toBeNull();
+    const cashIcon = screen.getByTestId('fl-inline-buy-cash-icon');
+    expect(cashIcon.getAttribute('data-icon-category')).toBe('insufficient_cash');
+    fireEvent.mouseEnter(cashIcon);
+    await waitFor(() => {
+      expect(screen.getByTestId('envelope-issue-tooltip').textContent).toContain('30,000,000');
+    });
   });
 
-  it('P1-1.6a: disables Buy buttons in AircraftMarketPicker and FleetScreen Inspector when projected cash is insufficient', async () => {
+  it('P1-1.6g: renders insufficient_cash SVG icons instead of disabled Buy buttons in AircraftMarketPicker and FleetScreen Inspector', async () => {
     const lowCashWorld: WorldSummaryResponse = {
       ...WORLD,
       player: {
@@ -858,11 +875,15 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     );
 
     const nbBuyBtn = screen.getByTestId<HTMLButtonElement>(`buy-aircraft-${NB_TYPE.id}`);
-    const wbBuyBtn = screen.getByTestId<HTMLButtonElement>(`buy-aircraft-${WB_TYPE.id}`);
     expect(nbBuyBtn.disabled).toBe(false);
-    expect(wbBuyBtn.disabled).toBe(true);
-    expect(wbBuyBtn.className).toContain('disabled:cursor-not-allowed');
-    expect(wbBuyBtn.className).toContain('disabled:opacity-45');
+    // WB_TYPE ($140M > $60M): no disabled Buy button, only insufficient_cash icon!
+    expect(screen.queryByTestId(`buy-aircraft-${WB_TYPE.id}`)).toBeNull();
+    const wbCashIcon = screen.getByTestId(`aircraft-buy-cash-icon-${WB_TYPE.id}`);
+    expect(wbCashIcon.getAttribute('data-icon-category')).toBe('insufficient_cash');
+    fireEvent.mouseEnter(wbCashIcon);
+    await waitFor(() => {
+      expect(screen.getByTestId('envelope-issue-tooltip').textContent).toContain('80,000,000');
+    });
     unmount();
 
     render(
@@ -873,18 +894,20 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       </QueryClientProvider>,
     );
 
-    // FleetScreen defaults inspected aircraft to aircraftTypes[0] = WB_TYPE ($140M > $60M) -> Inspector Buy disabled
+    // FleetScreen defaults inspected aircraft to aircraftTypes[0] = WB_TYPE ($140M > $60M) -> icon only
     await waitFor(() => {
-      expect(screen.getByTestId<HTMLButtonElement>('aircraft-inspector-buy-btn').disabled).toBe(
-        true,
-      );
+      expect(screen.queryByTestId('aircraft-inspector-buy-btn')).toBeNull();
+      expect(
+        screen.getByTestId('inspector-cash-blocked-icon').getAttribute('data-icon-category'),
+      ).toBe('insufficient_cash');
     });
-    // Clicking NB_TYPE row ($50M <= $60M) enables Inspector Buy button
+    // Clicking NB_TYPE row ($50M <= $60M) shows clickable Inspector Buy button
     fireEvent.click(screen.getByTestId(`aircraft-catalog-row-${NB_TYPE.id}`));
     await waitFor(() => {
       expect(screen.getByTestId<HTMLButtonElement>('aircraft-inspector-buy-btn').disabled).toBe(
         false,
       );
+      expect(screen.queryByTestId('inspector-cash-blocked-icon')).toBeNull();
     });
   });
 
@@ -947,12 +970,12 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       </QueryClientProvider>,
     );
 
-    // Plans #1 and #2 Cancel buttons must be disabled with localized LIFO hints; #3 must be enabled
-    expect(screen.getByTestId<HTMLButtonElement>(`queued-plan-cancel-${plan1Id}`).disabled).toBe(true);
-    expect(screen.getByTestId<HTMLButtonElement>(`queued-plan-cancel-${plan2Id}`).disabled).toBe(true);
+    // Plans #1 and #2 must NOT render a disabled Cancel button or LIFO caption; only #3 (newest) renders Cancel Plan
+    expect(screen.queryByTestId(`queued-plan-cancel-${plan1Id}`)).toBeNull();
+    expect(screen.queryByTestId(`queued-plan-cancel-${plan2Id}`)).toBeNull();
     expect(screen.getByTestId<HTMLButtonElement>(`queued-plan-cancel-${plan3Id}`).disabled).toBe(false);
-    expect(screen.getByTestId(`queued-plan-lifo-hint-${plan1Id}`)).toBeTruthy();
-    expect(screen.getByTestId(`queued-plan-lifo-hint-${plan2Id}`)).toBeTruthy();
+    expect(screen.queryByTestId(`queued-plan-lifo-hint-${plan1Id}`)).toBeNull();
+    expect(screen.queryByTestId(`queued-plan-lifo-hint-${plan2Id}`)).toBeNull();
     expect(screen.queryByTestId(`queued-plan-lifo-hint-${plan3Id}`)).toBeNull();
 
     // Cancel All (Last to First) unwinds #3 -> #2 -> #1 chaining planQueueRevision (10 -> 11 -> 12)
@@ -1362,15 +1385,23 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       screen.getByTestId('fl-single-page-body').contains(screen.getByTestId('fl-docked-gantt-region')),
     ).toBe(false);
 
-    // 2. Dual-timezone readouts on cross-timezone TPE (UTC+08:00) -> JFK (UTC-05:00) leg
-    expect(screen.getByTestId('fl-leg-arr-local-1').textContent).toContain('JFK');
-    expect(screen.getByTestId('fl-leg-arr-local-1').textContent).toContain('UTC-05:00');
-    expect(screen.getByTestId('fl-leg-arr-ref-1').textContent).toContain('HKG');
+    // 2. Concise 2-line Dep/Arr subtitle:
+    // - Same-timezone HKG (UTC+08:00) on Base Local HKG omits duplicate input clock value
+    const hkgDepSub = screen.getByTestId('fl-leg-dep-sub-0').textContent;
+    expect(hkgDepSub).toBe('HKG UTC+08:00');
+    expect(screen.queryByTestId('fl-leg-dep-local-0')).toBeNull();
+    expect(screen.queryByTestId('fl-leg-dep-ref-0')).toBeNull();
+    // - Cross-timezone TPE (UTC+08:00) -> JFK (UTC-05:00) appends Ref Axis comparison
+    const jfkArrSub = screen.getByTestId('fl-leg-arr-sub-1').textContent;
+    expect(jfkArrSub).toContain('JFK UTC-05:00');
+    expect(jfkArrSub).toContain('HKG');
     // Switching input timezone toggle between Airport Local and Ref Axis changes input value on JFK arrival
     const jfkArrInput = screen.getByTestId<HTMLInputElement>('fl-leg-arr-1');
     const jfkLocalVal = jfkArrInput.value;
     fireEvent.click(screen.getByTestId('fl-input-tz-ref'));
     expect(jfkArrInput.value).not.toBe(jfkLocalVal);
+    // In Ref Axis mode, subtitle shows JFK local time instead of repeating Ref Axis time
+    expect(screen.getByTestId('fl-leg-arr-sub-1').textContent).toContain(`JFK ${jfkLocalVal}`);
     fireEvent.click(screen.getByTestId('fl-input-tz-local'));
     expect(jfkArrInput.value).toBe(jfkLocalVal);
 
@@ -1381,6 +1412,7 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     const plus20Total = (Number(h0Str) * 60 + Number(m0Str) + 20) % 1440;
     const plus20Val = `${String(Math.floor(plus20Total / 60)).padStart(2, '0')}:${String(plus20Total % 60).padStart(2, '0')}`;
     fireEvent.change(leg0ArrInput, { target: { value: plus20Val } });
+    fireEvent.blur(leg0ArrInput);
     await waitFor(() => {
       expect(screen.getByTestId('fl-leg-extra-badge-0').textContent).toContain('+20m');
     });
@@ -1556,5 +1588,939 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     assertGeometry('compact', { compact: true, docked: false, reserveGhostSpace: true });
     assertGeometry('regular', { compact: false, docked: false, reserveGhostSpace: true });
     assertGeometry('compact-multilane', { compact: true, docked: false, reserveGhostSpace: false });
+  });
+
+  it('P1-1.6e: enforces High-Plateau certification priority with portaled tooltips, fixed-width model trigger, zero Fits Route & zero raw enum codes in FlightLineEditorModal', async () => {
+    const BOG: PublicAirportView = {
+      ...TPE,
+      id: asAirportId('APT_BOG'),
+      iataCode: 'BOG',
+      icaoCode: 'SKBO',
+      name: 'El Dorado International',
+      city: 'Bogota',
+      country: 'CO',
+      elevationMeters: 2_548,
+      longestRunwayMeters: 3_800,
+      plateauCategory: 'high_plateau',
+      latitudeMicrodeg: 4_701_594,
+      longitudeMicrodeg: -74_146_947,
+    };
+    const JFK_NEAR: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_JFK'),
+      iataCode: 'JFK',
+      icaoCode: 'KJFK',
+      name: 'John F. Kennedy International',
+      city: 'New York',
+      country: 'US',
+      elevationMeters: 4,
+      longestRunwayMeters: 4_423,
+      plateauCategory: 'standard',
+      latitudeMicrodeg: 40_639_751,
+      longitudeMicrodeg: -73_778_925,
+    };
+    const UNCERT_REAL: AircraftTypeFixture = {
+      ...NB_TYPE,
+      id: asAircraftTypeId('AC_B737_800'),
+      modelCode: 'B737-800',
+      name: 'Boeing 737-800',
+      breguetRangeKm: 20_000,
+      bareEmptyWeightKg: 38_800,
+      operatingEmptyWeightKg: 41_413,
+      maxZeroFuelWeightKg: 62_730,
+      maxTakeoffWeightKg: 79_010,
+      maxLandingWeightKg: 66_360,
+      maxFuelCapacityKg: 20_894,
+      takeoffRunwayMtowSlMeters: 2_150,
+      landingRunwayMlwSlMeters: 1_630,
+      cabinLengthCm: 2_800,
+      cabinWidthCm: 354,
+      aisleCount: 1,
+      standardEconomyAbreast: 6,
+      maxEconomyAbreast: 6,
+      maxExitSeats: 189,
+      taxiFuelKg: 250,
+      climbFuelFractionPpm: 25_000,
+      landingFuelFractionPpm: 15_000,
+      reserveFuelFractionPpm: 50_000,
+      watFlatRatedAltitudeMeters: 1_200,
+      watClimbWeightLossPpmPerMeter: 55,
+      highPlateauCertified: false,
+    };
+    const CERT_REAL: AircraftTypeFixture = {
+      ...UNCERT_REAL,
+      id: asAircraftTypeId('AC_A320NEO'),
+      modelCode: 'A320neo',
+      name: 'Boeing 747-8 Intercontinental', // long 29-char name to verify fixed-width trigger stability
+      breguetRangeKm: 28_000,
+      watFlatRatedAltitudeMeters: 3_000,
+      highPlateauCertified: true,
+    };
+
+    const hpWorld: WorldSummaryResponse = {
+      ...WORLD,
+      player: {
+        ...WORLD.player,
+        homeAirportId: JFK_NEAR.id,
+        operatingBaseIds: [JFK_NEAR.id],
+      },
+    };
+    mockBaseApis({
+      airports: [JFK_NEAR, BOG],
+      aircraftTypes: [UNCERT_REAL, CERT_REAL],
+      fleet: [],
+      services: [],
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: null, initialBaseId: JFK_NEAR.id, initialDestinationId: BOG.id }}
+            world={hpWorld}
+            airports={[JFK_NEAR, BOG]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-model-picker-toggle').textContent).toContain(CERT_REAL.name);
+    });
+
+    // 1. Model trigger uses fixed constant width class (`w-[356px]`) and initially auto-picks CERT_REAL with zero "Fits Route" badge
+    const triggerBtn = screen.getByTestId('fl-model-picker-toggle');
+    expect(triggerBtn.className).toContain('w-[356px]');
+    expect(screen.queryByTestId('fl-model-compat-icon')).toBeNull();
+    expect(screen.getByTestId('flight-line-editor-modal').textContent).not.toContain('Fits Route');
+
+    // 2. Open model picker: compatible CERT_REAL is sorted at top & selectable; hard-incompatible UNCERT_REAL is sorted to bottom as aria-disabled="true" with working red high_plateau tooltip
+    fireEvent.click(triggerBtn);
+    const modelCards = screen.getAllByRole('option');
+    expect(modelCards[0]?.getAttribute('data-testid')).toBe(`fl-model-card-${CERT_REAL.id}`);
+    expect(modelCards[modelCards.length - 1]?.getAttribute('data-testid')).toBe(
+      `fl-model-card-${UNCERT_REAL.id}`,
+    );
+    const uncertCard = screen.getByTestId(`fl-model-card-${UNCERT_REAL.id}`);
+    expect(uncertCard.getAttribute('aria-disabled')).toBe('true');
+
+    const uncertIcon = screen.getByTestId(`fl-model-card-issue-${UNCERT_REAL.id}`);
+    expect(uncertIcon.getAttribute('data-issue-kind')).toBe('HIGH_PLATEAU_UNCERTIFIED');
+    expect(uncertIcon.getAttribute('data-icon-category')).toBe('high_plateau');
+    expect(uncertIcon.getAttribute('data-icon-variant')).toBe('blocked');
+    expect(screen.queryByTestId(`fl-model-card-issue-${CERT_REAL.id}`)).toBeNull();
+
+    // Clicking disabled incompatible model does NOT change selection away from CERT_REAL
+    fireEvent.click(uncertCard);
+    expect(triggerBtn.textContent).toContain(CERT_REAL.name);
+
+    // 3. Zero raw enum strings and zero "Fits Route" text anywhere in rendered modal text
+    const modalText = screen.getByTestId('flight-line-editor-modal').textContent;
+    expect(modalText).not.toContain('Fits Route');
+    expect(modalText).not.toContain('MTOW_OR_ORIGIN_RUNWAY');
+    expect(modalText).not.toContain('MLW_OR_DEST_RUNWAY');
+    expect(modalText).not.toContain('RANGE_EXCEEDED');
+    expect(modalText).not.toContain('MZFW_EXCEEDED');
+    expect(modalText).not.toContain('HIGH_PLATEAU_UNCERTIFIED');
+
+    // 4. Hovering the red icon inside the disabled row opens viewport-portaled tooltip in document.body explaining BOG 2,548 m
+    fireEvent.mouseEnter(uncertIcon);
+    const tooltip = screen.getByTestId('envelope-issue-tooltip');
+    expect(tooltip.parentElement).toBe(document.body);
+    expect(tooltip.style.position).toBe('fixed');
+    expect(tooltip.textContent).toContain('Not High-Plateau Certified');
+    expect(tooltip.textContent).toContain('BOG');
+    expect(tooltip.textContent).toContain('2,548');
+    fireEvent.mouseLeave(uncertIcon);
+    expect(screen.queryByTestId('envelope-issue-tooltip')).toBeNull();
+
+    // 5. Certified model has zero warning icon, zero "Fits Route" text, and Save enabled
+    fireEvent.click(screen.getByTestId(`fl-model-card-${CERT_REAL.id}`));
+    await waitFor(() => {
+      expect(screen.queryByTestId('fl-model-compat-icon')).toBeNull();
+      expect(screen.getByTestId<HTMLButtonElement>('fl-save-btn').disabled).toBe(false);
+    });
+    expect(screen.getByTestId('flight-line-editor-modal').textContent).not.toContain('Fits Route');
+  });
+
+  it('P1-1.6e: renders SinglePairModal corridor/own metrics and RoutesPortfolioScreen My Routes & All Routes with strict rival financial redaction', async () => {
+    const rivalId = asAirlineId('AIRLINE_AI_1');
+    const ownSvcId = asServiceId('SVC_OWN_HKG_TPE');
+    const rivalSvcId = asServiceId('SVC_RIVAL_HKG_TPE');
+    const pairDetail: RoutePairDetailResponse = {
+      stateVersion: 1,
+      planQueueRevision: 2,
+      simMinute: 10_080,
+      nextBoundaryMinute: 20_160,
+      pairKey: `${HKG.id}|${TPE.id}`,
+      airportAId: HKG.id,
+      airportBId: TPE.id,
+      distanceMeters: 806_000,
+      airportA: HKG,
+      airportB: TPE,
+      demandAtoB: {
+        originId: HKG.id,
+        destinationId: TPE.id,
+        originUtcOffsetMinutes: 480,
+        weeklyPotentialDemand: '2800',
+        hourly: Array.from({ length: 24 }, (_, h) => ({
+          localHour: h,
+          leisureDemand: '5',
+          businessDemand: '3',
+          premiumDemand: '2',
+          totalDemand: '10',
+        })),
+      },
+      demandBtoA: {
+        originId: TPE.id,
+        destinationId: HKG.id,
+        originUtcOffsetMinutes: 480,
+        weeklyPotentialDemand: '2800',
+        hourly: Array.from({ length: 24 }, (_, h) => ({
+          localHour: h,
+          leisureDemand: '5',
+          businessDemand: '3',
+          premiumDemand: '2',
+          totalDemand: '10',
+        })),
+      },
+      marketShare: {
+        latestWeekIndex: 0,
+        aToB: [
+          { airlineId: WORLD.playerAirlineId, airlineName: WORLD.player.name, relationship: 'own', marketShareBps: 6_000 },
+          { airlineId: rivalId, airlineName: 'Rival Air', relationship: 'rival', marketShareBps: 4_000 },
+        ],
+        bToA: [],
+      },
+      totals: {
+        airlineCount: 2,
+        ownAirlineActive: true,
+        partnerAirlineCount: 0,
+        rivalAirlineCount: 1,
+        weeklyCommittedFlights: 14,
+        weeklyQueuedOwnFlights: 0,
+      },
+      corridorSummary: {
+        both: {
+          activeAirlines: 2,
+          weeklyFlights: 14,
+          weeklyCommittedFlights: 14,
+          weeklyQueuedFlights: 0,
+          weeklySeatCapacity: 2_520,
+          weeklyOdDemand: 5_600,
+          lastWeekOfferedSeats: '2520',
+          lastWeekBoardedPassengers: '2016',
+          lastWeekLoadFactorBps: 8_000,
+          byAirline: [
+            {
+              airlineId: WORLD.playerAirlineId,
+              airlineName: WORLD.player.name,
+              relationship: 'own',
+              weeklyFlights: 7,
+              weeklySeatCapacity: 1_260,
+              capacityShareBps: 5_000,
+              lastWeekOfferedSeats: '1260',
+              lastWeekBoardedPassengers: '1071',
+              lastWeekLoadFactorBps: 8_500,
+              odMarketShareBps: 6_000,
+            },
+            {
+              airlineId: rivalId,
+              airlineName: 'Rival Air',
+              relationship: 'rival',
+              weeklyFlights: 7,
+              weeklySeatCapacity: 1_260,
+              capacityShareBps: 5_000,
+              lastWeekOfferedSeats: '1260',
+              lastWeekBoardedPassengers: '945',
+              lastWeekLoadFactorBps: 7_500,
+              odMarketShareBps: 4_000,
+            },
+          ],
+          ownSummary: {
+            weeklyFlights: 7,
+            weeklyCommittedFlights: 7,
+            weeklyQueuedFlights: 0,
+            weeklySeatCapacity: 1_260,
+            capacityShareBps: 5_000,
+            odMarketShareBps: 6_000,
+            lastWeekOfferedSeats: '1260',
+            lastWeekBoardedPassengers: '1071',
+            lastWeekLoadFactorBps: 8_500,
+            lastWeekRevenueCents: '20000000',
+            lastWeekOperatingCostCents: '14000000',
+            lastWeekContributionCents: '6000000',
+            lastWeekProfitMarginBps: 3_000,
+          },
+        },
+        aToB: {
+          activeAirlines: 2,
+          weeklyFlights: 14,
+          weeklyCommittedFlights: 14,
+          weeklyQueuedFlights: 0,
+          weeklySeatCapacity: 2_520,
+          weeklyOdDemand: 2_800,
+          lastWeekOfferedSeats: '2520',
+          lastWeekBoardedPassengers: '2016',
+          lastWeekLoadFactorBps: 8_000,
+          byAirline: [],
+          ownSummary: {
+            weeklyFlights: 7,
+            weeklyCommittedFlights: 7,
+            weeklyQueuedFlights: 0,
+            weeklySeatCapacity: 1_260,
+            capacityShareBps: 5_000,
+            odMarketShareBps: 6_000,
+            lastWeekOfferedSeats: '1260',
+            lastWeekBoardedPassengers: '1071',
+            lastWeekLoadFactorBps: 8_500,
+            lastWeekRevenueCents: '20000000',
+            lastWeekOperatingCostCents: '14000000',
+            lastWeekContributionCents: '6000000',
+            lastWeekProfitMarginBps: 3_000,
+          },
+        },
+        bToA: {
+          activeAirlines: 0,
+          weeklyFlights: 0,
+          weeklyCommittedFlights: 0,
+          weeklyQueuedFlights: 0,
+          weeklySeatCapacity: 0,
+          weeklyOdDemand: 2_800,
+          lastWeekOfferedSeats: null,
+          lastWeekBoardedPassengers: null,
+          lastWeekLoadFactorBps: null,
+          byAirline: [],
+          ownSummary: {
+            weeklyFlights: 0,
+            weeklyCommittedFlights: 0,
+            weeklyQueuedFlights: 0,
+            weeklySeatCapacity: 0,
+            capacityShareBps: null,
+            odMarketShareBps: null,
+            lastWeekOfferedSeats: null,
+            lastWeekBoardedPassengers: null,
+            lastWeekLoadFactorBps: null,
+            lastWeekRevenueCents: null,
+            lastWeekOperatingCostCents: null,
+            lastWeekContributionCents: null,
+            lastWeekProfitMarginBps: null,
+          },
+        },
+      },
+      services: [],
+      patterns: [],
+    };
+
+    mockBaseApis();
+    vi.spyOn(apiClient, 'getRoutePairDetail').mockResolvedValue(pairDetail);
+    const ownServiceView: RouteServiceView = {
+      id: ownSvcId,
+      airlineId: WORLD.playerAirlineId,
+      airlineName: WORLD.player.name,
+      relationship: 'own',
+      originId: HKG.id,
+      destinationId: TPE.id,
+      fareCents: '20000',
+      lifecycle: 'active',
+      discontinueEffectiveMinute: null,
+      weeklyFrequency: 7,
+      weeklySeatCapacity: 1_260,
+      lastWeekTraffic: {
+        serviceId: ownSvcId,
+        airlineId: WORLD.playerAirlineId,
+        originId: HKG.id,
+        destinationId: TPE.id,
+        departures: 7,
+        offeredSeats: '1260',
+        boardedPassengers: '1071',
+        loadFactorBps: 8_500,
+      },
+      odMarketShareBps: 6_000,
+      capacityShareBps: 5_000,
+      ownLastWeekFinancials: {
+        legRevenueCents: '20000000',
+        legOperatingCostCents: '14000000',
+        legContributionCents: '6000000',
+      },
+    };
+    const rivalServiceView: RouteServiceView = {
+      id: rivalSvcId,
+      airlineId: rivalId,
+      airlineName: 'Rival Air',
+      relationship: 'rival',
+      originId: HKG.id,
+      destinationId: TPE.id,
+      fareCents: '21500',
+      lifecycle: 'active',
+      discontinueEffectiveMinute: null,
+      weeklyFrequency: 7,
+      weeklySeatCapacity: 1_260,
+      lastWeekTraffic: {
+        serviceId: rivalSvcId,
+        airlineId: rivalId,
+        originId: HKG.id,
+        destinationId: TPE.id,
+        departures: 7,
+        offeredSeats: '1260',
+        boardedPassengers: '945',
+        loadFactorBps: 7_500,
+      },
+      odMarketShareBps: 4_000,
+      capacityShareBps: 5_000,
+      ownLastWeekFinancials: null,
+    };
+    vi.spyOn(apiClient, 'listRoutes').mockImplementation((_worldId, q) =>
+      Promise.resolve({
+        stateVersion: 1,
+        scope: q?.scope ?? 'own',
+        total: q?.scope === 'all' ? 2 : 1,
+        page: 1,
+        pageSize: 200,
+        services: q?.scope === 'all' ? [ownServiceView, rivalServiceView] : [ownServiceView],
+        throughServices: [],
+        occurrences: [],
+        flightLines: [],
+      }),
+    );
+
+    const { qc, i18n } = await makeTestWrapper();
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <SinglePairModal
+            open
+            airportAId={HKG.id}
+            airportBId={TPE.id}
+            world={WORLD}
+            locale="en"
+            onClose={() => undefined}
+            onOpenCreateService={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pair-corridor-summary')).toBeTruthy();
+      expect(screen.getByTestId('pair-own-summary-card')).toBeTruthy();
+    });
+    expect(screen.getByTestId('pair-corridor-summary').textContent).toContain('2,520');
+    expect(screen.getByTestId(`pair-airline-row-${rivalId}`).textContent).toContain('75.0%');
+    expect(screen.getByTestId(`pair-airline-row-${rivalId}`).textContent).toContain('40.0%');
+    const ownCardText = screen.getByTestId('pair-own-summary-card').textContent;
+    expect(ownCardText).toContain('$200,000.00');
+    expect(ownCardText).toContain('$140,000.00');
+    expect(ownCardText).toContain('$60,000.00');
+    expect(ownCardText).toContain('30.0%');
+    unmount();
+
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <RoutesPortfolioScreen world={WORLD} locale="en" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId('routes-scope-all'));
+    await waitFor(() => {
+      expect(screen.getByTestId('routes-all-table')).toBeTruthy();
+    });
+    expect(screen.getByTestId(`routes-all-financials-${ownSvcId}`).textContent).toContain(
+      '$60,000.00',
+    );
+    expect(screen.getByTestId(`routes-all-financials-${ownSvcId}`).textContent).toContain('30.0%');
+    expect(screen.getByTestId(`routes-all-financials-${rivalSvcId}`).textContent.trim()).toBe('—');
+  });
+
+  it('P1-1.6f: renders 4 aviation SVG icon categories, TimeStepInput/DurationStepInput (±5m / Shift ±1h, 0 native time inputs), 2h/1h Gantt axis, High-Plateau Buy guard ahead of cash, and +BASE HUD badge', async () => {
+    const { qc, i18n } = await makeTestWrapper();
+
+    // 1. All 4 distinct SVG categories + portaled tooltips (high_plateau, out_of_range, runway_short, weight_limit)
+    const { unmount: unmountIcons } = render(
+      <I18nextProvider i18n={i18n}>
+        <div>
+          <AviationStatusIcon
+            category="high_plateau"
+            variant="certified"
+            title="High-Plateau Certified"
+            detail="Certified >= 2,438 m"
+            testId="icon-hp-cert"
+          />
+          <AviationStatusIcon
+            category="high_plateau"
+            variant="airport"
+            title="High-Plateau Airfield"
+            detail="LXA 3,570 m"
+            testId="icon-hp-apt"
+          />
+          <EnvelopeIssueIcon
+            issue={{
+              kind: 'RANGE_EXCEEDED',
+              severity: 'warning',
+              originCode: 'JFK',
+              destinationCode: 'HKG',
+              distanceKm: 12_900,
+              maxRangeKm: 12_000,
+              maxAllowedSeats: 210,
+              configuredSeats: 290,
+            }}
+            locale="en"
+            testId="icon-range-capped"
+          />
+          <EnvelopeIssueIcon
+            issue={{
+              kind: 'MTOW_OR_ORIGIN_RUNWAY',
+              severity: 'warning',
+              airportCode: 'LGA',
+              runwayMeters: 2_134,
+              requiredRunwayMeters: 2_450,
+              mtowGoverningLimit: 'origin_runway',
+              maxAllowedSeats: 140,
+              configuredSeats: 180,
+            }}
+            locale="en"
+            testId="icon-runway-capped"
+          />
+          <EnvelopeIssueIcon
+            issue={{
+              kind: 'MZFW_EXCEEDED',
+              severity: 'error',
+              effectiveWeightKg: 62_000,
+              plannedWeightKg: 64_500,
+            }}
+            locale="en"
+            testId="icon-weight-blocked"
+          />
+        </div>
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('icon-hp-cert').getAttribute('data-icon-category')).toBe('high_plateau');
+    expect(screen.getByTestId('icon-hp-cert').getAttribute('data-icon-variant')).toBe('certified');
+    expect(screen.getByTestId('icon-hp-apt').getAttribute('data-icon-variant')).toBe('airport');
+    expect(screen.getByTestId('icon-range-capped').getAttribute('data-icon-category')).toBe('out_of_range');
+    expect(screen.getByTestId('icon-range-capped').getAttribute('data-icon-variant')).toBe('capped');
+    expect(screen.getByTestId('icon-runway-capped').getAttribute('data-icon-category')).toBe('runway_short');
+    expect(screen.getByTestId('icon-runway-capped').getAttribute('data-icon-variant')).toBe('capped');
+    expect(screen.getByTestId('icon-weight-blocked').getAttribute('data-icon-category')).toBe('weight_limit');
+    expect(screen.getByTestId('icon-weight-blocked').getAttribute('data-icon-variant')).toBe('blocked');
+    fireEvent.mouseEnter(screen.getByTestId('icon-runway-capped'));
+    expect(screen.getByTestId('envelope-issue-tooltip').textContent).toContain('2,134');
+    expect(screen.getByTestId('envelope-issue-tooltip').textContent).toContain('2,450');
+    fireEvent.mouseLeave(screen.getByTestId('icon-runway-capped'));
+    unmountIcons();
+
+    // 2. TimeStepInput & DurationStepInput (±5m click, Shift+Click ±60m, 12h AM/PM pill, 0 <input type="time">)
+    const onTimeChange = vi.fn();
+    const onDurChange = vi.fn();
+    const { container: stepContainer, unmount: unmountStep } = render(
+      <I18nextProvider i18n={i18n}>
+        <div>
+          <TimeStepInput
+            testId="test-time-step"
+            ariaLabel="Dep"
+            valueMinuteOfDay={480}
+            timeFormat="12h"
+            onChange={onTimeChange}
+          />
+          <DurationStepInput
+            testId="test-dur-step"
+            ariaLabel="Turnaround"
+            valueMinutes={45}
+            minMinutes={32}
+            onChange={onDurChange}
+          />
+        </div>
+      </I18nextProvider>,
+    );
+    expect(stepContainer.querySelectorAll('input[type="time"]')).toHaveLength(0);
+    expect(screen.getByTestId<HTMLInputElement>('test-time-step').value).toBe('8:00');
+    expect(screen.getByTestId('test-time-step-ampm').textContent).toBe('AM');
+    fireEvent.click(screen.getByTestId('test-time-step-inc'));
+    expect(onTimeChange).toHaveBeenLastCalledWith(485);
+    fireEvent.click(screen.getByTestId('test-time-step-inc'), { shiftKey: true });
+    expect(onTimeChange).toHaveBeenLastCalledWith(540);
+    fireEvent.click(screen.getByTestId('test-time-step-ampm'));
+    expect(onTimeChange).toHaveBeenLastCalledWith(1200); // 8:00 PM
+    fireEvent.click(screen.getByTestId('test-dur-step-dec'));
+    expect(onDurChange).toHaveBeenLastCalledWith(40);
+    fireEvent.click(screen.getByTestId('test-dur-step-inc'), { shiftKey: true });
+    expect(onDurChange).toHaveBeenLastCalledWith(105);
+    unmountStep();
+
+    // 3. MainGanttWithGhost renders 13 2-hour labeled ticks (24h & 12h) and 23 1-hour gridlines per row
+    const { container: ganttEl, rerender: rerenderGantt, unmount: unmountGantt } = render(
+      <I18nextProvider i18n={i18n}>
+        <MainGanttWithGhost
+          testId="gantt-2h"
+          title="Precision Gantt"
+          primaryBars={[]}
+          timeFormat="24h"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('gantt-2h-hour-tick-0').textContent).toBe('00:00');
+    expect(screen.getByTestId('gantt-2h-hour-tick-2').textContent).toBe('02:00');
+    expect(screen.getByTestId('gantt-2h-hour-tick-14').textContent).toBe('14:00');
+    expect(screen.getByTestId('gantt-2h-hour-tick-24').textContent).toBe('24:00');
+    expect(
+      ganttEl
+        .querySelector('[data-testid="gantt-2h-day-track-0"]')
+        ?.querySelectorAll('[data-gridline-hour]').length,
+    ).toBe(23);
+    rerenderGantt(
+      <I18nextProvider i18n={i18n}>
+        <MainGanttWithGhost
+          testId="gantt-2h"
+          title="Precision Gantt"
+          primaryBars={[]}
+          timeFormat="12h"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('gantt-2h-hour-tick-0').textContent).toBe('12a');
+    expect(screen.getByTestId('gantt-2h-hour-tick-12').textContent).toBe('12p');
+    expect(screen.getByTestId('gantt-2h-hour-tick-14').textContent).toBe('2p');
+    unmountGantt();
+
+    // 4. AircraftMarketPicker blocks uncertified aircraft at High-Plateau LXA prioritized AHEAD of insufficient cash
+    const LXA: PublicAirportView = {
+      ...TPE,
+      id: asAirportId('APT_LXA'),
+      iataCode: 'LXA',
+      icaoCode: 'ZULS',
+      name: 'Lhasa Gonggar',
+      city: 'Lhasa',
+      elevationMeters: 3_570,
+      longestRunwayMeters: 4_000,
+      plateauCategory: 'high_plateau',
+    };
+    const uncertExpensive: AircraftTypeFixture = {
+      ...NB_TYPE,
+      id: asAircraftTypeId('AC_UNCERT_HP'),
+      modelCode: 'B738',
+      name: 'Uncertified Jet',
+      purchasePriceCents: '999999999999', // far above cash
+      breguetRangeKm: 20_000,
+      bareEmptyWeightKg: 38_800,
+      operatingEmptyWeightKg: 41_413,
+      maxZeroFuelWeightKg: 62_730,
+      maxTakeoffWeightKg: 79_010,
+      maxLandingWeightKg: 66_360,
+      maxFuelCapacityKg: 20_894,
+      takeoffRunwayMtowSlMeters: 2_150,
+      landingRunwayMlwSlMeters: 1_630,
+      cabinLengthCm: 2_800,
+      cabinWidthCm: 354,
+      aisleCount: 1,
+      standardEconomyAbreast: 6,
+      maxEconomyAbreast: 6,
+      maxExitSeats: 189,
+      taxiFuelKg: 250,
+      climbFuelFractionPpm: 25_000,
+      landingFuelFractionPpm: 15_000,
+      reserveFuelFractionPpm: 50_000,
+      watFlatRatedAltitudeMeters: 1_200,
+      watClimbWeightLossPpmPerMeter: 55,
+      highPlateauCertified: false,
+    };
+    const { unmount: unmountPicker } = render(
+      <I18nextProvider i18n={i18n}>
+        <AircraftMarketPicker
+          aircraftTypes={[uncertExpensive]}
+          locale="en"
+          actionMode="buy"
+          availableCashCents="100"
+          deliveryBaseAirport={LXA}
+          onAction={() => undefined}
+        />
+      </I18nextProvider>,
+    );
+    // P1-1.6g: No disabled "Base incompatible" or "Insufficient cash" button; BOTH blocking SVG icons render side-by-side!
+    expect(screen.queryByTestId(`buy-aircraft-${uncertExpensive.id}`)).toBeNull();
+    expect(screen.getByTestId(`aircraft-buy-blocked-${uncertExpensive.id}`)).toBeTruthy();
+    expect(
+      screen
+        .getByTestId(`aircraft-buy-base-icon-${uncertExpensive.id}`)
+        .getAttribute('data-icon-category'),
+    ).toBe('high_plateau');
+    expect(
+      screen
+        .getByTestId(`aircraft-buy-cash-icon-${uncertExpensive.id}`)
+        .getAttribute('data-icon-category'),
+    ).toBe('insufficient_cash');
+    expect(document.body.textContent).not.toContain('Base incompatible');
+    expect(document.body.textContent).not.toContain('Insufficient cash');
+    unmountPicker();
+
+    // 5. GameHUD shows +LXA (not "1 pending") when EstablishBase for LXA is queued
+    mockBaseApis({ airports: [HKG, LXA], aircraftTypes: [], fleet: [], services: [] });
+    const worldWithPendingBase: WorldSummaryResponse = {
+      ...WORLD,
+      pendingBaseChanges: [
+        {
+          kind: 'EstablishBase',
+          airportId: LXA.id,
+          batchId: asBatchId('batch-base-lxa'),
+        },
+      ],
+    };
+    const { unmount: unmountHud } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <GameHUD
+            world={worldWithPendingBase}
+            planProjection={null}
+            locale="en"
+            activeScreen="map"
+            advanceController={{
+              isAdvancing: false,
+              jobStage: null,
+              completedVersion: null,
+              handleAdvanceWeek: () => Promise.resolve(),
+              clearCompletedNotice: () => undefined,
+            }}
+            saveStatusBadge={null}
+            isExiting={false}
+            onOpenQueuedPlans={() => undefined}
+            onOpenSaveLoad={() => undefined}
+            onOpenScreen={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('hud-pending-bases-badge').textContent).toBe('+LXA');
+    });
+    expect(screen.getByTestId('hud-pending-bases-badge').textContent).not.toContain('pending');
+    unmountHud();
+  });
+
+  it('P1-1.6g: AirportModal uses elevation-tier SVG icons without pill text labels, and FlightLineEditorModal hides High-Plateau Certified while flagging unowned unaffordable models without disabling them', async () => {
+    const BOG: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_BOG'),
+      iataCode: 'BOG',
+      name: 'El Dorado International',
+      elevationMeters: 2_548,
+      longestRunwayMeters: 3_800,
+      plateauCategory: 'high_plateau',
+    };
+    const KMG: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_KMG'),
+      iataCode: 'KMG',
+      name: 'Kunming Changshui',
+      elevationMeters: 2_104,
+      longestRunwayMeters: 4_000,
+      plateauCategory: 'plateau',
+    };
+    const MIA: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_MIA'),
+      iataCode: 'MIA',
+      name: 'Miami International',
+      elevationMeters: 2,
+      longestRunwayMeters: 3_962,
+      plateauCategory: 'standard',
+    };
+
+    const { qc, i18n } = await makeTestWrapper();
+
+    // 1. AirportModal renders red high_plateau, amber plateau_airfield, and slate standard_airfield icons with ZERO text pills
+    for (const [ap, expectedCategory] of [
+      [BOG, 'high_plateau'],
+      [KMG, 'plateau_airfield'],
+      [MIA, 'standard_airfield'],
+    ] as const) {
+      mockBaseApis({ airports: [BOG, KMG, MIA] });
+      vi.spyOn(apiClient, 'getAirportSummary').mockResolvedValue({
+        stateVersion: 1,
+        planQueueRevision: 1,
+        simMinute: 10_080,
+        airport: ap,
+        slotCurve: {
+          airportId: ap.id,
+          iataCode: ap.iataCode,
+          utcOffsetMinutes: ap.utcOffsetMinutes,
+          movementsPerHour: ap.movementsPerHour,
+          movementsPer15Minutes: ap.movementsPer15Minutes,
+          hourly: Array.from({ length: 24 }, (_, localHour) => ({
+            localHour,
+            existingMovements: 0,
+            proposedMovements: 0,
+            peak60MinMovements: 0,
+            peak15MinMovements: 0,
+          })),
+        },
+        outboundDemandCurve: {
+          utcOffsetMinutes: ap.utcOffsetMinutes,
+          weeklyPotentialDemand: '0',
+          hourly: Array.from({ length: 24 }, (_, localHour) => ({
+            localHour,
+            leisureDemand: '0',
+            businessDemand: '0',
+            premiumDemand: '0',
+            totalDemand: '0',
+          })),
+        },
+        peak60MinMovements: 0,
+        peak15MinMovements: 0,
+        totalWeeklyMovements: 0,
+      });
+      const { unmount } = render(
+        <QueryClientProvider client={qc}>
+          <I18nextProvider i18n={i18n}>
+            <AirportModal
+              open
+              airportId={ap.id}
+              world={WORLD}
+              airports={[BOG, KMG, MIA]}
+              routePairs={[]}
+              locale="en"
+              onClose={() => undefined}
+              onOpenPair={() => undefined}
+              onCreateService={() => undefined}
+              onCompareInMarket={() => undefined}
+            />
+          </I18nextProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId('airport-modal-elevation-icon')).toBeTruthy();
+      });
+      const icon = screen.getByTestId('airport-modal-elevation-icon');
+      expect(icon.getAttribute('data-icon-category')).toBe(expectedCategory);
+      expect(icon.getAttribute('data-icon-variant')).toBe('airport');
+      const modalText = screen.getByTestId('airport-modal').textContent;
+      expect(modalText).not.toContain('High-Plateau Airfield');
+      expect(modalText).not.toContain('Plateau Airfield');
+      expect(modalText).not.toContain('Standard Field');
+      unmount();
+    }
+
+    // 2. FlightLineEditorModal: hides emerald High-Plateau Certified icon inside picker,
+    // shows insufficient_cash icon on 0-tail unaffordable compatible model without disabling or bottom-sorting it
+    const certAffordable: AircraftTypeFixture = {
+      ...NB_TYPE,
+      id: asAircraftTypeId('AC_CERT_AFF'),
+      name: 'Airbus A319neo Certified',
+      purchasePriceCents: '4500000000', // $45M <= $60M
+      highPlateauCertified: true,
+    };
+    const certExpensiveUnowned: AircraftTypeFixture = {
+      ...WB_TYPE,
+      id: asAircraftTypeId('AC_EXP_UNOWNED'),
+      name: 'Boeing 787-9 Expensive',
+      purchasePriceCents: '24000000000', // $240M > $60M
+      highPlateauCertified: true,
+    };
+    const shortRangeBlocked: AircraftTypeFixture = {
+      ...NB_TYPE,
+      id: asAircraftTypeId('AC_SHORT_BLOCKED'),
+      name: 'ATR 42 Short',
+      rangeMeters: 300_000, // cannot fly HKG -> TPE (~800 km)
+      purchasePriceCents: '2000000000',
+    };
+    const lowCashWorld: WorldSummaryResponse = {
+      ...WORLD,
+      player: {
+        ...WORLD.player,
+        cashCents: '6000000000', // $60M
+      },
+    };
+    mockBaseApis({
+      airports: [HKG, TPE],
+      aircraftTypes: [certAffordable, certExpensiveUnowned, shortRangeBlocked],
+      fleet: [],
+    });
+    vi.spyOn(apiClient, 'getPlanProjection').mockResolvedValue({
+      stateVersion: 1,
+      planQueueRevision: 1,
+      airlineId: WORLD.playerAirlineId,
+      nextBoundaryMinute: 20_160,
+      queuedOutflowCents: '0',
+      projectedRemainingCashCents: '6000000000',
+      pendingPlans: [],
+      plannedOperatingBaseIds: [HKG.id],
+      plannedFleet: [],
+      plannedServices: [],
+      plannedFlightLines: [],
+      queuedOwnRoutePairs: [],
+    });
+
+    const { qc: qcFl } = await makeTestWrapper();
+    const { unmount: unmountFl } = render(
+      <QueryClientProvider client={qcFl}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{
+              flightLineId: null,
+              initialBaseId: HKG.id,
+              initialDestinationId: TPE.id,
+            }}
+            world={lowCashWorld}
+            airports={[HKG, TPE]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-model-picker-toggle').textContent).toContain(
+        certAffordable.name,
+      );
+    });
+    fireEvent.click(screen.getByTestId('fl-model-picker-toggle'));
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-model-picker-list')).toBeTruthy();
+    });
+
+    // Zero emerald High-Plateau Certified icons anywhere inside FlightLineEditorModal
+    expect(
+      screen
+        .getByTestId('flight-line-editor-modal')
+        .querySelectorAll('[data-icon-variant="certified"]').length,
+    ).toBe(0);
+
+    // Expensive unowned compatible model shows insufficient_cash icon, remains selectable, and stays sorted ABOVE hard-incompatible short-range model
+    const expCard = screen.getByTestId(`fl-model-card-${certExpensiveUnowned.id}`);
+    expect(expCard.getAttribute('aria-disabled')).toBeNull();
+    expect(expCard.getAttribute('data-model-incompatible')).toBe('false');
+    expect(
+      screen
+        .getByTestId(`fl-model-card-cash-${certExpensiveUnowned.id}`)
+        .getAttribute('data-icon-category'),
+    ).toBe('insufficient_cash');
+
+    const optionIds = Array.from(
+      screen.getByTestId('fl-model-picker-list').querySelectorAll('[role="option"]'),
+    ).map((el) => el.getAttribute('data-testid'));
+    expect(optionIds.indexOf(`fl-model-card-${certExpensiveUnowned.id}`)).toBeLessThan(
+      optionIds.indexOf(`fl-model-card-${shortRangeBlocked.id}`),
+    );
+
+    // Selecting the unaffordable compatible model succeeds and shows trigger + inline buy insufficient_cash icons
+    fireEvent.click(expCard);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('fl-model-trigger-cash-icon').getAttribute('data-icon-category'),
+      ).toBe('insufficient_cash');
+      expect(screen.queryByTestId('fl-inline-buy-aircraft-btn')).toBeNull();
+      expect(
+        screen.getByTestId('fl-inline-buy-cash-icon').getAttribute('data-icon-category'),
+      ).toBe('insufficient_cash');
+    });
+    unmountFl();
   });
 });

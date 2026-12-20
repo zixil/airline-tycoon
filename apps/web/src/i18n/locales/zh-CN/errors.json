@@ -20,5 +20,6 @@
   "CANNOT_CLOSE_LAST_BASE": "无法关闭 {{airportCode}}：航空公司必须至少保留一个运营基地。",
   "SAME_OPERATING_BASE": "飞机 {{aircraftId}} 已驻场于 {{airportCode}} 运营基地。",
   "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "飞机 {{aircraftId}} 仍有生效或待生效排班，请先清空排班后再执行转场。",
+  "HIGH_PLATEAU_UNCERTIFIED": "{{aircraftModel}} 未取得高高原适航认证，无法执飞高高原机场 {{airportCode}}（标高 {{elevationMeters}} 米 ≥ 2,438 米）。",
   "INTERNAL_ERROR": "服务器发生未预期的错误。"
 }

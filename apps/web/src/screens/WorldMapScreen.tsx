@@ -1,8 +1,14 @@
 import type { AirportId, PublicAirportView, WorldSummaryResponse } from '@airline-tycoon/shared';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useFleetQuery, useRoutePairsQuery } from '../api/index.js';
+import {
+  useAirportsQuery,
+  useFleetQuery,
+  usePlanProjectionQuery,
+  useRoutePairsQuery,
+} from '../api/index.js';
 import { getAirportByIdMap } from '../components/airportSearch.js';
+import { AirfieldElevationIcon } from '../components/AirfieldElevationIcon.js';
 import { MapControls } from '../components/MapControls.js';
 import { MapPickBar } from '../components/MapPickBar.js';
 import { NearbyPairChooser } from '../components/NearbyPairChooser.js';
@@ -25,7 +31,6 @@ import {
 import { buildMapPickPreviewLegPairs } from '../state/mapPickController.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { resolveAccentTokens } from '../theme/tokens.js';
-import { resolveAirportPlateauCategory } from './aircraftPhysicsUi.js';
 
 export interface WorldMapScreenProps {
   /** Active world summary, or `null` during pre-world Setup map-picking. */
@@ -97,6 +102,11 @@ export function WorldMapScreen({
     world?.planQueueRevision ?? 0,
   );
   const fleetQuery = useFleetQuery(world?.worldId ?? null, world?.stateVersion);
+  const planProjectionQuery = usePlanProjectionQuery(
+    world?.worldId ?? null,
+    world?.stateVersion,
+    world?.planQueueRevision ?? 0,
+  );
 
   const rawAirports = useMemo(
     () => (world ? (airportsQuery.data?.airports ?? []) : preWorldAirports),
@@ -115,6 +125,24 @@ export function WorldMapScreen({
       ...(fleet ? { fleet } : {}),
     });
   }, [fleet, world]);
+
+  const plannedBaseAirportIds = useMemo(() => {
+    if (!world) {
+      return EMPTY_BASE_IDS;
+    }
+    const ids = new Set<string>();
+    for (const change of world.pendingBaseChanges) {
+      if (change.kind === 'EstablishBase' && !baseAirportIds.has(change.airportId)) {
+        ids.add(change.airportId);
+      }
+    }
+    for (const id of planProjectionQuery.data?.plannedOperatingBaseIds ?? []) {
+      if (!baseAirportIds.has(id)) {
+        ids.add(id);
+      }
+    }
+    return ids.size > 0 ? ids : EMPTY_BASE_IDS;
+  }, [baseAirportIds, planProjectionQuery.data?.plannedOperatingBaseIds, world]);
 
   const rivalBaseCountByAirportId = useMemo(() => {
     const counts = new Map<string, number>();
@@ -189,6 +217,7 @@ export function WorldMapScreen({
       ...partitionedRouteLayers.ownCommitted,
       ...partitionedRouteLayers.ownQueued,
       ...partitionedRouteLayers.ownUnassigned,
+      ...partitionedRouteLayers.ownQueuedUnassigned,
       ...partitionedRouteLayers.partner,
       ...partitionedRouteLayers.rivalHighlighted,
     ];
@@ -206,9 +235,6 @@ export function WorldMapScreen({
     : null;
   const selectedRawAirport = effectiveSelectedAirportId
     ? (rawAirportById.get(effectiveSelectedAirportId) ?? null)
-    : null;
-  const selectedPlateau = selectedRawAirport
-    ? resolveAirportPlateauCategory(selectedRawAirport)
     : null;
 
   const handleControllerReady = useCallback((controller: MapCameraController | null) => {
@@ -260,7 +286,10 @@ export function WorldMapScreen({
           openRoutePairModal(
             only.airportAId,
             only.airportBId,
-            only.baseRelationship === 'own_unassigned' ? { initialTab: 'own' } : undefined,
+            only.baseRelationship === 'own_unassigned' ||
+              only.baseRelationship === 'own_queued_unassigned'
+              ? { initialTab: 'own' }
+              : undefined,
           );
         }
         return;
@@ -309,9 +338,9 @@ export function WorldMapScreen({
           locale={locale}
           labelMode={mapLabelMode}
           baseAirportIds={baseAirportIds}
+          plannedBaseAirportIds={plannedBaseAirportIds}
           selectedAirportId={effectiveSelectedAirportId}
           accentColorHex={activeAccentHex}
-          singleWorldMercator
           initialCamera={{ centerLon: 12, centerLat: 22, zoom: 1.75, bearing: 0, pitch: 0 }}
           suspended={suspended}
           fullViewport
@@ -349,7 +378,10 @@ export function WorldMapScreen({
             openRoutePairModal(
               a,
               b,
-              matched?.baseRelationship === 'own_unassigned' ? { initialTab: 'own' } : undefined,
+              matched?.baseRelationship === 'own_unassigned' ||
+                matched?.baseRelationship === 'own_queued_unassigned'
+                ? { initialTab: 'own' }
+                : undefined,
             );
           }}
           onClose={() => {
@@ -404,28 +436,35 @@ export function WorldMapScreen({
                     : t('map.noAirportSelected')}
                 </span>
 
-                {selectedAirport && selectedRawAirport && selectedPlateau && (
-                  <span data-testid="live-map-plateau-badge">
-                    <StatusBadge
-                      tone={
-                        selectedPlateau === 'high_plateau'
-                          ? 'danger'
-                          : selectedPlateau === 'plateau'
-                            ? 'warning'
-                            : 'neutral'
-                      }
-                      label={t('airports.airfieldElevationRunwaySummary', {
-                        plateau: t(`airports.plateau.${selectedPlateau}`),
+                {selectedAirport && selectedRawAirport && (
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] tabular-nums"
+                    data-testid="live-map-plateau-badge"
+                  >
+                    <AirfieldElevationIcon
+                      airport={selectedRawAirport}
+                      locale={locale}
+                      size={14}
+                      testId="live-map-elevation-icon"
+                    />
+                    <span>
+                      {t('airports.airfieldElevationRunwayCompact', {
                         elevation: formatIntegerCount(selectedRawAirport.elevationMeters, locale),
                         runway: formatIntegerCount(selectedRawAirport.longestRunwayMeters, locale),
                       })}
-                    />
+                    </span>
                   </span>
                 )}
 
                 {selectedAirport && baseAirportIds.has(selectedAirport.id) && (
                   <span data-testid="live-map-player-base-badge">
                     <StatusBadge tone="success" label={t('map.playerBaseBadge')} />
+                  </span>
+                )}
+
+                {selectedAirport && plannedBaseAirportIds.has(selectedAirport.id) && (
+                  <span data-testid="live-map-planned-base-badge">
+                    <StatusBadge tone="warning" label={t('airports.queuedOpenBadge')} />
                   </span>
                 )}
 

@@ -664,10 +664,7 @@ export function QueuedPlansModal({
                 const isCancellingThis = cancellingBatchId === plan.batchId;
                 const isLastInQueue = index === pendingPlans.length - 1;
                 const cancelDisabled =
-                  isWorldBusy || cancelMutation.isPending || isCancellingAll || !isLastInQueue;
-                const lifoHint = !isLastInQueue
-                  ? t('common:queuedPlans.cancelLaterPlansFirstHint')
-                  : undefined;
+                  isWorldBusy || cancelMutation.isPending || isCancellingAll;
                 return (
                   <li
                     key={plan.batchId}
@@ -749,16 +746,13 @@ export function QueuedPlansModal({
                         >
                           {t('common:queuedPlans.openWorkspaceAction')}
                         </button>
-                        <div className="flex flex-col items-end gap-0.5">
+                        {isLastInQueue && (
                           <button
                             type="button"
                             data-testid={`queued-plan-cancel-${plan.batchId}`}
                             disabled={cancelDisabled}
-                            title={lifoHint}
                             onClick={() => {
-                              if (isLastInQueue) {
-                                void handleCancelPlan(plan);
-                              }
+                              void handleCancelPlan(plan);
                             }}
                             className="rounded border border-[#DF7474]/55 bg-[#DF7474]/15 px-2.5 py-1 text-xs font-semibold text-[#F4B6B6] hover:bg-[#DF7474]/25 disabled:cursor-not-allowed disabled:opacity-45"
                           >
@@ -766,15 +760,7 @@ export function QueuedPlansModal({
                               ? t('common:queuedPlans.cancellingAction')
                               : t('common:queuedPlans.cancelPlanAction')}
                           </button>
-                          {lifoHint && (
-                            <span
-                              data-testid={`queued-plan-lifo-hint-${plan.batchId}`}
-                              className="text-[10px] text-[var(--text-muted)]"
-                            >
-                              {lifoHint}
-                            </span>
-                          )}
-                        </div>
+                        )}
                       </div>
                     </div>
                   </li>

@@ -35,6 +35,8 @@ import {
   type AirportEligibilityResult,
 } from '../components/AirportPicker.js';
 import { isAirportOperationalForBase } from '../components/airportSearch.js';
+import { AirfieldElevationIcon } from '../components/AirfieldElevationIcon.js';
+import { AviationGlyphSvg, AviationStatusIcon } from '../components/AviationStatusIcon.js';
 import { CabinConfiguratorModal } from '../components/CabinConfiguratorModal.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -297,38 +299,120 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
                 <StatusBadge tone="info" label={inspectedAircraft.icaoTypeCode} />
               )}
               {inspectedAircraft.highPlateauCertified && (
-                <StatusBadge tone="info" label={t('common:fleet.highPlateauCertifiedShort')} />
+                <AviationStatusIcon
+                  category="high_plateau"
+                  variant="certified"
+                  size={15}
+                  title={t('common:fleet.highPlateauCertifiedShort')}
+                  detail={t('common:fleet.inspectorPlateauNoteCertified')}
+                  testId="inspector-high-plateau-certified-icon"
+                />
               )}
               {(() => {
-                const inspectorInsufficientCash =
-                  parseDecimalBigInt(inspectedAircraft.purchasePriceCents) > availableCashCents;
-                const inspectorTooltip = inspectorInsufficientCash
-                  ? t('common:fleet.insufficientCashTooltip', {
-                      required: formatDecimalCentsString(
-                        inspectedAircraft.purchasePriceCents,
-                        locale,
-                      ),
-                      available: formatDecimalCentsString(availableCashCents, locale),
-                    })
-                  : undefined;
+                const inspectorBaseCompat = deliveryBaseAirport
+                  ? checkBaseAirportAircraftCompatibility(deliveryBaseAirport, inspectedAircraft)
+                  : null;
+                const inspectorBaseBlocked =
+                  inspectorBaseCompat !== null && !inspectorBaseCompat.compatible;
+                const inspectorPriceCents = parseDecimalBigInt(
+                  inspectedAircraft.purchasePriceCents,
+                );
+                const inspectorInsufficientCash = inspectorPriceCents > availableCashCents;
+                const inspectorShortfallCents = inspectorInsufficientCash
+                  ? inspectorPriceCents - availableCashCents
+                  : 0n;
+                if (inspectorBaseBlocked || inspectorInsufficientCash) {
+                  return (
+                    <div
+                      data-testid="inspector-buy-blocked"
+                      className="inline-flex items-center gap-1.5"
+                    >
+                      {inspectorBaseBlocked && deliveryBaseAirport && (
+                        <AviationStatusIcon
+                          category={
+                            inspectorBaseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                              ? 'high_plateau'
+                              : 'runway_short'
+                          }
+                          variant="blocked"
+                          size={15}
+                          title={
+                            inspectorBaseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                              ? t('common:envelopeIssues.highPlateauTitle')
+                              : t('common:envelopeIssues.runwayTitle')
+                          }
+                          detail={
+                            inspectorBaseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                              ? t('common:envelopeIssues.highPlateauDetail', {
+                                  airport: `${deliveryBaseAirport.iataCode} (${deliveryBaseAirport.name})`,
+                                  elevation: formatIntegerCount(
+                                    deliveryBaseAirport.elevationMeters,
+                                    locale,
+                                  ),
+                                })
+                              : inspectorBaseCompat.requiredRunwayMeters !== undefined
+                                ? t('common:envelopeIssues.runwayRequiredDetail', {
+                                    airport: `${deliveryBaseAirport.iataCode} (${deliveryBaseAirport.name})`,
+                                    runway: formatIntegerCount(
+                                      deliveryBaseAirport.longestRunwayMeters,
+                                      locale,
+                                    ),
+                                    requiredRunway: formatIntegerCount(
+                                      inspectorBaseCompat.requiredRunwayMeters,
+                                      locale,
+                                    ),
+                                  })
+                                : t('common:envelopeIssues.runwayDetail', {
+                                    airport: `${deliveryBaseAirport.iataCode} (${deliveryBaseAirport.name})`,
+                                    runway: formatIntegerCount(
+                                      deliveryBaseAirport.longestRunwayMeters,
+                                      locale,
+                                    ),
+                                  })
+                          }
+                          testId="inspector-base-blocked-icon"
+                          dataIssueKind={inspectorBaseCompat.reason}
+                          dataIssueSeverity="error"
+                        />
+                      )}
+                      {inspectorInsufficientCash && (
+                        <AviationStatusIcon
+                          category="insufficient_cash"
+                          variant="blocked"
+                          size={15}
+                          title={t('common:fleet.insufficientCashShort')}
+                          detail={t('common:fleet.insufficientCashShortfallDetail', {
+                            required: formatDecimalCentsString(
+                              inspectedAircraft.purchasePriceCents,
+                              locale,
+                            ),
+                            available: formatDecimalCentsString(availableCashCents, locale),
+                            shortfall: formatDecimalCentsString(inspectorShortfallCents, locale),
+                          })}
+                          testId="inspector-cash-blocked-icon"
+                          dataIssueKind="INSUFFICIENT_CASH"
+                          dataIssueSeverity="error"
+                        />
+                      )}
+                    </div>
+                  );
+                }
                 return (
                   <button
                     type="button"
                     data-testid="aircraft-inspector-buy-btn"
-                    disabled={submitMutation.isPending || inspectorInsufficientCash}
-                    title={inspectorTooltip}
+                    disabled={submitMutation.isPending}
                     onClick={() => {
-                      if (!inspectorInsufficientCash) {
-                        handleBuyAircraft(inspectedAircraft);
-                      }
+                      handleBuyAircraft(inspectedAircraft);
                     }}
-                    className="at-accent-btn rounded-[4px] px-3 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                    className="at-accent-btn inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    {submitMutation.isPending
-                      ? t('common:fleet.buying')
-                      : inspectorInsufficientCash
-                        ? t('common:fleet.insufficientCashShort')
+                    <AviationGlyphSvg category="cash" size={13} />
+                    <span>
+                      {submitMutation.isPending
+                        ? t('common:fleet.buying')
                         : t('common:fleet.buyAction')}
+                    </span>
                   </button>
                 );
               })()}
@@ -471,13 +555,21 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
                                 locale,
                               ),
                             })
-                          : t('common:fleet.inspectorBaseCompatWarn', {
-                              iata: deliveryBaseAirport.iataCode,
-                              runway: formatIntegerCount(
-                                deliveryBaseAirport.longestRunwayMeters,
-                                locale,
-                              ),
-                            })}
+                          : baseCompat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                            ? t('common:fleet.inspectorBaseCompatHighPlateau', {
+                                iata: deliveryBaseAirport.iataCode,
+                                elevation: formatIntegerCount(
+                                  deliveryBaseAirport.elevationMeters,
+                                  locale,
+                                ),
+                              })
+                            : t('common:fleet.inspectorBaseCompatWarn', {
+                                iata: deliveryBaseAirport.iataCode,
+                                runway: formatIntegerCount(
+                                  deliveryBaseAirport.longestRunwayMeters,
+                                  locale,
+                                ),
+                              })}
                       </div>
                     )}
                   </div>
@@ -607,6 +699,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
             inspectedTypeId={inspectedAircraft?.id ?? null}
             actionPending={submitMutation.isPending}
             availableCashCents={availableCashCents}
+            deliveryBaseAirport={deliveryBaseAirport}
             onAction={handleBuyAircraft}
             onInspect={handleInspectAircraft}
           />
@@ -694,6 +787,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     readonly notOwnedAtPlanOrder: AirportEligibilityResult;
     readonly notOwnedActiveBase: AirportEligibilityResult;
     readonly zeroCapacityRunway: AirportEligibilityResult;
+    readonly highPlateauUncertified: AirportEligibilityResult;
     readonly runwayTooShort: AirportEligibilityResult;
   }>(
     () => ({
@@ -715,6 +809,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
         badgeLabel: t('common:airportPicker.badgeRunwayIncompatible'),
         badgeTone: 'danger',
         reason: t('common:airportPicker.ineligibleZeroCapacity'),
+      },
+      highPlateauUncertified: {
+        eligible: false,
+        badgeLabel: t('common:airportPicker.badgeHighPlateauUncertified'),
+        badgeTone: 'danger',
+        reason: t('common:airportPicker.ineligibleHighPlateauUncertified'),
       },
       runwayTooShort: {
         eligible: false,
@@ -1315,7 +1415,9 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                       if (!compat.compatible) {
                         return compat.reason === 'ZERO_AIRPORT_CAPACITY'
                           ? fleetEligibilityResults.zeroCapacityRunway
-                          : fleetEligibilityResults.runwayTooShort;
+                          : compat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                            ? fleetEligibilityResults.highPlateauUncertified
+                            : fleetEligibilityResults.runwayTooShort;
                       }
                     }
                     return fleetEligibilityResults.eligible;
@@ -1344,7 +1446,19 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                         </div>
                       </td>
                       <td className="py-2 pr-3 align-top text-[var(--text-primary)]">
-                        <div className="font-medium">{acType ? acType.name : pf.typeId}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium">{acType ? acType.name : pf.typeId}</span>
+                          {acType?.highPlateauCertified && (
+                            <AviationStatusIcon
+                              category="high_plateau"
+                              variant="certified"
+                              size={13}
+                              title={t('common:fleet.highPlateauCertifiedShort')}
+                              detail={t('common:fleet.inspectorPlateauNoteCertified')}
+                              testId={`planned-hp-certified-icon-${pf.batchRef}`}
+                            />
+                          )}
+                        </div>
                         <div className="font-mono text-[11px] text-[var(--text-secondary)]">
                           {acType?.modelCode ?? pf.typeId}
                         </div>
@@ -1388,6 +1502,13 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                               tone="info"
                               label={baseAirport ? baseAirport.iataCode : pf.plannedBaseId}
                             />
+                            {baseAirport && (
+                              <AirfieldElevationIcon
+                                airport={baseAirport}
+                                locale={locale}
+                                size={13}
+                              />
+                            )}
                             {pf.plannedScheduleRevision &&
                               pf.plannedScheduleRevision.rotations.length > 0 && (
                                 <StatusBadge
@@ -1731,7 +1852,9 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                       if (!compat.compatible) {
                         return compat.reason === 'ZERO_AIRPORT_CAPACITY'
                           ? fleetEligibilityResults.zeroCapacityRunway
-                          : fleetEligibilityResults.runwayTooShort;
+                          : compat.reason === 'HIGH_PLATEAU_UNCERTIFIED'
+                            ? fleetEligibilityResults.highPlateauUncertified
+                            : fleetEligibilityResults.runwayTooShort;
                       }
                     }
                     return fleetEligibilityResults.eligible;
@@ -1740,6 +1863,15 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                   const compatibleRebaseAirports = rebaseCandidateAirports.filter(
                     (ap) => evaluateRebaseTargetEligibility(ap).eligible,
                   );
+                  const blockedHighPlateauRebaseAirport =
+                    compatibleRebaseAirports.length === 0 && acType
+                      ? (rebaseCandidateAirports.find(
+                          (ap) =>
+                            ap.id !== ac.maintenanceBaseId &&
+                            checkBaseAirportAircraftCompatibility(ap, acType, ac.cabinConfig)
+                              .reason === 'HIGH_PLATEAU_UNCERTIFIED',
+                        ) ?? null)
+                      : null;
                   const storedRebaseTarget = rebaseTargetByAircraftId[ac.id];
                   const effectiveRebaseTargetId =
                     storedRebaseTarget &&
@@ -1782,9 +1914,13 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                             {acType ? acType.name : ac.typeId}
                           </span>
                           {acType?.highPlateauCertified && (
-                            <StatusBadge
-                              tone="info"
-                              label={t('common:fleet.highPlateauCertifiedShort')}
+                            <AviationStatusIcon
+                              category="high_plateau"
+                              variant="certified"
+                              size={13}
+                              title={t('common:fleet.highPlateauCertifiedShort')}
+                              detail={t('common:fleet.inspectorPlateauNoteCertified')}
+                              testId={`owned-hp-certified-icon-${ac.id}`}
                             />
                           )}
                         </div>
@@ -1836,6 +1972,13 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                               tone="info"
                               label={baseAirport ? baseAirport.iataCode : ac.maintenanceBaseId}
                             />
+                            {baseAirport && (
+                              <AirfieldElevationIcon
+                                airport={baseAirport}
+                                locale={locale}
+                                size={13}
+                              />
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
                             <span>{t('common:fleet.currentLocationLabel')}:</span>
@@ -2084,6 +2227,24 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                                 ? t('common:fleet.clearAndRebaseAction')
                                 : t('common:fleet.rebaseAction')}
                             </button>
+                            {blockedHighPlateauRebaseAirport && (
+                              <AviationStatusIcon
+                                category="high_plateau"
+                                variant="blocked"
+                                size={14}
+                                title={t('common:envelopeIssues.highPlateauTitle')}
+                                detail={t('common:envelopeIssues.highPlateauDetail', {
+                                  airport: `${blockedHighPlateauRebaseAirport.iataCode} (${blockedHighPlateauRebaseAirport.name})`,
+                                  elevation: formatIntegerCount(
+                                    blockedHighPlateauRebaseAirport.elevationMeters,
+                                    locale,
+                                  ),
+                                })}
+                                testId={`rebase-blocked-icon-${ac.id}`}
+                                dataIssueKind="HIGH_PLATEAU_UNCERTIFIED"
+                                dataIssueSeverity="error"
+                              />
+                            )}
                             {rebaseDisabledReason && (
                               <span
                                 data-testid={`rebase-disabled-hint-${ac.id}`}

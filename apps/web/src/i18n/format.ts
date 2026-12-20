@@ -1,6 +1,7 @@
 import type { TFunction } from 'i18next';
 import {
   MINUTES_PER_WEEK,
+  ceilToFiveMinutes,
   simMinuteToLocalParts,
   type ApiErrorEnvelope,
   type MoneyCents,
@@ -157,6 +158,114 @@ export function formatFixedUtcOffset(utcOffsetMinutes: UtcOffsetMinutes): string
   return `${sign}${hours}:${minutes}`;
 }
 
+export type TimeDisplayFormat = '24h' | '12h';
+
+export function formatClockTimeOfDay(
+  minuteOfDay: number,
+  timeFormat: TimeDisplayFormat = '24h',
+): string {
+  const safe = ((Math.trunc(minuteOfDay) % 1440) + 1440) % 1440;
+  const hour24 = Math.floor(safe / 60);
+  const mm = (safe % 60).toString(10).padStart(2, '0');
+  if (timeFormat === '12h') {
+    const period = hour24 >= 12 ? 'PM' : 'AM';
+    const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+    return `${String(hour12)}:${mm} ${period}`;
+  }
+  return `${hour24.toString(10).padStart(2, '0')}:${mm}`;
+}
+
+export function formatClockTimeOfDayParts(
+  minuteOfDay: number,
+  timeFormat: TimeDisplayFormat = '24h',
+): { readonly text: string; readonly period: 'AM' | 'PM' } {
+  const safe = ((Math.trunc(minuteOfDay) % 1440) + 1440) % 1440;
+  const hour24 = Math.floor(safe / 60);
+  const mm = (safe % 60).toString(10).padStart(2, '0');
+  const period: 'AM' | 'PM' = hour24 >= 12 ? 'PM' : 'AM';
+  if (timeFormat === '12h') {
+    const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+    return { text: `${String(hour12)}:${mm}`, period };
+  }
+  return { text: `${hour24.toString(10).padStart(2, '0')}:${mm}`, period };
+}
+
+export function formatGanttHourTick(
+  hour: number,
+  timeFormat: TimeDisplayFormat = '24h',
+): string {
+  const clamped = Math.max(0, Math.min(24, Math.trunc(hour)));
+  if (timeFormat === '12h') {
+    if (clamped === 0 || clamped === 24) return '12a';
+    if (clamped === 12) return '12p';
+    return clamped < 12 ? `${String(clamped)}a` : `${String(clamped - 12)}p`;
+  }
+  return `${clamped.toString(10).padStart(2, '0')}:00`;
+}
+
+/**
+ * Parses a user-entered clock string (`8:05`, `0805`, `14:30`, `2:15 pm`, etc.) into
+ * a minute-of-day in `[0, 1435]` rounded UP onto the 5-minute grid (`1440 -> 0`).
+ */
+export function parseClockTimeInput(
+  raw: string,
+  timeFormat: TimeDisplayFormat = '24h',
+  defaultPeriod: 'AM' | 'PM' = 'AM',
+): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.length === 0) return null;
+
+  let explicitPeriod: 'AM' | 'PM' | null = null;
+  let core = trimmed;
+  const periodMatch = /^(.+?)\s*([ap])\.?m?\.?$/i.exec(trimmed);
+  if (periodMatch && periodMatch[1] && periodMatch[2]) {
+    core = periodMatch[1].trim();
+    explicitPeriod = periodMatch[2].toLowerCase() === 'p' ? 'PM' : 'AM';
+  }
+
+  let hours: number;
+  let minutes: number;
+  if (core.includes(':')) {
+    const parts = core.split(':');
+    if (parts.length !== 2) return null;
+    if (!/^\d{1,2}$/.test(parts[0] ?? '') || !/^\d{1,2}$/.test(parts[1] ?? '')) {
+      return null;
+    }
+    hours = Number(parts[0]);
+    minutes = Number(parts[1]);
+  } else if (/^\d{3,4}$/.test(core)) {
+    const padded = core.padStart(4, '0');
+    hours = Number(padded.slice(0, 2));
+    minutes = Number(padded.slice(2, 4));
+  } else if (/^\d{1,2}$/.test(core)) {
+    hours = Number(core);
+    minutes = 0;
+  } else {
+    return null;
+  }
+
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes) || minutes < 0 || minutes > 59) {
+    return null;
+  }
+
+  const use12h = explicitPeriod !== null || (timeFormat === '12h' && hours <= 12 && hours >= 1);
+  let hour24 = hours;
+  if (use12h) {
+    if (hours < 1 || hours > 12) return null;
+    const period = explicitPeriod ?? defaultPeriod;
+    hour24 = period === 'PM' ? (hours === 12 ? 12 : hours + 12) : hours === 12 ? 0 : hours;
+  } else {
+    if (hours === 24 && minutes === 0) {
+      hour24 = 0;
+    } else if (hours < 0 || hours > 23) {
+      return null;
+    }
+  }
+
+  const totalMinutes = hour24 * 60 + minutes;
+  return ceilToFiveMinutes(totalMinutes) % 1440;
+}
+
 export interface FormattedAirportLocalTime {
   readonly timeText: string;
   readonly weekdayText: string;
@@ -173,11 +282,13 @@ export function formatAirportLocalTime(
   simMinute: SimMinute,
   utcOffsetMinutes: UtcOffsetMinutes,
   locale: SupportedLocale,
+  timeFormat: TimeDisplayFormat = '24h',
 ): FormattedAirportLocalTime {
   const parts = simMinuteToLocalParts(simMinute, utcOffsetMinutes);
-  const hh = parts.localHour.toString(10).padStart(2, '0');
-  const mm = parts.localMinuteOfHour.toString(10).padStart(2, '0');
-  const timeText = `${hh}:${mm}`;
+  const timeText = formatClockTimeOfDay(
+    parts.localHour * 60 + parts.localMinuteOfHour,
+    timeFormat,
+  );
 
   // Epoch day 0 in simulation = Monday (fixed 2024-01-01T00:00:00Z reference Monday for weekday labels).
   const refDate = new Date(
@@ -306,7 +417,25 @@ export function translateApiError(
     merged.limit = limit;
   }
 
+  const aircraftModel = pickParamString(details, params, ['aircraftModel', 'aircraftTypeId']);
+  if (aircraftModel !== undefined) {
+    merged.aircraftModel = aircraftModel;
+  }
+
+  const elevationRaw = pickParamString(details, params, ['elevationMeters']);
+  if (elevationRaw !== undefined) {
+    merged.elevationMeters = /^-?[0-9]+$/.test(elevationRaw)
+      ? formatIntegerCount(Number(elevationRaw), locale)
+      : elevationRaw;
+  }
+
   const reason = typeof details.reason === 'string' ? details.reason : undefined;
+  if (reason === 'HIGH_PLATEAU_UNCERTIFIED') {
+    if (!merged.airportCode) merged.airportCode = '—';
+    if (!merged.aircraftModel) merged.aircraftModel = '—';
+    if (!merged.elevationMeters) merged.elevationMeters = '2,438';
+    return t('errors:HIGH_PLATEAU_UNCERTIFIED', { ...merged, defaultValue: error.message });
+  }
   if (
     reason === 'BASE_ALREADY_EXISTS' ||
     reason === 'BASE_NOT_OWNED' ||

@@ -19,6 +19,7 @@ export interface AirportDotVisualMeta {
   readonly dotTier: AirportDotTier;
   readonly dotMinZoom: number;
   readonly isBase: boolean;
+  readonly isPlannedBase: boolean;
   readonly isRouteEndpoint: boolean;
   readonly isSelected: boolean;
   readonly isHovered: boolean;
@@ -31,8 +32,11 @@ const DEG_TO_RAD = Math.PI / 180;
 const PRIORITY_SELECTED = 1_000_000_000;
 const PRIORITY_HOVERED = 900_000_000;
 const PRIORITY_PLAYER_BASE = 500_000_000;
+const PRIORITY_PLANNED_BASE = 450_000_000;
 
-export type AirportLabelTier = 'selected' | 'hovered' | 'base' | 'normal';
+export const PLANNED_BASE_LABEL_COLOR_RGBA = [234, 179, 8, 255] as const;
+
+export type AirportLabelTier = 'selected' | 'hovered' | 'base' | 'plannedBase' | 'normal';
 
 export interface MultiAirportCityGroup {
   readonly groupKey: string;
@@ -78,6 +82,7 @@ export interface SelectVisibleAirportLabelsParams {
   readonly selectedAirportId?: string | null;
   readonly hoveredAirportId?: string | null;
   readonly baseAirportIds?: ReadonlySet<string>;
+  readonly plannedBaseAirportIds?: ReadonlySet<string>;
   readonly project: (lon: number, lat: number) => { readonly x: number; readonly y: number } | null;
   readonly viewport?: { readonly width: number; readonly height: number };
   readonly maxVisibleLabels?: number;
@@ -345,8 +350,9 @@ export function computeAirportLabelPriority(params: {
   readonly isSelected: boolean;
   readonly isHovered: boolean;
   readonly isPlayerBase: boolean;
+  readonly isPlannedBase?: boolean;
 }): { readonly tier: AirportLabelTier; readonly priority: number } {
-  const { hubScore, isSelected, isHovered, isPlayerBase } = params;
+  const { hubScore, isSelected, isHovered, isPlayerBase, isPlannedBase = false } = params;
   if (isSelected) {
     return { tier: 'selected', priority: PRIORITY_SELECTED + hubScore };
   }
@@ -355,6 +361,9 @@ export function computeAirportLabelPriority(params: {
   }
   if (isPlayerBase) {
     return { tier: 'base', priority: PRIORITY_PLAYER_BASE + hubScore };
+  }
+  if (isPlannedBase) {
+    return { tier: 'plannedBase', priority: PRIORITY_PLANNED_BASE + hubScore };
   }
   return { tier: 'normal', priority: hubScore };
 }
@@ -423,6 +432,8 @@ function getTierVisuals(
       return { size: 12, color: [232, 232, 232, 255] };
     case 'base':
       return { size: 11.5, color: accentColorRgba };
+    case 'plannedBase':
+      return { size: 11.5, color: PLANNED_BASE_LABEL_COLOR_RGBA };
     case 'normal':
       return { size: 10.5, color: [214, 214, 214, 235] };
   }
@@ -443,6 +454,7 @@ export function selectVisibleAirportLabels(
     selectedAirportId = null,
     hoveredAirportId = null,
     baseAirportIds,
+    plannedBaseAirportIds,
     project,
     viewport,
     maxVisibleLabels = 140,
@@ -470,23 +482,29 @@ export function selectVisibleAirportLabels(
     const isHovered = hoveredAirportId !== null && airport.id === hoveredAirportId;
     const isSelectedOrHovered = isSelected || isHovered;
     const isPlayerBase = baseAirportIds !== undefined && baseAirportIds.has(airport.id);
+    const isPlannedBase =
+      !isPlayerBase &&
+      plannedBaseAirportIds !== undefined &&
+      plannedBaseAirportIds.has(airport.id);
 
     const hubScore = cityIndex.hubScoreByAirportId.get(airport.id) ?? computeAirportHubScore(airport);
     const hubRank = cityIndex.hubRankByAirportId.get(airport.id) ?? Number.MAX_SAFE_INTEGER;
 
-    if (!isSelectedOrHovered && !isPlayerBase) {
+    if (!isSelectedOrHovered && !isPlayerBase && !isPlannedBase) {
       if (labelMode === 'none') continue;
       if (!isNormalAirportEligibleAtZoom(hubRank, hubScore, zoom)) continue;
     }
 
-    const text = formatAirportLabelText({
-      airport,
-      cityIndex,
-      labelMode,
-      zoom,
-      isSelectedOrHovered,
-      isPlayerBase,
-    });
+    const text = isPlannedBase
+      ? airport.iataCode
+      : formatAirportLabelText({
+          airport,
+          cityIndex,
+          labelMode,
+          zoom,
+          isSelectedOrHovered,
+          isPlayerBase,
+        });
     if (text === null) continue;
 
     const projected = project(airport.lon, airport.lat);
@@ -510,6 +528,7 @@ export function selectVisibleAirportLabels(
       isSelected,
       isHovered,
       isPlayerBase,
+      isPlannedBase,
     });
     const visuals = getTierVisuals(tier, accentColorRgba);
     const box = computeLabelScreenBox(projected.x, projected.y, text, visuals.size);
@@ -697,6 +716,7 @@ export function computeAirportDotVisualMeta(params: {
   readonly cityIndex: MultiAirportCityIndex;
   readonly dotMinZoomByAirportId?: ReadonlyMap<string, number>;
   readonly baseAirportIds?: ReadonlySet<string>;
+  readonly plannedBaseAirportIds?: ReadonlySet<string>;
   readonly activeRouteEndpointIds?: ReadonlySet<string>;
   readonly selectedAirportId?: string | null;
   readonly hoveredAirportId?: string | null;
@@ -706,6 +726,7 @@ export function computeAirportDotVisualMeta(params: {
     cityIndex,
     dotMinZoomByAirportId,
     baseAirportIds,
+    plannedBaseAirportIds,
     activeRouteEndpointIds,
     selectedAirportId = null,
     hoveredAirportId = null,
@@ -716,12 +737,14 @@ export function computeAirportDotVisualMeta(params: {
   const { dotTier, baseDotMinZoom } = classifyAirportDotTier(hubRank);
 
   const isBase = baseAirportIds !== undefined && baseAirportIds.has(airport.id);
+  const isPlannedBase =
+    !isBase && plannedBaseAirportIds !== undefined && plannedBaseAirportIds.has(airport.id);
   const isRouteEndpoint =
     activeRouteEndpointIds !== undefined && activeRouteEndpointIds.has(airport.id);
   const isSelected = selectedAirportId !== null && airport.id === selectedAirportId;
   const isHovered = hoveredAirportId !== null && airport.id === hoveredAirportId;
 
-  const alwaysVisible = isSelected || isHovered || isBase || isRouteEndpoint;
+  const alwaysVisible = isSelected || isHovered || isBase || isPlannedBase || isRouteEndpoint;
   const thinnedMinZoom = dotMinZoomByAirportId?.get(airport.id) ?? baseDotMinZoom;
   const dotMinZoom = alwaysVisible ? 0 : thinnedMinZoom;
 
@@ -732,6 +755,8 @@ export function computeAirportDotVisualMeta(params: {
     sortKey = 800_000 + hubScore;
   } else if (isBase) {
     sortKey = 600_000 + hubScore;
+  } else if (isPlannedBase) {
+    sortKey = 550_000 + hubScore;
   } else {
     const tierBase = (5 - dotTier) * 100_000;
     sortKey = tierBase + hubScore;
@@ -741,6 +766,7 @@ export function computeAirportDotVisualMeta(params: {
     dotTier,
     dotMinZoom,
     isBase,
+    isPlannedBase,
     isRouteEndpoint,
     isSelected,
     isHovered,

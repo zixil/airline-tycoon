@@ -384,15 +384,22 @@ export function compareCodepoint(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
-export const MAX_EXTRA_FLIGHT_MINUTES_CAP = 120;
+export function ceilToFiveMinutes(minutes: number): number {
+  if (!Number.isFinite(minutes)) return 0;
+  return Math.ceil(minutes / 5) * 5;
+}
+
+export const MAX_EXTRA_FLIGHT_MINUTES_CAP = 124;
 
 /**
  * Deterministic maximum stretched arrival padding (`extraFlightMinutes`) permitted for a leg
  * with minimum cruise block time `minBlockMinutes`:
- * `min(120, max(25, round(0.18 * minBlockMinutes) + 15))` using exact integer half-up arithmetic.
+ * `ceilToFiveMinutes(minBlockMinutes + min(120, max(25, round(0.18 * minBlockMinutes) + 15))) - minBlockMinutes`
+ * using exact integer half-up arithmetic so every 5-minute grid step up to max stretch validates cleanly.
  */
 export function computeMaxExtraFlightMinutes(minBlockMinutes: number): number {
   const safeMin = Math.max(1, Math.trunc(minBlockMinutes));
   const scaled = Number(divRoundHalfAwayFromZero(BigInt(safeMin) * 18n, 100n)) + 15;
-  return Math.min(MAX_EXTRA_FLIGHT_MINUTES_CAP, Math.max(25, scaled));
+  const baseMaxExtra = Math.min(120, Math.max(25, scaled));
+  return ceilToFiveMinutes(safeMin + baseMaxExtra) - safeMin;
 }

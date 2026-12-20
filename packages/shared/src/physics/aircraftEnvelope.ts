@@ -3,8 +3,38 @@ import type {
   AircraftTypeFixture,
   AirportFixture,
   CabinLayoutSection,
+  PlateauCategory,
   SeatClassId,
 } from '../contracts/core.js';
+
+export const PLATEAU_ELEVATION_METERS = 1_524;
+export const HIGH_PLATEAU_ELEVATION_METERS = 2_438;
+
+export function isHighPlateauAirport(
+  airport: Pick<AirportFixture, 'elevationMeters'> & {
+    readonly plateauCategory?: PlateauCategory | undefined;
+  },
+): boolean {
+  return (
+    airport.plateauCategory === 'high_plateau' ||
+    airport.elevationMeters >= HIGH_PLATEAU_ELEVATION_METERS
+  );
+}
+
+export function isAircraftHighPlateauUncertifiedForAirport(
+  airport: Pick<AirportFixture, 'elevationMeters'> & {
+    readonly plateauCategory?: PlateauCategory | undefined;
+  },
+  aircraft: Pick<AircraftTypeFixture, 'breguetRangeKm' | 'highPlateauCertified'>,
+): boolean {
+  if (!isHighPlateauAirport(airport)) {
+    return false;
+  }
+  if (aircraft.breguetRangeKm === undefined) {
+    return false;
+  }
+  return aircraft.highPlateauCertified !== true;
+}
 import { expNegWeight, isqrtBigInt, lnScaled12 } from '../math/lut.js';
 import {
   WEIGHT_SCALE_BIGINT,
@@ -584,6 +614,7 @@ export function computeRequiredRunwayMeters(
 }
 
 export type FlightEnvelopeRejectionReason =
+  | 'high_plateau_uncertified'
   | 'mzfw_exceeded'
   | 'mlw_or_dest_runway_exceeded'
   | 'mtow_or_origin_runway_exceeded';
@@ -609,6 +640,7 @@ export type AllowedFlightEnvelopeResult =
   | {
       readonly allowed: false;
       readonly reason: FlightEnvelopeRejectionReason;
+      readonly constrainedEndpoint?: 'origin' | 'destination';
       readonly effectiveMtowKg?: number;
       readonly effectiveMlwKg?: number;
       readonly mtowRunwayKg?: number;
@@ -621,7 +653,12 @@ export type AllowedFlightEnvelopeResult =
       readonly maxAllowedDistanceMeters: 0;
     };
 
-export type AirportRunwayElevationSpec = Pick<AirportFixture, 'elevationMeters' | 'longestRunwayMeters'>;
+export type AirportRunwayElevationSpec = Pick<
+  AirportFixture,
+  'elevationMeters' | 'longestRunwayMeters'
+> & {
+  readonly plateauCategory?: PlateauCategory | undefined;
+};
 
 /**
  * Computes effective MTOW, effective MLW, and closed-form Breguet `maxAllowedDistanceMeters`
@@ -634,6 +671,23 @@ export function computeAllowedFlightEnvelope(
   originAirport: AirportRunwayElevationSpec = { elevationMeters: 0, longestRunwayMeters: 99_999 },
   destAirport: AirportRunwayElevationSpec = { elevationMeters: 0, longestRunwayMeters: 99_999 },
 ): AllowedFlightEnvelopeResult {
+  if (isAircraftHighPlateauUncertifiedForAirport(originAirport, aircraft)) {
+    return {
+      allowed: false,
+      reason: 'high_plateau_uncertified',
+      constrainedEndpoint: 'origin',
+      maxAllowedDistanceMeters: 0,
+    };
+  }
+  if (isAircraftHighPlateauUncertifiedForAirport(destAirport, aircraft)) {
+    return {
+      allowed: false,
+      reason: 'high_plateau_uncertified',
+      constrainedEndpoint: 'destination',
+      maxAllowedDistanceMeters: 0,
+    };
+  }
+
   const zfwInt = Math.trunc(zeroFuelWeightKg);
   if (zfwInt > aircraft.maxZeroFuelWeightKg) {
     return { allowed: false, reason: 'mzfw_exceeded', maxAllowedDistanceMeters: 0 };

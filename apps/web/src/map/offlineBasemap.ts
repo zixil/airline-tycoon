@@ -19,6 +19,8 @@ export const AIRPORTS_SOURCE_ID = 'world-airports';
 export const AIRPORT_CLUSTER_LAYER_ID = 'airport-clusters';
 export const AIRPORT_POINT_LAYER_ID = 'airport-points';
 export const AIRPORT_HUB_HALO_LAYER_ID = 'airport-hub-halo';
+export const AIRPORT_PLANNED_BASE_HALO_LAYER_ID = 'airport-planned-base-halo';
+export const PLANNED_BASE_YELLOW_HEX = '#EAB308';
 
 export interface OfflineCountryLabelAnchor {
   readonly id: string;
@@ -398,6 +400,8 @@ export function buildAirportPointColorExpression(accentColorHex?: string): Expre
     '#E8E8E8',
     ['==', ['get', 'isBase'], 1],
     accent,
+    ['==', ['get', 'isPlannedBase'], 1],
+    PLANNED_BASE_YELLOW_HEX,
     ['match', ['get', 'dotTier'], 1, '#D8D8D8', 2, '#9A9A9A', '#737373'],
   ];
 }
@@ -444,6 +448,7 @@ export interface BuildAirportsGeoJsonOptions {
   readonly cityIndex?: MultiAirportCityIndex;
   readonly dotMinZoomByAirportId?: ReadonlyMap<string, number>;
   readonly baseAirportIds?: ReadonlySet<string>;
+  readonly plannedBaseAirportIds?: ReadonlySet<string>;
   readonly activeRouteEndpointIds?: ReadonlySet<string>;
   readonly selectedAirportId?: string | null;
   readonly hoveredAirportId?: string | null;
@@ -467,6 +472,9 @@ export function buildAirportsGeoJson(
         dotMinZoomByAirportId,
         ...(options?.baseAirportIds !== undefined
           ? { baseAirportIds: options.baseAirportIds }
+          : {}),
+        ...(options?.plannedBaseAirportIds !== undefined
+          ? { plannedBaseAirportIds: options.plannedBaseAirportIds }
           : {}),
         ...(options?.activeRouteEndpointIds !== undefined
           ? { activeRouteEndpointIds: options.activeRouteEndpointIds }
@@ -492,6 +500,7 @@ export function buildAirportsGeoJson(
             dotTier: meta.dotTier,
             dotMinZoom: meta.dotMinZoom,
             isBase: meta.isBase ? 1 : 0,
+            isPlannedBase: meta.isPlannedBase ? 1 : 0,
             isRouteEndpoint: meta.isRouteEndpoint ? 1 : 0,
             isSelected: meta.isSelected ? 1 : 0,
             isHovered: meta.isHovered ? 1 : 0,
@@ -572,7 +581,13 @@ export function buildOfflineMapStyle(
 
   const dotTargetFillOpacity: ExpressionSpecification = [
     'case',
-    ['any', ['==', ['get', 'isSelected'], 1], ['==', ['get', 'isHovered'], 1], ['==', ['get', 'isBase'], 1]],
+    [
+      'any',
+      ['==', ['get', 'isSelected'], 1],
+      ['==', ['get', 'isHovered'], 1],
+      ['==', ['get', 'isBase'], 1],
+      ['==', ['get', 'isPlannedBase'], 1],
+    ],
     1,
     [
       'match',
@@ -589,7 +604,13 @@ export function buildOfflineMapStyle(
 
   const dotTargetStrokeOpacity: ExpressionSpecification = [
     'case',
-    ['any', ['==', ['get', 'isSelected'], 1], ['==', ['get', 'isHovered'], 1], ['==', ['get', 'isBase'], 1]],
+    [
+      'any',
+      ['==', ['get', 'isSelected'], 1],
+      ['==', ['get', 'isHovered'], 1],
+      ['==', ['get', 'isBase'], 1],
+      ['==', ['get', 'isPlannedBase'], 1],
+    ],
     1,
     [
       'match',
@@ -702,6 +723,19 @@ export function buildOfflineMapStyle(
         },
       },
       {
+        id: AIRPORT_PLANNED_BASE_HALO_LAYER_ID,
+        type: 'circle',
+        source: AIRPORTS_SOURCE_ID,
+        filter: ['==', ['get', 'isPlannedBase'], 1],
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 1, 8.2, 7, 11.8],
+          'circle-color': 'rgba(234, 179, 8, 0.24)',
+          'circle-stroke-width': 1.6,
+          'circle-stroke-color': PLANNED_BASE_YELLOW_HEX,
+          'circle-stroke-opacity': 0.95,
+        },
+      },
+      {
         id: AIRPORT_POINT_LAYER_ID,
         type: 'circle',
         source: AIRPORTS_SOURCE_ID,
@@ -720,7 +754,7 @@ export function buildOfflineMapStyle(
               5.8,
               ['==', ['get', 'isHovered'], 1],
               5.4,
-              ['==', ['get', 'isBase'], 1],
+              ['any', ['==', ['get', 'isBase'], 1], ['==', ['get', 'isPlannedBase'], 1]],
               4.8,
               ['match', ['get', 'dotTier'], 1, 3.8, 2, 2.6, 3, 2.0, 1.6],
             ],
@@ -731,7 +765,7 @@ export function buildOfflineMapStyle(
               6.6,
               ['==', ['get', 'isHovered'], 1],
               6.2,
-              ['==', ['get', 'isBase'], 1],
+              ['any', ['==', ['get', 'isBase'], 1], ['==', ['get', 'isPlannedBase'], 1]],
               5.6,
               ['match', ['get', 'dotTier'], 1, 4.8, 2, 3.3, 3, 2.5, 2.0],
             ],
@@ -742,7 +776,7 @@ export function buildOfflineMapStyle(
               7.5,
               ['==', ['get', 'isHovered'], 1],
               7.0,
-              ['==', ['get', 'isBase'], 1],
+              ['any', ['==', ['get', 'isBase'], 1], ['==', ['get', 'isPlannedBase'], 1]],
               6.8,
               ['match', ['get', 'dotTier'], 1, 6.4, 2, 4.2, 3, 3.0, 2.4],
             ],
@@ -751,7 +785,13 @@ export function buildOfflineMapStyle(
           'circle-opacity': buildAirportFadeOpacityExpression(dotTargetFillOpacity),
           'circle-stroke-width': [
             'case',
-            ['any', ['==', ['get', 'isSelected'], 1], ['==', ['get', 'isHovered'], 1], ['==', ['get', 'isBase'], 1]],
+            [
+              'any',
+              ['==', ['get', 'isSelected'], 1],
+              ['==', ['get', 'isHovered'], 1],
+              ['==', ['get', 'isBase'], 1],
+              ['==', ['get', 'isPlannedBase'], 1],
+            ],
             1.5,
             ['==', ['get', 'dotTier'], 1],
             1.35,

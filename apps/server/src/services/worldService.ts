@@ -12,6 +12,9 @@ import {
   compareCodepoint,
   createSeededRng,
   getAircraftConfiguredSeats,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  resolveEffectiveLegSeatCapacity,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
   type AirlineId,
@@ -123,6 +126,7 @@ import {
   buildAirportSummaryProjection,
   buildRoutePairDetail,
   buildRoutePairsIndex,
+  parseLatestTrafficByService,
 } from './routePairProjection.js';
 import {
   FencedWorldAdvanceCoordinator,
@@ -1690,44 +1694,23 @@ export class WorldService {
     const start = (query.page - 1) * query.pageSize;
     const pagedServices = allServices.slice(start, start + query.pageSize);
     const pagedServiceIds = new Set(pagedServices.map((s) => s.id));
+    const pagedOdKeys = new Set(pagedServices.map((s) => `${s.originId}:${s.destinationId}`));
 
-    const servicesView: RouteServiceView[] = pagedServices.map((svc) => {
-      const isOwn = svc.airlineId === playerAirline.id;
-      return {
-        id: svc.id,
-        airlineId: svc.airlineId,
-        originId: svc.originId,
-        destinationId: svc.destinationId,
-        fareCents: svc.fareCents.toString(10),
-        ...(svc.maxBoardedPassengers !== undefined
-          ? { maxBoardedPassengers: svc.maxBoardedPassengers }
-          : {}),
-        lifecycle:
-          !isOwn &&
-          svc.lifecycle === 'discontinuing' &&
-          svc.discontinueEffectiveMinute !== null &&
-          svc.discontinueEffectiveMinute > state.clock.simMinute
-            ? 'active'
-            : svc.lifecycle,
-        discontinueEffectiveMinute:
-          !isOwn &&
-          svc.lifecycle === 'discontinuing' &&
-          svc.discontinueEffectiveMinute !== null &&
-          svc.discontinueEffectiveMinute > state.clock.simMinute
-            ? null
-            : svc.discontinueEffectiveMinute !== null
-              ? Number(svc.discontinueEffectiveMinute)
-              : null,
-        ...(isOwn
-          ? {
-              fareHistory: svc.fareHistory.map((snap) => ({
-                fareCents: snap.fareCents.toString(10),
-                effectiveAtMinute: Number(snap.effectiveAtMinute),
-              })),
-            }
-          : {}),
-      };
-    });
+    const activePartnerIds = new Set<AirlineId>();
+    for (const p of Object.values(state.partnerships)) {
+      if (!isPartnershipActiveAt(p, state.clock.simMinute)) continue;
+      if (p.airlineAId === playerAirline.id) activePartnerIds.add(p.airlineBId);
+      else if (p.airlineBId === playerAirline.id) activePartnerIds.add(p.airlineAId);
+    }
+
+    const weeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
+    const { publicTrafficByServiceId, ownFinancialsByServiceId, marketShareByOdAndAirline } =
+      parseLatestTrafficByService({
+        weeklyReports,
+        actorAirlineId: playerAirline.id,
+        allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+      });
 
     const throughServicesView: RouteThroughServiceView[] = Object.values(state.throughServices)
       .filter((ts) => {
@@ -1761,6 +1744,39 @@ export class WorldService {
     const fromMin = Number(state.clock.simMinute);
     const toMin = fromMin + MINUTES_PER_WEEK;
     const occurrencesView: PublicScheduledLegView[] = [];
+    const freqByServiceId = new Map<string, number>();
+    const seatsByServiceId = new Map<string, number>();
+    const corridorSeatsByOd = new Map<string, number>();
+
+    // Compute total scheduled weekly seat capacity across ALL carriers for each directed OD in `pagedOdKeys`
+    // so `capacityShareBps` stays accurate regardless of `scope` or pagination.
+    if (pagedOdKeys.size > 0) {
+      for (const ac of Object.values(state.fleet)) {
+        if (ac.lifecycle === 'sold') continue;
+        const sched = state.schedules[ac.id];
+        const activeRev = sched?.activeRevision;
+        if (!activeRev) continue;
+        const acType = catalog.aircraftTypes.get(ac.typeId);
+        if (!acType) continue;
+        const effectiveCabin = hasRealAircraftPhysics(acType)
+          ? resolveAircraftCabinConfig(acType, ac.cabinConfig)
+          : ac.cabinConfig;
+        for (const rot of activeRev.rotations) {
+          for (const leg of rot.legs) {
+            const svc = state.services[leg.serviceId];
+            if (!svc || svc.lifecycle === 'discontinued') continue;
+            const odKey = `${svc.originId}:${svc.destinationId}`;
+            if (!pagedOdKeys.has(odKey)) continue;
+            const cap = resolveEffectiveLegSeatCapacity(
+              acType,
+              effectiveCabin,
+              svc.maxBoardedPassengers,
+            );
+            corridorSeatsByOd.set(odKey, (corridorSeatsByOd.get(odKey) ?? 0) + cap);
+          }
+        }
+      }
+    }
 
     // Pre-index aircraft IDs that already have frozen/materialized occurrences touching `pagedServiceIds`
     // so we skip `materializeAircraftOccurrences` on unrelated aircraft (vital on 1,772..9,380-aircraft Tier M/L worlds!).
@@ -1846,6 +1862,11 @@ export class WorldService {
 
       for (const leg of legs) {
         if (!pagedServiceIds.has(leg.serviceId)) continue;
+        freqByServiceId.set(leg.serviceId, (freqByServiceId.get(leg.serviceId) ?? 0) + 1);
+        seatsByServiceId.set(
+          leg.serviceId,
+          (seatsByServiceId.get(leg.serviceId) ?? 0) + leg.capacity,
+        );
         occurrencesView.push({
           id: leg.id,
           rotationId: leg.rotationId,
@@ -1873,6 +1894,68 @@ export class WorldService {
         ? a.departureMinute - b.departureMinute
         : compareCodepoint(a.id, b.id),
     );
+
+    const servicesView: RouteServiceView[] = pagedServices.map((svc) => {
+      const isOwn = svc.airlineId === playerAirline.id;
+      const relationship = isOwn
+        ? 'own'
+        : activePartnerIds.has(svc.airlineId)
+          ? 'partner'
+          : 'rival';
+      const odKey = `${svc.originId}:${svc.destinationId}`;
+      const weeklyFrequency = freqByServiceId.get(svc.id) ?? 0;
+      const weeklySeatCapacity = seatsByServiceId.get(svc.id) ?? 0;
+      const totalCorridorSeats = corridorSeatsByOd.get(odKey) ?? 0;
+      const capacityShareBps =
+        totalCorridorSeats > 0
+          ? Math.min(10_000, Math.round((weeklySeatCapacity * 10_000) / totalCorridorSeats))
+          : null;
+      const odShareMap = marketShareByOdAndAirline.get(odKey);
+      const odMarketShareBps = odShareMap ? (odShareMap.get(svc.airlineId) ?? 0) : null;
+
+      return {
+        id: svc.id,
+        airlineId: svc.airlineId,
+        airlineName: state.airlines[svc.airlineId]?.name ?? svc.airlineId,
+        relationship,
+        originId: svc.originId,
+        destinationId: svc.destinationId,
+        fareCents: svc.fareCents.toString(10),
+        ...(svc.maxBoardedPassengers !== undefined
+          ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+          : {}),
+        lifecycle:
+          !isOwn &&
+          svc.lifecycle === 'discontinuing' &&
+          svc.discontinueEffectiveMinute !== null &&
+          svc.discontinueEffectiveMinute > state.clock.simMinute
+            ? 'active'
+            : svc.lifecycle,
+        discontinueEffectiveMinute:
+          !isOwn &&
+          svc.lifecycle === 'discontinuing' &&
+          svc.discontinueEffectiveMinute !== null &&
+          svc.discontinueEffectiveMinute > state.clock.simMinute
+            ? null
+            : svc.discontinueEffectiveMinute !== null
+              ? Number(svc.discontinueEffectiveMinute)
+              : null,
+        weeklyFrequency,
+        weeklySeatCapacity,
+        lastWeekTraffic: publicTrafficByServiceId.get(svc.id) ?? null,
+        odMarketShareBps,
+        capacityShareBps,
+        ownLastWeekFinancials: isOwn ? (ownFinancialsByServiceId.get(svc.id) ?? null) : null,
+        ...(isOwn
+          ? {
+              fareHistory: svc.fareHistory.map((snap) => ({
+                fareCents: snap.fareCents.toString(10),
+                effectiveAtMinute: Number(snap.effectiveAtMinute),
+              })),
+            }
+          : {}),
+      };
+    });
 
     const flightLinesView: FlightLineView[] =
       query.scope === 'own' && playerAirline.flightLines

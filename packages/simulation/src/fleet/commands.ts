@@ -10,6 +10,7 @@ import {
   computeConfiguredCabinStats,
   computeMaxExtraFlightMinutes,
   hasRealAircraftPhysics,
+  isAircraftHighPlateauUncertifiedForAirport,
   resolveAircraftCabinConfig,
   type AircraftCabinConfig,
   type AircraftId,
@@ -2197,6 +2198,36 @@ export function applyUpsertFlightLine(params: {
         },
       },
     };
+  }
+
+  // High-Plateau certification check (>= 2,438 m): enforce even for 0-plane Flight Line templates.
+  for (const stopId of flightLine.stopAirportIds) {
+    const stopAirport = catalog.airports.get(stopId);
+    if (stopAirport && isAircraftHighPlateauUncertifiedForAirport(stopAirport, aircraftType)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `${aircraftType.name} (${aircraftType.modelCode}) is not High-Plateau certified for ${stopAirport.iataCode} (${String(stopAirport.elevationMeters)}m >= 2,438m)`,
+          details: {
+            reason: 'HIGH_PLATEAU_UNCERTIFIED',
+            flightLineId: flightLine.id,
+            airportId: stopAirport.id,
+            airportCode: stopAirport.iataCode,
+            airportName: stopAirport.name,
+            elevationMeters: stopAirport.elevationMeters,
+            aircraftTypeId: aircraftType.id,
+            aircraftModel: aircraftType.name,
+          },
+          params: {
+            airportCode: stopAirport.iataCode,
+            airportName: stopAirport.name,
+            elevationMeters: stopAirport.elevationMeters,
+            aircraftModel: aircraftType.name,
+          },
+        },
+      };
+    }
   }
 
   const outboundLegCount = stopCount - 1;

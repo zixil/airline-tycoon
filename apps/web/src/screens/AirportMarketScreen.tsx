@@ -22,6 +22,7 @@ import {
   useSubmitCommandBatchMutation,
 } from '../api/index.js';
 import { AirportPicker } from '../components/AirportPicker.js';
+import { AirfieldElevationIcon } from '../components/AirfieldElevationIcon.js';
 import { isAirportOperationalForBase, resolveLocalizedCountryName } from '../components/airportSearch.js';
 import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -34,7 +35,6 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore, type AirportMarketSortKey } from '../state/useAppStore.js';
-import { resolveAirportPlateauCategory } from './aircraftPhysicsUi.js';
 import { estimateDistanceMeters } from './scheduleHelpers.js';
 
 export interface AirportMarketScreenProps {
@@ -298,7 +298,6 @@ const AirportDetailPanel = memo(({
   };
 
   const visibleNotice = notice?.airportId === activeAirport.id ? notice.text : null;
-  const plateauCategory = resolveAirportPlateauCategory(activeAirport);
   const utcOffsetText = `UTC${formatFixedUtcOffset(asUtcOffsetMinutes(activeAirport.utcOffsetMinutes))}`;
   const summary = summaryQuery.data ?? null;
   const maxSlotHourVal = summary
@@ -376,17 +375,22 @@ const AirportDetailPanel = memo(({
               ),
             })} · ${t('time.fixedStandardTimeBadge')}`}
           />
-          <span data-testid="airport-plateau-badge">
-            <StatusBadge
-              tone={
-                plateauCategory === 'high_plateau'
-                  ? 'danger'
-                  : plateauCategory === 'plateau'
-                    ? 'warning'
-                    : 'neutral'
-              }
-              label={`${t(`airports.plateau.${plateauCategory}`)} · ${formatIntegerCount(activeAirport.elevationMeters, locale)} m`}
+          <span
+            data-testid="airport-plateau-badge"
+            className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] tabular-nums"
+          >
+            <AirfieldElevationIcon
+              airport={activeAirport}
+              locale={locale}
+              size={14}
+              testId="airport-market-elevation-icon"
             />
+            <span>
+              {t('airports.airfieldElevationRunwayCompact', {
+                elevation: formatIntegerCount(activeAirport.elevationMeters, locale),
+                runway: formatIntegerCount(activeAirport.longestRunwayMeters, locale),
+              })}
+            </span>
           </span>
           {activeIsPlayerBase && (
             <span data-testid="airport-your-base-badge">
@@ -571,7 +575,6 @@ const AirportDetailPanel = memo(({
           label={t('airports.elevation')}
           testId="airport-elevation-tile"
           value={`${formatIntegerCount(activeAirport.elevationMeters, locale)} m`}
-          subtext={t(`airports.plateau.${plateauCategory}`)}
         />
         <MetricTile
           label={t('airports.fees')}

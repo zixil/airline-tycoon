@@ -285,9 +285,11 @@ export function MapControls({
                       ? 'map.relQueuedOwn'
                       : pair.baseRelationship === 'own_unassigned'
                         ? 'map.relUnassignedOwn'
-                        : pair.baseRelationship === 'partner'
-                          ? 'map.relPartner'
-                          : 'map.relHighlightedRival';
+                        : pair.baseRelationship === 'own_queued_unassigned'
+                          ? 'map.relQueuedUnassignedOwn'
+                          : pair.baseRelationship === 'partner'
+                            ? 'map.relPartner'
+                            : 'map.relHighlightedRival';
                 return (
                   <li key={pair.pairKey}>
                     <button

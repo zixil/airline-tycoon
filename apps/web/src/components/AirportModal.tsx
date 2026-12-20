@@ -29,6 +29,7 @@ import {
   resolveLocalizedCountryName,
   resolveSearchAirportName,
 } from './airportSearch.js';
+import { AirfieldElevationIcon } from './AirfieldElevationIcon.js';
 import { GameDialog } from './GameDialog.js';
 import { StatusBadge } from './UiPrimitives.js';
 
@@ -135,7 +136,7 @@ function AirportModalInner({
       } else if (pair.hasOwnQueued) {
         ownQueued += 1;
         interactivePairs.push({ pairKey: pair.pairKey, otherAirportId: otherId, otherIata, kind: 'queued' });
-      } else if (pair.hasOwnUnassigned) {
+      } else if (pair.hasOwnUnassigned || pair.hasOwnQueuedUnassigned) {
         ownQueued += 1;
         interactivePairs.push({ pairKey: pair.pairKey, otherAirportId: otherId, otherIata, kind: 'queued' });
       } else if (pair.partnerAirlineIds.length > 0) {
@@ -159,7 +160,6 @@ function AirportModalInner({
     return null;
   }
 
-  const plateau = resolveAirportPlateauCategory(airport);
   const utcOffsetText = `UTC${formatFixedUtcOffset(asUtcOffsetMinutes(airport.utcOffsetMinutes))}`;
   const localizedCountry = resolveLocalizedCountryName(airport.country, locale);
   const localizedName = resolveSearchAirportName(airport, locale);
@@ -229,6 +229,7 @@ function AirportModalInner({
   };
 
   const summary = summaryQuery.data;
+  const plateau = resolveAirportPlateauCategory(airport);
   const maxSlotHourVal = summary
     ? Math.max(1, summary.slotCurve.movementsPerHour, ...summary.slotCurve.hourly.map((h) => h.peak60MinMovements))
     : 1;
@@ -285,21 +286,22 @@ function AirportModalInner({
       <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-xs">
         {/* Badges */}
         <div className="flex flex-wrap items-center gap-1.5">
-          <span data-testid="airport-modal-plateau-badge">
-            <StatusBadge
-              tone={
-                plateau === 'high_plateau'
-                  ? 'danger'
-                  : plateau === 'plateau'
-                    ? 'warning'
-                    : 'neutral'
-              }
-              label={t('airports.airfieldElevationRunwaySummary', {
-                plateau: t(`airports.plateau.${plateau}`),
+          <span
+            data-testid="airport-modal-plateau-badge"
+            className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] tabular-nums"
+          >
+            <AirfieldElevationIcon
+              airport={airport}
+              locale={locale}
+              size={14}
+              testId="airport-modal-elevation-icon"
+            />
+            <span>
+              {t('airports.airfieldElevationRunwayCompact', {
                 elevation: formatIntegerCount(airport.elevationMeters, locale),
                 runway: formatIntegerCount(airport.longestRunwayMeters, locale),
               })}
-            />
+            </span>
           </span>
           {isPlayerBase && (
             <span data-testid="airport-modal-own-base-badge">

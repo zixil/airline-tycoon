@@ -9,6 +9,7 @@ import {
   asServiceId,
   asThroughServiceId,
   asWorldId,
+  ceilToFiveMinutes,
   type AircraftTypeFixture,
   type FlightLineTemplate,
   type FlightLineView,
@@ -19,6 +20,11 @@ import {
   type RouteThroughServiceView,
 } from '@airline-tycoon/shared';
 import { describe, expect, it } from 'vitest';
+import {
+  formatClockTimeOfDay,
+  formatGanttHourTick,
+  parseClockTimeInput,
+} from '../i18n/format.js';
 import {
   allocateFlightLineIdentifiers,
   applyFlightLineLegArrEdit,
@@ -32,6 +38,8 @@ import {
   deriveApexSafeThroughCandidates,
   evaluateTailForFlightLine,
   expandSymmetricStopChain,
+  formatFlightLineLegTimeSubtitle,
+  getScheduledMinTurnaroundMinutes,
   packGanttRowSubLanes,
   resolveFlightLineCycleAssignments,
   type EffectiveTailSnapshot,
@@ -810,5 +818,130 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
       schedCmd?.command.kind === 'SetAircraftSchedule' &&
         schedCmd.command.revision.rotations[0]?.legs[1]?.extraFlightMinutes,
     ).toBeUndefined();
+  });
+
+  it('P1-1.6f: quantizes player-scheduled timings up onto the 5-minute grid and formats 12h/24h clocks cleanly', () => {
+    expect(ceilToFiveMinutes(24)).toBe(25);
+    expect(ceilToFiveMinutes(32)).toBe(35);
+    expect(ceilToFiveMinutes(38)).toBe(40);
+    expect(ceilToFiveMinutes(45)).toBe(45);
+
+    const oddTurnAc: AircraftTypeFixture = { ...NB_TYPE, turnaroundMinutes: 32 };
+    expect(getScheduledMinTurnaroundMinutes(oddTurnAc)).toBe(35);
+
+    const snappedTimings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id],
+      aircraftType: oddTurnAc,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 483, // 08:03 -> snaps up to 08:05 (485)
+      legDwellMinutes: [32, 32],
+      legFlightNumbers: ['PA101', 'PA102'],
+      legServiceIds: [asServiceId('SVC_1'), asServiceId('SVC_2')],
+      existingServices: [],
+      snapToFiveMinuteGrid: true,
+    });
+    for (const leg of snappedTimings.legs) {
+      expect(leg.blockMinutes % 5).toBe(0);
+      expect(leg.dwellAfterArrivalMinutes).toBe(35);
+      expect(leg.depRefMinuteOfDay % 5).toBe(0);
+      expect(leg.arrRefMinuteOfDay % 5).toBe(0);
+      expect(leg.blockMinutes).toBe(ceilToFiveMinutes(leg.minBlockMinutes));
+      expect(leg.extraFlightMinutes).toBe(leg.blockMinutes - leg.minBlockMinutes);
+    }
+
+    // 12h/24h formatting and parser round-up
+    expect(formatClockTimeOfDay(0, '24h')).toBe('00:00');
+    expect(formatClockTimeOfDay(0, '12h')).toBe('12:00 AM');
+    expect(formatClockTimeOfDay(720, '12h')).toBe('12:00 PM');
+    expect(formatClockTimeOfDay(870, '12h')).toBe('2:30 PM');
+    expect(formatGanttHourTick(0, '12h')).toBe('12a');
+    expect(formatGanttHourTick(14, '12h')).toBe('2p');
+    expect(formatGanttHourTick(14, '24h')).toBe('14:00');
+    expect(parseClockTimeInput('8:03', '24h')).toBe(485); // 08:05
+    expect(parseClockTimeInput('0805', '24h')).toBe(485);
+    expect(parseClockTimeInput('23:57', '24h')).toBe(0); // wraps 1440 -> 00:00
+    expect(parseClockTimeInput('2:12 pm', '12h', 'AM')).toBe(855); // 14:15
+  });
+
+  it('P1-1.6g: formats 2-line leg Dep/Arr subtitles without repeating the input clock value', () => {
+    // 1. Same timezone (JFK UTC-05:00 vs Ref Axis JFK UTC-05:00): never repeat 08:00 in either mode
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'JFK',
+        airportUtcOffsetMinutes: -300,
+        localMinuteOfDay: 480,
+        localDayOffset: 0,
+        refAxisShortLabel: 'JFK',
+        refUtcOffsetMinutes: -300,
+        refMinuteOfDay: 480,
+        refDayOffset: 0,
+        inputTimeMode: 'airport_local',
+        timeFormat: '24h',
+      }),
+    ).toBe('JFK UTC-05:00');
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'JFK',
+        airportUtcOffsetMinutes: -300,
+        localMinuteOfDay: 480,
+        localDayOffset: 0,
+        refAxisShortLabel: 'JFK',
+        refUtcOffsetMinutes: -300,
+        refMinuteOfDay: 480,
+        refDayOffset: 0,
+        inputTimeMode: 'reference',
+        timeFormat: '24h',
+      }),
+    ).toBe('JFK UTC-05:00');
+
+    // 2. Cross-timezone (DUB UTC+00:00 vs Ref Axis JFK UTC-05:00):
+    // - Edit = Airport Local -> shows DUB UTC+00:00 · JFK 14:25 (never repeats 19:25)
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'DUB',
+        airportUtcOffsetMinutes: 0,
+        localMinuteOfDay: 1165,
+        localDayOffset: 0,
+        refAxisShortLabel: 'JFK',
+        refUtcOffsetMinutes: -300,
+        refMinuteOfDay: 865,
+        refDayOffset: 0,
+        inputTimeMode: 'airport_local',
+        timeFormat: '24h',
+      }),
+    ).toBe('DUB UTC+00:00 · JFK 14:25');
+
+    // - Edit = Ref Axis -> shows DUB 19:25 (UTC+00:00) (never repeats 14:25)
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'DUB',
+        airportUtcOffsetMinutes: 0,
+        localMinuteOfDay: 1165,
+        localDayOffset: 0,
+        refAxisShortLabel: 'JFK',
+        refUtcOffsetMinutes: -300,
+        refMinuteOfDay: 865,
+        refDayOffset: 0,
+        inputTimeMode: 'reference',
+        timeFormat: '24h',
+      }),
+    ).toBe('DUB 19:25 (UTC+00:00)');
+
+    // 3. 12h format + day rollover (+1)
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'HKG',
+        airportUtcOffsetMinutes: 480,
+        localMinuteOfDay: 150,
+        localDayOffset: 1,
+        refAxisShortLabel: 'JFK',
+        refUtcOffsetMinutes: -300,
+        refMinuteOfDay: 810,
+        refDayOffset: 0,
+        inputTimeMode: 'reference',
+        timeFormat: '12h',
+      }),
+    ).toBe('HKG 2:30 AM+1 (UTC+08:00)');
   });
 });

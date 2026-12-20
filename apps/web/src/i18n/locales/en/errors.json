@@ -20,5 +20,6 @@
   "CANNOT_CLOSE_LAST_BASE": "Cannot close {{airportCode}}: your airline must maintain at least one operating base.",
   "SAME_OPERATING_BASE": "Aircraft {{aircraftId}} is already stationed at operating base {{airportCode}}.",
   "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "Aircraft {{aircraftId}} has active scheduled rotations. Unassign its schedule before rebasing.",
+  "HIGH_PLATEAU_UNCERTIFIED": "{{aircraftModel}} is not High-Plateau certified for {{airportCode}} ({{elevationMeters}} m ≥ 2,438 m).",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }

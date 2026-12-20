@@ -36,6 +36,7 @@ import { MainGanttWithGhost, type PrimaryGanttBar } from '../components/MainGant
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
+  formatClockTimeOfDay,
   formatDecimalCentsString,
   translateApiError,
 } from '../i18n/format.js';
@@ -52,7 +53,6 @@ import {
   deriveApexSafeThroughCandidates,
   evaluateTailForFlightLine,
   formatDurationMinutes,
-  formatMinuteOfDayHHMM,
   formatTailConflictOneLine,
   formatUtcOffsetLabel,
   resolveFlightLineCycleAssignments,
@@ -144,6 +144,8 @@ export function RouteEditorScreen({
   const setSelectedScheduleTailKey = useAppStore((s) => s.setSelectedScheduleTailKey);
   const timetableTimezoneMode = useAppStore((s) => s.timetableTimezoneMode);
   const setTimetableTimezoneMode = useAppStore((s) => s.setTimetableTimezoneMode);
+  const timeFormat = useAppStore((s) => s.timeFormat);
+  const setTimeFormat = useAppStore((s) => s.setTimeFormat);
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const markRouteEditorSubmitted = useAppStore((s) => s.markRouteEditorSubmitted);
@@ -1231,6 +1233,7 @@ export function RouteEditorScreen({
             freezeHorizonBands={tailGanttLayout.freezeHorizon?.dayBands ?? []}
             emptyHint={t('common:flightLine.tailEmptyGanttHint')}
             reserveGhostSpace
+            timeFormat={timeFormat}
             headerRight={
               <div className="flex shrink-0 items-center gap-2">
                 <StatusBadge
@@ -1240,6 +1243,42 @@ export function RouteEditorScreen({
                     min: MIN_MAINTENANCE_WINDOW_MINUTES,
                   })}
                 />
+                <div
+                  role="group"
+                  aria-label={t('common:appearance.timeFormatLabel')}
+                  className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    data-testid="schedule-time-format-24h"
+                    aria-pressed={timeFormat === '24h'}
+                    onClick={() => {
+                      setTimeFormat('24h');
+                    }}
+                    className={`rounded-md px-1.5 py-0.5 font-mono font-medium ${
+                      timeFormat === '24h'
+                        ? 'bg-[var(--accent)] text-white'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    24h
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="schedule-time-format-12h"
+                    aria-pressed={timeFormat === '12h'}
+                    onClick={() => {
+                      setTimeFormat('12h');
+                    }}
+                    className={`rounded-md px-1.5 py-0.5 font-mono font-medium ${
+                      timeFormat === '12h'
+                        ? 'bg-[var(--accent)] text-white'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    12h
+                  </button>
+                </div>
                 <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
                   <button
                     type="button"
@@ -1420,7 +1459,7 @@ export function RouteEditorScreen({
                               {chain}
                             </span>
                             <div className="text-[10px] text-[var(--text-muted)]">
-                              {formatMinuteOfDayHHMM(fl.departureMinute)} ·{' '}
+                              {formatClockTimeOfDay(fl.departureMinute, timeFormat)} ·{' '}
                               {formatDurationMinutes(timings.totalCycleMinutes)} ·{' '}
                               {t('common:flightLine.unassignedCyclesCount', {
                                 count: unassignedCount,

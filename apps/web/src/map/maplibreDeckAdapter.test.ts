@@ -624,6 +624,12 @@ describe('MapLibreDeckAdapter suspended lifecycle', () => {
     expect(snap4.layerIds).toEqual(['route-pairs-own-unassigned']);
     expect(snap4.pickableLayerIds).toEqual(['route-pairs-own-unassigned']);
 
+    // P1-1.6f: Default Mercator enables cylindrical world copies (`renderWorldCopies: true`) for Pacific wrapping
+    const wrapAdapter = new MapLibreDeckAdapter();
+    wrapAdapter.mount(container, createBaseProps({ singleWorldMercator: false }));
+    expect(wrapAdapter.getTelemetry().renderWorldCopies).toBe(true);
+    wrapAdapter.destroy();
+
     adapter.destroy();
   });
 });

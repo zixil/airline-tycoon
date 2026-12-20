@@ -9,6 +9,7 @@ import {
   getAircraftConfiguredSeats,
   getDefaultAircraftCabinConfig,
   hasRealAircraftPhysics,
+  isAircraftHighPlateauUncertifiedForAirport,
   resolveAircraftCabinConfig,
   type AircraftCabinConfig,
   type AircraftCategory,
@@ -101,7 +102,9 @@ export function resolveAirportPlateauCategory(airport: {
 
 export interface BaseAirportCompatibilityResult {
   readonly compatible: boolean;
-  readonly reason?: 'ZERO_AIRPORT_CAPACITY' | 'RUNWAY_TOO_SHORT';
+  readonly reason?: 'ZERO_AIRPORT_CAPACITY' | 'HIGH_PLATEAU_UNCERTIFIED' | 'RUNWAY_TOO_SHORT';
+  readonly runwayMeters?: number | undefined;
+  readonly requiredRunwayMeters?: number | undefined;
 }
 
 /**
@@ -129,6 +132,9 @@ export function checkBaseAirportAircraftCompatibility(
   }
 
   if (hasRealAircraftPhysics(aircraftType)) {
+    if (isAircraftHighPlateauUncertifiedForAirport(airport, aircraftType)) {
+      return { compatible: false, reason: 'HIGH_PLATEAU_UNCERTIFIED' };
+    }
     const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
     const emptyStats = computeConfiguredCabinStats(aircraftType, effectiveConfig.sections, 0);
     const envelope = computeAllowedFlightEnvelope(
@@ -138,13 +144,37 @@ export function checkBaseAirportAircraftCompatibility(
       airport,
     );
     if (!envelope.allowed) {
-      return { compatible: false, reason: 'RUNWAY_TOO_SHORT' };
+      const reqRunway = computeRequiredRunwayMeters(
+        aircraftType,
+        emptyStats.configuredOewKg,
+        emptyStats.configuredOewKg,
+        airport.elevationMeters,
+        airport.elevationMeters,
+      );
+      const requiredRunwayMeters = Math.max(
+        reqRunway.requiredTakeoffRunwayMeters,
+        reqRunway.requiredLandingRunwayMeters,
+      );
+      return {
+        compatible: false,
+        reason:
+          envelope.reason === 'high_plateau_uncertified'
+            ? 'HIGH_PLATEAU_UNCERTIFIED'
+            : 'RUNWAY_TOO_SHORT',
+        runwayMeters: airport.longestRunwayMeters,
+        requiredRunwayMeters,
+      };
     }
     return { compatible: true };
   }
 
   if (airport.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
-    return { compatible: false, reason: 'RUNWAY_TOO_SHORT' };
+    return {
+      compatible: false,
+      reason: 'RUNWAY_TOO_SHORT',
+      runwayMeters: airport.longestRunwayMeters,
+      requiredRunwayMeters: aircraftType.minRunwayLengthMeters,
+    };
   }
 
   return { compatible: true };

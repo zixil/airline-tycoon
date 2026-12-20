@@ -254,10 +254,48 @@ export type ListAirportsResponse = z.infer<typeof ListAirportsResponseSchema>;
 // GET /api/v1/worlds/:id/routes
 // ---------------------------------------------------------------------------
 
+export const RoutePairRelationshipSchema = z.enum(['own', 'partner', 'rival']);
+export type RoutePairRelationship = z.infer<typeof RoutePairRelationshipSchema>;
+
+export const RoutePairDirectionSchema = z.enum(['A_TO_B', 'B_TO_A']);
+export type RoutePairDirection = z.infer<typeof RoutePairDirectionSchema>;
+
+/**
+ * Public historical per-service traffic summary (DOT T-100 rule, ADR 0012 §2.4):
+ * completed historical departures, seats, passengers, and load factor are public across
+ * own, partner, and rival airlines (gated by `resolveMarketIntelAccess`), while route
+ * revenue, operating cost, and contribution remain strictly own-airline private.
+ */
+export const PublicServiceWeeklyTrafficSchema = z.object({
+  serviceId: ServiceIdSchema,
+  airlineId: AirlineIdSchema,
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  departures: z.number().int().min(0),
+  offeredSeats: DecimalBigIntStringSchema,
+  boardedPassengers: DecimalBigIntStringSchema,
+  loadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+});
+export type PublicServiceWeeklyTraffic = z.infer<typeof PublicServiceWeeklyTrafficSchema>;
+
+export const OwnServiceWeeklyTrafficSchema = PublicServiceWeeklyTrafficSchema.extend({
+  legRevenueCents: DecimalBigIntStringSchema,
+  legOperatingCostCents: DecimalBigIntStringSchema,
+  legContributionCents: DecimalBigIntStringSchema,
+});
+export type OwnServiceWeeklyTraffic = z.infer<typeof OwnServiceWeeklyTrafficSchema>;
+
+export const RoutePairOwnFinancialsSchema = z.object({
+  legRevenueCents: DecimalBigIntStringSchema,
+  legOperatingCostCents: DecimalBigIntStringSchema,
+  legContributionCents: DecimalBigIntStringSchema,
+});
+export type RoutePairOwnFinancials = z.infer<typeof RoutePairOwnFinancialsSchema>;
+
 export const ListRoutesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(200).default(100),
-  scope: z.enum(['public', 'own']).default('public'),
+  scope: z.enum(['public', 'own', 'all']).default('public'),
   airlineId: AirlineIdSchema.optional(),
   originId: AirportIdSchema.optional(),
   destinationId: AirportIdSchema.optional(),
@@ -287,12 +325,21 @@ export type PublicScheduledLegView = z.infer<typeof PublicScheduledLegViewSchema
 export const RouteServiceViewSchema = z.object({
   id: ServiceIdSchema,
   airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1).optional(),
+  relationship: RoutePairRelationshipSchema.optional(),
   originId: AirportIdSchema,
   destinationId: AirportIdSchema,
   fareCents: DecimalBigIntStringSchema,
   maxBoardedPassengers: z.number().int().min(1).nullable().optional(),
   lifecycle: ServiceLifecycleSchema,
   discontinueEffectiveMinute: z.number().int().min(0).nullable(),
+  weeklyFrequency: z.number().int().min(0).optional(),
+  weeklySeatCapacity: z.number().int().min(0).optional(),
+  lastWeekTraffic: PublicServiceWeeklyTrafficSchema.nullable().optional(),
+  odMarketShareBps: z.number().int().min(0).max(10_000).nullable().optional(),
+  capacityShareBps: z.number().int().min(0).max(10_000).nullable().optional(),
+  /** Strictly own-only; always null or omitted for rival/partner services. */
+  ownLastWeekFinancials: RoutePairOwnFinancialsSchema.nullable().optional(),
   /** Only included for player's own airline. */
   fareHistory: z
     .array(
@@ -324,7 +371,7 @@ export type FlightLineView = z.infer<typeof FlightLineViewSchema>;
 
 export const ListRoutesResponseSchema = z.object({
   stateVersion: z.number().int().min(0),
-  scope: z.enum(['public', 'own']),
+  scope: z.enum(['public', 'own', 'all']),
   total: z.number().int().min(0),
   page: z.number().int().min(1),
   pageSize: z.number().int().min(1),
@@ -736,31 +783,6 @@ export const OwnLedgerEntryViewSchema = z.object({
 });
 export type OwnLedgerEntryView = z.infer<typeof OwnLedgerEntryViewSchema>;
 
-/**
- * Public historical per-service traffic summary (DOT T-100 rule, ADR 0012 §2.4):
- * completed historical departures, seats, passengers, and load factor are public across
- * own, partner, and rival airlines (gated by `resolveMarketIntelAccess`), while route
- * revenue, operating cost, and contribution remain strictly own-airline private.
- */
-export const PublicServiceWeeklyTrafficSchema = z.object({
-  serviceId: ServiceIdSchema,
-  airlineId: AirlineIdSchema,
-  originId: AirportIdSchema,
-  destinationId: AirportIdSchema,
-  departures: z.number().int().min(0),
-  offeredSeats: DecimalBigIntStringSchema,
-  boardedPassengers: DecimalBigIntStringSchema,
-  loadFactorBps: z.number().int().min(0).max(10_000).nullable(),
-});
-export type PublicServiceWeeklyTraffic = z.infer<typeof PublicServiceWeeklyTrafficSchema>;
-
-export const OwnServiceWeeklyTrafficSchema = PublicServiceWeeklyTrafficSchema.extend({
-  legRevenueCents: DecimalBigIntStringSchema,
-  legOperatingCostCents: DecimalBigIntStringSchema,
-  legContributionCents: DecimalBigIntStringSchema,
-});
-export type OwnServiceWeeklyTraffic = z.infer<typeof OwnServiceWeeklyTrafficSchema>;
-
 export const CompletedWeekReplayFlightSchema = z.object({
   occurrenceId: OccurrenceIdSchema,
   serviceId: ServiceIdSchema,
@@ -939,12 +961,6 @@ export function buildGeographicPairKey(a: AirportId, b: AirportId): string {
   return `${normA}|${normB}`;
 }
 
-export const RoutePairRelationshipSchema = z.enum(['own', 'partner', 'rival']);
-export type RoutePairRelationship = z.infer<typeof RoutePairRelationshipSchema>;
-
-export const RoutePairDirectionSchema = z.enum(['A_TO_B', 'B_TO_A']);
-export type RoutePairDirection = z.infer<typeof RoutePairDirectionSchema>;
-
 export const RoutePairIndexItemSchema = z.object({
   pairKey: z.string().min(3),
   airportAId: AirportIdSchema,
@@ -952,6 +968,7 @@ export const RoutePairIndexItemSchema = z.object({
   hasOwnCommitted: z.boolean(),
   hasOwnQueued: z.boolean(),
   hasOwnUnassigned: z.boolean().optional(),
+  hasOwnQueuedUnassigned: z.boolean().optional(),
   partnerAirlineIds: z.array(AirlineIdSchema),
   rivalAirlineIds: z.array(AirlineIdSchema),
 });
@@ -972,12 +989,55 @@ export const RoutePairDirectionShareSchema = z.object({
 });
 export type RoutePairDirectionShare = z.infer<typeof RoutePairDirectionShareSchema>;
 
-export const RoutePairOwnFinancialsSchema = z.object({
-  legRevenueCents: DecimalBigIntStringSchema,
-  legOperatingCostCents: DecimalBigIntStringSchema,
-  legContributionCents: DecimalBigIntStringSchema,
+export const RoutePairAirlineCorridorSummarySchema = z.object({
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  relationship: RoutePairRelationshipSchema,
+  weeklyFlights: z.number().int().min(0),
+  weeklySeatCapacity: z.number().int().min(0),
+  capacityShareBps: z.number().int().min(0).max(10_000).nullable(),
+  lastWeekOfferedSeats: DecimalBigIntStringSchema.nullable(),
+  lastWeekBoardedPassengers: DecimalBigIntStringSchema.nullable(),
+  lastWeekLoadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+  odMarketShareBps: z.number().int().min(0).max(10_000).nullable(),
 });
-export type RoutePairOwnFinancials = z.infer<typeof RoutePairOwnFinancialsSchema>;
+export type RoutePairAirlineCorridorSummary = z.infer<
+  typeof RoutePairAirlineCorridorSummarySchema
+>;
+
+export const RoutePairOwnCorridorSummarySchema = z.object({
+  weeklyFlights: z.number().int().min(0),
+  weeklyCommittedFlights: z.number().int().min(0),
+  weeklyQueuedFlights: z.number().int().min(0),
+  weeklySeatCapacity: z.number().int().min(0),
+  capacityShareBps: z.number().int().min(0).max(10_000).nullable(),
+  odMarketShareBps: z.number().int().min(0).max(10_000).nullable(),
+  lastWeekOfferedSeats: DecimalBigIntStringSchema.nullable(),
+  lastWeekBoardedPassengers: DecimalBigIntStringSchema.nullable(),
+  lastWeekLoadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+  lastWeekRevenueCents: DecimalBigIntStringSchema.nullable(),
+  lastWeekOperatingCostCents: DecimalBigIntStringSchema.nullable(),
+  lastWeekContributionCents: DecimalBigIntStringSchema.nullable(),
+  lastWeekProfitMarginBps: z.number().int().nullable(),
+});
+export type RoutePairOwnCorridorSummary = z.infer<typeof RoutePairOwnCorridorSummarySchema>;
+
+export const RoutePairDirectionCorridorSummarySchema = z.object({
+  activeAirlines: z.number().int().min(0),
+  weeklyFlights: z.number().int().min(0),
+  weeklyCommittedFlights: z.number().int().min(0),
+  weeklyQueuedFlights: z.number().int().min(0),
+  weeklySeatCapacity: z.number().int().min(0),
+  weeklyOdDemand: z.number().int().min(0),
+  lastWeekOfferedSeats: DecimalBigIntStringSchema.nullable(),
+  lastWeekBoardedPassengers: DecimalBigIntStringSchema.nullable(),
+  lastWeekLoadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+  byAirline: z.array(RoutePairAirlineCorridorSummarySchema),
+  ownSummary: RoutePairOwnCorridorSummarySchema,
+});
+export type RoutePairDirectionCorridorSummary = z.infer<
+  typeof RoutePairDirectionCorridorSummarySchema
+>;
 
 export const RoutePairPlannedAircraftRefSchema = z.object({
   planId: BatchIdSchema,
@@ -1059,6 +1119,7 @@ export const RoutePairServiceSummarySchema = z.object({
   maxBoardedPassengers: z.number().int().min(1).nullable(),
   lifecycle: ServiceLifecycleSchema,
   weeklyFrequency: z.number().int().min(0),
+  weeklySeatCapacity: z.number().int().min(0).optional(),
   aircraftTypeIds: z.array(AircraftTypeIdSchema),
   effectiveFromMinute: z.number().int().min(0).nullable(),
   lastWeekTraffic: PublicServiceWeeklyTrafficSchema.nullable(),
@@ -1096,6 +1157,13 @@ export const RoutePairDetailResponseSchema = z.object({
     weeklyCommittedFlights: z.number().int().min(0),
     weeklyQueuedOwnFlights: z.number().int().min(0),
   }),
+  corridorSummary: z
+    .object({
+      both: RoutePairDirectionCorridorSummarySchema,
+      aToB: RoutePairDirectionCorridorSummarySchema,
+      bToA: RoutePairDirectionCorridorSummarySchema,
+    })
+    .optional(),
   services: z.array(RoutePairServiceSummarySchema),
   patterns: z.array(RoutePairFlightPatternSchema),
 });

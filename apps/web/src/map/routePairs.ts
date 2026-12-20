@@ -97,14 +97,16 @@ export function getTierPriorityRank(tier: MapRoutePairTier | MapRouteBaseRelatio
       return 2;
     case 'own_unassigned':
       return 3;
-    case 'partner':
+    case 'own_queued_unassigned':
       return 4;
-    case 'rival_highlighted':
+    case 'partner':
       return 5;
-    case 'rival_ordinary':
+    case 'rival_highlighted':
       return 6;
-    case 'draft_preview':
+    case 'rival_ordinary':
       return 7;
+    case 'draft_preview':
+      return 8;
   }
 }
 
@@ -158,6 +160,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       hasOwnCommitted: boolean;
       hasOwnQueued: boolean;
       hasOwnUnassigned: boolean;
+      hasOwnQueuedUnassigned: boolean;
       readonly partnerIds: Set<AirlineId>;
       readonly rivalIds: Set<AirlineId>;
       isDraftPreview: boolean;
@@ -177,6 +180,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         hasOwnCommitted: false,
         hasOwnQueued: false,
         hasOwnUnassigned: false,
+        hasOwnQueuedUnassigned: false,
         partnerIds: new Set<AirlineId>(),
         rivalIds: new Set<AirlineId>(),
         isDraftPreview: false,
@@ -186,6 +190,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
     if (item.hasOwnCommitted) rec.hasOwnCommitted = true;
     if (item.hasOwnQueued) rec.hasOwnQueued = true;
     if (item.hasOwnUnassigned) rec.hasOwnUnassigned = true;
+    if (item.hasOwnQueuedUnassigned) rec.hasOwnQueuedUnassigned = true;
     for (const pid of item.partnerAirlineIds) rec.partnerIds.add(pid);
     for (const rid of item.rivalAirlineIds) rec.rivalIds.add(rid);
   }
@@ -203,6 +208,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         hasOwnCommitted: false,
         hasOwnQueued: false,
         hasOwnUnassigned: false,
+        hasOwnQueuedUnassigned: false,
         partnerIds: new Set<AirlineId>(),
         rivalIds: new Set<AirlineId>(),
         isDraftPreview: true,
@@ -218,6 +224,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
   const ownCommitted: PartitionedRoutePair[] = [];
   const ownQueued: PartitionedRoutePair[] = [];
   const ownUnassigned: PartitionedRoutePair[] = [];
+  const ownQueuedUnassigned: PartitionedRoutePair[] = [];
   const partner: PartitionedRoutePair[] = [];
   const rivalHighlighted: PartitionedRoutePair[] = [];
   const rivalOrdinary: PartitionedRoutePair[] = [];
@@ -255,6 +262,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         hasOwnCommitted: rec.hasOwnCommitted,
         hasOwnQueued: rec.hasOwnQueued,
         hasOwnUnassigned: rec.hasOwnUnassigned,
+        hasOwnQueuedUnassigned: rec.hasOwnQueuedUnassigned,
         partnerAirlineIds,
         rivalAirlineIds,
         representativeRivalId,
@@ -290,6 +298,12 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       baseColor = [OWN_UNASSIGNED_RGB[0], OWN_UNASSIGNED_RGB[1], OWN_UNASSIGNED_RGB[2], 179]; // ~70%
       baseWidth = 1.5;
       baseStyle = 'solid';
+      basePickable = true;
+    } else if (preferences.showOwn && showOwnUnassigned && rec.hasOwnQueuedUnassigned) {
+      baseRel = 'own_queued_unassigned';
+      baseColor = [OWN_UNASSIGNED_RGB[0], OWN_UNASSIGNED_RGB[1], OWN_UNASSIGNED_RGB[2], 191]; // ~75%
+      baseWidth = 1.5;
+      baseStyle = 'dashed';
       basePickable = true;
     } else if (preferences.showPartner && partnerAirlineIds.length > 0) {
       baseRel = 'partner';
@@ -340,14 +354,16 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         destination: { lon: apB.lon, lat: apB.lat },
         tier: 'selected',
         baseRelationship: baseRel,
-        // Preserve dashed pattern when a 2b queued-only pair is selected (UI_DESIGN_v0.2.2 §4.5).
-        lineStyle: baseRel === 'own_queued' ? 'dashed' : 'solid',
+        // Preserve dashed pattern when a queued pair (assigned or unassigned) is selected (UI_DESIGN_v0.2.2 §4.5).
+        lineStyle:
+          baseRel === 'own_queued' || baseRel === 'own_queued_unassigned' ? 'dashed' : 'solid',
         colorRgba: selColor,
         widthPx: 3,
         pickable: true,
         hasOwnCommitted: rec.hasOwnCommitted,
         hasOwnQueued: rec.hasOwnQueued,
         hasOwnUnassigned: rec.hasOwnUnassigned,
+        hasOwnQueuedUnassigned: rec.hasOwnQueuedUnassigned,
         partnerAirlineIds,
         rivalAirlineIds,
         representativeRivalId,
@@ -371,6 +387,8 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       pickable: basePickable,
       hasOwnCommitted: rec.hasOwnCommitted,
       hasOwnQueued: rec.hasOwnQueued,
+      hasOwnUnassigned: rec.hasOwnUnassigned,
+      hasOwnQueuedUnassigned: rec.hasOwnQueuedUnassigned,
       partnerAirlineIds,
       rivalAirlineIds,
       representativeRivalId,
@@ -386,6 +404,9 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
         break;
       case 'own_unassigned':
         ownUnassigned.push(entry);
+        break;
+      case 'own_queued_unassigned':
+        ownQueuedUnassigned.push(entry);
         break;
       case 'partner':
         partner.push(entry);
@@ -404,6 +425,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
     ownCommitted,
     ownQueued,
     ownUnassigned,
+    ownQueuedUnassigned,
     partner,
     rivalHighlighted,
     rivalOrdinary,

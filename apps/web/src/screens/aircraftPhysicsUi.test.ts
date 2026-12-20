@@ -455,8 +455,8 @@ describe('aircraftPhysicsUi helpers (presets, binary-search Auto-Cap, filters & 
       expect(aboveCap.feasible).toBe(false);
     }
 
-    // LXA high-plateau departure (3,570m elev, 4,000m runway) with non-highPlateauCertified E190:
-    // highPlateauCertified is NOT a hard dispatch lock — capping passengers unlocks the WAT/runway-limited departure!
+    // LXA high-plateau departure (3,570m elev, 4,000m runway):
+    // 1) Non-highPlateauCertified E190 MUST be hard-blocked with high_plateau_uncertified (0 seats legal)!
     const lxaHighPlateau = makeAirport({
       id: 'APT_LXA',
       iataCode: 'LXA',
@@ -467,17 +467,39 @@ describe('aircraftPhysicsUi helpers (presets, binary-search Auto-Cap, filters & 
     expect(E190_NON_PLATEAU.highPlateauCertified).toBe(false);
     expect(resolveAirportPlateauCategory(lxaHighPlateau)).toBe('high_plateau');
 
-    const fullLxa = evaluateLegDispatchTelemetry({
+    const fullLxaUncert = evaluateLegDispatchTelemetry({
       aircraftType: E190_NON_PLATEAU,
       origin: lxaHighPlateau,
       destination: fraHub,
       distanceMeters: 1_500_000,
     });
-    expect(fullLxa.feasible).toBe(false);
-    expect(fullLxa.mtowGoverningLimit).toBe('wat_climb');
+    expect(fullLxaUncert.feasible).toBe(false);
+    expect(fullLxaUncert.bottleneck).toBe('high_plateau_uncertified');
+
+    const uncertAutoCap = findMaxLegalBoardedPassengers({
+      aircraftType: E190_NON_PLATEAU,
+      origin: lxaHighPlateau,
+      destination: fraHub,
+      distanceMeters: 1_500_000,
+    });
+    expect(uncertAutoCap.feasible).toBe(false);
+    if (!uncertAutoCap.feasible) {
+      expect(uncertAutoCap.reason).toBe('high_plateau_uncertified');
+    }
+
+    // 2) High-plateau certified model at LXA is still subject to WAT climb limits and unlocks via Auto-Cap!
+    const certifiedE190 = { ...E190_NON_PLATEAU, highPlateauCertified: true };
+    const fullLxaCert = evaluateLegDispatchTelemetry({
+      aircraftType: certifiedE190,
+      origin: lxaHighPlateau,
+      destination: fraHub,
+      distanceMeters: 1_500_000,
+    });
+    expect(fullLxaCert.feasible).toBe(false);
+    expect(fullLxaCert.mtowGoverningLimit).toBe('wat_climb');
 
     const lxaAutoCap = findMaxLegalBoardedPassengers({
-      aircraftType: E190_NON_PLATEAU,
+      aircraftType: certifiedE190,
       origin: lxaHighPlateau,
       destination: fraHub,
       distanceMeters: 1_500_000,
@@ -485,7 +507,7 @@ describe('aircraftPhysicsUi helpers (presets, binary-search Auto-Cap, filters & 
     expect(lxaAutoCap.feasible).toBe(true);
     if (lxaAutoCap.feasible) {
       expect(lxaAutoCap.maxPassengers).toBeGreaterThan(0);
-      expect(lxaAutoCap.maxPassengers).toBeLessThan(E190_NON_PLATEAU.economySeats);
+      expect(lxaAutoCap.maxPassengers).toBeLessThan(certifiedE190.economySeats);
     }
   });
 

@@ -67,7 +67,7 @@ export const queryKeys = {
     queueRevision: number,
     airportId: AirportId,
   ) => ['world', worldId, version, 'airportSummary', queueRevision, airportId] as const,
-  routes: (worldId: WorldId, version: number, scope: 'public' | 'own') =>
+  routes: (worldId: WorldId, version: number, scope: 'public' | 'own' | 'all') =>
     ['world', worldId, version, 'routes', scope] as const,
   routePairs: (worldId: WorldId, version: number, queueRevision: number) =>
     ['world', worldId, version, 'routePairs', queueRevision] as const,
@@ -332,7 +332,8 @@ export function useAirportsQuery(worldId: WorldId | null, version: number | unde
 export function useRoutesQuery(
   worldId: WorldId | null,
   version: number | undefined,
-  scope: 'public' | 'own' = 'public',
+  scope: 'public' | 'own' | 'all' = 'public',
+  enabled = true,
 ) {
   const safeVersion = version ?? 0;
   return useQuery({
@@ -342,14 +343,18 @@ export function useRoutesQuery(
     queryFn: async () => {
       if (!worldId) throw new Error('No world selected');
       const firstPage = await listRoutes(worldId, { scope, page: 1, pageSize: 200 });
-      if (scope !== 'own' || firstPage.services.length >= firstPage.total) {
+      if (
+        (scope !== 'own' && scope !== 'all') ||
+        firstPage.services.length >= firstPage.total
+      ) {
         return firstPage;
       }
       const allServices = [...firstPage.services];
       const allOccurrences = [...firstPage.occurrences];
       const occSeen = new Set(allOccurrences.map((o) => o.id));
+      const maxPages = scope === 'own' ? 50 : 10;
       let page = 2;
-      while (allServices.length < firstPage.total) {
+      while (allServices.length < firstPage.total && page <= maxPages) {
         const nextPage = await listRoutes(worldId, { scope, page, pageSize: 200 });
         if (nextPage.services.length === 0) break;
         allServices.push(...nextPage.services);
@@ -369,7 +374,7 @@ export function useRoutesQuery(
         occurrences: allOccurrences,
       };
     },
-    enabled: worldId !== null && version !== undefined,
+    enabled: enabled && worldId !== null && version !== undefined,
     staleTime: VERSIONED_READ_STALE_TIME_MS,
     placeholderData: keepPreviousData,
   });

@@ -316,6 +316,55 @@ describe('airportLabels: multi-base priority, zoom culling & collision suppressi
     expect(bases.has('APT_JFK')).toBe(false);
   });
 
+  it('P1-1.6f: highlights planned operating bases with yellow tier, persistent IATA label, and zoom-0 dot visibility', () => {
+    const lxa = makeAirport({
+      id: 'APT_LXA',
+      iataCode: 'LXA',
+      city: 'Lhasa',
+      country: 'CN',
+      lon: 90.91,
+      lat: 29.3,
+      movementsPerHour: 18,
+      populationCatchment: 500_000,
+    });
+    const jfk = makeAirport({
+      id: 'APT_JFK',
+      iataCode: 'JFK',
+      city: 'New York',
+      country: 'US',
+      lon: -73.78,
+      lat: 40.64,
+      movementsPerHour: 120,
+      populationCatchment: 12_000_000,
+    });
+    const index = buildMultiAirportCityIndex([jfk, lxa]);
+    const meta = computeAirportDotVisualMeta({
+      airport: lxa,
+      cityIndex: index,
+      baseAirportIds: new Set([jfk.id]),
+      plannedBaseAirportIds: new Set([lxa.id]),
+    });
+    expect(meta.isPlannedBase).toBe(true);
+    expect(meta.isBase).toBe(false);
+    expect(meta.dotMinZoom).toBe(0);
+
+    const labels = selectVisibleAirportLabels({
+      airports: [jfk, lxa],
+      cityIndex: index,
+      labelMode: 'none',
+      zoom: 1.5,
+      baseAirportIds: new Set([jfk.id]),
+      plannedBaseAirportIds: new Set([lxa.id]),
+      project: (lon, lat) => ({ x: 400 + lon * 2, y: 300 - lat * 2 }),
+      viewport: { width: 1280, height: 720 },
+    });
+    const lxaLbl = labels.find((l) => l.airportId === lxa.id);
+    expect(lxaLbl).toBeDefined();
+    expect(lxaLbl?.tier).toBe('plannedBase');
+    expect(lxaLbl?.text).toBe('LXA');
+    expect(lxaLbl?.color).toEqual([234, 179, 8, 255]);
+  });
+
   it('orders priority strictly as selected > hovered > player base(s) > normal hub score', () => {
     const hub = makeAirport({
       id: 'APT_HUB',

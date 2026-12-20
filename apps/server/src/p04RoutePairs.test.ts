@@ -701,7 +701,7 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
     expect(partnerSvcSummary?.ownLastWeekFinancials).toBeNull();
   });
 
-  it('P1-1.6a: projects queued 0/wk Flight Line as hasOwnQueued, committed 0/wk Flight Line as hasOwnUnassigned, and assigned Flight Line as hasOwnCommitted', async () => {
+  it('P1-1.6e: projects queued 0/wk Flight Line as hasOwnQueuedUnassigned (dashed grey), committed 0/wk Flight Line as hasOwnUnassigned (solid grey), and enriches route-pair corridorSummary & GET /routes?scope=all with rival financial redaction', async () => {
     const { app, loaded } = await createTestApp();
     const hubA = loaded.bundle.airports.find((a) => a.iataCode === 'WST') ?? loaded.bundle.airports[0];
     const hubB = loaded.bundle.airports.find((a) => a.iataCode === 'PAC') ?? loaded.bundle.airports[1];
@@ -790,16 +790,17 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
     });
     expect(queueRes.statusCode).toBe(202);
 
-    // Before advancing: newly queued Flight Line shows as hasOwnQueued (2px dashed accent)
+    // Before advancing: newly queued 0-plane Flight Line shows as hasOwnQueuedUnassigned (dashed grey), NOT hasOwnQueued (dashed green)!
     const pairsQueued = ListRoutePairsResponseSchema.parse(
       (await app.inject({ method: 'GET', url: `/api/v1/worlds/${world.worldId}/route-pairs` })).json(),
     );
     const queuedEntry = pairsQueued.pairs.find((p) => p.pairKey === pairKey);
     expect(queuedEntry?.hasOwnCommitted).toBe(false);
-    expect(queuedEntry?.hasOwnQueued).toBe(true);
+    expect(queuedEntry?.hasOwnQueued).toBe(false);
     expect(queuedEntry?.hasOwnUnassigned).toBe(false);
+    expect(queuedEntry?.hasOwnQueuedUnassigned).toBe(true);
 
-    // 2. Advance 1 week with 0 planes assigned -> committed 0/wk Flight Line shows as hasOwnUnassigned!
+    // 2. Advance 1 week with 0 planes assigned -> committed 0/wk Flight Line shows as hasOwnUnassigned (solid grey)!
     const advRes = await app.inject({
       method: 'POST',
       url: `/api/v1/worlds/${world.worldId}/advance`,
@@ -817,8 +818,9 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
     expect(unassignedEntry?.hasOwnCommitted).toBe(false);
     expect(unassignedEntry?.hasOwnQueued).toBe(false);
     expect(unassignedEntry?.hasOwnUnassigned).toBe(true);
+    expect(unassignedEntry?.hasOwnQueuedUnassigned).toBe(false);
 
-    // GET /route-pairs/:A/:B exposes own 0/wk services so SinglePairModal -> My Flights offers Edit / Assign Planes
+    // GET /route-pairs/:A/:B exposes own 0/wk services + corridorSummary (both/aToB/bToA)
     const detailUnassigned = RoutePairDetailResponseSchema.parse(
       (
         await app.inject({
@@ -829,5 +831,30 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
     );
     expect(detailUnassigned.totals.ownAirlineActive).toBe(true);
     expect(detailUnassigned.services.filter((s) => s.relationship === 'own')).toHaveLength(2);
+    expect(detailUnassigned.corridorSummary).toBeDefined();
+    expect(detailUnassigned.corridorSummary?.both.weeklyOdDemand).toBe(
+      Number(detailUnassigned.demandAtoB.weeklyPotentialDemand) +
+        Number(detailUnassigned.demandBtoA.weeklyPotentialDemand),
+    );
+    expect(detailUnassigned.corridorSummary?.both.ownSummary.lastWeekProfitMarginBps).toBeNull();
+
+    // GET /routes?scope=all returns own + rival services with capacity/traffic metrics and strict rival financial redaction
+    const allRoutesRes = ListRoutesResponseSchema.parse(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${world.worldId}/routes?scope=all&pageSize=200`,
+        })
+      ).json(),
+    );
+    expect(allRoutesRes.scope).toBe('all');
+    const rivalSvcs = allRoutesRes.services.filter((s) => s.airlineId !== PLAYER_AIRLINE_ID);
+    expect(rivalSvcs.length).toBeGreaterThan(0);
+    for (const rSvc of rivalSvcs) {
+      expect(rSvc.relationship).not.toBe('own');
+      expect(rSvc.ownLastWeekFinancials).toBeNull();
+      expect(rSvc.airlineName).toBeTruthy();
+      expect(typeof rSvc.weeklySeatCapacity).toBe('number');
+    }
   });
 });

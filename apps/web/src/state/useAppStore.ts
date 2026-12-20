@@ -12,6 +12,7 @@ import {
   type WorldId,
 } from '@airline-tycoon/shared';
 import { create } from 'zustand';
+import type { TimeDisplayFormat } from '../i18n/format.js';
 import {
   DEFAULT_MAP_LAYER_PREFERENCES,
   clampRivalOpacity,
@@ -44,6 +45,7 @@ const THEME_STORAGE_KEY = 'airline-tycoon.theme';
 const ACCENT_PRESET_STORAGE_KEY = 'airline-tycoon.accentPreset';
 const CUSTOM_ACCENT_STORAGE_KEY = 'airline-tycoon.customAccentHex';
 const DENSITY_STORAGE_KEY = 'airline-tycoon.density';
+const TIME_FORMAT_STORAGE_KEY = 'airline-tycoon.timeFormat';
 
 function isValidMapProjection(value: unknown): value is MapProjectionMode {
   return value === 'mercator' || value === 'globe';
@@ -62,6 +64,10 @@ function isValidAccentPreset(value: unknown): value is AccentPresetId {
 
 function isValidDensityMode(value: unknown): value is UiDensityMode {
   return value === 'comfortable' || value === 'compact';
+}
+
+function isValidTimeDisplayFormat(value: unknown): value is TimeDisplayFormat {
+  return value === '24h' || value === '12h';
 }
 
 function safeReadStorage(key: string): string | null {
@@ -145,6 +151,11 @@ function readPersistedCustomAccentHex(): string {
 function readPersistedDensity(): UiDensityMode {
   const raw = safeReadStorage(DENSITY_STORAGE_KEY);
   return isValidDensityMode(raw) ? raw : DEFAULT_DENSITY_MODE;
+}
+
+function readPersistedTimeFormat(): TimeDisplayFormat {
+  const raw = safeReadStorage(TIME_FORMAT_STORAGE_KEY);
+  return isValidTimeDisplayFormat(raw) ? raw : '24h';
 }
 
 export type AppScreenId =
@@ -395,6 +406,7 @@ export interface AppUiState {
   readonly accentPreset: AccentPresetId;
   readonly customAccentHex: string;
   readonly density: UiDensityMode;
+  readonly timeFormat: TimeDisplayFormat;
   readonly activeJobId: JobId | null;
   readonly suspendedForMapPick: boolean;
   readonly mapPickSession: MapPickSession | null;
@@ -443,6 +455,7 @@ export interface AppUiState {
   setAccentPreset: (preset: AccentPresetId) => void;
   setCustomAccentHex: (hex: string) => void;
   setDensity: (density: UiDensityMode) => void;
+  setTimeFormat: (timeFormat: TimeDisplayFormat) => void;
   resetAppearancePreferences: () => void;
   setActiveJobId: (jobId: JobId | null) => void;
   setSuspendedForMapPick: (suspended: boolean) => void;
@@ -634,6 +647,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   accentPreset: readPersistedAccentPreset(),
   customAccentHex: readPersistedCustomAccentHex(),
   density: readPersistedDensity(),
+  timeFormat: readPersistedTimeFormat(),
   activeJobId: null,
   suspendedForMapPick: false,
   mapPickSession: null,
@@ -897,16 +911,22 @@ export const useAppStore = create<AppUiState>((set, get) => ({
     safeWriteStorage(DENSITY_STORAGE_KEY, density);
     set({ density });
   },
+  setTimeFormat: (timeFormat) => {
+    safeWriteStorage(TIME_FORMAT_STORAGE_KEY, timeFormat);
+    set({ timeFormat });
+  },
   resetAppearancePreferences: () => {
     safeWriteStorage(THEME_STORAGE_KEY, DEFAULT_THEME_ID);
     safeWriteStorage(ACCENT_PRESET_STORAGE_KEY, DEFAULT_ACCENT_PRESET);
     safeWriteStorage(CUSTOM_ACCENT_STORAGE_KEY, DEFAULT_CUSTOM_ACCENT_HEX);
     safeWriteStorage(DENSITY_STORAGE_KEY, DEFAULT_DENSITY_MODE);
+    safeWriteStorage(TIME_FORMAT_STORAGE_KEY, '24h');
     set({
       theme: DEFAULT_THEME_ID,
       accentPreset: DEFAULT_ACCENT_PRESET,
       customAccentHex: DEFAULT_CUSTOM_ACCENT_HEX,
       density: DEFAULT_DENSITY_MODE,
+      timeFormat: '24h',
     });
   },
   setActiveJobId: (activeJobId) => {

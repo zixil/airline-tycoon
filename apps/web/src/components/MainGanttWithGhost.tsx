@@ -1,11 +1,13 @@
 import { MINUTES_PER_DAY } from '@airline-tycoon/shared';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { formatGanttHourTick, type TimeDisplayFormat } from '../i18n/format.js';
 import {
   packGanttRowSubLanes,
   type MainGanttGhostBar,
 } from '../screens/flightLineHelpers.js';
 import type { GanttFreezeHorizonSegment } from '../screens/scheduleHelpers.js';
+import { useAppStore } from '../state/useAppStore.js';
 
 export type PrimaryGanttBarStyle =
   | 'assigned'
@@ -41,11 +43,15 @@ export interface MainGanttWithGhostProps {
   readonly compact?: boolean;
   readonly docked?: boolean;
   readonly reserveGhostSpace?: boolean;
+  readonly timeFormat?: TimeDisplayFormat | undefined;
   readonly testId?: string;
 }
 
 const WEEKDAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
-const HOUR_TICKS = [0, 6, 12, 18, 24] as const;
+const LABEL_HOUR_TICKS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24] as const;
+const GRID_HOURS = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+] as const;
 
 function pct(minutes: number): string {
   const clamped = Math.max(0, Math.min(MINUTES_PER_DAY, minutes));
@@ -114,9 +120,12 @@ export function MainGanttWithGhost({
   compact = false,
   docked = false,
   reserveGhostSpace = false,
+  timeFormat,
   testId = 'main-gantt',
 }: MainGanttWithGhostProps) {
   const { t } = useTranslation('common');
+  const storeTimeFormat = useAppStore((s) => s.timeFormat);
+  const effectiveTimeFormat = timeFormat ?? storeTimeFormat;
   const outerBorderVerticalPx = 2; // 1px top + 1px bottom border on day-track under border-box
   const ghostBorderTopPx = 1; // 1px dashed border-t on ghost-track under border-box
   const laneHeightPx = docked ? 13 : compact ? 20 : 24;
@@ -173,23 +182,24 @@ export function MainGanttWithGhost({
         )}
       </div>
 
-      {/* Hour axis header */}
+      {/* High-precision 2-hour labeled axis header */}
       <div
-        className={`flex items-center gap-2 text-[10px] text-[var(--text-muted)] ${
-          docked ? 'mb-0.5' : 'mb-1'
+        className={`flex items-center gap-2 text-[var(--text-muted)] ${
+          docked ? 'mb-0.5 text-[9px]' : 'mb-1 text-[10px]'
         }`}
       >
         <div className="w-10 shrink-0" />
         <div className={`relative flex-1 ${docked ? 'h-3' : 'h-3.5'}`}>
-          {HOUR_TICKS.map((hour) => (
+          {LABEL_HOUR_TICKS.map((hour) => (
             <span
               key={hour}
+              data-testid={`${testId}-hour-tick-${String(hour)}`}
               style={{ left: `${((hour / 24) * 100).toFixed(2)}%` }}
-              className={`absolute top-0 -translate-x-1/2 font-mono ${
+              className={`absolute top-0 -translate-x-1/2 font-mono whitespace-nowrap ${
                 hour === 0 ? 'translate-x-0' : hour === 24 ? '-translate-x-full' : ''
-              }`}
+              } ${hour % 6 === 0 ? 'font-semibold text-[var(--text-secondary)]' : 'opacity-80'}`}
             >
-              {String(hour).padStart(2, '0')}:00
+              {formatGanttHourTick(hour, effectiveTimeFormat)}
             </span>
           ))}
         </div>
@@ -241,14 +251,25 @@ export function MainGanttWithGhost({
                 style={{ height: `${String(totalRowHeightPx)}px` }}
                 className="relative flex-1 overflow-hidden rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/70"
               >
-                {/* 6h vertical guide lines */}
-                {[6, 12, 18].map((h) => (
-                  <div
-                    key={h}
-                    style={{ left: `${((h / 24) * 100).toFixed(2)}%` }}
-                    className="pointer-events-none absolute inset-y-0 w-px bg-[var(--border-subtle)]/40"
-                  />
-                ))}
+                {/* 1-hour vertical hairline gridlines (6h major, 2h medium, 1h subtle) */}
+                {GRID_HOURS.map((h) => {
+                  const tier = h % 6 === 0 ? 'major' : h % 2 === 0 ? 'medium' : 'minor';
+                  const toneClass =
+                    tier === 'major'
+                      ? 'bg-[var(--border-subtle)]/55'
+                      : tier === 'medium'
+                        ? 'bg-[var(--border-subtle)]/30'
+                        : 'bg-[var(--border-subtle)]/16';
+                  return (
+                    <div
+                      key={h}
+                      data-gridline-hour={String(h)}
+                      data-grid-tier={tier}
+                      style={{ left: `${((h / 24) * 100).toFixed(2)}%` }}
+                      className={`pointer-events-none absolute inset-y-0 w-px ${toneClass}`}
+                    />
+                  );
+                })}
 
                 {/* Freeze horizon tint */}
                 {dayFreeze.map((band, idx) => (

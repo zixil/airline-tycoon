@@ -99,6 +99,7 @@ export type MapRoutePairTier =
   | 'own_committed'
   | 'own_queued'
   | 'own_unassigned'
+  | 'own_queued_unassigned'
   | 'partner'
   | 'rival_highlighted'
   | 'rival_ordinary'
@@ -108,6 +109,7 @@ export type MapRouteBaseRelationship =
   | 'own_committed'
   | 'own_queued'
   | 'own_unassigned'
+  | 'own_queued_unassigned'
   | 'partner'
   | 'rival_highlighted'
   | 'rival_ordinary'
@@ -140,6 +142,7 @@ export interface PartitionedRoutePair {
   readonly hasOwnCommitted: boolean;
   readonly hasOwnQueued: boolean;
   readonly hasOwnUnassigned?: boolean;
+  readonly hasOwnQueuedUnassigned?: boolean;
   readonly partnerAirlineIds: readonly AirlineId[];
   readonly rivalAirlineIds: readonly AirlineId[];
   readonly representativeRivalId: AirlineId | null;
@@ -150,6 +153,7 @@ export interface PartitionedRouteLayers {
   readonly ownCommitted: readonly PartitionedRoutePair[];
   readonly ownQueued: readonly PartitionedRoutePair[];
   readonly ownUnassigned: readonly PartitionedRoutePair[];
+  readonly ownQueuedUnassigned: readonly PartitionedRoutePair[];
   readonly partner: readonly PartitionedRoutePair[];
   readonly rivalHighlighted: readonly PartitionedRoutePair[];
   readonly rivalOrdinary: readonly PartitionedRoutePair[];
@@ -199,6 +203,8 @@ export interface MapRendererProps {
   readonly locale: MapLocale;
   readonly labelMode?: MapLabelMode;
   readonly baseAirportIds?: ReadonlySet<string>;
+  /** Queued `EstablishBase` airports (not yet committed) highlighted in amber/yellow on the map. */
+  readonly plannedBaseAirportIds?: ReadonlySet<string>;
   readonly iconOrientationMode?: MapIconOrientationMode;
   readonly selectedAirportId?: AirportId | null;
   readonly initialCamera?: MapCameraView;
@@ -238,6 +244,7 @@ export interface MapRuntimeTelemetry {
   readonly workerUrl: string;
   readonly styleLoaded: boolean;
   readonly projection: MapProjectionMode;
+  readonly renderWorldCopies?: boolean;
   readonly interleaved: boolean;
   readonly webglAntialiasActual: boolean | null;
   readonly webglRenderer: string | null;

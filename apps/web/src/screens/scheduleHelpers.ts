@@ -10,6 +10,7 @@ import {
   asThroughServiceId,
   floorMod,
   hasRealAircraftPhysics,
+  isAircraftHighPlateauUncertifiedForAirport,
   shouldEmitCabinReconfiguration,
   type AircraftCabinConfig,
   type AircraftRef,
@@ -26,6 +27,7 @@ import {
 import {
   checkBaseAirportAircraftCompatibility,
   evaluateLegDispatchTelemetry,
+  findMaxLegalBoardedPassengers,
   type LegDispatchTelemetry,
 } from './aircraftPhysicsUi.js';
 import type {
@@ -198,16 +200,71 @@ export function expandCustomLegs(
   return result;
 }
 
+export type LegCompatibilityIssueKind =
+  | 'HIGH_PLATEAU_UNCERTIFIED'
+  | 'RANGE_EXCEEDED'
+  | 'FUEL_CAPACITY_EXCEEDED'
+  | 'RUNWAY_TOO_SHORT'
+  | 'ZERO_SLOTS'
+  | 'DISCONTINUOUS'
+  | 'MZFW_EXCEEDED'
+  | 'MLW_OR_DEST_RUNWAY'
+  | 'MTOW_OR_ORIGIN_RUNWAY';
+
 export interface LegCompatibilityIssue {
-  readonly kind:
-    | 'RANGE_EXCEEDED'
-    | 'RUNWAY_TOO_SHORT'
-    | 'ZERO_SLOTS'
-    | 'DISCONTINUOUS'
-    | 'MZFW_EXCEEDED'
-    | 'MLW_OR_DEST_RUNWAY'
-    | 'MTOW_OR_ORIGIN_RUNWAY';
+  readonly kind: LegCompatibilityIssueKind;
+  readonly severity?: 'error' | 'warning';
   readonly airportCode?: string;
+  readonly airportName?: string;
+  readonly elevationMeters?: number;
+  readonly runwayMeters?: number;
+  readonly requiredRunwayMeters?: number | undefined;
+  readonly effectiveWeightKg?: number | undefined;
+  readonly plannedWeightKg?: number | undefined;
+  readonly originCode?: string;
+  readonly destinationCode?: string;
+  readonly distanceKm?: number;
+  readonly maxRangeKm?: number;
+  readonly configuredSeats?: number;
+  readonly maxAllowedSeats?: number;
+  readonly mtowGoverningLimit?: 'structural' | 'origin_runway' | 'wat_climb' | null;
+  readonly mlwGoverningLimit?: 'structural' | 'dest_runway' | null;
+}
+
+export function getCompatibilityIssuePriority(kind: LegCompatibilityIssueKind): number {
+  switch (kind) {
+    case 'HIGH_PLATEAU_UNCERTIFIED':
+      return 0;
+    case 'ZERO_SLOTS':
+      return 1;
+    case 'RUNWAY_TOO_SHORT':
+      return 2;
+    case 'FUEL_CAPACITY_EXCEEDED':
+      return 3;
+    case 'RANGE_EXCEEDED':
+      return 4;
+    case 'MTOW_OR_ORIGIN_RUNWAY':
+      return 5;
+    case 'MLW_OR_DEST_RUNWAY':
+      return 6;
+    case 'MZFW_EXCEEDED':
+      return 7;
+    case 'DISCONTINUOUS':
+      return 8;
+  }
+}
+
+export function pickHighestPriorityCompatibilityIssue(
+  a: LegCompatibilityIssue | null,
+  b: LegCompatibilityIssue | null,
+): LegCompatibilityIssue | null {
+  if (!a) return b;
+  if (!b) return a;
+  // Hard errors always outrank payload-capped warnings; within same severity, use explicit priority.
+  const aHard = a.severity !== 'warning';
+  const bHard = b.severity !== 'warning';
+  if (aHard !== bHard) return aHard ? a : b;
+  return getCompatibilityIssuePriority(a.kind) <= getCompatibilityIssuePriority(b.kind) ? a : b;
 }
 
 export interface ResolvedDraftService {
@@ -247,15 +304,55 @@ export function validateLegPhysicalCompatibility(params: {
   const { origin, destination, aircraftType, distanceMeters, cabinConfig, maxBoardedPassengers } =
     params;
 
+  // 1. Highest priority: High-Plateau certification (>= 2,438 m) for real-physics aircraft
+  if (aircraftType && hasRealAircraftPhysics(aircraftType)) {
+    if (isAircraftHighPlateauUncertifiedForAirport(origin, aircraftType)) {
+      issues.push({
+        kind: 'HIGH_PLATEAU_UNCERTIFIED',
+        severity: 'error',
+        airportCode: origin.iataCode,
+        airportName: origin.name,
+        elevationMeters: origin.elevationMeters,
+        originCode: origin.iataCode,
+        destinationCode: destination.iataCode,
+      });
+    } else if (isAircraftHighPlateauUncertifiedForAirport(destination, aircraftType)) {
+      issues.push({
+        kind: 'HIGH_PLATEAU_UNCERTIFIED',
+        severity: 'error',
+        airportCode: destination.iataCode,
+        airportName: destination.name,
+        elevationMeters: destination.elevationMeters,
+        originCode: origin.iataCode,
+        destinationCode: destination.iataCode,
+      });
+    }
+  }
+
   if (origin.movementsPerHour <= 0 || origin.runwayCount <= 0) {
-    issues.push({ kind: 'ZERO_SLOTS', airportCode: origin.iataCode });
+    issues.push({
+      kind: 'ZERO_SLOTS',
+      severity: 'error',
+      airportCode: origin.iataCode,
+      airportName: origin.name,
+      originCode: origin.iataCode,
+      destinationCode: destination.iataCode,
+    });
   }
   if (destination.movementsPerHour <= 0 || destination.runwayCount <= 0) {
-    issues.push({ kind: 'ZERO_SLOTS', airportCode: destination.iataCode });
+    issues.push({
+      kind: 'ZERO_SLOTS',
+      severity: 'error',
+      airportCode: destination.iataCode,
+      airportName: destination.name,
+      originCode: origin.iataCode,
+      destinationCode: destination.iataCode,
+    });
   }
 
   let dispatchTelemetry: LegDispatchTelemetry | null = null;
   if (aircraftType) {
+    const distanceKm = Math.round(distanceMeters / 1000);
     if (hasRealAircraftPhysics(aircraftType)) {
       dispatchTelemetry = evaluateLegDispatchTelemetry({
         aircraftType,
@@ -265,26 +362,115 @@ export function validateLegPhysicalCompatibility(params: {
         destination,
         distanceMeters,
       });
-      if (!dispatchTelemetry.feasible) {
+      if (!dispatchTelemetry.feasible && dispatchTelemetry.bottleneck !== 'high_plateau_uncertified') {
+        const autoCap = findMaxLegalBoardedPassengers({
+          aircraftType,
+          cabinConfig,
+          origin,
+          destination,
+          distanceMeters,
+        });
+        const maxAllowedSeats = autoCap.feasible ? autoCap.maxPassengers : 0;
+        const severity: 'error' | 'warning' =
+          maxAllowedSeats > 0 && maxAllowedSeats < dispatchTelemetry.configuredSeats
+            ? 'warning'
+            : 'error';
+        const maxRangeKm = Math.round(dispatchTelemetry.maxAllowedDistanceMeters / 1000);
         if (dispatchTelemetry.bottleneck === 'mzfw_exceeded') {
-          issues.push({ kind: 'MZFW_EXCEEDED' });
+          issues.push({
+            kind: 'MZFW_EXCEEDED',
+            severity,
+            originCode: origin.iataCode,
+            destinationCode: destination.iataCode,
+            configuredSeats: dispatchTelemetry.configuredSeats,
+            maxAllowedSeats,
+            effectiveWeightKg: aircraftType.maxZeroFuelWeightKg,
+            plannedWeightKg: dispatchTelemetry.cabinStats.zeroFuelWeightKg,
+          });
         } else if (dispatchTelemetry.bottleneck === 'mlw_or_dest_runway_exceeded') {
-          issues.push({ kind: 'MLW_OR_DEST_RUNWAY', airportCode: destination.iataCode });
+          issues.push({
+            kind: 'MLW_OR_DEST_RUNWAY',
+            severity,
+            airportCode: destination.iataCode,
+            airportName: destination.name,
+            elevationMeters: destination.elevationMeters,
+            runwayMeters: destination.longestRunwayMeters,
+            requiredRunwayMeters: dispatchTelemetry.requiredRunway?.requiredLandingRunwayMeters,
+            effectiveWeightKg: dispatchTelemetry.effectiveMlwKg ?? undefined,
+            plannedWeightKg: dispatchTelemetry.fuelBurn?.landingWeightKg ?? undefined,
+            originCode: origin.iataCode,
+            destinationCode: destination.iataCode,
+            configuredSeats: dispatchTelemetry.configuredSeats,
+            maxAllowedSeats,
+            mlwGoverningLimit: dispatchTelemetry.mlwGoverningLimit,
+          });
         } else if (dispatchTelemetry.bottleneck === 'mtow_or_origin_runway_exceeded') {
-          issues.push({ kind: 'MTOW_OR_ORIGIN_RUNWAY', airportCode: origin.iataCode });
+          issues.push({
+            kind: 'MTOW_OR_ORIGIN_RUNWAY',
+            severity,
+            airportCode: origin.iataCode,
+            airportName: origin.name,
+            elevationMeters: origin.elevationMeters,
+            runwayMeters: origin.longestRunwayMeters,
+            requiredRunwayMeters: dispatchTelemetry.requiredRunway?.requiredTakeoffRunwayMeters,
+            effectiveWeightKg: dispatchTelemetry.effectiveMtowKg ?? undefined,
+            plannedWeightKg: dispatchTelemetry.plannedTowKg ?? undefined,
+            originCode: origin.iataCode,
+            destinationCode: destination.iataCode,
+            configuredSeats: dispatchTelemetry.configuredSeats,
+            maxAllowedSeats,
+            mtowGoverningLimit: dispatchTelemetry.mtowGoverningLimit,
+          });
         } else if (dispatchTelemetry.bottleneck === 'range_exceeded') {
-          issues.push({ kind: 'RANGE_EXCEEDED' });
+          const isFuelTankLimit =
+            aircraftType.maxFuelRangeMeters !== undefined &&
+            distanceMeters > aircraftType.maxFuelRangeMeters;
+          issues.push({
+            kind: isFuelTankLimit ? 'FUEL_CAPACITY_EXCEEDED' : 'RANGE_EXCEEDED',
+            severity,
+            originCode: origin.iataCode,
+            destinationCode: destination.iataCode,
+            distanceKm,
+            maxRangeKm,
+            configuredSeats: dispatchTelemetry.configuredSeats,
+            maxAllowedSeats,
+          });
         }
       }
     } else {
       if (distanceMeters > aircraftType.rangeMeters) {
-        issues.push({ kind: 'RANGE_EXCEEDED' });
+        issues.push({
+          kind: 'RANGE_EXCEEDED',
+          severity: 'error',
+          originCode: origin.iataCode,
+          destinationCode: destination.iataCode,
+          distanceKm,
+          maxRangeKm: Math.round(aircraftType.rangeMeters / 1000),
+        });
       }
       if (origin.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
-        issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: origin.iataCode });
+        issues.push({
+          kind: 'RUNWAY_TOO_SHORT',
+          severity: 'error',
+          airportCode: origin.iataCode,
+          airportName: origin.name,
+          runwayMeters: origin.longestRunwayMeters,
+          requiredRunwayMeters: aircraftType.minRunwayLengthMeters,
+          originCode: origin.iataCode,
+          destinationCode: destination.iataCode,
+        });
       }
       if (destination.longestRunwayMeters < aircraftType.minRunwayLengthMeters) {
-        issues.push({ kind: 'RUNWAY_TOO_SHORT', airportCode: destination.iataCode });
+        issues.push({
+          kind: 'RUNWAY_TOO_SHORT',
+          severity: 'error',
+          airportCode: destination.iataCode,
+          airportName: destination.name,
+          runwayMeters: destination.longestRunwayMeters,
+          requiredRunwayMeters: aircraftType.minRunwayLengthMeters,
+          originCode: origin.iataCode,
+          destinationCode: destination.iataCode,
+        });
       }
     }
   }

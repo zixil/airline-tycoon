@@ -3,11 +3,13 @@ import {
   CatalogBundleSchema,
   SEAT_CLASS_SPECS,
   asAircraftId,
+  asAircraftTypeId,
   asAirlineId,
   asAirportId,
   asBatchId,
   asCommandId,
   asDistanceMeters,
+  asFlightLineId,
   asRevisionId,
   asRotationId,
   asServiceId,
@@ -429,7 +431,7 @@ describe('Real commercial aircraft cabin, Breguet fuel, elevation/runway, and bo
     expect(envLight.maxAllowedDistanceMeters).toBeGreaterThan(envFull.maxAllowedDistanceMeters);
   });
 
-  it('unlocks short-runway (1,500m) and high-plateau (3,570m) airports via maxBoardedPassengers without enforcing highPlateauCertified as a hard block', () => {
+  it('unlocks short-runway (1,500m) airports via maxBoardedPassengers and enforces High-Plateau (>= 2,438m) certification on schedules and 0-plane Flight Lines', () => {
     // 1. Short runway (~1,500 m, sea level): A319neo has takeoffRunwayMtowSlMeters = 1800 m.
     const a319neo = mustAircraft('AC_A319NEO');
     const lcy = mustAirport('LCY'); // ~1,508 m runway, sea level
@@ -580,17 +582,29 @@ describe('Real commercial aircraft cabin, Breguet fuel, elevation/runway, and bo
     });
     expect(clearCapRes.ok).toBe(false);
 
-    // B) High-plateau airport (LXA, 3,570m elevation, 4,000m runway) with B737-800 (highPlateauCertified = false!):
-    // At LXA (3,570m), WAT climb limits B737-800 effectiveMTOW so full 174 pax has drastically shorter range than capped 70 pax!
+    // B) High-plateau airport (LXA, 3,570m elevation, 4,000m runway):
+    // 1) Uncertified B737-800 (highPlateauCertified = false) MUST be blocked with HIGH_PLATEAU_UNCERTIFIED
+    //    even at minimum load or on a 0-plane Flight Line template!
     const fullB738Zfw = computeConfiguredCabinStats(b738, getDefaultAircraftCabinConfig(b738).sections, 174).zeroFuelWeightKg;
     const capB738Zfw = computeConfiguredCabinStats(b738, getDefaultAircraftCabinConfig(b738).sections, 70).zeroFuelWeightKg;
-    const lxaFullEnv = computeAllowedFlightEnvelope(b738, fullB738Zfw, lxaApt, fra);
-    const lxaCapEnv = computeAllowedFlightEnvelope(b738, capB738Zfw, lxaApt, fra);
+    const lxaB738FullEnv = computeAllowedFlightEnvelope(b738, fullB738Zfw, lxaApt, fra);
+    const lxaB738CapEnv = computeAllowedFlightEnvelope(b738, capB738Zfw, lxaApt, fra);
+    expect(lxaB738FullEnv.allowed).toBe(false);
+    if (!lxaB738FullEnv.allowed) {
+      expect(lxaB738FullEnv.reason).toBe('high_plateau_uncertified');
+    }
+    expect(lxaB738CapEnv.allowed).toBe(false);
+
+    // 2) Certified A319neo (highPlateauCertified = true) IS allowed at LXA, and WAT climb limits full load
+    //    so capping boarded passengers unlocks longer range!
+    expect(a319neo.highPlateauCertified).toBe(true);
+    const fullA319Zfw = computeConfiguredCabinStats(a319neo, getDefaultAircraftCabinConfig(a319neo).sections, a319neo.economySeats).zeroFuelWeightKg;
+    const capA319Zfw = computeConfiguredCabinStats(a319neo, getDefaultAircraftCabinConfig(a319neo).sections, 60).zeroFuelWeightKg;
+    const lxaFullEnv = computeAllowedFlightEnvelope(a319neo, fullA319Zfw, lxaApt, fra);
+    const lxaCapEnv = computeAllowedFlightEnvelope(a319neo, capA319Zfw, lxaApt, fra);
     expect(lxaCapEnv.allowed).toBe(true);
     expect(lxaCapEnv.maxAllowedDistanceMeters).toBeGreaterThan(lxaFullEnv.maxAllowedDistanceMeters);
 
-    // Pick a synthetic distance between lxaFullEnv.maxAllowedDistanceMeters and lxaCapEnv.maxAllowedDistanceMeters
-    // to prove non-highPlateauCertified B737-800 is NOT hard-blocked at LXA, and capping passengers unlocks the route!
     const midDist = asDistanceMeters(
       Math.floor((lxaFullEnv.maxAllowedDistanceMeters + lxaCapEnv.maxAllowedDistanceMeters) / 2),
     );
@@ -599,10 +613,80 @@ describe('Real commercial aircraft cabin, Breguet fuel, elevation/runway, and bo
       [`${fra.id}:${lxaApt.id}`]: midDist,
     });
 
+    // Uncertified B737-800 is rejected on 0-plane UpsertFlightLine touching High-Plateau LXA!
+    const uncertifiedFlRes = applyCommandBatch({
+      state: init,
+      batch: makeBatch(worldId, airlineId, 'b-lxa-fl-uncertified', [
+        { kind: 'UpsertService', serviceId: asServiceId('SVC_FRA_LXA'), originId: fra.id, destinationId: lxaApt.id, fareCents: 35_000 },
+        { kind: 'UpsertService', serviceId: asServiceId('SVC_LXA_FRA'), originId: lxaApt.id, destinationId: fra.id, fareCents: 35_000 },
+        {
+          kind: 'UpsertFlightLine',
+          flightLine: {
+            id: asFlightLineId('FL_HP_BLOCK'),
+            flightNumberPrefix: 'HP100',
+            legFlightNumbers: ['HP101', 'HP102'],
+            baseId: fra.id,
+            stopAirportIds: [fra.id, lxaApt.id],
+            aircraftTypeId: b738.id,
+            timeReference: 'base_local',
+            departureMinute: 480,
+            legDwellMinutes: [b738.turnaroundMinutes, b738.turnaroundMinutes],
+            activeWeekdays: [0, 2, 4],
+            legServiceIds: [asServiceId('SVC_FRA_LXA'), asServiceId('SVC_LXA_FRA')],
+            throughDraftFares: [],
+          },
+        },
+      ]),
+      catalog: plateauCatalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(uncertifiedFlRes.ok).toBe(false);
+    if (!uncertifiedFlRes.ok) {
+      expect(uncertifiedFlRes.error.code).toBe('INVALID_INPUT');
+      expect(uncertifiedFlRes.error.details?.reason).toBe('HIGH_PLATEAU_UNCERTIFIED');
+    }
+
+    // Uncertified B737-800 is also rejected when scheduling capped flights to LXA!
+    const lxaB738Capped = applyCommandBatch({
+      state: init,
+      batch: makeBatch(worldId, airlineId, 'b-lxa-b738-blocked', [
+        { kind: 'BuyAircraft', ref: 'ac2', typeId: b738.id, baseId: fra.id },
+        { kind: 'UpsertService', serviceId: asServiceId('SVC_FRA_LXA'), originId: fra.id, destinationId: lxaApt.id, fareCents: 35_000, maxBoardedPassengers: 60 },
+        { kind: 'UpsertService', serviceId: asServiceId('SVC_LXA_FRA'), originId: lxaApt.id, destinationId: fra.id, fareCents: 35_000, maxBoardedPassengers: 60 },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'ac2' },
+          revision: {
+            revisionId: asRevisionId('REV_LXA_B738'),
+            effectiveFromMinute: 0,
+            rotations: [
+              {
+                rotationId: asRotationId('ROT_LXA_B738'),
+                aircraft: { batchRef: 'ac2' },
+                departureMinuteOfWeek: 480,
+                legs: [
+                  { legId: 'L1', serviceId: asServiceId('SVC_FRA_LXA'), dwellAfterArrivalMinutes: 45 },
+                  { legId: 'L2', serviceId: asServiceId('SVC_LXA_FRA'), dwellAfterArrivalMinutes: 45 },
+                ],
+              },
+            ],
+          },
+        },
+      ]),
+      catalog: plateauCatalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(lxaB738Capped.ok).toBe(false);
+    if (!lxaB738Capped.ok) {
+      expect(lxaB738Capped.error.code).toBe('INVALID_INPUT');
+      expect(lxaB738Capped.error.details?.reason).toBe('HIGH_PLATEAU_UNCERTIFIED');
+    }
+
+    // Certified A319neo uncapped fails WAT/range, but capped at 60 passengers succeeds out of LXA!
     const lxaUncapped = applyCommandBatch({
       state: init,
       batch: makeBatch(worldId, airlineId, 'b-lxa-uncapped', [
-        { kind: 'BuyAircraft', ref: 'ac2', typeId: b738.id, baseId: fra.id },
+        { kind: 'BuyAircraft', ref: 'ac2', typeId: a319neo.id, baseId: fra.id },
         { kind: 'UpsertService', serviceId: asServiceId('SVC_FRA_LXA'), originId: fra.id, destinationId: lxaApt.id, fareCents: 35_000 },
         { kind: 'UpsertService', serviceId: asServiceId('SVC_LXA_FRA'), originId: lxaApt.id, destinationId: fra.id, fareCents: 35_000 },
         {
@@ -633,13 +717,12 @@ describe('Real commercial aircraft cabin, Breguet fuel, elevation/runway, and bo
       expect(['RANGE_EXCEEDED', 'INVALID_INPUT']).toContain(lxaUncapped.error.code);
     }
 
-    // With maxBoardedPassengers = 70, B737-800 (highPlateauCertified = false) succeeds out of LXA!
     const lxaCapped = applyCommandBatch({
       state: init,
       batch: makeBatch(worldId, airlineId, 'b-lxa-capped', [
-        { kind: 'BuyAircraft', ref: 'ac2', typeId: b738.id, baseId: fra.id },
-        { kind: 'UpsertService', serviceId: asServiceId('SVC_FRA_LXA'), originId: fra.id, destinationId: lxaApt.id, fareCents: 35_000, maxBoardedPassengers: 70 },
-        { kind: 'UpsertService', serviceId: asServiceId('SVC_LXA_FRA'), originId: lxaApt.id, destinationId: fra.id, fareCents: 35_000, maxBoardedPassengers: 70 },
+        { kind: 'BuyAircraft', ref: 'ac2', typeId: a319neo.id, baseId: fra.id },
+        { kind: 'UpsertService', serviceId: asServiceId('SVC_FRA_LXA'), originId: fra.id, destinationId: lxaApt.id, fareCents: 35_000, maxBoardedPassengers: 60 },
+        { kind: 'UpsertService', serviceId: asServiceId('SVC_LXA_FRA'), originId: lxaApt.id, destinationId: fra.id, fareCents: 35_000, maxBoardedPassengers: 60 },
         {
           kind: 'SetAircraftSchedule',
           aircraft: { batchRef: 'ac2' },
@@ -771,5 +854,101 @@ describe('Real commercial aircraft cabin, Breguet fuel, elevation/runway, and bo
       expect(occ.reservedSeats).toBeLessThanOrEqual(180);
     }
     expect(validateWorldStateInvariants({ state: w1.state, catalog }).ok).toBe(true);
+  });
+
+  it('P1-1.6f: rejects BuyAircraft and RebaseAircraft at High-Plateau bases for uncertified real-physics models while allowing certified models', () => {
+    const fra = mustAirport('FRA');
+    const lxa = mustAirport('LXA');
+    const a319neo = mustAircraft('AC_A319NEO');
+    const uncertifiedAc: AircraftTypeFixture = {
+      ...a319neo,
+      id: asAircraftTypeId('AC_UNCERT_HP_TEST'),
+      modelCode: 'A319-STD',
+      name: 'Uncertified Narrowbody Test',
+      highPlateauCertified: false,
+    };
+    const bundle = makeMiniRealCatalog([fra, lxa], [a319neo, uncertifiedAc]);
+    const catalog = createCatalogIndex(bundle);
+    const worldId = asWorldId('w-hp-base-guard');
+    const airlineId = asAirlineId('AIRLINE_PLAYER');
+    const created = createInitialWorldState({
+      worldId,
+      ownerId: 'p1',
+      name: 'High Plateau Base Guard',
+      seed: 'hp-base-guard',
+      catalogId: bundle.catalogId,
+      catalogVersion: bundle.version,
+      airlines: [
+        {
+          id: airlineId,
+          name: 'Tibet Wing',
+          isHuman: true,
+          homeAirportId: fra.id,
+          startingCashCents: 50_000_000_000n,
+        },
+      ],
+    }).state;
+    const playerAirline = created.airlines[airlineId];
+    expect(playerAirline).toBeDefined();
+    if (!playerAirline) return;
+    const init = {
+      ...created,
+      airlines: {
+        ...created.airlines,
+        [airlineId]: {
+          ...playerAirline,
+          operatingBaseIds: [fra.id, lxa.id],
+        },
+      },
+    };
+
+    const buyUncertAtLxa = applyCommandBatch({
+      state: init,
+      batch: makeBatch(worldId, airlineId, 'b-buy-uncert-lxa', [
+        { kind: 'BuyAircraft', ref: 'ac-bad', typeId: uncertifiedAc.id, baseId: lxa.id },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(buyUncertAtLxa.ok).toBe(false);
+    if (!buyUncertAtLxa.ok) {
+      expect(buyUncertAtLxa.error.details?.reason).toBe('HIGH_PLATEAU_UNCERTIFIED');
+    }
+
+    const buyCertAtLxa = applyCommandBatch({
+      state: init,
+      batch: makeBatch(worldId, airlineId, 'b-buy-cert-lxa', [
+        { kind: 'BuyAircraft', ref: 'ac-good', typeId: a319neo.id, baseId: lxa.id },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(buyCertAtLxa.ok).toBe(true);
+
+    const buyAtFra = applyCommandBatch({
+      state: init,
+      batch: makeBatch(worldId, airlineId, 'b-buy-uncert-fra', [
+        { kind: 'BuyAircraft', ref: 'ac-fra', typeId: uncertifiedAc.id, baseId: fra.id },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(buyAtFra.ok).toBe(true);
+    if (!buyAtFra.ok) return;
+    const fraAcId = Object.keys(buyAtFra.state.fleet)[0];
+    expect(fraAcId).toBeDefined();
+    if (!fraAcId) return;
+    const rebaseToLxa = applyCommandBatch({
+      state: buyAtFra.state,
+      batch: makeBatch(worldId, airlineId, 'b-rebase-uncert-lxa', [
+        { kind: 'RebaseAircraft', aircraftId: asAircraftId(fraAcId), newBaseId: lxa.id },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(10_080),
+    });
+    expect(rebaseToLxa.ok).toBe(false);
+    if (!rebaseToLxa.ok) {
+      expect(rebaseToLxa.error.details?.reason).toBe('HIGH_PLATEAU_UNCERTIFIED');
+    }
   });
 });

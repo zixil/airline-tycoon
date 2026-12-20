@@ -448,9 +448,11 @@ async function completeFlightLineModal(
   // Timing & Pricing (already visible on single-page workspace once Stop 2 is selected)
   if (options.departureTime) {
     await page.getByTestId('fl-leg-dep-0').fill(options.departureTime);
+    await page.getByTestId('fl-leg-dep-0').press('Enter');
   }
   if (options.dwellMinutes) {
     await page.getByTestId('fl-leg-dwell-0').fill(options.dwellMinutes);
+    await page.getByTestId('fl-leg-dwell-0').press('Enter');
   }
   if (options.fareDollars) {
     await page.getByTestId('fl-leg-fare-0').fill(options.fareDollars);
@@ -701,17 +703,22 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await waitForMapShell(page);
       await expect(page.getByTestId('header-airline-name')).toHaveText('东方天际航空');
 
-      // Verify cash-gated Buy buttons in zh-CN (AC_VL_460 / SYN-V460 costs $210M vs $100M cash -> disabled with localized label & tooltip)
+      // Verify cash-gated Buy slot in zh-CN (AC_VL_460 / SYN-V460 costs $210M vs $100M cash -> icon-only insufficient_cash with portaled zh-CN tooltip, no disabled Buy button)
       await page.getByTestId('nav-aircraft').click();
       await expect(page.getByTestId('aircraft-market-screen')).toBeVisible();
-      const vlBuyBtn = page.getByTestId('buy-aircraft-AC_VL_460');
-      await expect(vlBuyBtn).toBeDisabled();
-      await expect(vlBuyBtn).toContainText('现金不足');
-      const vlBuyTitle = (await vlBuyBtn.getAttribute('title')) ?? '';
-      expect(vlBuyTitle).toContain('210,000,000.00');
-      expect(vlBuyTitle).toContain('100,000,000.00');
+      await expect(page.getByTestId('buy-aircraft-AC_VL_460')).toHaveCount(0);
+      const vlCashIcon = page.getByTestId('aircraft-buy-cash-icon-AC_VL_460');
+      await expect(vlCashIcon).toBeVisible();
+      await expect(vlCashIcon).toHaveAttribute('data-icon-category', 'insufficient_cash');
+      await vlCashIcon.hover();
+      const vlCashTip = page.getByTestId('envelope-issue-tooltip');
+      await expect(vlCashTip).toBeVisible();
+      await expect(vlCashTip).toContainText('现金不足');
+      await expect(vlCashTip).toContainText('210,000,000.00');
+      await expect(vlCashTip).toContainText('100,000,000.00');
       await page.getByTestId('aircraft-catalog-row-AC_VL_460').click();
-      await expect(page.getByTestId('aircraft-inspector-buy-btn')).toBeDisabled();
+      await expect(page.getByTestId('aircraft-inspector-buy-btn')).toHaveCount(0);
+      await expect(page.getByTestId('inspector-cash-blocked-icon')).toBeVisible();
 
       // Buy AC_NB_180 + create an unassigned Flight Line, then open Tail Schedule and create an unsaved assignment draft
       await page.getByTestId('buy-aircraft-AC_NB_180').click();
@@ -821,8 +828,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
       // Verify >180m dwell disables through-service eligibility and restoring 45m enables auto-summed apex-safe WST->TXH & TXH->WST
       await page.getByTestId('fl-leg-dwell-0').fill('200');
+      await page.getByTestId('fl-leg-dwell-0').press('Enter');
       await expect(page.getByTestId('fl-leg-row-0')).toContainText('>180m');
       await page.getByTestId('fl-leg-dwell-0').fill('45');
+      await page.getByTestId('fl-leg-dwell-0').press('Enter');
       // P1-1.6c: Manual Through-Service Fares inputs are removed; set component leg fares to verify exact auto-sum ($140 + $210 = $350)
       await expect(page.getByTestId('fl-through-toggle')).toHaveCount(0);
       await page.getByTestId('fl-leg-fare-0').fill('140');
@@ -2164,6 +2173,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('airport-establish-base-btn').click();
       await expect(page.getByTestId('airport-base-notice')).toBeVisible({ timeout: 10_000 });
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
+      await expect(page.getByTestId('hud-pending-bases-badge')).toHaveText('+PAC');
 
       // 3. Aircraft Market: buy AC_NB_180 at owned base APT_WST (while APT_PAC is queued as planned base)
       await page.getByTestId('nav-aircraft').click();
@@ -2875,13 +2885,19 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toContainText('$195.00');
       await expect(page.getByTestId('routes-cycle-strip-SVC_FL01_WST_PAC')).toContainText('○');
 
-      // Newly queued 0/wk Flight Line renders on map as dashed Own Queued arc
+      // Newly queued 0/wk Flight Line renders on map as dashed muted-grey Own Queued Unassigned arc (NOT green Own Queued!)
       await backToMap(page);
       await waitForMapShell(page);
       await page.waitForFunction(
         () => {
           const snap = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getRouteLayerSnapshot?.();
-          return Boolean(snap?.dashedPairKeys.includes('APT_PAC|APT_WST'));
+          return Boolean(
+            snap &&
+              snap.dashedPairKeys.includes('APT_PAC|APT_WST') &&
+              snap.layerIds.includes('route-pairs-own-queued-unassigned') &&
+              snap.pickableLayerIds.includes('route-pairs-own-queued-unassigned') &&
+              !snap.layerIds.includes('route-pairs-own-queued'),
+          );
         },
         undefined,
         { timeout: 15_000 },
@@ -2901,13 +2917,13 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('routes-leg-row-SVC_FL02_WST_PAC')).toContainText('$245.00');
       await expect(page.getByTestId('routes-leg-row-SVC_FL01_WST_PAC')).toContainText('$195.00');
 
-      // 3. Verify LIFO cancellation gating in QueuedPlansModal (#1 disabled, #2 enabled), then buy 2 turboprops & advance to Week 2
+      // 3. Verify clean LIFO cancellation UI in QueuedPlansModal (0 cancel buttons on #1, 1 enabled cancel button on #2 newest)
       await page.getByTestId('header-queued-plans').click();
       await expect(page.getByTestId('queued-plans-modal')).toBeVisible();
       const cancelButtons = page.locator('[data-testid^="queued-plan-cancel-"]');
-      await expect(cancelButtons).toHaveCount(2);
-      await expect(cancelButtons.nth(0)).toBeDisabled();
-      await expect(cancelButtons.nth(1)).toBeEnabled();
+      await expect(cancelButtons).toHaveCount(1);
+      await expect(cancelButtons.nth(0)).toBeEnabled();
+      await expect(page.locator('[data-testid^="queued-plan-lifo-hint-"]')).toHaveCount(0);
       await expect(page.getByTestId('queued-plans-cancel-all-btn')).toBeVisible();
       await page.getByTestId('queued-plans-close-btn').click();
 
@@ -3046,6 +3062,20 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('advance-week-btn').click();
       await expect(page.getByTestId('header-week')).toContainText('Week 3', { timeout: 30_000 });
 
+      // P1-1.6e: Verify Routes My Routes & All Routes enriched metrics + rival financial redaction
+      await page.getByTestId('nav-routes').click();
+      await expect(page.getByTestId('route-capacity-load-SVC_FL01_WST_PAC')).toBeVisible();
+      await expect(page.getByTestId('route-financials-SVC_FL01_WST_PAC')).toContainText('$');
+      await page.getByTestId('routes-scope-all').click();
+      await expect(page.getByTestId('routes-all-table')).toBeVisible({ timeout: 15_000 });
+      const firstRivalRow = page.locator('[data-testid^="routes-all-row-"][data-relationship="rival"]').first();
+      if ((await firstRivalRow.count()) > 0) {
+        const rivalRowTestId = (await firstRivalRow.getAttribute('data-testid')) ?? '';
+        const rivalSvcId = rivalRowTestId.replace('routes-all-row-', '');
+        await expect(page.getByTestId(`routes-all-financials-${rivalSvcId}`)).toHaveText('—');
+      }
+      await page.getByTestId('routes-scope-own').click();
+
       // Switch to zh-CN at 1280x720 and verify zero overflow + docked Gantt & Compatible Tails stay visible together on 5-stop (8-leg) route
       await page.setViewportSize({ width: 1280, height: 720 });
       await switchInGameLocale(page, 'zh-CN', 'nav-routes');
@@ -3058,6 +3088,22 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await selectAirportFromPicker(page, 'fl-stop-picker-4', 'LKS', 'APT_LKS');
       await page.getByTestId('fl-add-stop-btn').click();
       await selectAirportFromPicker(page, 'fl-stop-picker-5', 'EST', 'APT_EST');
+
+      // P1-1.6e: Fixed-width Aircraft Model trigger button (0px width delta across models), zero "Fits Route", zero raw enum codes
+      const modelToggle = page.getByTestId('fl-model-picker-toggle');
+      const modelWidthBefore = (await modelToggle.boundingBox())?.width ?? 0;
+      await modelToggle.click();
+      const altModelCard = page.locator('[data-testid^="fl-model-card-"]').nth(1);
+      await altModelCard.click();
+      const modelWidthAfter = (await modelToggle.boundingBox())?.width ?? 0;
+      expect(modelWidthBefore).toBeGreaterThan(280);
+      expect(Math.abs(modelWidthAfter - modelWidthBefore)).toBeLessThan(0.5);
+      const modalBodyText = (await page.getByTestId('flight-line-editor-modal').textContent()) ?? '';
+      expect(modalBodyText).not.toContain('Fits Route');
+      expect(modalBodyText).not.toContain('适配航线');
+      expect(modalBodyText).not.toContain('MTOW_OR_ORIGIN_RUNWAY');
+      expect(modalBodyText).not.toContain('RANGE_EXCEEDED');
+      expect(modalBodyText).not.toContain('MZFW_EXCEEDED');
 
       // Verify 8 leg rows rendered inside independently scrollable table while BOTH Compatible Tails & 7-Day Gantt stay visible inside 1280x720
       await expect(page.locator('[data-testid^="fl-leg-row-"]')).toHaveCount(8);
@@ -3072,9 +3118,23 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         expect(ganttBox.y + ganttBox.height).toBeLessThanOrEqual(720);
       }
 
-      // Verify dual timezones on cross-timezone leg PAC (UTC-08:00) -> TXH (UTC-06:00)
-      await expect(page.getByTestId('fl-leg-arr-local-1')).toContainText('UTC-06:00');
-      await expect(page.getByTestId('fl-leg-arr-ref-1')).toContainText('WST');
+      // P1-1.6g: Verify 2-line non-redundant Dep/Arr subtitles (no old 3rd line, same-TZ renders exact "WST UTC-08:00" without repeating clock time, cross-TZ PAC -> TXH shows both UTC-06:00 and WST)
+      await expect(page.getByTestId('fl-leg-dep-local-0')).toHaveCount(0);
+      await expect(page.getByTestId('fl-leg-dep-ref-0')).toHaveCount(0);
+      const leg0DepSub = (await page.getByTestId('fl-leg-dep-sub-0').textContent()) ?? '';
+      expect(leg0DepSub.trim()).toBe('WST UTC-08:00');
+      await expect(page.getByTestId('fl-leg-arr-sub-1')).toContainText('UTC-06:00');
+      await expect(page.getByTestId('fl-leg-arr-sub-1')).toContainText('WST');
+
+      // P1-1.6f: Verify 0 native <input type="time"> controls, 2h Gantt ticks, 12h/24h toggle, and ±5m/Shift+±1h steppers
+      await expect(page.locator('input[type="time"]')).toHaveCount(0);
+      await expect(page.getByTestId('fl-main-gantt-hour-tick-2')).toHaveText('02:00');
+      await expect(page.getByTestId('fl-main-gantt-hour-tick-14')).toHaveText('14:00');
+      await page.getByTestId('fl-time-format-12h').click();
+      await expect(page.getByTestId('fl-leg-dep-0-ampm')).toBeVisible();
+      await expect(page.getByTestId('fl-main-gantt-hour-tick-14')).toHaveText('2p');
+      await page.getByTestId('fl-time-format-24h').click();
+      await expect(page.getByTestId('fl-leg-dep-0-ampm')).toHaveCount(0);
 
       // Stretch Leg 1 arrival by +20m and verify stretched arrival badge appears
       const leg0ArrVal = await page.getByTestId('fl-leg-arr-0').inputValue();
@@ -3082,6 +3142,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       const stretchedMin = (Number(lhStr) * 60 + Number(lmStr) + 20) % 1440;
       const stretchedVal = `${String(Math.floor(stretchedMin / 60)).padStart(2, '0')}:${String(stretchedMin % 60).padStart(2, '0')}`;
       await page.getByTestId('fl-leg-arr-0').fill(stretchedVal);
+      await page.getByTestId('fl-leg-arr-0').press('Enter');
       await expect(page.getByTestId('fl-leg-extra-badge-0')).toContainText('+20m');
 
       // Verify unified 7-day cycle strip presets (TTS, Off, Daily)
@@ -3100,6 +3161,20 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       );
       expect(modalOverflowZh).toBeLessThanOrEqual(4);
       await page.getByTestId('fl-close-btn').click();
+
+      // P1-1.6f: Verify cylindrical Mercator Pacific wrapping is enabled (`renderWorldCopies: true`)
+      const mercatorWraps = await page.evaluate(() => {
+        const dbg = (
+          window as Window & {
+            __AIRLINE_TYCOON_MAP_DEBUG__?: {
+              getTelemetry: () => { renderWorldCopies?: boolean; projection?: string } | null;
+            };
+          }
+        ).__AIRLINE_TYCOON_MAP_DEBUG__;
+        return dbg?.getTelemetry() ?? null;
+      });
+      expect(mercatorWraps).not.toBeNull();
+      expect(mercatorWraps?.renderWorldCopies).toBe(true);
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);

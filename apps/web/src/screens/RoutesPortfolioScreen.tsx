@@ -4,6 +4,7 @@ import {
   type AircraftTypeFixture,
   type FlightLineView,
   type PublicAirportView,
+  type RouteServiceView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { useMemo, useState } from 'react';
@@ -18,7 +19,9 @@ import {
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
+  formatClockTimeOfDay,
   formatDecimalCentsString,
+  formatIntegerCount,
   formatUsdCents,
   parseDecimalBigInt,
 } from '../i18n/format.js';
@@ -30,7 +33,6 @@ import {
   deriveApexSafeThroughCandidates,
   formatDayOffsetBadge,
   formatDurationMinutes,
-  formatMinuteOfDayHHMM,
   resolveFlightLineCycleAssignments,
   synthesizeLegacyFlightLines,
   type CycleTailOwner,
@@ -49,8 +51,24 @@ export interface RoutesPortfolioScreenProps {
   readonly onOpenQueuedPlans?: () => void;
 }
 
+type RoutePortfolioScope = 'own' | 'all';
+type AllRoutesRelationshipFilter = 'all' | 'own' | 'partner' | 'rival';
+type AllRoutesSortKey = 'airline' | 'capacity' | 'loadFactor' | 'fare';
 type CycleCoverageFilter = 'all' | 'assigned' | 'unassigned';
 type PortfolioSortKey = 'flightLine' | 'fare' | 'loadFactor' | 'contribution';
+
+function computeProfitMarginBps(revenueCents: string, contributionCents: string): number | null {
+  const rev = parseDecimalBigInt(revenueCents);
+  if (rev <= 0n) return null;
+  const contrib = parseDecimalBigInt(contributionCents);
+  return Math.round(Number((contrib * 10_000n) / rev));
+}
+
+function formatSignedMarginBps(marginBps: number | null, locale: SupportedLocale): string {
+  if (marginBps === null) return '—';
+  if (marginBps < 0) return `-${formatBpsPercent(-marginBps, locale)}`;
+  return formatBpsPercent(marginBps, locale);
+}
 
 const WEEKDAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
 
@@ -81,8 +99,16 @@ interface SingleLegFlightRow {
   readonly assignedCount: number;
   readonly unassignedCount: number;
   readonly isQueuedOnly: boolean;
+  readonly weeklySeatCapacity: number;
+  readonly lastWeekOfferedSeats: string | null;
+  readonly lastWeekBoardedPassengers: string | null;
   readonly loadFactorBps: number | null;
+  readonly odMarketShareBps: number | null;
+  readonly capacityShareBps: number | null;
+  readonly lastWeekRevenueCents: string | null;
+  readonly lastWeekOperatingCostCents: string | null;
   readonly lastWeekContributionCents: string | null;
+  readonly lastWeekProfitMarginBps: number | null;
 }
 
 export function RoutesPortfolioScreen({
@@ -92,8 +118,12 @@ export function RoutesPortfolioScreen({
 }: RoutesPortfolioScreenProps) {
   const { t } = useTranslation('common');
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
+  const timeFormat = useAppStore((s) => s.timeFormat);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
 
+  const [routeScope, setRouteScope] = useState<RoutePortfolioScope>('own');
+  const [allRelFilter, setAllRelFilter] = useState<AllRoutesRelationshipFilter>('all');
+  const [allSortBy, setAllSortBy] = useState<AllRoutesSortKey>('capacity');
   const [search, setSearch] = useState('');
   const [flightLineFilter, setFlightLineFilter] = useState<string>('ALL');
   const [baseFilter, setBaseFilter] = useState<string>('ALL');
@@ -105,6 +135,12 @@ export function RoutesPortfolioScreen({
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
+  const allRoutesQuery = useRoutesQuery(
+    world.worldId,
+    world.stateVersion,
+    'all',
+    routeScope === 'all',
+  );
   const planProjectionQuery = usePlanProjectionQuery(
     world.worldId,
     world.stateVersion,
@@ -220,18 +256,34 @@ export function RoutesPortfolioScreen({
     const map = new Map<
       string,
       {
+        readonly offeredSeats: string;
+        readonly boardedPassengers: string;
         readonly loadFactorBps: number | null;
+        readonly legRevenueCents: string;
+        readonly legOperatingCostCents: string;
         readonly legContributionCents: string;
       }
     >();
     for (const entry of latestTrafficSummary.items) {
       map.set(entry.serviceId, {
+        offeredSeats: entry.offeredSeats,
+        boardedPassengers: entry.boardedPassengers,
         loadFactorBps: entry.loadFactorBps,
+        legRevenueCents: entry.legRevenueCents,
+        legOperatingCostCents: entry.legOperatingCostCents,
         legContributionCents: entry.legContributionCents,
       });
     }
     return map;
   }, [latestTrafficSummary.items]);
+
+  const committedOwnServiceById = useMemo(() => {
+    const map = new Map<string, RouteServiceView>();
+    for (const svc of routesQuery.data?.services ?? []) {
+      map.set(String(svc.id), svc);
+    }
+    return map;
+  }, [routesQuery.data?.services]);
 
   // Expand every Flight Line into its individual single-leg flights
   const allLegRows = useMemo<readonly SingleLegFlightRow[]>(() => {
@@ -260,7 +312,26 @@ export function RoutesPortfolioScreen({
       for (const leg of timings.legs) {
         const origAp = airportById.get(leg.originId);
         const destAp = airportById.get(leg.destinationId);
+        const svcMeta = committedOwnServiceById.get(String(leg.serviceId));
         const traffic = latestTrafficByServiceId.get(String(leg.serviceId));
+        const svcTraffic = svcMeta?.lastWeekTraffic ?? null;
+        const ownFin = svcMeta?.ownLastWeekFinancials ?? null;
+        const perFlightSeats =
+          leg.maxBoardedPassengers !== null && acType
+            ? Math.min(leg.maxBoardedPassengers, acType.economySeats)
+            : (acType?.economySeats ?? 0);
+        const projectedSeats = assignedCount * perFlightSeats;
+        const weeklySeatCapacity =
+          svcMeta?.weeklySeatCapacity !== undefined && svcMeta.weeklySeatCapacity > 0
+            ? svcMeta.weeklySeatCapacity
+            : projectedSeats;
+        const revCents = ownFin?.legRevenueCents ?? traffic?.legRevenueCents ?? null;
+        const costCents = ownFin?.legOperatingCostCents ?? traffic?.legOperatingCostCents ?? null;
+        const contribCents = ownFin?.legContributionCents ?? traffic?.legContributionCents ?? null;
+        const profitMarginBps =
+          revCents !== null && contribCents !== null
+            ? computeProfitMarginBps(revCents, contribCents)
+            : null;
         rows.push({
           rowKey: `${String(fl.id)}:${String(leg.legIndex)}:${String(leg.serviceId)}`,
           flightLine: fl,
@@ -273,8 +344,8 @@ export function RoutesPortfolioScreen({
           destinationIata: leg.destinationIata,
           originCity: origAp?.city ?? leg.originIata,
           destinationCity: destAp?.city ?? leg.destinationIata,
-          depTimeLabel: `${formatMinuteOfDayHHMM(leg.depDisplayMinuteOfDay)}${formatDayOffsetBadge(leg.depDayOffset)}`,
-          arrTimeLabel: `${formatMinuteOfDayHHMM(leg.arrDisplayMinuteOfDay)}${formatDayOffsetBadge(leg.arrDayOffset)}`,
+          depTimeLabel: `${formatClockTimeOfDay(leg.depDisplayMinuteOfDay, timeFormat)}${formatDayOffsetBadge(leg.depDayOffset)}`,
+          arrTimeLabel: `${formatClockTimeOfDay(leg.arrDisplayMinuteOfDay, timeFormat)}${formatDayOffsetBadge(leg.arrDayOffset)}`,
           blockMinutes: leg.blockMinutes,
           extraFlightMinutes: leg.extraFlightMinutes,
           aircraftModelLabel: acType ? acType.name : fl.aircraftTypeId,
@@ -288,8 +359,17 @@ export function RoutesPortfolioScreen({
           assignedCount,
           unassignedCount,
           isQueuedOnly,
-          loadFactorBps: traffic?.loadFactorBps ?? null,
-          lastWeekContributionCents: traffic?.legContributionCents ?? null,
+          weeklySeatCapacity,
+          lastWeekOfferedSeats: svcTraffic?.offeredSeats ?? traffic?.offeredSeats ?? null,
+          lastWeekBoardedPassengers:
+            svcTraffic?.boardedPassengers ?? traffic?.boardedPassengers ?? null,
+          loadFactorBps: svcTraffic?.loadFactorBps ?? traffic?.loadFactorBps ?? null,
+          odMarketShareBps: svcMeta?.odMarketShareBps ?? null,
+          capacityShareBps: svcMeta?.capacityShareBps ?? null,
+          lastWeekRevenueCents: revCents,
+          lastWeekOperatingCostCents: costCents,
+          lastWeekContributionCents: contribCents,
+          lastWeekProfitMarginBps: profitMarginBps,
         });
       }
     }
@@ -299,9 +379,51 @@ export function RoutesPortfolioScreen({
     airportById,
     allFlightLines,
     committedFlIdSet,
+    timeFormat,
+    committedOwnServiceById,
     effectiveServicesBundle.services,
     latestTrafficByServiceId,
     ownershipByFlId,
+  ]);
+
+  const filteredAllWorldServices = useMemo(() => {
+    const list = allRoutesQuery.data?.services ?? [];
+    const q = search.trim().toLowerCase();
+    const filtered = list.filter((svc) => {
+      const rel = svc.relationship ?? (svc.airlineId === world.playerAirlineId ? 'own' : 'rival');
+      if (allRelFilter !== 'all' && rel !== allRelFilter) return false;
+      if (q) {
+        const orig = airportById.get(svc.originId);
+        const dest = airportById.get(svc.destinationId);
+        const hay =
+          `${svc.airlineName ?? svc.airlineId} ${svc.id} ${orig?.iataCode ?? svc.originId} ${dest?.iataCode ?? svc.destinationId} ${orig?.city ?? ''} ${dest?.city ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      if (allSortBy === 'capacity') {
+        return (b.weeklySeatCapacity ?? 0) - (a.weeklySeatCapacity ?? 0);
+      }
+      if (allSortBy === 'loadFactor') {
+        return (b.lastWeekTraffic?.loadFactorBps ?? -1) - (a.lastWeekTraffic?.loadFactorBps ?? -1);
+      }
+      if (allSortBy === 'fare') {
+        const fa = parseDecimalBigInt(a.fareCents);
+        const fb = parseDecimalBigInt(b.fareCents);
+        if (fa !== fb) return fb > fa ? 1 : -1;
+      }
+      const airCmp = compareCodepoint(a.airlineName ?? a.airlineId, b.airlineName ?? b.airlineId);
+      if (airCmp !== 0) return airCmp;
+      return compareCodepoint(a.id, b.id);
+    });
+  }, [
+    airportById,
+    allRelFilter,
+    allRoutesQuery.data?.services,
+    allSortBy,
+    search,
+    world.playerAirlineId,
   ]);
 
   const distinctBases = useMemo(() => {
@@ -605,23 +727,67 @@ export function RoutesPortfolioScreen({
           </div>
         </td>
 
-        {/* Load Factor & Settled Contribution */}
-        <td className="px-3 py-2.5 align-top text-right font-mono text-xs">
+        {/* Capacity, Passenger Load & Market Share */}
+        <td
+          data-testid={`route-capacity-load-${row.serviceId}`}
+          className="px-3 py-2.5 align-top text-right font-mono text-xs tabular-nums"
+        >
           <div className="text-[var(--text-primary)]">
-            {row.loadFactorBps !== null ? formatBpsPercent(row.loadFactorBps, locale) : '—'}
+            {formatIntegerCount(row.weeklySeatCapacity, locale)}{' '}
+            <span className="text-[10px] text-[var(--text-muted)]">
+              {t('pairModal.seatsPerWeekShort')}
+            </span>
           </div>
-          <div
-            className={`text-[10px] ${
-              row.lastWeekContributionCents &&
-              parseDecimalBigInt(row.lastWeekContributionCents) < 0n
-                ? 'text-[#FCA5A5]'
-                : 'text-[#6EE7B7]'
-            }`}
-          >
-            {row.lastWeekContributionCents
-              ? formatDecimalCentsString(row.lastWeekContributionCents, locale)
-              : '—'}
+          <div className="text-[10px] text-[var(--text-secondary)]">
+            {row.lastWeekBoardedPassengers !== null && row.loadFactorBps !== null
+              ? `${formatIntegerCount(row.lastWeekBoardedPassengers, locale)} · ${formatBpsPercent(row.loadFactorBps, locale)}`
+              : row.loadFactorBps !== null
+                ? formatBpsPercent(row.loadFactorBps, locale)
+                : '—'}
           </div>
+          <div className="text-[10px] text-[var(--text-muted)]">
+            {t('routes.shareShort')}:{' '}
+            {row.odMarketShareBps !== null
+              ? formatBpsPercent(row.odMarketShareBps, locale)
+              : row.capacityShareBps !== null
+                ? formatBpsPercent(row.capacityShareBps, locale)
+                : '—'}
+          </div>
+        </td>
+
+        {/* Own Financials: Income, Cost, Profit, Margin % */}
+        <td
+          data-testid={`route-financials-${row.serviceId}`}
+          className="px-3 py-2.5 align-top text-right font-mono text-xs tabular-nums"
+        >
+          {row.lastWeekRevenueCents !== null &&
+          row.lastWeekOperatingCostCents !== null &&
+          row.lastWeekContributionCents !== null ? (
+            <>
+              <div className="text-[10px] text-[var(--text-secondary)]">
+                {t('pairModal.incomeShort')}{' '}
+                <span className="text-[var(--text-primary)]">
+                  {formatDecimalCentsString(row.lastWeekRevenueCents, locale)}
+                </span>{' '}
+                · {t('pairModal.costShort')}{' '}
+                {formatDecimalCentsString(row.lastWeekOperatingCostCents, locale)}
+              </div>
+              <div
+                className={`text-xs font-semibold ${
+                  parseDecimalBigInt(row.lastWeekContributionCents) < 0n
+                    ? 'text-[#FCA5A5]'
+                    : 'text-[#6EE7B7]'
+                }`}
+              >
+                {formatDecimalCentsString(row.lastWeekContributionCents, locale)}
+                <span className="ml-1 text-[10px] font-normal text-[var(--text-secondary)]">
+                  ({formatSignedMarginBps(row.lastWeekProfitMarginBps, locale)})
+                </span>
+              </div>
+            </>
+          ) : (
+            <span className="text-[var(--text-muted)]">—</span>
+          )}
         </td>
 
         {/* Whole-Flight-Line Actions */}
@@ -673,6 +839,45 @@ export function RoutesPortfolioScreen({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label={t('routes.scopeSwitchLabel')}
+            className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={routeScope === 'own'}
+              data-testid="routes-scope-own"
+              onClick={() => {
+                setRouteScope('own');
+              }}
+              className={`rounded-md px-3 py-1 font-semibold transition ${
+                routeScope === 'own'
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t('routes.scopeOwn')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={routeScope === 'all'}
+              data-testid="routes-scope-all"
+              onClick={() => {
+                setRouteScope('all');
+              }}
+              className={`rounded-md px-3 py-1 font-semibold transition ${
+                routeScope === 'all'
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t('routes.scopeAll')}
+            </button>
+          </div>
+
           {pendingPlans.length > 0 && onOpenQueuedPlans && (
             <button
               type="button"
@@ -692,6 +897,213 @@ export function RoutesPortfolioScreen({
           </button>
         </div>
       </div>
+
+      {routeScope === 'all' ? (
+        <>
+          <PanelCard>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                data-testid="routes-all-search-input"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                }}
+                placeholder={t('routes.allRoutesSearchPlaceholder')}
+                className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+                {(['all', 'own', 'partner', 'rival'] as const).map((rel) => (
+                  <button
+                    key={rel}
+                    type="button"
+                    data-testid={`routes-all-rel-${rel}`}
+                    onClick={() => {
+                      setAllRelFilter(rel);
+                    }}
+                    className={`rounded-md px-2 py-1 font-medium ${
+                      allRelFilter === rel
+                        ? 'bg-[var(--accent)] text-white'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {t(`routes.relFilter.${rel}`)}
+                  </button>
+                ))}
+              </div>
+              <select
+                data-testid="routes-all-sort-select"
+                value={allSortBy}
+                onChange={(e) => {
+                  setAllSortBy(e.target.value as AllRoutesSortKey);
+                }}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+              >
+                <option value="capacity">{t('routes.sort.capacity')}</option>
+                <option value="loadFactor">{t('routes.sort.loadFactor')}</option>
+                <option value="fare">{t('routes.sort.fare')}</option>
+                <option value="airline">{t('routes.sort.airline')}</option>
+              </select>
+            </div>
+          </PanelCard>
+
+          <PanelCard>
+            {allRoutesQuery.isLoading ? (
+              <div className="py-10 text-center text-xs text-[var(--text-secondary)]">
+                {t('states.loading')}
+              </div>
+            ) : filteredAllWorldServices.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--text-secondary)]">
+                {t('flightLine.noMatchingRoutesTitle')}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table
+                  data-testid="routes-all-table"
+                  className="w-full min-w-[920px] text-left text-xs"
+                >
+                  <thead className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 text-[11px] text-[var(--text-muted)]">
+                    <tr>
+                      <th className="px-3 py-2">{t('pairModal.colAirline')}</th>
+                      <th className="px-3 py-2">{t('flightLine.colLeg')}</th>
+                      <th className="px-3 py-2 text-right">{t('pairModal.metricFlightsPerWeek')}</th>
+                      <th className="px-3 py-2 text-right">{t('flightLine.colFare')}</th>
+                      <th className="px-3 py-2 text-right">{t('pairModal.metricWeeklyCapacity')}</th>
+                      <th className="px-3 py-2 text-right">{t('pairModal.metricPassengerLoad')}</th>
+                      <th className="px-3 py-2 text-right">{t('pairModal.metricMarketShare')}</th>
+                      <th className="px-3 py-2 text-right">{t('routes.colFinancials')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]/50">
+                    {filteredAllWorldServices.map((svc) => {
+                      const rel =
+                        svc.relationship ??
+                        (svc.airlineId === world.playerAirlineId ? 'own' : 'rival');
+                      const isOwn = rel === 'own';
+                      const orig = airportById.get(svc.originId);
+                      const dest = airportById.get(svc.destinationId);
+                      const ownFin = isOwn ? (svc.ownLastWeekFinancials ?? null) : null;
+                      const marginBps = ownFin
+                        ? computeProfitMarginBps(ownFin.legRevenueCents, ownFin.legContributionCents)
+                        : null;
+                      return (
+                        <tr
+                          key={svc.id}
+                          data-testid={`routes-all-row-${svc.id}`}
+                          data-relationship={rel}
+                          className="hover:bg-[var(--bg-surface-hover)]/45"
+                        >
+                          <td className="px-3 py-2 align-top">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-[var(--text-primary)]">
+                                {svc.airlineName ?? svc.airlineId}
+                              </span>
+                              <StatusBadge
+                                tone={
+                                  rel === 'own' ? 'success' : rel === 'partner' ? 'info' : 'neutral'
+                                }
+                                label={
+                                  rel === 'own'
+                                    ? t('map.relOwn')
+                                    : rel === 'partner'
+                                      ? t('map.relPartner')
+                                      : t('map.relRival')
+                                }
+                              />
+                            </div>
+                            <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                              {svc.id}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 align-top">
+                            <div className="font-mono font-semibold text-[var(--text-primary)]">
+                              {orig?.iataCode ?? svc.originId} → {dest?.iataCode ?? svc.destinationId}
+                            </div>
+                            <div className="text-[10px] text-[var(--text-secondary)]">
+                              {orig?.city ?? svc.originId} → {dest?.city ?? svc.destinationId}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
+                            {svc.weeklyFrequency ?? 0}×/wk
+                          </td>
+                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
+                            {formatDecimalCentsString(svc.fareCents, locale)}
+                          </td>
+                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums">
+                            <div className="text-[var(--text-primary)]">
+                              {formatIntegerCount(svc.weeklySeatCapacity ?? 0, locale)}{' '}
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                {t('pairModal.seatsPerWeekShort')}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-[var(--text-muted)]">
+                              {svc.capacityShareBps !== null && svc.capacityShareBps !== undefined
+                                ? formatBpsPercent(svc.capacityShareBps, locale)
+                                : '—'}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                            {svc.lastWeekTraffic ? (
+                              <>
+                                <div className="text-[var(--text-primary)]">
+                                  {formatIntegerCount(svc.lastWeekTraffic.boardedPassengers, locale)} /{' '}
+                                  {formatIntegerCount(svc.lastWeekTraffic.offeredSeats, locale)}
+                                </div>
+                                <div className="text-[10px]">
+                                  {formatBpsPercent(svc.lastWeekTraffic.loadFactorBps, locale)}
+                                </div>
+                              </>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
+                            {svc.odMarketShareBps !== null && svc.odMarketShareBps !== undefined
+                              ? formatBpsPercent(svc.odMarketShareBps, locale)
+                              : '—'}
+                          </td>
+                          <td
+                            data-testid={`routes-all-financials-${svc.id}`}
+                            className="px-3 py-2 align-top text-right font-mono tabular-nums"
+                          >
+                            {isOwn && ownFin ? (
+                              <>
+                                <div className="text-[10px] text-[var(--text-secondary)]">
+                                  {t('pairModal.incomeShort')}{' '}
+                                  <span className="text-[var(--text-primary)]">
+                                    {formatDecimalCentsString(ownFin.legRevenueCents, locale)}
+                                  </span>{' '}
+                                  · {t('pairModal.costShort')}{' '}
+                                  {formatDecimalCentsString(ownFin.legOperatingCostCents, locale)}
+                                </div>
+                                <div
+                                  className={`font-semibold ${
+                                    parseDecimalBigInt(ownFin.legContributionCents) < 0n
+                                      ? 'text-[#FCA5A5]'
+                                      : 'text-[#6EE7B7]'
+                                  }`}
+                                >
+                                  {formatDecimalCentsString(ownFin.legContributionCents, locale)}{' '}
+                                  <span className="text-[10px] font-normal text-[var(--text-secondary)]">
+                                    ({formatSignedMarginBps(marginBps, locale)})
+                                  </span>
+                                </div>
+                              </>
+                            ) : (
+                              <span className="text-[var(--text-muted)]">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </PanelCard>
+        </>
+      ) : (
+        <>
 
       {/* Filters & Grouping Bar */}
       <PanelCard>
@@ -872,7 +1284,8 @@ export function RoutesPortfolioScreen({
                   <th className="px-3 py-2">{t('flightLine.colModel')}</th>
                   <th className="px-3 py-2">{t('flightLine.colFare')}</th>
                   <th className="px-3 py-2">{t('flightLine.colWeeklyCycles')}</th>
-                  <th className="px-3 py-2 text-right">{t('flightLine.colPerformance')}</th>
+                  <th className="px-3 py-2 text-right">{t('routes.colCapacityLoad')}</th>
+                  <th className="px-3 py-2 text-right">{t('routes.colFinancials')}</th>
                   <th className="px-3 py-2 text-right">{t('flightLine.colActions')}</th>
                 </tr>
               </thead>
@@ -940,6 +1353,8 @@ export function RoutesPortfolioScreen({
             ))}
           </div>
         </PanelCard>
+      )}
+        </>
       )}
 
       {/* Subtle week boundary reference */}

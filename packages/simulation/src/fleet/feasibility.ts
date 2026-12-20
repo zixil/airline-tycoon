@@ -3,6 +3,7 @@ import {
   computeAllowedFlightEnvelope,
   computeConfiguredCabinStats,
   hasRealAircraftPhysics,
+  isAircraftHighPlateauUncertifiedForAirport,
   resolveAircraftCabinConfig,
   resolveEffectiveLegSeatCapacity,
   type AircraftCabinConfig,
@@ -94,6 +95,28 @@ export function validateAirportAircraftCompatibility(
   }
 
   if (hasRealAircraftPhysics(aircraftType)) {
+    if (isAircraftHighPlateauUncertifiedForAirport(airport, aircraftType)) {
+      return {
+        code: 'INVALID_INPUT',
+        message: `${aircraftType.name} (${aircraftType.modelCode}) is not High-Plateau certified for ${airport.iataCode} (${String(airport.elevationMeters)}m >= 2,438m)`,
+        details: {
+          reason: 'HIGH_PLATEAU_UNCERTIFIED',
+          envelopeReason: 'high_plateau_uncertified',
+          airportId: airport.id,
+          airportCode: airport.iataCode,
+          airportName: airport.name,
+          elevationMeters: airport.elevationMeters,
+          aircraftTypeId: aircraftType.id,
+          aircraftModel: aircraftType.name,
+        },
+        params: {
+          airportCode: airport.iataCode,
+          airportName: airport.name,
+          elevationMeters: airport.elevationMeters,
+          aircraftModel: aircraftType.name,
+        },
+      };
+    }
     const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
     const emptyStats = computeConfiguredCabinStats(aircraftType, effectiveConfig.sections, 0);
     const envelope = computeAllowedFlightEnvelope(
@@ -189,6 +212,61 @@ export function validatePhysicalLegFeasibility(params: {
     if (originCapErr) return { ok: false, error: originCapErr };
     const destCapErr = validateAirportOperationalCapacity(destination);
     if (destCapErr) return { ok: false, error: destCapErr };
+
+    if (isAircraftHighPlateauUncertifiedForAirport(origin, aircraftType)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `${aircraftType.name} (${aircraftType.modelCode}) is not High-Plateau certified for ${origin.iataCode} (${String(origin.elevationMeters)}m >= 2,438m)`,
+          details: {
+            reason: 'HIGH_PLATEAU_UNCERTIFIED',
+            envelopeReason: 'high_plateau_uncertified',
+            airportId: origin.id,
+            airportCode: origin.iataCode,
+            airportName: origin.name,
+            originId,
+            destinationId,
+            elevationMeters: origin.elevationMeters,
+            aircraftTypeId: aircraftType.id,
+            aircraftModel: aircraftType.name,
+          },
+          params: {
+            airportCode: origin.iataCode,
+            airportName: origin.name,
+            elevationMeters: origin.elevationMeters,
+            aircraftModel: aircraftType.name,
+          },
+        },
+      };
+    }
+    if (isAircraftHighPlateauUncertifiedForAirport(destination, aircraftType)) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `${aircraftType.name} (${aircraftType.modelCode}) is not High-Plateau certified for ${destination.iataCode} (${String(destination.elevationMeters)}m >= 2,438m)`,
+          details: {
+            reason: 'HIGH_PLATEAU_UNCERTIFIED',
+            envelopeReason: 'high_plateau_uncertified',
+            airportId: destination.id,
+            airportCode: destination.iataCode,
+            airportName: destination.name,
+            originId,
+            destinationId,
+            elevationMeters: destination.elevationMeters,
+            aircraftTypeId: aircraftType.id,
+            aircraftModel: aircraftType.name,
+          },
+          params: {
+            airportCode: destination.iataCode,
+            airportName: destination.name,
+            elevationMeters: destination.elevationMeters,
+            aircraftModel: aircraftType.name,
+          },
+        },
+      };
+    }
 
     const effectiveConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
     const cappedPax = resolveEffectiveLegSeatCapacity(

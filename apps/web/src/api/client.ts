@@ -185,7 +185,11 @@ export async function listAirports(
 
 export async function listRoutes(
   worldId: WorldId,
-  query?: { readonly scope?: 'public' | 'own'; readonly page?: number; readonly pageSize?: number },
+  query?: {
+    readonly scope?: 'public' | 'own' | 'all';
+    readonly page?: number;
+    readonly pageSize?: number;
+  },
 ): Promise<ListRoutesResponse> {
   const params = new URLSearchParams();
   params.set('scope', query?.scope ?? 'public');

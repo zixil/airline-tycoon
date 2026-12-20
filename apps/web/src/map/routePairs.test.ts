@@ -221,6 +221,96 @@ describe('P0-4 Geographic Route-Pair Partitioning, Caching & Chooser Ordering', 
     expect(afterCancel.partner[0]?.pairKey).toBe(keyAC);
   });
 
+  it('P1-1.6e: classifies queued 0-plane Flight Line pairs as dashed muted grey (own_queued_unassigned) and preserves dashed when selected', () => {
+    const keyAB = buildGeographicPairKey(APT_A, APT_B);
+    const keyAC = buildGeographicPairKey(APT_A, APT_C);
+    const keyBC = buildGeographicPairKey(APT_B, APT_C);
+    const pairs: RoutePairIndexItem[] = [
+      {
+        pairKey: keyAB,
+        airportAId: APT_A,
+        airportBId: APT_B,
+        hasOwnCommitted: false,
+        hasOwnQueued: false,
+        hasOwnUnassigned: false,
+        hasOwnQueuedUnassigned: true,
+        partnerAirlineIds: [],
+        rivalAirlineIds: [],
+      },
+      {
+        pairKey: keyAC,
+        airportAId: APT_A,
+        airportBId: APT_C,
+        hasOwnCommitted: false,
+        hasOwnQueued: false,
+        hasOwnUnassigned: true,
+        hasOwnQueuedUnassigned: false,
+        partnerAirlineIds: [],
+        rivalAirlineIds: [],
+      },
+      {
+        pairKey: keyBC,
+        airportAId: APT_B,
+        airportBId: APT_C,
+        hasOwnCommitted: false,
+        hasOwnQueued: true,
+        hasOwnUnassigned: false,
+        hasOwnQueuedUnassigned: false,
+        partnerAirlineIds: [],
+        rivalAirlineIds: [],
+      },
+    ];
+
+    const res = partitionMapRoutePairs({
+      routePairs: pairs,
+      airportById: AIRPORT_BY_ID,
+      preferences: DEFAULT_MAP_LAYER_PREFERENCES,
+      accentColorHex: '#22C55E',
+    });
+
+    // Queued unassigned -> dashed muted grey (#7A828E), NEVER green accent!
+    expect(res.ownQueuedUnassigned).toHaveLength(1);
+    expect(res.ownQueuedUnassigned[0]?.pairKey).toBe(keyAB);
+    expect(res.ownQueuedUnassigned[0]?.lineStyle).toBe('dashed');
+    expect(res.ownQueuedUnassigned[0]?.colorRgba.slice(0, 3)).toEqual([122, 130, 142]);
+    expect(res.ownQueuedUnassigned[0]?.pickable).toBe(true);
+
+    // Committed unassigned -> solid muted grey
+    expect(res.ownUnassigned).toHaveLength(1);
+    expect(res.ownUnassigned[0]?.pairKey).toBe(keyAC);
+    expect(res.ownUnassigned[0]?.lineStyle).toBe('solid');
+    expect(res.ownUnassigned[0]?.colorRgba.slice(0, 3)).toEqual([122, 130, 142]);
+
+    // Queued assigned -> dashed accent green
+    expect(res.ownQueued).toHaveLength(1);
+    expect(res.ownQueued[0]?.pairKey).toBe(keyBC);
+    expect(res.ownQueued[0]?.lineStyle).toBe('dashed');
+    expect(res.ownQueued[0]?.colorRgba.slice(0, 3)).toEqual([34, 197, 94]);
+
+    // Selecting queued unassigned preserves dashed lineStyle
+    const selectedRes = partitionMapRoutePairs({
+      routePairs: pairs,
+      airportById: AIRPORT_BY_ID,
+      preferences: DEFAULT_MAP_LAYER_PREFERENCES,
+      accentColorHex: '#22C55E',
+      selectedPairKey: keyAB,
+    });
+    expect(selectedRes.selected).toHaveLength(1);
+    expect(selectedRes.selected[0]?.baseRelationship).toBe('own_queued_unassigned');
+    expect(selectedRes.selected[0]?.lineStyle).toBe('dashed');
+
+    // Hiding showOwnUnassigned hides both committed and queued unassigned arcs
+    const hiddenUnassigned = partitionMapRoutePairs({
+      routePairs: pairs,
+      airportById: AIRPORT_BY_ID,
+      preferences: { ...DEFAULT_MAP_LAYER_PREFERENCES, showOwnUnassigned: false },
+      accentColorHex: '#22C55E',
+    });
+    expect(hiddenUnassigned.ownQueuedUnassigned).toHaveLength(0);
+    expect(hiddenUnassigned.ownUnassigned).toHaveLength(0);
+    expect(hiddenUnassigned.ownQueued).toHaveLength(1);
+  });
+
   it('omits hidden layers completely so they never leave invisible pick targets', () => {
     const pairs: RoutePairIndexItem[] = [
       {

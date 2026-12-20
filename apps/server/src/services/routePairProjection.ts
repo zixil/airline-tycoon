@@ -9,6 +9,7 @@ import {
   asUtcOffsetMinutes,
   buildGeographicPairKey,
   compareCodepoint,
+  divRoundHalfAwayFromZero,
   floorDiv,
   normalizeGeographicPair,
   simMinuteToLocalParts,
@@ -22,12 +23,15 @@ import {
   type OwnServiceWeeklyTraffic,
   type PlanProjectionResponse,
   type PublicServiceWeeklyTraffic,
+  type RoutePairAirlineCorridorSummary,
   type RoutePairDetailResponse,
   type RoutePairDirection,
+  type RoutePairDirectionCorridorSummary,
   type RoutePairDirectionShare,
   type RoutePairFlightPattern,
   type RoutePairIndexItem,
   type RoutePairOccurrenceItem,
+  type RoutePairOwnCorridorSummary,
   type RoutePairOwnFinancials,
   type RoutePairPendingRevisionRef,
   type RoutePairPlannedAircraftRef,
@@ -118,6 +122,7 @@ export function buildRoutePairsIndex(params: {
       hasOwnCommitted: boolean;
       hasOwnQueued: boolean;
       hasOwnCommittedFlightLine: boolean;
+      hasOwnPlannedFlightLine: boolean;
       readonly partnerAirlineIds: Set<AirlineId>;
       readonly rivalAirlineIds: Set<AirlineId>;
     }
@@ -136,6 +141,7 @@ export function buildRoutePairsIndex(params: {
         hasOwnCommitted: false,
         hasOwnQueued: false,
         hasOwnCommittedFlightLine: false,
+        hasOwnPlannedFlightLine: false,
         partnerAirlineIds: new Set<AirlineId>(),
         rivalAirlineIds: new Set<AirlineId>(),
       };
@@ -203,8 +209,8 @@ export function buildRoutePairsIndex(params: {
     committedFlLegPairsByFlId.set(fl.id, legKeys);
   }
 
-  // 3. Overlay accepted own queued flight assignments (Priority 2b when !hasOwnCommitted)
-  //    and newly queued Flight Line leg pairs from `planProjection.plannedFlightLines`.
+  // 3. Overlay accepted own queued flight assignments (Priority 2b: dashed accent when !hasOwnCommitted)
+  //    and newly queued 0-plane Flight Line leg pairs (dashed muted grey when unassigned).
   for (const qPair of planProjection.queuedOwnRoutePairs) {
     if (qPair.weeklyFlights <= 0) continue;
     const entry = ensurePair(qPair.airportAId, qPair.airportBId);
@@ -221,7 +227,7 @@ export function buildRoutePairsIndex(params: {
       if (!sA || !sB || sA === sB) continue;
       const entry = ensurePair(sA, sB);
       if (entry && (!committedLegKeys || !committedLegKeys.has(entry.pairKey))) {
-        entry.hasOwnQueued = true;
+        entry.hasOwnPlannedFlightLine = true;
       }
     }
   }
@@ -236,6 +242,11 @@ export function buildRoutePairsIndex(params: {
       hasOwnQueued: entry.hasOwnQueued,
       hasOwnUnassigned:
         entry.hasOwnCommittedFlightLine && !entry.hasOwnCommitted && !entry.hasOwnQueued,
+      hasOwnQueuedUnassigned:
+        !entry.hasOwnCommitted &&
+        !entry.hasOwnQueued &&
+        !entry.hasOwnCommittedFlightLine &&
+        entry.hasOwnPlannedFlightLine,
       partnerAirlineIds: [...entry.partnerAirlineIds].sort(compareCodepoint),
       rivalAirlineIds: [...entry.rivalAirlineIds].sort(compareCodepoint),
     }));
@@ -247,7 +258,7 @@ export function buildRoutePairsIndex(params: {
   };
 }
 
-function parseLatestTrafficByService(params: {
+export function parseLatestTrafficByService(params: {
   readonly weeklyReports: readonly PersistedWeeklyReportRecord[];
   readonly actorAirlineId: AirlineId;
   readonly allowRivalTraffic: boolean;
@@ -566,6 +577,7 @@ export function buildRoutePairDetail(params: {
 
   const patternMap = new Map<string, PatternAccumulator>();
   const serviceFreqCount = new Map<ServiceId, number>();
+  const serviceSeatCapacity = new Map<ServiceId, number>();
   const serviceAircraftTypes = new Map<ServiceId, Set<AircraftTypeId>>();
   const serviceEffectiveFrom = new Map<ServiceId, number>();
 
@@ -697,6 +709,10 @@ export function buildRoutePairDetail(params: {
     });
 
     serviceFreqCount.set(input.leg.serviceId, (serviceFreqCount.get(input.leg.serviceId) ?? 0) + 1);
+    serviceSeatCapacity.set(
+      input.leg.serviceId,
+      (serviceSeatCapacity.get(input.leg.serviceId) ?? 0) + input.leg.capacity,
+    );
     let typeSet = serviceAircraftTypes.get(input.leg.serviceId);
     if (!typeSet) {
       typeSet = new Set<AircraftTypeId>();
@@ -962,6 +978,7 @@ export function buildRoutePairDetail(params: {
       maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
       lifecycle: svc.lifecycle,
       weeklyFrequency: serviceFreqCount.get(svc.id) ?? 0,
+      weeklySeatCapacity: serviceSeatCapacity.get(svc.id) ?? 0,
       aircraftTypeIds: [...(serviceAircraftTypes.get(svc.id) ?? [])].sort(compareCodepoint),
       effectiveFromMinute: serviceEffectiveFrom.get(svc.id) ?? null,
       lastWeekTraffic: publicTrafficByServiceId.get(svc.id) ?? null,
@@ -994,6 +1011,7 @@ export function buildRoutePairDetail(params: {
       maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
       lifecycle: svc.lifecycle,
       weeklyFrequency: serviceFreqCount.get(svc.id) ?? 0,
+      weeklySeatCapacity: serviceSeatCapacity.get(svc.id) ?? 0,
       aircraftTypeIds: [...(serviceAircraftTypes.get(svc.id) ?? [])].sort(compareCodepoint),
       effectiveFromMinute: serviceEffectiveFrom.get(svc.id) ?? nextBoundaryMinute,
       lastWeekTraffic: null,
@@ -1077,6 +1095,273 @@ export function buildRoutePairDetail(params: {
     if (s.relationship === 'rival') rivalAirlines.add(s.airlineId);
   }
 
+  const aToBShares = buildDirectionShare(airportAId, airportBId);
+  const bToAShares = buildDirectionShare(airportBId, airportAId);
+  const aToBShareByAirline = new Map<AirlineId, number>(
+    aToBShares.map((s) => [s.airlineId, s.marketShareBps]),
+  );
+  const bToAShareByAirline = new Map<AirlineId, number>(
+    bToAShares.map((s) => [s.airlineId, s.marketShareBps]),
+  );
+
+  const buildDirectionCorridorSummary = (
+    dirFilter: 'both' | RoutePairDirection,
+  ): RoutePairDirectionCorridorSummary => {
+    const matchesDir = (d: RoutePairDirection): boolean => dirFilter === 'both' || d === dirFilter;
+    const dirPatterns = patterns.filter((p) => matchesDir(p.direction));
+    const dirServices = serviceSummaries.filter((s) => matchesDir(s.direction));
+
+    const dABNum = Number(demandAtoB.weeklyPotentialDemand);
+    const dBANum = Number(demandBtoA.weeklyPotentialDemand);
+    const weeklyOdDemand =
+      dirFilter === 'A_TO_B'
+        ? dABNum
+        : dirFilter === 'B_TO_A'
+          ? dBANum
+          : dABNum + dBANum;
+
+    interface AirlineCorridorAcc {
+      readonly airlineId: AirlineId;
+      readonly airlineName: string;
+      readonly relationship: RoutePairRelationship;
+      weeklyCommittedFlights: number;
+      weeklyQueuedFlights: number;
+      weeklySeatCapacity: number;
+      lastWeekOfferedSeats: bigint;
+      lastWeekBoardedPassengers: bigint;
+      hasTrafficRecord: boolean;
+    }
+
+    const airlineAccMap = new Map<AirlineId, AirlineCorridorAcc>();
+    const ensureAirlineAcc = (
+      airlineId: AirlineId,
+      airlineName: string,
+      relationship: RoutePairRelationship,
+    ): AirlineCorridorAcc => {
+      let acc = airlineAccMap.get(airlineId);
+      if (!acc) {
+        acc = {
+          airlineId,
+          airlineName,
+          relationship,
+          weeklyCommittedFlights: 0,
+          weeklyQueuedFlights: 0,
+          weeklySeatCapacity: 0,
+          lastWeekOfferedSeats: 0n,
+          lastWeekBoardedPassengers: 0n,
+          hasTrafficRecord: false,
+        };
+        airlineAccMap.set(airlineId, acc);
+      }
+      return acc;
+    };
+
+    let dirCommittedFlights = 0;
+    let dirQueuedFlights = 0;
+    let dirWeeklySeatCapacity = 0;
+
+    for (const pat of dirPatterns) {
+      const acc = ensureAirlineAcc(pat.airlineId, pat.airlineName, pat.relationship);
+      const patSeats = pat.occurrences.reduce((sum, occ) => sum + occ.capacity, 0);
+      if (pat.source === 'committed') {
+        acc.weeklyCommittedFlights += pat.weeklyFrequency;
+        dirCommittedFlights += pat.weeklyFrequency;
+      } else {
+        acc.weeklyQueuedFlights += pat.weeklyFrequency;
+        dirQueuedFlights += pat.weeklyFrequency;
+      }
+      acc.weeklySeatCapacity += patSeats;
+      dirWeeklySeatCapacity += patSeats;
+    }
+
+    for (const svc of dirServices) {
+      ensureAirlineAcc(svc.airlineId, svc.airlineName, svc.relationship);
+    }
+
+    // Aggregate completed last-week traffic uniquely per serviceId (never double-counting multi-pattern services).
+    for (const traffic of publicTrafficByServiceId.values()) {
+      const dir = isPairEndpoints(traffic.originId, traffic.destinationId);
+      if (!dir || !matchesDir(dir)) continue;
+      const isOwn = traffic.airlineId === actorAirlineId;
+      if (!isOwn && !marketIntel.rivalHistoricalRouteTraffic) continue;
+      const airlineName = projected.airlines[traffic.airlineId]?.name ?? traffic.airlineId;
+      const relationship = resolveRelationship(
+        traffic.airlineId,
+        actorAirlineId,
+        activePartnerIds,
+      );
+      const acc = ensureAirlineAcc(traffic.airlineId, airlineName, relationship);
+      acc.lastWeekOfferedSeats += BigInt(traffic.offeredSeats);
+      acc.lastWeekBoardedPassengers += BigInt(traffic.boardedPassengers);
+      acc.hasTrafficRecord = true;
+    }
+
+    // Include any airline present in completed OD market shares for this direction.
+    const shareSources =
+      dirFilter === 'A_TO_B'
+        ? aToBShares
+        : dirFilter === 'B_TO_A'
+          ? bToAShares
+          : [...aToBShares, ...bToAShares];
+    for (const sh of shareSources) {
+      ensureAirlineAcc(sh.airlineId, sh.airlineName, sh.relationship);
+    }
+
+    const resolveOdShareBps = (airlineId: AirlineId): number | null => {
+      if (latestWeekIndex === null) return null;
+      if (dirFilter === 'A_TO_B') {
+        return aToBShareByAirline.get(airlineId) ?? (aToBShares.length > 0 ? 0 : null);
+      }
+      if (dirFilter === 'B_TO_A') {
+        return bToAShareByAirline.get(airlineId) ?? (bToAShares.length > 0 ? 0 : null);
+      }
+      if (aToBShares.length === 0 && bToAShares.length === 0) return null;
+      const sAB = aToBShareByAirline.get(airlineId) ?? 0;
+      const sBA = bToAShareByAirline.get(airlineId) ?? 0;
+      const dAB = Number(demandAtoB.weeklyPotentialDemand);
+      const dBA = Number(demandBtoA.weeklyPotentialDemand);
+      const dTotal = dAB + dBA;
+      if (dTotal <= 0) return Math.round((sAB + sBA) / 2);
+      return Math.max(0, Math.min(10_000, Math.round((sAB * dAB + sBA * dBA) / dTotal)));
+    };
+
+    // Aggregate own completed last-week financials uniquely per serviceId (strictly own airline only).
+    let ownRevenueCents = 0n;
+    let ownCostCents = 0n;
+    let ownContributionCents = 0n;
+    let hasOwnFinancialRecord = false;
+    for (const [svcId, fin] of ownFinancialsByServiceId.entries()) {
+      const traffic = publicTrafficByServiceId.get(svcId);
+      if (!traffic || traffic.airlineId !== actorAirlineId) continue;
+      const dir = isPairEndpoints(traffic.originId, traffic.destinationId);
+      if (!dir || !matchesDir(dir)) continue;
+      ownRevenueCents += BigInt(fin.legRevenueCents);
+      ownCostCents += BigInt(fin.legOperatingCostCents);
+      ownContributionCents += BigInt(fin.legContributionCents);
+      hasOwnFinancialRecord = true;
+    }
+
+    const byAirline: RoutePairAirlineCorridorSummary[] = [...airlineAccMap.values()]
+      .map((acc) => {
+        const isOwn = acc.airlineId === actorAirlineId;
+        const canShowTraffic = isOwn || marketIntel.rivalHistoricalRouteTraffic;
+        const offered =
+          latestWeekIndex !== null && canShowTraffic && acc.hasTrafficRecord
+            ? acc.lastWeekOfferedSeats
+            : null;
+        const boarded =
+          latestWeekIndex !== null && canShowTraffic && acc.hasTrafficRecord
+            ? acc.lastWeekBoardedPassengers
+            : null;
+        const lfBps =
+          offered !== null && boarded !== null && offered > 0n
+            ? Math.min(10_000, Number((boarded * 10_000n) / offered))
+            : null;
+        const capShareBps =
+          dirWeeklySeatCapacity > 0
+            ? Math.min(10_000, Math.round((acc.weeklySeatCapacity * 10_000) / dirWeeklySeatCapacity))
+            : null;
+        return {
+          airlineId: acc.airlineId,
+          airlineName: acc.airlineName,
+          relationship: acc.relationship,
+          weeklyFlights: acc.weeklyCommittedFlights + acc.weeklyQueuedFlights,
+          weeklySeatCapacity: acc.weeklySeatCapacity,
+          capacityShareBps: capShareBps,
+          lastWeekOfferedSeats: offered !== null ? offered.toString(10) : null,
+          lastWeekBoardedPassengers: boarded !== null ? boarded.toString(10) : null,
+          lastWeekLoadFactorBps: lfBps,
+          odMarketShareBps: resolveOdShareBps(acc.airlineId),
+        };
+      })
+      .sort((a, b) => {
+        const relDiff = relationshipSortOrder(a.relationship) - relationshipSortOrder(b.relationship);
+        if (relDiff !== 0) return relDiff;
+        if (b.weeklySeatCapacity !== a.weeklySeatCapacity) {
+          return b.weeklySeatCapacity - a.weeklySeatCapacity;
+        }
+        const shareA = a.odMarketShareBps ?? -1;
+        const shareB = b.odMarketShareBps ?? -1;
+        if (shareB !== shareA) return shareB - shareA;
+        return compareCodepoint(a.airlineId, b.airlineId);
+      });
+
+    const hasNonOwnCarrier = [...airlineAccMap.values()].some(
+      (acc) => acc.airlineId !== actorAirlineId,
+    );
+    const canShowCorridorTotals =
+      latestWeekIndex !== null && (marketIntel.rivalHistoricalRouteTraffic || !hasNonOwnCarrier);
+    let corridorOffered = 0n;
+    let corridorBoarded = 0n;
+    let corridorHasAnyTraffic = false;
+    if (canShowCorridorTotals) {
+      for (const acc of airlineAccMap.values()) {
+        if (!acc.hasTrafficRecord) continue;
+        corridorOffered += acc.lastWeekOfferedSeats;
+        corridorBoarded += acc.lastWeekBoardedPassengers;
+        corridorHasAnyTraffic = true;
+      }
+    }
+    const corridorLfBps =
+      canShowCorridorTotals && corridorHasAnyTraffic && corridorOffered > 0n
+        ? Math.min(10_000, Number((corridorBoarded * 10_000n) / corridorOffered))
+        : null;
+
+    const ownAcc = airlineAccMap.get(actorAirlineId);
+    const ownWeeklyCommittedFlights = ownAcc?.weeklyCommittedFlights ?? 0;
+    const ownWeeklyQueuedFlights = ownAcc?.weeklyQueuedFlights ?? 0;
+    const ownWeeklySeats = ownAcc?.weeklySeatCapacity ?? 0;
+    const ownOffered =
+      latestWeekIndex !== null && ownAcc?.hasTrafficRecord ? ownAcc.lastWeekOfferedSeats : null;
+    const ownBoarded =
+      latestWeekIndex !== null && ownAcc?.hasTrafficRecord
+        ? ownAcc.lastWeekBoardedPassengers
+        : null;
+    const ownLfBps =
+      ownOffered !== null && ownBoarded !== null && ownOffered > 0n
+        ? Math.min(10_000, Number((ownBoarded * 10_000n) / ownOffered))
+        : null;
+    const ownProfitMarginBps =
+      hasOwnFinancialRecord && ownRevenueCents > 0n
+        ? Number(divRoundHalfAwayFromZero(ownContributionCents * 10_000n, ownRevenueCents))
+        : null;
+
+    const ownSummary: RoutePairOwnCorridorSummary = {
+      weeklyFlights: ownWeeklyCommittedFlights + ownWeeklyQueuedFlights,
+      weeklyCommittedFlights: ownWeeklyCommittedFlights,
+      weeklyQueuedFlights: ownWeeklyQueuedFlights,
+      weeklySeatCapacity: ownWeeklySeats,
+      capacityShareBps:
+        dirWeeklySeatCapacity > 0
+          ? Math.min(10_000, Math.round((ownWeeklySeats * 10_000) / dirWeeklySeatCapacity))
+          : null,
+      odMarketShareBps: resolveOdShareBps(actorAirlineId),
+      lastWeekOfferedSeats: ownOffered !== null ? ownOffered.toString(10) : null,
+      lastWeekBoardedPassengers: ownBoarded !== null ? ownBoarded.toString(10) : null,
+      lastWeekLoadFactorBps: ownLfBps,
+      lastWeekRevenueCents: hasOwnFinancialRecord ? ownRevenueCents.toString(10) : null,
+      lastWeekOperatingCostCents: hasOwnFinancialRecord ? ownCostCents.toString(10) : null,
+      lastWeekContributionCents: hasOwnFinancialRecord ? ownContributionCents.toString(10) : null,
+      lastWeekProfitMarginBps: ownProfitMarginBps,
+    };
+
+    return {
+      activeAirlines: byAirline.length,
+      weeklyFlights: dirCommittedFlights + dirQueuedFlights,
+      weeklyCommittedFlights: dirCommittedFlights,
+      weeklyQueuedFlights: dirQueuedFlights,
+      weeklySeatCapacity: dirWeeklySeatCapacity,
+      weeklyOdDemand,
+      lastWeekOfferedSeats:
+        canShowCorridorTotals && corridorHasAnyTraffic ? corridorOffered.toString(10) : null,
+      lastWeekBoardedPassengers:
+        canShowCorridorTotals && corridorHasAnyTraffic ? corridorBoarded.toString(10) : null,
+      lastWeekLoadFactorBps: corridorLfBps,
+      byAirline,
+      ownSummary,
+    };
+  };
+
   return {
     stateVersion,
     planQueueRevision,
@@ -1092,8 +1377,8 @@ export function buildRoutePairDetail(params: {
     demandBtoA,
     marketShare: {
       latestWeekIndex,
-      aToB: buildDirectionShare(airportAId, airportBId),
-      bToA: buildDirectionShare(airportBId, airportAId),
+      aToB: aToBShares,
+      bToA: bToAShares,
     },
     totals: {
       airlineCount: (ownAirlineActive ? 1 : 0) + partnerAirlines.size + rivalAirlines.size,
@@ -1102,6 +1387,11 @@ export function buildRoutePairDetail(params: {
       rivalAirlineCount: rivalAirlines.size,
       weeklyCommittedFlights,
       weeklyQueuedOwnFlights,
+    },
+    corridorSummary: {
+      both: buildDirectionCorridorSummary('both'),
+      aToB: buildDirectionCorridorSummary('A_TO_B'),
+      bToA: buildDirectionCorridorSummary('B_TO_A'),
     },
     services: serviceSummaries,
     patterns,

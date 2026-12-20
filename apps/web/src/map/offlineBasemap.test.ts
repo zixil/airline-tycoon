@@ -4,12 +4,14 @@ import worldBasemapRaw from '../../../../data/fixtures/world-basemap-offline-v1.
 import {
   AIRPORTS_SOURCE_ID,
   AIRPORT_HUB_HALO_LAYER_ID,
+  AIRPORT_PLANNED_BASE_HALO_LAYER_ID,
   AIRPORT_POINT_LAYER_ID,
   BASEMAP_BORDERS_SOURCE_ID,
   BASEMAP_LAND_SOURCE_ID,
   COUNTRY_BORDERS_LAYER_ID,
   COUNTRY_COASTLINE_LAYER_ID,
   COUNTRY_FILL_LAYER_ID,
+  PLANNED_BASE_YELLOW_HEX,
   buildAirportsGeoJson,
   buildCountryFillColorExpression,
   buildOfflineGraticuleGeoJson,
@@ -69,6 +71,15 @@ describe('apps/web/src/map offline basemap and zero-network style', () => {
     expect(baseHaloLayer).toBeDefined();
     if (baseHaloLayer?.type === 'circle') {
       expect(baseHaloLayer.filter).toEqual(['==', ['get', 'isBase'], 1]);
+    }
+
+    const plannedHaloLayer = style.layers.find(
+      (l) => l.id === AIRPORT_PLANNED_BASE_HALO_LAYER_ID,
+    );
+    expect(plannedHaloLayer).toBeDefined();
+    if (plannedHaloLayer?.type === 'circle') {
+      expect(plannedHaloLayer.filter).toEqual(['==', ['get', 'isPlannedBase'], 1]);
+      expect(plannedHaloLayer.paint?.['circle-stroke-color']).toBe(PLANNED_BASE_YELLOW_HEX);
     }
 
     expect(style.sources[BASEMAP_LAND_SOURCE_ID]?.type).toBe('geojson');

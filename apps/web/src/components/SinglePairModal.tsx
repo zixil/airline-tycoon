@@ -25,11 +25,13 @@ import {
 import {
   formatAirportLocalTime,
   formatBpsPercent,
+  formatClockTimeOfDay,
   formatDecimalCentsString,
   formatDistanceKm,
   formatFixedUtcOffset,
   formatIntegerCount,
   formatWeekNumber,
+  parseDecimalBigInt,
   translateApiError,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
@@ -43,6 +45,7 @@ import {
 } from '../screens/scheduleHelpers.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { resolveSearchAirportName } from './airportSearch.js';
+import { AirfieldElevationIcon } from './AirfieldElevationIcon.js';
 import { GameDialog } from './GameDialog.js';
 import {
   AssignedAircraftChips,
@@ -80,21 +83,25 @@ type PairDirectionFilter = 'both' | 'A_TO_B' | 'B_TO_A';
 
 const DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
 
-function formatMinutesOfDay(minOfDay: number): string {
-  const safe = ((Math.trunc(minOfDay) % 1440) + 1440) % 1440;
-  const hh = Math.floor(safe / 60)
-    .toString(10)
-    .padStart(2, '0');
-  const mm = (safe % 60).toString(10).padStart(2, '0');
-  return `${hh}:${mm}`;
-}
-
 function parseDollarsToCents(raw: string): bigint | null {
   const trimmed = raw.trim();
   if (!/^[0-9]+(\.[0-9]{1,2})?$/.test(trimmed)) return null;
   const [wholeStr, fracStr = ''] = trimmed.split('.');
   const cents = BigInt(wholeStr ?? '0') * 100n + BigInt(fracStr.padEnd(2, '0'));
   return cents > 0n ? cents : null;
+}
+
+function computeProfitMarginBps(revenueCents: string, contributionCents: string): number | null {
+  const rev = parseDecimalBigInt(revenueCents);
+  if (rev <= 0n) return null;
+  const contrib = parseDecimalBigInt(contributionCents);
+  return Math.round(Number((contrib * 10_000n) / rev));
+}
+
+function formatSignedMarginBps(marginBps: number | null, locale: SupportedLocale): string {
+  if (marginBps === null) return '—';
+  if (marginBps < 0) return `-${formatBpsPercent(-marginBps, locale)}`;
+  return formatBpsPercent(marginBps, locale);
 }
 
 function SinglePairModalInner({
@@ -112,6 +119,7 @@ function SinglePairModalInner({
   const setLastError = useAppStore((s) => s.setLastError);
   const highlightedRivalIds = useAppStore((s) => s.mapLayerPrefs.highlightedRivalIds);
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
+  const timeFormat = useAppStore((s) => s.timeFormat);
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
 
@@ -224,6 +232,13 @@ function SinglePairModalInner({
     return detail.services.filter(
       (s) => directionFilter === 'both' || s.direction === directionFilter,
     );
+  }, [detail, directionFilter]);
+
+  const activeCorridorSummary = useMemo(() => {
+    if (!detail?.corridorSummary) return null;
+    if (directionFilter === 'A_TO_B') return detail.corridorSummary.aToB;
+    if (directionFilter === 'B_TO_A') return detail.corridorSummary.bToA;
+    return detail.corridorSummary.both;
   }, [detail, directionFilter]);
 
   const ownPatterns = useMemo(
@@ -458,13 +473,15 @@ function SinglePairModalInner({
 
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
                     <span className="font-mono text-[var(--text-primary)] tabular-nums">
-                      {formatMinutesOfDay(pat.localDepartureMinuteOfDay)} →{' '}
-                      {formatMinutesOfDay(pat.localArrivalMinuteOfDay)}
+                      {formatClockTimeOfDay(pat.localDepartureMinuteOfDay, timeFormat)} →{' '}
+                      {formatClockTimeOfDay(pat.localArrivalMinuteOfDay, timeFormat)}
                       {dayOffsetLabel}
                     </span>
                     <span>{daysText}</span>
                     <span className="font-mono tabular-nums">
-                      {pat.weeklyFrequency}×/wk · {pat.capacity} {t('common:pairModal.seatsUnit')}
+                      {pat.weeklyFrequency}×/wk · {pat.capacity} {t('common:pairModal.seatsUnit')} (
+                      {formatIntegerCount(pat.weeklyFrequency * pat.capacity, locale)}{' '}
+                      {t('common:pairModal.seatsPerWeekShort')})
                     </span>
                     <span className="font-mono tabular-nums">
                       {formatDecimalCentsString(pat.fareCents, locale)}
@@ -483,28 +500,56 @@ function SinglePairModalInner({
                     )}
                   </div>
 
-                  {pat.lastWeekTraffic && (
+                  {(pat.lastWeekTraffic || (pat.relationship === 'own' && pat.ownLastWeekFinancials)) && (
                     <div
                       data-testid={`pair-pattern-traffic-${pat.serviceId}`}
                       className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]"
                     >
-                      <span>
-                        {t('common:pairModal.lastWeekTrafficInline', {
-                          boarded: formatIntegerCount(pat.lastWeekTraffic.boardedPassengers, locale),
-                          offered: formatIntegerCount(pat.lastWeekTraffic.offeredSeats, locale),
-                          lf: formatBpsPercent(pat.lastWeekTraffic.loadFactorBps, locale),
-                        })}
-                      </span>
-                      {pat.ownLastWeekFinancials && (
-                        <span className="font-mono text-[var(--text-primary)] tabular-nums">
-                          {t('common:pairModal.ownContributionInline', {
-                            contrib: formatDecimalCentsString(
-                              pat.ownLastWeekFinancials.legContributionCents,
-                              locale,
-                            ),
+                      {pat.lastWeekTraffic && (
+                        <span>
+                          {t('common:pairModal.lastWeekTrafficInline', {
+                            boarded: formatIntegerCount(pat.lastWeekTraffic.boardedPassengers, locale),
+                            offered: formatIntegerCount(pat.lastWeekTraffic.offeredSeats, locale),
+                            lf: formatBpsPercent(pat.lastWeekTraffic.loadFactorBps, locale),
                           })}
                         </span>
                       )}
+                      {pat.relationship === 'own' && pat.ownLastWeekFinancials && (() => {
+                        const fin = pat.ownLastWeekFinancials;
+                        const marginBps = computeProfitMarginBps(
+                          fin.legRevenueCents,
+                          fin.legContributionCents,
+                        );
+                        const contribBig = parseDecimalBigInt(fin.legContributionCents);
+                        return (
+                          <span className="flex flex-wrap items-center gap-x-2.5 font-mono tabular-nums">
+                            <span className="text-[var(--text-primary)]">
+                              {t('common:pairModal.incomeInline', {
+                                amount: formatDecimalCentsString(fin.legRevenueCents, locale),
+                              })}
+                            </span>
+                            <span className="text-[var(--text-secondary)]">
+                              {t('common:pairModal.costInline', {
+                                amount: formatDecimalCentsString(fin.legOperatingCostCents, locale),
+                              })}
+                            </span>
+                            <span
+                              className={
+                                contribBig < 0n ? 'text-[#FCA5A5]' : 'text-[#A7DFBF]'
+                              }
+                            >
+                              {t('common:pairModal.profitInline', {
+                                amount: formatDecimalCentsString(fin.legContributionCents, locale),
+                              })}
+                            </span>
+                            <span className="text-[var(--text-secondary)]">
+                              {t('common:pairModal.marginInline', {
+                                margin: formatSignedMarginBps(marginBps, locale),
+                              })}
+                            </span>
+                          </span>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -569,6 +614,7 @@ function SinglePairModalInner({
                                 asSimMinute(occ.departureMinute),
                                 asUtcOffsetMinutes(origAp.utcOffsetMinutes),
                                 locale,
+                                timeFormat,
                               ).formatted
                             }
                           </td>
@@ -578,6 +624,7 @@ function SinglePairModalInner({
                                 asSimMinute(occ.arrivalMinute),
                                 asUtcOffsetMinutes(destAp.utcOffsetMinutes),
                                 locale,
+                                timeFormat,
                               ).formatted
                             }
                           </td>
@@ -766,6 +813,275 @@ function SinglePairModalInner({
           <>
             {activeTab === 'overview' && (
               <div className="space-y-3" data-testid="pair-overview-panel">
+                {/* All Airlines on Pair: Total Corridor Summary + Per-Airline Breakdown */}
+                {activeCorridorSummary && (
+                  <div
+                    data-testid="pair-corridor-summary"
+                    className="space-y-2.5 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                        {t('common:pairModal.allAirlinesSummaryTitle')}
+                      </h3>
+                      <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                        {t('common:pairModal.weeklyDemandInline', {
+                          demand: formatIntegerCount(activeCorridorSummary.weeklyOdDemand, locale),
+                        })}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-[11px]">
+                      <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                        <div className="text-[10px] text-[var(--text-secondary)]">
+                          {t('common:pairModal.metricActiveAirlines')}
+                        </div>
+                        <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                          {activeCorridorSummary.activeAirlines}
+                        </div>
+                      </div>
+                      <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                        <div className="text-[10px] text-[var(--text-secondary)]">
+                          {t('common:pairModal.metricFlightsPerWeek')}
+                        </div>
+                        <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                          {activeCorridorSummary.weeklyFlights}×/wk
+                        </div>
+                      </div>
+                      <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                        <div className="text-[10px] text-[var(--text-secondary)]">
+                          {t('common:pairModal.metricWeeklyCapacity')}
+                        </div>
+                        <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                          {formatIntegerCount(activeCorridorSummary.weeklySeatCapacity, locale)}{' '}
+                          <span className="text-[10px] font-normal text-[var(--text-secondary)]">
+                            {t('common:pairModal.seatsPerWeekShort')}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                        <div className="text-[10px] text-[var(--text-secondary)]">
+                          {t('common:pairModal.metricPassengerLoad')}
+                        </div>
+                        <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                          {activeCorridorSummary.lastWeekBoardedPassengers !== null &&
+                          activeCorridorSummary.lastWeekOfferedSeats !== null
+                            ? `${formatIntegerCount(activeCorridorSummary.lastWeekBoardedPassengers, locale)} (${formatBpsPercent(activeCorridorSummary.lastWeekLoadFactorBps, locale)})`
+                            : '—'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {activeCorridorSummary.byAirline.length > 0 && (
+                      <div className="overflow-x-auto">
+                        <table
+                          data-testid="pair-airline-breakdown-table"
+                          className="w-full text-left text-[11px]"
+                        >
+                          <thead className="border-b border-[var(--border-subtle)]/70 text-[10px] text-[var(--text-muted)]">
+                            <tr>
+                              <th className="py-1 pr-2 font-medium">
+                                {t('common:pairModal.colAirline')}
+                              </th>
+                              <th className="py-1 px-2 text-right font-medium">
+                                {t('common:pairModal.metricFlightsPerWeek')}
+                              </th>
+                              <th className="py-1 px-2 text-right font-medium">
+                                {t('common:pairModal.metricWeeklyCapacity')}
+                              </th>
+                              <th className="py-1 px-2 text-right font-medium">
+                                {t('common:pairModal.metricCapacityShare')}
+                              </th>
+                              <th className="py-1 px-2 text-right font-medium">
+                                {t('common:pairModal.metricPassengerLoad')}
+                              </th>
+                              <th className="py-1 pl-2 text-right font-medium">
+                                {t('common:pairModal.metricMarketShare')}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--border-subtle)]/40 font-mono tabular-nums">
+                            {activeCorridorSummary.byAirline.map((row) => (
+                              <tr key={row.airlineId} data-testid={`pair-airline-row-${row.airlineId}`}>
+                                <td className="py-1.5 pr-2 font-sans">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate font-medium text-[var(--text-primary)]">
+                                      {row.airlineName}
+                                    </span>
+                                    <StatusBadge
+                                      tone={
+                                        row.relationship === 'own'
+                                          ? 'success'
+                                          : row.relationship === 'partner'
+                                            ? 'info'
+                                            : 'neutral'
+                                      }
+                                      label={
+                                        row.relationship === 'own'
+                                          ? t('common:map.relOwn')
+                                          : row.relationship === 'partner'
+                                            ? t('common:map.relPartner')
+                                            : t('common:map.relRival')
+                                      }
+                                    />
+                                  </div>
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-[var(--text-primary)]">
+                                  {row.weeklyFlights}×/wk
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-[var(--text-primary)]">
+                                  {formatIntegerCount(row.weeklySeatCapacity, locale)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-[var(--text-secondary)]">
+                                  {row.capacityShareBps !== null
+                                    ? formatBpsPercent(row.capacityShareBps, locale)
+                                    : '—'}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-[var(--text-secondary)]">
+                                  {row.lastWeekBoardedPassengers !== null &&
+                                  row.lastWeekOfferedSeats !== null
+                                    ? `${formatIntegerCount(row.lastWeekBoardedPassengers, locale)} (${formatBpsPercent(row.lastWeekLoadFactorBps, locale)})`
+                                    : '—'}
+                                </td>
+                                <td className="py-1.5 pl-2 text-right text-[var(--text-primary)]">
+                                  {row.odMarketShareBps !== null
+                                    ? formatBpsPercent(row.odMarketShareBps, locale)
+                                    : '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* My Flights on Pair: Own Summary Card (Capacity, Load, Market Share, Income, Cost, Profit, Margin) */}
+                {activeCorridorSummary &&
+                  (detail.totals.ownAirlineActive ||
+                    activeCorridorSummary.ownSummary.weeklyFlights > 0 ||
+                    activeCorridorSummary.ownSummary.lastWeekRevenueCents !== null) && (
+                    <div
+                      data-testid="pair-own-summary-card"
+                      className="space-y-2 rounded-[5px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/25 p-3"
+                    >
+                      <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                        {t('common:pairModal.ownSummaryTitle')}
+                      </h3>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-[11px]">
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricFlightsAndCapacity')}
+                          </div>
+                          <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                            {activeCorridorSummary.ownSummary.weeklyFlights}×/wk ·{' '}
+                            {formatIntegerCount(
+                              activeCorridorSummary.ownSummary.weeklySeatCapacity,
+                              locale,
+                            )}{' '}
+                            {t('common:pairModal.seatsPerWeekShort')}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricPassengerLoad')}
+                          </div>
+                          <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                            {activeCorridorSummary.ownSummary.lastWeekBoardedPassengers !== null &&
+                            activeCorridorSummary.ownSummary.lastWeekOfferedSeats !== null
+                              ? `${formatIntegerCount(activeCorridorSummary.ownSummary.lastWeekBoardedPassengers, locale)} / ${formatIntegerCount(activeCorridorSummary.ownSummary.lastWeekOfferedSeats, locale)} (${formatBpsPercent(activeCorridorSummary.ownSummary.lastWeekLoadFactorBps, locale)})`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricMyMarketShare')}
+                          </div>
+                          <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                            {activeCorridorSummary.ownSummary.odMarketShareBps !== null
+                              ? formatBpsPercent(
+                                  activeCorridorSummary.ownSummary.odMarketShareBps,
+                                  locale,
+                                )
+                              : '—'}{' '}
+                            <span className="text-[10px] font-normal text-[var(--text-secondary)]">
+                              (
+                              {t('common:pairModal.capShareInline', {
+                                share:
+                                  activeCorridorSummary.ownSummary.capacityShareBps !== null
+                                    ? formatBpsPercent(
+                                        activeCorridorSummary.ownSummary.capacityShareBps,
+                                        locale,
+                                      )
+                                    : '—',
+                              })}
+                              )
+                            </span>
+                          </div>
+                        </div>
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricIncome')}
+                          </div>
+                          <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                            {activeCorridorSummary.ownSummary.lastWeekRevenueCents !== null
+                              ? formatDecimalCentsString(
+                                  activeCorridorSummary.ownSummary.lastWeekRevenueCents,
+                                  locale,
+                                )
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricOperatingCost')}
+                          </div>
+                          <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                            {activeCorridorSummary.ownSummary.lastWeekOperatingCostCents !== null
+                              ? formatDecimalCentsString(
+                                  activeCorridorSummary.ownSummary.lastWeekOperatingCostCents,
+                                  locale,
+                                )
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricProfit')}
+                          </div>
+                          <div
+                            className={`font-mono text-xs font-semibold tabular-nums ${
+                              activeCorridorSummary.ownSummary.lastWeekContributionCents !== null &&
+                              parseDecimalBigInt(
+                                activeCorridorSummary.ownSummary.lastWeekContributionCents,
+                              ) < 0n
+                                ? 'text-[#FCA5A5]'
+                                : 'text-[#A7DFBF]'
+                            }`}
+                          >
+                            {activeCorridorSummary.ownSummary.lastWeekContributionCents !== null
+                              ? formatDecimalCentsString(
+                                  activeCorridorSummary.ownSummary.lastWeekContributionCents,
+                                  locale,
+                                )
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5 sm:col-span-2">
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {t('common:pairModal.metricProfitMargin')}
+                          </div>
+                          <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                            {formatSignedMarginBps(
+                              activeCorridorSummary.ownSummary.lastWeekProfitMarginBps,
+                              locale,
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                 {/* Directional Demand & Share */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {(
@@ -848,8 +1164,16 @@ function SinglePairModalInner({
                       key={ap.id}
                       className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-2.5 text-[11px]"
                     >
-                      <div className="font-mono font-semibold text-[var(--text-primary)]">
-                        {ap.iataCode} · {ap.city}
+                      <div className="flex items-center gap-1.5 font-mono font-semibold text-[var(--text-primary)]">
+                        <AirfieldElevationIcon
+                          airport={ap}
+                          locale={locale}
+                          size={13}
+                          testId={`pair-airport-elevation-icon-${ap.iataCode}`}
+                        />
+                        <span>
+                          {ap.iataCode} · {ap.city}
+                        </span>
                       </div>
                       <div className="mt-1 text-[var(--text-secondary)] tabular-nums">
                         {formatIntegerCount(ap.longestRunwayMeters, locale)} m ·{' '}
@@ -972,6 +1296,77 @@ function SinglePairModalInner({
                                 )}
                               </div>
                             )}
+                          </div>
+
+                          {/* Per-Service Capacity, Load & Own Financials */}
+                          <div
+                            data-testid={`pair-own-service-metrics-${svc.serviceId}`}
+                            className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)] font-mono tabular-nums"
+                          >
+                            <span>
+                              {svc.weeklyFrequency}×/wk ·{' '}
+                              {formatIntegerCount(svc.weeklySeatCapacity ?? 0, locale)}{' '}
+                              {t('common:pairModal.seatsPerWeekShort')}
+                            </span>
+                            {svc.lastWeekTraffic ? (
+                              <span>
+                                {t('common:pairModal.lastWeekTrafficInline', {
+                                  boarded: formatIntegerCount(
+                                    svc.lastWeekTraffic.boardedPassengers,
+                                    locale,
+                                  ),
+                                  offered: formatIntegerCount(
+                                    svc.lastWeekTraffic.offeredSeats,
+                                    locale,
+                                  ),
+                                  lf: formatBpsPercent(svc.lastWeekTraffic.loadFactorBps, locale),
+                                })}
+                              </span>
+                            ) : (
+                              <span>{t('common:pairModal.noCompletedTripsYet')}</span>
+                            )}
+                            {svc.ownLastWeekFinancials && (() => {
+                              const fin = svc.ownLastWeekFinancials;
+                              const marginBps = computeProfitMarginBps(
+                                fin.legRevenueCents,
+                                fin.legContributionCents,
+                              );
+                              const contribBig = parseDecimalBigInt(fin.legContributionCents);
+                              return (
+                                <>
+                                  <span className="text-[var(--text-primary)]">
+                                    {t('common:pairModal.incomeInline', {
+                                      amount: formatDecimalCentsString(fin.legRevenueCents, locale),
+                                    })}
+                                  </span>
+                                  <span>
+                                    {t('common:pairModal.costInline', {
+                                      amount: formatDecimalCentsString(
+                                        fin.legOperatingCostCents,
+                                        locale,
+                                      ),
+                                    })}
+                                  </span>
+                                  <span
+                                    className={
+                                      contribBig < 0n ? 'text-[#FCA5A5]' : 'text-[#A7DFBF]'
+                                    }
+                                  >
+                                    {t('common:pairModal.profitInline', {
+                                      amount: formatDecimalCentsString(
+                                        fin.legContributionCents,
+                                        locale,
+                                      ),
+                                    })}
+                                  </span>
+                                  <span>
+                                    {t('common:pairModal.marginInline', {
+                                      margin: formatSignedMarginBps(marginBps, locale),
+                                    })}
+                                  </span>
+                                </>
+                              );
+                            })()}
                           </div>
 
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/60 pt-2">

@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+import type { TimeDisplayFormat } from '../i18n/format.js';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { ACCENT_PRESETS, type UiDensityMode } from '../theme/tokens.js';
@@ -14,15 +15,17 @@ export function AppearanceControls({ locale, onChangeLocale }: AppearanceControl
   const accentPreset = useAppStore((s) => s.accentPreset);
   const customAccentHex = useAppStore((s) => s.customAccentHex);
   const density = useAppStore((s) => s.density);
+  const timeFormat = useAppStore((s) => s.timeFormat);
   const setAccentPreset = useAppStore((s) => s.setAccentPreset);
   const setCustomAccentHex = useAppStore((s) => s.setCustomAccentHex);
   const setDensity = useAppStore((s) => s.setDensity);
+  const setTimeFormat = useAppStore((s) => s.setTimeFormat);
   const resetAppearancePreferences = useAppStore((s) => s.resetAppearancePreferences);
 
   return (
     <PanelCard title={t('appearance.sectionTitle')} testId="appearance-controls-panel">
       <div className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 sm:grid-cols-3">
           <div>
             <label
               htmlFor="settings-language-select"
@@ -79,6 +82,39 @@ export function AppearanceControls({ locale, onChangeLocale }: AppearanceControl
                   );
                 },
               )}
+            </div>
+          </div>
+
+          <div>
+            <span className="block text-xs font-medium text-[var(--text-secondary)]">
+              {t('appearance.timeFormatLabel')}
+            </span>
+            <div
+              role="group"
+              aria-label={t('appearance.timeFormatLabel')}
+              className="mt-1 grid grid-cols-2 gap-1.5"
+            >
+              {(['24h', '12h'] as const satisfies readonly TimeDisplayFormat[]).map((mode) => {
+                const active = timeFormat === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    data-testid={`appearance-time-format-${mode}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setTimeFormat(mode);
+                    }}
+                    className={`rounded-lg border px-2.5 py-2 text-xs font-semibold transition ${
+                      active
+                        ? 'at-accent-btn border-transparent'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-workspace)] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
+                    }`}
+                  >
+                    {t(`appearance.timeFormats.${mode}`)}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

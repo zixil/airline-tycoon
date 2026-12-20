@@ -6,6 +6,7 @@ import {
   asRotationId,
   asServiceId,
   asThroughServiceId,
+  ceilToFiveMinutes,
   compareCodepoint,
   computeMaxExtraFlightMinutes,
   floorDiv,
@@ -30,6 +31,7 @@ import {
   type RouteThroughServiceView,
 } from '@airline-tycoon/shared';
 import type { TFunction } from 'i18next';
+import { formatClockTimeOfDay, type TimeDisplayFormat } from '../i18n/format.js';
 import type { LegDispatchTelemetry } from './aircraftPhysicsUi.js';
 import {
   MAX_THROUGH_DETOUR_DENOMINATOR,
@@ -250,6 +252,10 @@ export interface ComputedFlightLineLeg {
   readonly distanceMeters: number;
   /** Minimum cruise block time without stretched arrival padding. */
   readonly minBlockMinutes: number;
+  /** Minimum 5-minute-grid scheduled block time (`ceilToFiveMinutes(minBlockMinutes)`). */
+  readonly minScheduledBlockMinutes: number;
+  /** Minimum extra flight minutes needed to snap `minBlockMinutes` onto the 5-minute grid (`0..4`). */
+  readonly minExtraFlightMinutes: number;
   /** Stretched arrival padding in [0, maxExtraFlightMinutes]. */
   readonly extraFlightMinutes: number;
   /** Upper bound for stretched arrival padding on this leg. */
@@ -304,6 +310,17 @@ export interface ComputedFlightLineTimingSummary {
   readonly hasPhysicalIssues: boolean;
 }
 
+export function getScheduledMinTurnaroundMinutes(
+  aircraftType: Pick<AircraftTypeFixture, 'turnaroundMinutes'> | null | undefined,
+): number {
+  return ceilToFiveMinutes(aircraftType?.turnaroundMinutes ?? 45);
+}
+
+export function getScheduledMinExtraFlightMinutes(rawMinBlockMinutes: number): number {
+  const safeMin = Math.max(1, Math.trunc(rawMinBlockMinutes));
+  return ceilToFiveMinutes(safeMin) - safeMin;
+}
+
 export function computeFlightLineTimings(params: {
   readonly stopAirportIds: readonly AirportId[];
   readonly aircraftType: AircraftTypeFixture | null;
@@ -317,9 +334,20 @@ export function computeFlightLineTimings(params: {
   readonly existingServices: readonly RouteServiceView[];
   readonly legOverrides?: Readonly<Record<number, FlightLineLegDraftOverride>>;
   readonly cabinConfig?: AircraftCabinConfig | undefined;
+  /** When true, rounds player-scheduled leg block times, min turnarounds, and departure onto the 5-minute grid. */
+  readonly snapToFiveMinuteGrid?: boolean | undefined;
 }): ComputedFlightLineTimingSummary {
-  const minTurn = params.aircraftType?.turnaroundMinutes ?? 45;
-  const specs = expandSymmetricStopChain(params.stopAirportIds, params.legDwellMinutes, minTurn);
+  const snap = params.snapToFiveMinuteGrid === true;
+  const rawMinTurn = params.aircraftType?.turnaroundMinutes ?? 45;
+  const minTurn = snap ? ceilToFiveMinutes(rawMinTurn) : rawMinTurn;
+  const effectiveDepartureMinute = snap
+    ? ceilToFiveMinutes(floorMod(Math.trunc(params.departureMinute), MINUTES_PER_DAY)) %
+      MINUTES_PER_DAY
+    : params.departureMinute;
+  const normalizedDwells = snap
+    ? params.legDwellMinutes.map((d) => Math.max(minTurn, ceilToFiveMinutes(Math.trunc(d))))
+    : params.legDwellMinutes;
+  const specs = expandSymmetricStopChain(params.stopAirportIds, normalizedDwells, minTurn);
   const serviceById = new Map<string, RouteServiceView>();
   for (const svc of params.existingServices) {
     serviceById.set(svc.id, svc);
@@ -339,9 +367,16 @@ export function computeFlightLineTimings(params: {
     const dest = params.airportById.get(spec.destinationId);
     const dist = origin && dest ? estimateDistanceMeters(origin, dest) : 1_000_000;
     const minBlock = estimateBlockMinutes(dist, params.aircraftType?.cruiseKmh ?? 820);
+    const minScheduledBlockMinutes = ceilToFiveMinutes(minBlock);
+    const minExtraFlightMinutes = minScheduledBlockMinutes - minBlock;
     const maxExtra = computeMaxExtraFlightMinutes(minBlock);
     const rawExtra = params.legExtraFlightMinutes?.[spec.legIndex] ?? 0;
-    const extraFlightMinutes = Math.max(0, Math.min(maxExtra, Math.trunc(rawExtra)));
+    const extraFlightMinutes = snap
+      ? Math.max(
+          minExtraFlightMinutes,
+          Math.min(maxExtra, ceilToFiveMinutes(minBlock + Math.max(0, Math.trunc(rawExtra))) - minBlock),
+        )
+      : Math.max(0, Math.min(maxExtra, Math.trunc(rawExtra)));
     const block = minBlock + extraFlightMinutes;
     const refFareCents = estimateReferenceFareCents(dist);
     const serviceId = asServiceId(params.legServiceIds[spec.legIndex] ?? `SVC_${spec.legId}`);
@@ -381,8 +416,8 @@ export function computeFlightLineTimings(params: {
 
     const depOffsetMinutes = cursor;
     const arrOffsetMinutes = cursor + block;
-    const depRefTotalMin = params.departureMinute + depOffsetMinutes;
-    const arrRefTotalMin = params.departureMinute + arrOffsetMinutes;
+    const depRefTotalMin = effectiveDepartureMinute + depOffsetMinutes;
+    const arrRefTotalMin = effectiveDepartureMinute + arrOffsetMinutes;
 
     const depUtcTotalMin = depRefTotalMin - refOffset;
     const arrUtcTotalMin = arrRefTotalMin - refOffset;
@@ -427,6 +462,8 @@ export function computeFlightLineTimings(params: {
       destinationUtcOffsetMinutes,
       distanceMeters: dist,
       minBlockMinutes: minBlock,
+      minScheduledBlockMinutes,
+      minExtraFlightMinutes,
       extraFlightMinutes,
       maxExtraFlightMinutes: maxExtra,
       blockMinutes: block,
@@ -507,6 +544,7 @@ export function applyFlightLineLegDepEdit(params: {
   readonly legs: readonly ComputedFlightLineLeg[];
   readonly minTurnaroundMinutes: number;
   readonly cascadeDwells: boolean;
+  readonly snapToFiveMinuteGrid?: boolean | undefined;
 }): {
   readonly departureMinute: number;
   readonly legDwellMinutes: readonly number[];
@@ -522,8 +560,15 @@ export function applyFlightLineLegDepEdit(params: {
     legs,
     minTurnaroundMinutes,
     cascadeDwells,
+    snapToFiveMinuteGrid = false,
   } = params;
-  const safeTarget = floorMod(Math.trunc(targetMinuteOfDay), MINUTES_PER_DAY);
+  const rawTarget = floorMod(Math.trunc(targetMinuteOfDay), MINUTES_PER_DAY);
+  const safeTarget = snapToFiveMinuteGrid
+    ? ceilToFiveMinutes(rawTarget) % MINUTES_PER_DAY
+    : rawTarget;
+  const effectiveMinTurn = snapToFiveMinuteGrid
+    ? ceilToFiveMinutes(minTurnaroundMinutes)
+    : minTurnaroundMinutes;
   const nextDwells = [...legDwellMinutes];
 
   if (legIndex === 0) {
@@ -531,6 +576,9 @@ export function applyFlightLineLegDepEdit(params: {
     if (inputTimeMode === 'airport_local' && timeReference === 'utc') {
       // Origin of Leg 1 is baseId, so base local -> UTC = target - baseUtcOffsetMinutes
       nextDeparture = floorMod(safeTarget - baseUtcOffsetMinutes, MINUTES_PER_DAY);
+    }
+    if (snapToFiveMinuteGrid) {
+      nextDeparture = ceilToFiveMinutes(nextDeparture) % MINUTES_PER_DAY;
     }
     return {
       departureMinute: nextDeparture,
@@ -547,16 +595,19 @@ export function applyFlightLineLegDepEdit(params: {
   const currentDepMin =
     inputTimeMode === 'airport_local' ? leg.depLocalMinuteOfDay : leg.depRefMinuteOfDay;
   const signedDelta = computeSignedMinuteDelta(currentDepMin, safeTarget);
-  const prevDwell = nextDwells[prevIdx] ?? minTurnaroundMinutes;
-  const clampedDwell = Math.max(minTurnaroundMinutes, Math.min(2880, prevDwell + signedDelta));
+  const prevDwell = nextDwells[prevIdx] ?? effectiveMinTurn;
+  const candidateDwell = prevDwell + signedDelta;
+  const snappedDwell = snapToFiveMinuteGrid ? ceilToFiveMinutes(candidateDwell) : candidateDwell;
+  const clampedDwell = Math.max(effectiveMinTurn, Math.min(2880, snappedDwell));
   const actualDelta = clampedDwell - prevDwell;
   nextDwells[prevIdx] = clampedDwell;
 
   if (!cascadeDwells && legIndex < nextDwells.length && actualDelta !== 0) {
-    const curLegDwell = nextDwells[legIndex] ?? minTurnaroundMinutes;
+    const curLegDwell = nextDwells[legIndex] ?? effectiveMinTurn;
+    const absorbed = curLegDwell - actualDelta;
     nextDwells[legIndex] = Math.max(
-      minTurnaroundMinutes,
-      Math.min(2880, curLegDwell - actualDelta),
+      effectiveMinTurn,
+      Math.min(2880, snapToFiveMinuteGrid ? ceilToFiveMinutes(absorbed) : absorbed),
     );
   }
 
@@ -568,7 +619,7 @@ export function applyFlightLineLegDepEdit(params: {
 
 /**
  * Applies an independent per-leg `Arr` edit:
- * - Adjusts `legExtraFlightMinutes[legIndex]` clamped to `[0, leg.maxExtraFlightMinutes]`.
+ * - Adjusts `legExtraFlightMinutes[legIndex]` clamped to `[minExtra, leg.maxExtraFlightMinutes]`.
  * - When `cascadeDwells` is ON, downstream legs shift with the new arrival time.
  * - When `cascadeDwells` is OFF, `legDwellMinutes[legIndex]` absorbs `-actualDelta` where `>= minTurnaroundMinutes`.
  */
@@ -581,6 +632,7 @@ export function applyFlightLineLegArrEdit(params: {
   readonly legs: readonly ComputedFlightLineLeg[];
   readonly minTurnaroundMinutes: number;
   readonly cascadeDwells: boolean;
+  readonly snapToFiveMinuteGrid?: boolean | undefined;
 }): {
   readonly legExtraFlightMinutes: readonly number[];
   readonly legDwellMinutes: readonly number[];
@@ -594,32 +646,48 @@ export function applyFlightLineLegArrEdit(params: {
     legs,
     minTurnaroundMinutes,
     cascadeDwells,
+    snapToFiveMinuteGrid = false,
   } = params;
+  const effectiveMinTurn = snapToFiveMinuteGrid
+    ? ceilToFiveMinutes(minTurnaroundMinutes)
+    : minTurnaroundMinutes;
   const leg = legs[legIndex];
   const nextExtras = Array.from({ length: legs.length }, (_, i) => legExtraFlightMinutes[i] ?? 0);
   const nextDwells = Array.from(
     { length: legs.length },
-    (_, i) => legDwellMinutes[i] ?? minTurnaroundMinutes,
+    (_, i) => legDwellMinutes[i] ?? effectiveMinTurn,
   );
   if (!leg) {
     return { legExtraFlightMinutes: nextExtras, legDwellMinutes: nextDwells };
   }
 
-  const safeTarget = floorMod(Math.trunc(targetMinuteOfDay), MINUTES_PER_DAY);
+  const rawTarget = floorMod(Math.trunc(targetMinuteOfDay), MINUTES_PER_DAY);
+  const safeTarget = snapToFiveMinuteGrid
+    ? ceilToFiveMinutes(rawTarget) % MINUTES_PER_DAY
+    : rawTarget;
   const currentArrMin =
     inputTimeMode === 'airport_local' ? leg.arrLocalMinuteOfDay : leg.arrRefMinuteOfDay;
   const signedDelta = computeSignedMinuteDelta(currentArrMin, safeTarget);
 
   const prevExtra = leg.extraFlightMinutes;
-  const nextExtra = Math.max(0, Math.min(leg.maxExtraFlightMinutes, prevExtra + signedDelta));
+  const minAllowedExtra = snapToFiveMinuteGrid ? leg.minExtraFlightMinutes : 0;
+  const rawNextExtra = prevExtra + signedDelta;
+  const snappedNextExtra = snapToFiveMinuteGrid
+    ? ceilToFiveMinutes(leg.minBlockMinutes + Math.max(0, rawNextExtra)) - leg.minBlockMinutes
+    : rawNextExtra;
+  const nextExtra = Math.max(
+    minAllowedExtra,
+    Math.min(leg.maxExtraFlightMinutes, snappedNextExtra),
+  );
   const actualDelta = nextExtra - prevExtra;
   nextExtras[legIndex] = nextExtra;
 
   if (!cascadeDwells && actualDelta !== 0) {
-    const curDwell = nextDwells[legIndex] ?? minTurnaroundMinutes;
+    const curDwell = nextDwells[legIndex] ?? effectiveMinTurn;
+    const absorbed = curDwell - actualDelta;
     nextDwells[legIndex] = Math.max(
-      minTurnaroundMinutes,
-      Math.min(2880, curDwell - actualDelta),
+      effectiveMinTurn,
+      Math.min(2880, snapToFiveMinuteGrid ? ceilToFiveMinutes(absorbed) : absorbed),
     );
   }
 
@@ -1964,6 +2032,39 @@ export function formatUtcOffsetLabel(offsetMinutes: number): string {
   const hh = Math.floor(abs / 60);
   const mm = abs % 60;
   return `UTC${sign}${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+/**
+ * Formats the concise single-line subtitle under a Flight Line leg `Dep` or `Arr` time input.
+ * Never repeats the input's own clock value:
+ * - `airport_local` edit mode: `<IATA> UTC±HH:MM`, appending ` · <RefAxis> <RefTime>` only when
+ *   the airport's UTC offset differs from the active Reference Axis offset.
+ * - `reference` edit mode: `<IATA> <AirportLocalTime> (UTC±HH:MM)` when offsets differ,
+ *   or `<IATA> UTC±HH:MM` when identical.
+ */
+export function formatFlightLineLegTimeSubtitle(params: {
+  readonly airportIata: string;
+  readonly airportUtcOffsetMinutes: number;
+  readonly localMinuteOfDay: number;
+  readonly localDayOffset: number;
+  readonly refAxisShortLabel: string;
+  readonly refUtcOffsetMinutes: number;
+  readonly refMinuteOfDay: number;
+  readonly refDayOffset: number;
+  readonly inputTimeMode: FlightLineInputTimeMode;
+  readonly timeFormat: TimeDisplayFormat;
+}): string {
+  const offsetLabel = formatUtcOffsetLabel(params.airportUtcOffsetMinutes);
+  const differsFromRef = params.airportUtcOffsetMinutes !== params.refUtcOffsetMinutes;
+  if (!differsFromRef) {
+    return `${params.airportIata} ${offsetLabel}`;
+  }
+  if (params.inputTimeMode === 'airport_local') {
+    const refClock = `${formatClockTimeOfDay(params.refMinuteOfDay, params.timeFormat)}${formatDayOffsetBadge(params.refDayOffset)}`;
+    return `${params.airportIata} ${offsetLabel} · ${params.refAxisShortLabel} ${refClock}`;
+  }
+  const localClock = `${formatClockTimeOfDay(params.localMinuteOfDay, params.timeFormat)}${formatDayOffsetBadge(params.localDayOffset)}`;
+  return `${params.airportIata} ${localClock} (${offsetLabel})`;
 }
 
 export function toFlightLineTemplate(view: FlightLineView): FlightLineTemplate {

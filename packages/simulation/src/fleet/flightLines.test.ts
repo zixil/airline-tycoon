@@ -538,11 +538,12 @@ describe('Flight Line commands, canonicalization, invariants, and isolation (ADR
   });
 
   it('P1-1.6c: validates extraFlightMinutes bounds, omits zero values from canonical JSON, extends occurrences, and keeps fuel burn unchanged', () => {
-    // 1. Verify computeMaxExtraFlightMinutes formula bounds across short, medium, and ultra-long legs
-    expect(computeMaxExtraFlightMinutes(30)).toBe(25); // round(5.4)+15=20 -> clamped to 25
-    expect(computeMaxExtraFlightMinutes(60)).toBe(26); // round(10.8)+15=26
-    expect(computeMaxExtraFlightMinutes(100)).toBe(33); // round(18)+15=33
-    expect(computeMaxExtraFlightMinutes(600)).toBe(120); // round(108)+15=123 -> capped at 120
+    // 1. Verify computeMaxExtraFlightMinutes formula bounds (aligned up to 5-minute grid) across short, medium, and ultra-long legs
+    expect(computeMaxExtraFlightMinutes(30)).toBe(25); // ceil5(30+25)-30 = 25
+    expect(computeMaxExtraFlightMinutes(60)).toBe(30); // ceil5(60+26)-60 = 30
+    expect(computeMaxExtraFlightMinutes(100)).toBe(35); // ceil5(100+33)-100 = 35
+    expect(computeMaxExtraFlightMinutes(600)).toBe(120); // ceil5(600+120)-600 = 120
+    expect(computeMaxExtraFlightMinutes(597)).toBe(123); // ceil5(597+120)-597 = 123 (<= 124 cap)
 
     const initial = makeWorld();
     const baseDist = catalog.getPairDistanceMeters(asAirportId('APT_BASE'), asAirportId('APT_MID'));

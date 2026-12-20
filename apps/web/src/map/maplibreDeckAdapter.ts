@@ -82,6 +82,7 @@ const ROUTE_LAYER_IDS = {
   rivalOrdinary: 'route-pairs-rival-ordinary',
   partner: 'route-pairs-partner',
   rivalHighlighted: 'route-pairs-rival-highlighted',
+  ownQueuedUnassigned: 'route-pairs-own-queued-unassigned',
   ownUnassigned: 'route-pairs-own-unassigned',
   ownQueued: 'route-pairs-own-queued',
   ownCommitted: 'route-pairs-own-committed',
@@ -230,8 +231,29 @@ interface ScreenPoint2D {
   readonly y: number;
 }
 
-function projectToScreen(map: MapLibreMapType, lon: number, lat: number): ScreenPoint2D {
-  const raw = map.project([lon, lat]) as unknown as { readonly x?: unknown; readonly y?: unknown };
+function normalizeLongitudeDeg(lon: number): number {
+  return ((((lon + 180) % 360) + 360) % 360) - 180;
+}
+
+function wrapLongitudeNear(lon: number, referenceLon: number): number {
+  return lon + Math.round((referenceLon - lon) / 360) * 360;
+}
+
+function projectToScreen(
+  map: MapLibreMapType,
+  lon: number,
+  lat: number,
+  referenceLon?: number,
+): ScreenPoint2D {
+  const wraps =
+    typeof map.getRenderWorldCopies === 'function' ? map.getRenderWorldCopies() : false;
+  const effectiveLon = wraps
+    ? wrapLongitudeNear(lon, referenceLon ?? map.getCenter().lng)
+    : lon;
+  const raw = map.project([effectiveLon, lat]) as unknown as {
+    readonly x?: unknown;
+    readonly y?: unknown;
+  };
   return {
     x: typeof raw.x === 'number' ? raw.x : 0,
     y: typeof raw.y === 'number' ? raw.y : 0,
@@ -244,9 +266,14 @@ function computeScreenHeadingFromMap(
   lat: number,
   trueBearingDeg: number,
 ): number {
-  const p0 = projectToScreen(map, lon, lat);
+  const centerLng = map.getCenter().lng;
+  const wraps =
+    typeof map.getRenderWorldCopies === 'function' ? map.getRenderWorldCopies() : false;
+  const baseLon = wraps ? wrapLongitudeNear(lon, centerLng) : lon;
+  const p0 = projectToScreen(map, baseLon, lat, baseLon);
   const ahead = stepGeoPointAlongBearing({ lon, lat }, trueBearingDeg, 0.25);
-  const p1 = projectToScreen(map, ahead.lon, ahead.lat);
+  const aheadLon = wraps ? wrapLongitudeNear(ahead.lon, baseLon) : ahead.lon;
+  const p1 = projectToScreen(map, aheadLon, ahead.lat, aheadLon);
   const dx = p1.x - p0.x;
   const dy = p1.y - p0.y;
   if (Math.hypot(dx, dy) < 1e-4) {
@@ -543,6 +570,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       ...(initialProps.baseAirportIds !== undefined
         ? { baseAirportIds: initialProps.baseAirportIds }
         : {}),
+      ...(initialProps.plannedBaseAirportIds !== undefined
+        ? { plannedBaseAirportIds: initialProps.plannedBaseAirportIds }
+        : {}),
       activeRouteEndpointIds: this.cachedActiveRouteEndpointIds,
       selectedAirportId: initialProps.selectedAirportId ?? null,
       hoveredAirportId: this.hoveredAirportId,
@@ -627,6 +657,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       prevProps.locale !== nextProps.locale ||
       prevProps.labelMode !== nextProps.labelMode ||
       prevProps.baseAirportIds !== nextProps.baseAirportIds ||
+      prevProps.plannedBaseAirportIds !== nextProps.plannedBaseAirportIds ||
       prevProps.iconOrientationMode !== nextProps.iconOrientationMode ||
       prevProps.selectedAirportId !== nextProps.selectedAirportId ||
       prevProps.accentColorHex !== nextProps.accentColorHex;
@@ -760,12 +791,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const pitch = this.map.getPitch();
     const safeLat =
       mode === 'mercator' ? Math.max(-84.5, Math.min(84.5, center.lat)) : center.lat;
+    const safeLng = normalizeLongitudeDeg(center.lng);
     const allowWorldCopies = this.props?.singleWorldMercator ? mode === 'globe' : true;
     this.map.setRenderWorldCopies(allowWorldCopies);
     this.map.setProjection({ type: mode });
     this.appliedProjection = mode;
     this.map.jumpTo({
-      center: [center.lng, safeLat],
+      center: [safeLng, safeLat],
       zoom,
       bearing,
       pitch,
@@ -910,8 +942,15 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         ) {
           continue;
         }
-        const pa = projectToScreen(this.map, a[0], a[1]);
-        const pb = projectToScreen(this.map, b[0], b[1]);
+        const centerLng = this.map.getCenter().lng;
+        const wraps =
+          typeof this.map.getRenderWorldCopies === 'function'
+            ? this.map.getRenderWorldCopies()
+            : false;
+        const aLon = wraps ? wrapLongitudeNear(a[0], centerLng) : a[0];
+        const bLon = wraps ? wrapLongitudeNear(b[0], aLon) : b[0];
+        const pa = projectToScreen(this.map, aLon, a[1], aLon);
+        const pb = projectToScreen(this.map, bLon, b[1], bLon);
         const d = pointToSegmentDistancePx(px, py, pa.x, pa.y, pb.x, pb.y);
         if (d < minDist) {
           minDist = d;
@@ -1021,6 +1060,12 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       workerUrl: this.workerUrl,
       styleLoaded: this.styleLoaded,
       projection: this.projection,
+      renderWorldCopies:
+        this.map && typeof this.map.getRenderWorldCopies === 'function'
+          ? this.map.getRenderWorldCopies()
+          : this.props?.singleWorldMercator
+            ? this.projection === 'globe'
+            : true,
       interleaved: true,
       webglAntialiasActual: this.webglAntialiasActual,
       webglRenderer: this.webglRenderer,
@@ -1106,8 +1151,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
 
   private computeAirportsSourceKey(props: MapRendererProps): string {
     const baseKey = props.baseAirportIds ? [...props.baseAirportIds].sort().join(',') : '';
+    const plannedBaseKey = props.plannedBaseAirportIds
+      ? [...props.plannedBaseAirportIds].sort().join(',')
+      : '';
     const routeEndKey = [...this.cachedActiveRouteEndpointIds].sort().join(',');
-    return `${String(this.airportsRefVersion)}|${String(props.airports.length)}|${baseKey}|${routeEndKey}|${props.selectedAirportId ?? ''}|${this.hoveredAirportId ?? ''}`;
+    return `${String(this.airportsRefVersion)}|${String(props.airports.length)}|${baseKey}|${plannedBaseKey}|${routeEndKey}|${props.selectedAirportId ?? ''}|${this.hoveredAirportId ?? ''}`;
   }
 
   private resolveSelectedCountryIso2(props: MapRendererProps): string | null {
@@ -1154,6 +1202,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           dotMinZoomByAirportId: this.cachedDotMinZooms,
           ...(this.props.baseAirportIds !== undefined
             ? { baseAirportIds: this.props.baseAirportIds }
+            : {}),
+          ...(this.props.plannedBaseAirportIds !== undefined
+            ? { plannedBaseAirportIds: this.props.plannedBaseAirportIds }
             : {}),
           activeRouteEndpointIds: this.cachedActiveRouteEndpointIds,
           selectedAirportId: this.props.selectedAirportId ?? null,
@@ -1246,6 +1297,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     const partitioned = this.cachedPartitionedRef;
     const hasDashedOrDotted =
       partitioned.ownQueued.length > 0 ||
+      partitioned.ownQueuedUnassigned.length > 0 ||
       partitioned.draftPreview.length > 0 ||
       partitioned.selected.some((p) => p.lineStyle === 'dashed');
     if (!hasDashedOrDotted) {
@@ -1264,6 +1316,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     for (const layer of this.cachedRouteLayers) {
       if (
         layer.id === ROUTE_LAYER_IDS.ownQueued ||
+        layer.id === ROUTE_LAYER_IDS.ownQueuedUnassigned ||
         layer.id === ROUTE_LAYER_IDS.draftPreview ||
         (layer.id === ROUTE_LAYER_IDS.selected &&
           partitioned.selected.some((p) => p.lineStyle === 'dashed'))
@@ -1271,9 +1324,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         const pairs =
           layer.id === ROUTE_LAYER_IDS.ownQueued
             ? partitioned.ownQueued
-            : layer.id === ROUTE_LAYER_IDS.draftPreview
-              ? partitioned.draftPreview
-              : partitioned.selected;
+            : layer.id === ROUTE_LAYER_IDS.ownQueuedUnassigned
+              ? partitioned.ownQueuedUnassigned
+              : layer.id === ROUTE_LAYER_IDS.draftPreview
+                ? partitioned.draftPreview
+                : partitioned.selected;
         const segs = this.buildSegmentsForPairs(
           pairs,
           catalogId,
@@ -1282,8 +1337,18 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           nextZoomBucket,
         );
         const pickable = layer.id !== ROUTE_LAYER_IDS.draftPreview;
-        const widthMinPixels = layer.id === ROUTE_LAYER_IDS.selected ? 3 : 2;
-        const widthMaxPixels = layer.id === ROUTE_LAYER_IDS.selected ? 5 : 4;
+        const widthMinPixels =
+          layer.id === ROUTE_LAYER_IDS.selected
+            ? 3
+            : layer.id === ROUTE_LAYER_IDS.ownQueuedUnassigned
+              ? 1.5
+              : 2;
+        const widthMaxPixels =
+          layer.id === ROUTE_LAYER_IDS.selected
+            ? 5
+            : layer.id === ROUTE_LAYER_IDS.ownQueuedUnassigned
+              ? 3.5
+              : 4;
         updatedLayers.push(
           new PathLayer<PrecomputedRouteSegment>({
             id: layer.id,
@@ -1381,6 +1446,13 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           pickable: true,
           widthMinPixels: 1.8,
           widthMaxPixels: 3,
+        },
+        {
+          id: ROUTE_LAYER_IDS.ownQueuedUnassigned,
+          pairs: partitioned.ownQueuedUnassigned,
+          pickable: true,
+          widthMinPixels: 1.5,
+          widthMaxPixels: 3.5,
         },
         {
           id: ROUTE_LAYER_IDS.ownUnassigned,
@@ -1689,6 +1761,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         hoveredAirportId: this.hoveredAirportId,
         ...(this.props.baseAirportIds !== undefined
           ? { baseAirportIds: this.props.baseAirportIds }
+          : {}),
+        ...(this.props.plannedBaseAirportIds !== undefined
+          ? { plannedBaseAirportIds: this.props.plannedBaseAirportIds }
           : {}),
         accentColorRgba: [accR, accG, accB, 255],
         project: (lon, lat) =>
