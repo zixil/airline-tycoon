@@ -36,6 +36,7 @@ import {
   getAirportSummary,
   getFleet,
   getJob,
+  getLastWeekReplay,
   getPlanProjection,
   getReports,
   getRoutePairDetail,
@@ -85,6 +86,8 @@ export const queryKeys = {
   planProjection: (worldId: WorldId, version: number, queueRevision: number) =>
     ['world', worldId, version, 'planProjection', queueRevision] as const,
   reports: (worldId: WorldId, version: number) => ['world', worldId, version, 'reports'] as const,
+  lastWeekReplay: (worldId: WorldId, version: number) =>
+    ['world', worldId, version, 'lastWeekReplay'] as const,
   job: (worldId: WorldId, jobId: JobId) => ['world', worldId, 'job', jobId] as const,
 };
 
@@ -501,6 +504,25 @@ export function useReportsQuery(worldId: WorldId | null, version: number | undef
       return getReports(worldId);
     },
     enabled: worldId !== null && version !== undefined,
+    staleTime: VERSIONED_READ_STALE_TIME_MS,
+  });
+}
+
+export function useLastWeekReplayQuery(
+  worldId: WorldId | null,
+  version: number | undefined,
+  enabled = true,
+) {
+  const safeVersion = version ?? 0;
+  return useQuery({
+    queryKey: worldId
+      ? queryKeys.lastWeekReplay(worldId, safeVersion)
+      : ['world', 'none', 0, 'lastWeekReplay'],
+    queryFn: () => {
+      if (!worldId) throw new Error('No world selected');
+      return getLastWeekReplay(worldId);
+    },
+    enabled: enabled && worldId !== null && version !== undefined,
     staleTime: VERSIONED_READ_STALE_TIME_MS,
   });
 }

@@ -13,6 +13,9 @@ import {
   type MultiAirportCityIndex,
 } from './airportLabels.js';
 import {
+  buildGeodesicRangeRingSegments,
+} from './feasibilityOverlay.js';
+import {
   buildGreatCircleArcSegments,
   geoToUnitVec3,
   interpolateFlightAtTime,
@@ -327,6 +330,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private cachedLabelKey = '';
   private cachedLabels: readonly LabelDatum[] = [];
   private cachedLabelLayer: TextLayer<LabelDatum> | null = null;
+  private cachedFeasibilityRingKey = '';
+  private cachedFeasibilityRingLayer: PathLayer<PrecomputedRouteSegment> | null = null;
 
   private instanceId = 0;
   private suspended = false;
@@ -473,6 +478,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     if (nextHovered !== this.hoveredAirportId) {
       this.hoveredAirportId = nextHovered;
       this.map.getCanvas().style.cursor = nextHovered ? 'pointer' : '';
+      this.props?.onHoverAirport?.(nextHovered);
       this.syncAirportGeoJsonSourceIfNeeded();
       this.syncOverlayLayers();
     }
@@ -484,6 +490,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
     if (this.hoveredAirportId !== null) {
       this.hoveredAirportId = null;
+      this.props?.onHoverAirport?.(null);
       if (this.map) {
         this.map.getCanvas().style.cursor = '';
       }
@@ -578,6 +585,12 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       hoveredAirportId: this.hoveredAirportId,
       selectedCountryIso2: this.cachedHighlightedCountryIso2,
       accentColorHex: this.cachedAccentHex,
+      ...(initialProps.feasibilityOverlay !== undefined
+        ? {
+            feasibilityStatusByAirportId:
+              initialProps.feasibilityOverlay?.statusByAirportId ?? null,
+          }
+        : {}),
     });
     const cam = initialProps.initialCamera ?? {
       centerLon: 15,
@@ -660,7 +673,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       prevProps.plannedBaseAirportIds !== nextProps.plannedBaseAirportIds ||
       prevProps.iconOrientationMode !== nextProps.iconOrientationMode ||
       prevProps.selectedAirportId !== nextProps.selectedAirportId ||
-      prevProps.accentColorHex !== nextProps.accentColorHex;
+      prevProps.accentColorHex !== nextProps.accentColorHex ||
+      prevProps.feasibilityOverlay !== nextProps.feasibilityOverlay;
 
     this.props = nextProps;
     this.projection = nextProps.projection;
@@ -686,6 +700,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         }
         if (this.hoveredAirportId !== null) {
           this.hoveredAirportId = null;
+          this.props.onHoverAirport?.(null);
           this.map.getCanvas().style.cursor = '';
           this.dirtyWhileSuspended = true;
         }
@@ -1155,7 +1170,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       ? [...props.plannedBaseAirportIds].sort().join(',')
       : '';
     const routeEndKey = [...this.cachedActiveRouteEndpointIds].sort().join(',');
-    return `${String(this.airportsRefVersion)}|${String(props.airports.length)}|${baseKey}|${plannedBaseKey}|${routeEndKey}|${props.selectedAirportId ?? ''}|${this.hoveredAirportId ?? ''}`;
+    const feasibilityKey = props.feasibilityOverlay?.key ?? '';
+    return `${String(this.airportsRefVersion)}|${String(props.airports.length)}|${baseKey}|${plannedBaseKey}|${routeEndKey}|${props.selectedAirportId ?? ''}|${this.hoveredAirportId ?? ''}|${feasibilityKey}`;
   }
 
   private resolveSelectedCountryIso2(props: MapRendererProps): string | null {
@@ -1209,6 +1225,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           activeRouteEndpointIds: this.cachedActiveRouteEndpointIds,
           selectedAirportId: this.props.selectedAirportId ?? null,
           hoveredAirportId: this.hoveredAirportId,
+          feasibilityStatusByAirportId: this.props.feasibilityOverlay?.statusByAirportId ?? null,
         }),
       );
     }
@@ -1246,6 +1263,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     projection: MapProjectionMode,
     isDense: boolean,
     zoom: number,
+    recordForPicking = true,
   ): PrecomputedRouteSegment[] {
     const out: PrecomputedRouteSegment[] = [];
     for (const pair of pairs) {
@@ -1265,7 +1283,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
         pair.colorRgba[2],
         pair.colorRgba[3],
       ];
-      const pairSegs: PrecomputedRouteSegment[] = [];
+      const pairSegs: PrecomputedRouteSegment[] | null = recordForPicking ? [] : null;
       for (let i = 0; i < parts.length; i += 1) {
         const part = parts[i];
         if (!part || part.length < 2) continue;
@@ -1281,9 +1299,11 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           width: pair.widthPx,
         };
         out.push(seg);
-        pairSegs.push(seg);
+        if (pairSegs) {
+          pairSegs.push(seg);
+        }
       }
-      if (pairSegs.length > 0) {
+      if (pairSegs && pairSegs.length > 0) {
         this.cachedRouteSegmentsByPairKey.set(pair.pairKey, pairSegs);
       }
     }
@@ -1500,6 +1520,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
           projection,
           isDense,
           dashZoomBucket,
+          spec.pickable,
         );
         if (segs.length === 0) continue;
         for (const s of segs) {
@@ -1843,9 +1864,93 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       },
     });
 
+    const overlayData = this.props.feasibilityOverlay ?? null;
+    if (!overlayData) {
+      if (this.cachedFeasibilityRingKey !== '') {
+        this.cachedFeasibilityRingKey = '';
+        this.cachedFeasibilityRingLayer = null;
+      }
+    } else {
+      const ringZoomBucket = quantizeDashZoomBucket(zoom);
+      const ringSig = `${overlayData.key}|${this.projection}|${String(ringZoomBucket)}`;
+      if (this.cachedFeasibilityRingKey !== ringSig) {
+        this.cachedFeasibilityRingKey = ringSig;
+        const ringSegments: PrecomputedRouteSegment[] = [];
+        const fullRingParts = buildGeodesicRangeRingSegments(
+          overlayData.referenceBase,
+          overlayData.fullCabinRangeMeters,
+          { projection: this.projection, steps: 128, altitudeMeters: 6_000 },
+        );
+        const fullColor: [number, number, number, number] =
+          overlayData.payloadMode === 'full_cabin' ? [52, 211, 153, 220] : [52, 211, 153, 155];
+        const fullWidth = overlayData.payloadMode === 'full_cabin' ? 2.2 : 1.6;
+        for (let i = 0; i < fullRingParts.length; i += 1) {
+          const part = fullRingParts[i];
+          if (!part || part.length < 2) continue;
+          ringSegments.push({
+            id: `feas-full-ring#${String(i)}`,
+            path: part,
+            color: fullColor,
+            width: fullWidth,
+          });
+        }
+        if (overlayData.maxFuelRangeMeters > overlayData.fullCabinRangeMeters + 25_000) {
+          const outerRawParts = buildGeodesicRangeRingSegments(
+            overlayData.referenceBase,
+            overlayData.maxFuelRangeMeters,
+            { projection: this.projection, steps: 128, altitudeMeters: 6_000 },
+          );
+          const outerDashed = buildUniformDashedPolylines(outerRawParts, {
+            projection: this.projection,
+            zoom: ringZoomBucket,
+            dashPx: 8,
+            gapPx: 6,
+          });
+          const outerColor: [number, number, number, number] =
+            overlayData.payloadMode === 'allow_payload_cap'
+              ? [245, 158, 11, 215]
+              : [245, 158, 11, 150];
+          const outerWidth = overlayData.payloadMode === 'allow_payload_cap' ? 2.0 : 1.5;
+          for (let i = 0; i < outerDashed.length; i += 1) {
+            const part = outerDashed[i];
+            if (!part || part.length < 2) continue;
+            ringSegments.push({
+              id: `feas-max-ring#${String(i)}`,
+              path: part,
+              color: outerColor,
+              width: outerWidth,
+            });
+          }
+        }
+        this.cachedFeasibilityRingLayer =
+          ringSegments.length > 0
+            ? new PathLayer<PrecomputedRouteSegment>({
+                id: 'feasibility-range-rings',
+                data: ringSegments,
+                getPath: (d) => d.path as [number, number, number][],
+                getColor: (d) => d.color,
+                getWidth: (d) => d.width,
+                widthUnits: 'pixels',
+                widthMinPixels: 1.5,
+                widthMaxPixels: 3.5,
+                billboard: true,
+                capRounded: false,
+                jointRounded: false,
+                pickable: false,
+                parameters: {
+                  depthWriteEnabled: false,
+                },
+              })
+            : null;
+      }
+    }
+
     const layers = [];
     if (this.cachedCountryLabelLayer) {
       layers.push(this.cachedCountryLabelLayer);
+    }
+    if (this.cachedFeasibilityRingLayer) {
+      layers.push(this.cachedFeasibilityRingLayer);
     }
     for (const routeLayer of this.cachedRouteLayers) {
       layers.push(routeLayer);

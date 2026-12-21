@@ -29,6 +29,7 @@ import {
   type CatalogBundle,
   type CatalogId,
   type CommandBatch,
+  type CompletedWeekReplayFlightView,
   type CompletedWeekReplaySnapshot,
   type CreateWorldRequest,
   type CreateWorldSaveRequest,
@@ -42,6 +43,7 @@ import {
   type ForecastResponse,
   type GetFleetResponse,
   type GetJobResponse,
+  type GetLastWeekReplayResponse,
   type GetReportsResponse,
   type JobId,
   type ListAirportsQuery,
@@ -2105,6 +2107,77 @@ export class WorldService {
       stateVersion: world.currentVersion,
       planQueueRevision: world.planQueueRevision,
     });
+  }
+
+  public async getLastWeekReplay(worldId: WorldId): Promise<GetLastWeekReplayResponse> {
+    const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
+    const snapshot = await this.readVerifiedLastWeekReplay(worldId);
+    if (!snapshot || Number(state.clock.simMinute) < MINUTES_PER_WEEK) {
+      return {
+        stateVersion: world.currentVersion,
+        available: false,
+        weekIndex: null,
+        weekStartMinute: null,
+        weekEndMinute: null,
+        flights: [],
+      };
+    }
+
+    const activePartnerIds = new Set<AirlineId>();
+    for (const p of Object.values(state.partnerships)) {
+      if (!isPartnershipActiveAt(p, state.clock.simMinute)) continue;
+      if (p.airlineAId === playerAirline.id) {
+        activePartnerIds.add(p.airlineBId);
+      } else if (p.airlineBId === playerAirline.id) {
+        activePartnerIds.add(p.airlineAId);
+      }
+    }
+
+    const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
+    const flights: CompletedWeekReplayFlightView[] = [];
+
+    for (const flt of snapshot.flights) {
+      const isOwn = flt.operatingAirlineId === playerAirline.id;
+      const relationship = isOwn
+        ? 'own'
+        : activePartnerIds.has(flt.operatingAirlineId)
+          ? 'partner'
+          : 'rival';
+      const airlineName =
+        state.airlines[flt.operatingAirlineId]?.name ?? flt.operatingAirlineId;
+      const includeTraffic = isOwn || marketIntel.rivalHistoricalRouteTraffic;
+
+      flights.push({
+        occurrenceId: flt.occurrenceId,
+        serviceId: flt.serviceId,
+        operatingAirlineId: flt.operatingAirlineId,
+        airlineName,
+        relationship,
+        originId: flt.originId,
+        destinationId: flt.destinationId,
+        departureMinute: flt.departureMinute,
+        arrivalMinute: flt.arrivalMinute,
+        aircraftTypeId: flt.aircraftTypeId,
+        // Strictly redact tail numbers (`aircraftId`) for all non-own carriers (partners & rivals).
+        ...(isOwn && flt.aircraftId !== undefined ? { aircraftId: flt.aircraftId } : {}),
+        capacity: flt.capacity,
+        ...(includeTraffic && flt.boardedPassengers !== undefined
+          ? { boardedPassengers: flt.boardedPassengers }
+          : {}),
+        ...(includeTraffic && flt.loadFactorBps !== undefined
+          ? { loadFactorBps: flt.loadFactorBps }
+          : {}),
+      });
+    }
+
+    return {
+      stateVersion: world.currentVersion,
+      available: true,
+      weekIndex: snapshot.weekIndex,
+      weekStartMinute: snapshot.weekStartMinute,
+      weekEndMinute: snapshot.weekEndMinute,
+      flights,
+    };
   }
 
   public async getFleet(worldId: WorldId, query: FleetQuery): Promise<GetFleetResponse> {

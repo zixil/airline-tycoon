@@ -812,6 +812,22 @@ export const CompletedWeekReplaySnapshotSchema = z.object({
 });
 export type CompletedWeekReplaySnapshot = z.infer<typeof CompletedWeekReplaySnapshotSchema>;
 
+export const CompletedWeekReplayFlightViewSchema = CompletedWeekReplayFlightSchema.extend({
+  airlineName: z.string().min(1),
+  relationship: RoutePairRelationshipSchema,
+});
+export type CompletedWeekReplayFlightView = z.infer<typeof CompletedWeekReplayFlightViewSchema>;
+
+export const GetLastWeekReplayResponseSchema = z.object({
+  stateVersion: z.number().int().min(0),
+  available: z.boolean(),
+  weekIndex: z.number().int().min(0).nullable(),
+  weekStartMinute: z.number().int().min(0).nullable(),
+  weekEndMinute: z.number().int().min(0).nullable(),
+  flights: z.array(CompletedWeekReplayFlightViewSchema),
+});
+export type GetLastWeekReplayResponse = z.infer<typeof GetLastWeekReplayResponseSchema>;
+
 /**
  * Public-only rival weekly metrics: strictly excludes cash, equity, revenue, costs, profit, and unit CASK/RASK/yield.
  */

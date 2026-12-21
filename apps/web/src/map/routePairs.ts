@@ -11,7 +11,7 @@ import {
   buildGreatCircleArcSegments,
   greatCircleCentralAngleRad,
 } from './geometry.js';
-import { parseMapHexToRgb } from './offlineBasemap.js';
+import { parseMapHexToRgb } from './colorUtils.js';
 import type {
   MapAirportView,
   MapGeoPoint,
@@ -575,7 +575,7 @@ export function buildUniformDashedPolylines(
 
 export interface CachedPairArcGeometry {
   readonly solid: readonly (readonly [number, number, number])[][];
-  readonly smoothContinuous?: readonly (readonly [number, number, number])[][];
+  smoothContinuous?: readonly (readonly [number, number, number])[][];
   dashedByZoomBucket?: Map<number, readonly (readonly [number, number, number])[][]>;
   dottedByZoomBucket?: Map<number, readonly (readonly [number, number, number])[][]>;
 }
@@ -627,9 +627,9 @@ export class PairArcGeometryCache {
     }
 
     const zoomBucket = quantizeDashZoomBucket(zoom);
-    const continuous =
-      entry.smoothContinuous ??
-      buildGreatCircleArcSegments(origin, destination, {
+    let continuous = entry.smoothContinuous;
+    if (!continuous) {
+      continuous = buildGreatCircleArcSegments(origin, destination, {
         steps: Math.max(
           24,
           Math.min(64, Math.ceil(((greatCircleCentralAngleRad(origin, destination) * 180) / Math.PI) * 1.1)),
@@ -637,6 +637,8 @@ export class PairArcGeometryCache {
         peakAltitudeMeters: 12_000,
         projection,
       });
+      entry.smoothContinuous = continuous;
+    }
 
     if (lineStyle === 'dashed') {
       let byZoom = entry.dashedByZoomBucket;

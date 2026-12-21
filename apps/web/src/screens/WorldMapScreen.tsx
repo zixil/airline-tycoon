@@ -1,32 +1,47 @@
-import type { AirportId, PublicAirportView, WorldSummaryResponse } from '@airline-tycoon/shared';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import {
+  MINUTES_PER_WEEK,
+  type AirportId,
+  type PublicAirportView,
+  type WorldSummaryResponse,
+} from '@airline-tycoon/shared';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   useAirportsQuery,
   useFleetQuery,
+  useLastWeekReplayQuery,
   usePlanProjectionQuery,
   useRoutePairsQuery,
 } from '../api/index.js';
 import { getAirportByIdMap } from '../components/airportSearch.js';
 import { AirfieldElevationIcon } from '../components/AirfieldElevationIcon.js';
 import { MapControls } from '../components/MapControls.js';
+import { MapFeasibilityPanel } from '../components/MapFeasibilityPanel.js';
 import { MapPickBar } from '../components/MapPickBar.js';
+import { MapReplayScrubber } from '../components/MapReplayScrubber.js';
 import { NearbyPairChooser } from '../components/NearbyPairChooser.js';
 import { StatusBadge } from '../components/UiPrimitives.js';
 import { formatIntegerCount } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   WorldMapCanvas,
+  buildReplayMapFlights,
+  countAirborneReplayFlightsAtMinute,
   derivePlayerBaseAirportIds,
+  evaluateFeasibilityOverlayForAirports,
   partitionMapRoutePairs,
   resolveLocalizedAirportName,
+  useReplayPlaybackLoop,
   type MapAirportView,
   type MapCameraController,
+  type MapFeasibilityOverlayRenderData,
   type MapFlightView,
   type MapRoutePickResult,
   type MapRouteView,
   type PartitionedRoutePair,
   type PickedRoutePairCandidate,
+  type ReplaySpeedMultiplier,
+  type ReplayTimezoneMode,
 } from '../map/index.js';
 import { buildMapPickPreviewLegPairs } from '../state/mapPickController.js';
 import { useAppStore } from '../state/useAppStore.js';
@@ -71,6 +86,10 @@ export function WorldMapScreen({
   const setMapLayerPrefs = useAppStore((s) => s.setMapLayerPrefs);
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
   const resetMapLayerPrefs = useAppStore((s) => s.resetMapLayerPrefs);
+  const mapFeasibilityOverlay = useAppStore((s) => s.mapFeasibilityOverlay);
+  const patchMapFeasibilityOverlay = useAppStore((s) => s.patchMapFeasibilityOverlay);
+  const closeMapFeasibilityOverlay = useAppStore((s) => s.closeMapFeasibilityOverlay);
+  const timeFormat = useAppStore((s) => s.timeFormat);
   const selectedAirportId = useAppStore((s) => s.selectedAirportId);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
   const routePairModalTarget = useAppStore((s) => s.routePairModalTarget);
@@ -87,6 +106,30 @@ export function WorldMapScreen({
   const focusAirportInMapSession = useAppStore((s) => s.focusAirportInMapSession);
 
   const [chooserState, setChooserState] = useState<ChooserState | null>(null);
+  const [hoveredFeasibilityAirportId, setHoveredFeasibilityAirportId] = useState<AirportId | null>(
+    null,
+  );
+  const [replayOpen, setReplayOpen] = useState(false);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState<ReplaySpeedMultiplier>(4);
+  const [replayOffsetMinute, setReplayOffsetMinute] = useState<number>(0);
+  const [replayTzMode, setReplayTzMode] = useState<ReplayTimezoneMode>('utc');
+  const [trackedReplayWorldKey, setTrackedReplayWorldKey] = useState<string>('');
+  const lastFeasibilityFocusNonceRef = useRef<number>(0);
+
+  const worldReplayKey = world ? `${world.worldId}:${String(world.stateVersion)}` : 'none';
+  if (trackedReplayWorldKey !== worldReplayKey) {
+    setTrackedReplayWorldKey(worldReplayKey);
+    if (replayPlaying) {
+      setReplayPlaying(false);
+    }
+    if (replayOffsetMinute !== 0) {
+      setReplayOffsetMinute(0);
+    }
+    if (!world && replayOpen) {
+      setReplayOpen(false);
+    }
+  }
 
   const activeAccentHex = useMemo(
     () => resolveAccentTokens(accentPreset, customAccentHex).hex,
@@ -106,6 +149,12 @@ export function WorldMapScreen({
     world?.worldId ?? null,
     world?.stateVersion,
     world?.planQueueRevision ?? 0,
+  );
+  const hasCompletedWeek = world !== null && world.simMinute >= MINUTES_PER_WEEK;
+  const lastWeekReplayQuery = useLastWeekReplayQuery(
+    world?.worldId ?? null,
+    world?.stateVersion,
+    replayOpen && hasCompletedWeek,
   );
 
   const rawAirports = useMemo(
@@ -181,6 +230,172 @@ export function WorldMapScreen({
   }, [rawAirports, baseAirportIds]);
 
   const airportById = useMemo(() => getAirportByIdMap(mapAirports), [mapAirports]);
+
+  const aircraftTypes = useMemo(
+    () => fleetQuery.data?.aircraftTypes ?? [],
+    [fleetQuery.data?.aircraftTypes],
+  );
+
+  // Reference base options for the Feasibility Overlay (player bases + planned bases first, plus currently selected)
+  const feasibilityBaseOptions = useMemo(() => {
+    const ordered: MapAirportView[] = [];
+    const seen = new Set<string>();
+    const addById = (id: string | null | undefined) => {
+      if (!id || seen.has(id)) return;
+      const ap = airportById.get(id);
+      if (ap) {
+        seen.add(id);
+        ordered.push(ap);
+      }
+    };
+    addById(mapFeasibilityOverlay.referenceBaseId);
+    for (const id of baseAirportIds) addById(id);
+    for (const id of plannedBaseAirportIds) addById(id);
+    if (ordered.length === 0 && mapAirports[0]) {
+      ordered.push(mapAirports[0]);
+    }
+    return ordered;
+  }, [
+    airportById,
+    baseAirportIds,
+    mapAirports,
+    mapFeasibilityOverlay.referenceBaseId,
+    plannedBaseAirportIds,
+  ]);
+
+  const resolvedFeasibilityBaseId =
+    mapFeasibilityOverlay.referenceBaseId ??
+    feasibilityBaseOptions[0]?.id ??
+    world?.player.homeAirportId ??
+    null;
+  const resolvedFeasibilityAircraftTypeId =
+    mapFeasibilityOverlay.aircraftTypeId ?? aircraftTypes[0]?.id ?? null;
+
+  const feasibilityRefBase = resolvedFeasibilityBaseId
+    ? (rawAirportById.get(resolvedFeasibilityBaseId) ?? null)
+    : null;
+  const feasibilityAircraftType = useMemo(() => {
+    if (!resolvedFeasibilityAircraftTypeId) return null;
+    return aircraftTypes.find((ac) => ac.id === resolvedFeasibilityAircraftTypeId) ?? null;
+  }, [aircraftTypes, resolvedFeasibilityAircraftTypeId]);
+
+  // Strictly lazy evaluation: zero work whenever the feasibility overlay is toggled off.
+  const feasibilityEvaluation = useMemo(() => {
+    if (
+      !mapFeasibilityOverlay.enabled ||
+      !world ||
+      !feasibilityRefBase ||
+      !feasibilityAircraftType
+    ) {
+      return null;
+    }
+    return evaluateFeasibilityOverlayForAirports({
+      referenceBase: feasibilityRefBase,
+      aircraftType: feasibilityAircraftType,
+      airports: rawAirports,
+      cabinConfig: mapFeasibilityOverlay.cabinConfig,
+      payloadMode: mapFeasibilityOverlay.payloadMode,
+    });
+  }, [
+    feasibilityAircraftType,
+    feasibilityRefBase,
+    mapFeasibilityOverlay.cabinConfig,
+    mapFeasibilityOverlay.enabled,
+    mapFeasibilityOverlay.payloadMode,
+    rawAirports,
+    world,
+  ]);
+
+  const feasibilityRenderData: MapFeasibilityOverlayRenderData | null = useMemo(() => {
+    if (!feasibilityEvaluation || !feasibilityRefBase) {
+      return null;
+    }
+    const baseLon = feasibilityRefBase.longitudeMicrodeg / 1_000_000;
+    const baseLat = feasibilityRefBase.latitudeMicrodeg / 1_000_000;
+    return {
+      key: `${feasibilityEvaluation.referenceBaseId}|${feasibilityEvaluation.aircraftTypeId}|${feasibilityEvaluation.payloadMode}|${String(feasibilityEvaluation.fullCabinRangeMeters)}|${String(feasibilityEvaluation.maxFuelRangeMeters)}`,
+      referenceBase: { lon: baseLon, lat: baseLat },
+      fullCabinRangeMeters: feasibilityEvaluation.fullCabinRangeMeters,
+      maxFuelRangeMeters: feasibilityEvaluation.maxFuelRangeMeters,
+      payloadMode: feasibilityEvaluation.payloadMode,
+      statusByAirportId: feasibilityEvaluation.statusByAirportId,
+    };
+  }, [feasibilityEvaluation, feasibilityRefBase]);
+
+  // Focus camera on the reference base once whenever "Preview Range on Map" opens the overlay.
+  useEffect(() => {
+    if (
+      !mapFeasibilityOverlay.enabled ||
+      !feasibilityRefBase ||
+      mapFeasibilityOverlay.focusNonce <= lastFeasibilityFocusNonceRef.current
+    ) {
+      return;
+    }
+    lastFeasibilityFocusNonceRef.current = mapFeasibilityOverlay.focusNonce;
+    cameraControllerRef.current?.focusPoint(
+      feasibilityRefBase.longitudeMicrodeg / 1_000_000,
+      feasibilityRefBase.latitudeMicrodeg / 1_000_000,
+      3.2,
+    );
+  }, [feasibilityRefBase, mapFeasibilityOverlay.enabled, mapFeasibilityOverlay.focusNonce]);
+
+  // Last-Week visual flight replay data & strict rAF loop teardown on pause / close / overlay open
+  const replayData = lastWeekReplayQuery.data ?? null;
+  const replayAvailable = Boolean(replayOpen && hasCompletedWeek && replayData?.available);
+  const replayWeekStartMinute = replayData?.weekStartMinute ?? 0;
+
+  const replayMapFlights: readonly MapFlightView[] = useMemo(() => {
+    if (!replayAvailable || !replayData) {
+      return EMPTY_FLIGHTS;
+    }
+    return buildReplayMapFlights({
+      flights: replayData.flights,
+      airportById,
+      layerPrefs: mapLayerPrefs,
+      accentColorHex: activeAccentHex,
+      rivalOrder,
+    });
+  }, [activeAccentHex, airportById, mapLayerPrefs, replayAvailable, replayData, rivalOrder]);
+
+  const activeMapSimMinute = replayAvailable
+    ? replayWeekStartMinute + replayOffsetMinute
+    : (world?.simMinute ?? 0);
+
+  const airborneReplayCount = useMemo(() => {
+    if (!replayAvailable || replayMapFlights.length === 0) {
+      return 0;
+    }
+    return countAirborneReplayFlightsAtMinute(replayMapFlights, activeMapSimMinute);
+  }, [activeMapSimMinute, replayAvailable, replayMapFlights]);
+
+  const isMapPickActiveForReplay = mapPickSession !== null;
+  const replayBlockedByOverlay = suspended || dimmed || isMapPickActiveForReplay;
+
+  // Auto-pause (never auto-resume) when any modal, full-screen workspace, or map-pick session opens.
+  if (replayBlockedByOverlay && replayPlaying) {
+    setReplayPlaying(false);
+  }
+
+  const stopReplayLoopImmediately = useReplayPlaybackLoop({
+    active:
+      replayAvailable && replayPlaying && !replayBlockedByOverlay && replayMapFlights.length > 0,
+    speed: replaySpeed,
+    onAdvance: setReplayOffsetMinute,
+  });
+
+  const homeBaseAirport = world ? (rawAirportById.get(world.player.homeAirportId) ?? null) : null;
+  const homeBaseIata = homeBaseAirport?.iataCode ?? world?.player.homeAirportId ?? 'UTC';
+  const homeBaseUtcOffsetMinutes = homeBaseAirport?.utcOffsetMinutes ?? 0;
+
+  const inspectedFeasibilityAirportId = hoveredFeasibilityAirportId ?? selectedAirportId;
+  const inspectedFeasibilityAirport =
+    feasibilityEvaluation && inspectedFeasibilityAirportId
+      ? (rawAirportById.get(inspectedFeasibilityAirportId) ?? null)
+      : null;
+  const inspectedFeasibilityResult =
+    feasibilityEvaluation && inspectedFeasibilityAirportId
+      ? (feasibilityEvaluation.resultsByAirportId.get(inspectedFeasibilityAirportId) ?? null)
+      : null;
 
   const draftPreviewPairs = useMemo(() => {
     if (!mapPickSession) return EMPTY_DRAFT_PREVIEW;
@@ -332,8 +547,8 @@ export function WorldMapScreen({
           airports={mapAirports}
           routes={EMPTY_ROUTES}
           partitionedRouteLayers={partitionedRouteLayers}
-          flights={EMPTY_FLIGHTS}
-          simMinute={world?.simMinute ?? 0}
+          flights={replayAvailable ? replayMapFlights : EMPTY_FLIGHTS}
+          simMinute={activeMapSimMinute}
           projection={mapProjection}
           locale={locale}
           labelMode={mapLabelMode}
@@ -341,10 +556,14 @@ export function WorldMapScreen({
           plannedBaseAirportIds={plannedBaseAirportIds}
           selectedAirportId={effectiveSelectedAirportId}
           accentColorHex={activeAccentHex}
+          feasibilityOverlay={feasibilityRenderData}
           initialCamera={{ centerLon: 12, centerLat: 22, zoom: 1.75, bearing: 0, pitch: 0 }}
           suspended={suspended}
           fullViewport
           onSelectAirport={handleSelectAirportOnCanvas}
+          {...(mapFeasibilityOverlay.enabled
+            ? { onHoverAirport: setHoveredFeasibilityAirportId }
+            : {})}
           onPickRoutePairs={handlePickRoutePairsOnCanvas}
           onControllerReady={handleControllerReady}
         />
@@ -407,6 +626,55 @@ export function WorldMapScreen({
             rivals={world?.rivals ?? []}
             eligibleRoutePairs={eligibleRoutePairs}
             pickMode={isMapPickActive}
+            {...(world
+              ? {
+                  feasibility: {
+                    enabled: mapFeasibilityOverlay.enabled,
+                    referenceBaseId: resolvedFeasibilityBaseId,
+                    aircraftTypeId: resolvedFeasibilityAircraftTypeId,
+                    payloadMode: mapFeasibilityOverlay.payloadMode,
+                    baseOptions: feasibilityBaseOptions,
+                    aircraftTypes,
+                    onToggle: (enabled) => {
+                      if (!enabled) {
+                        setHoveredFeasibilityAirportId(null);
+                      }
+                      patchMapFeasibilityOverlay({
+                        enabled,
+                        ...(enabled && mapFeasibilityOverlay.referenceBaseId === null
+                          ? { referenceBaseId: resolvedFeasibilityBaseId }
+                          : {}),
+                        ...(enabled && mapFeasibilityOverlay.aircraftTypeId === null
+                          ? { aircraftTypeId: resolvedFeasibilityAircraftTypeId }
+                          : {}),
+                      });
+                    },
+                    onChangeReferenceBase: (airportId) => {
+                      patchMapFeasibilityOverlay({ referenceBaseId: airportId });
+                    },
+                    onChangeAircraftType: (aircraftTypeId) => {
+                      patchMapFeasibilityOverlay({ aircraftTypeId, cabinConfig: null });
+                    },
+                    onChangePayloadMode: (payloadMode) => {
+                      patchMapFeasibilityOverlay({ payloadMode });
+                    },
+                  },
+                  replayOpen,
+                  replayHasCompletedWeek: hasCompletedWeek,
+                  onToggleReplay: () => {
+                    setReplayOpen((prev) => {
+                      const next = !prev;
+                      if (!next) {
+                        stopReplayLoopImmediately();
+                        setReplayPlaying(false);
+                      } else {
+                        setReplayPlaying(false);
+                      }
+                      return next;
+                    });
+                  },
+                }
+              : {})}
             onSetProjection={setMapProjection}
             onSetLabelMode={setMapLabelMode}
             onSetLayerPrefs={setMapLayerPrefs}
@@ -421,8 +689,70 @@ export function WorldMapScreen({
             }}
           />
 
+          {/* Top-Center Collapsible Last-Week Visual Flight Replay Scrubber */}
+          {!isMapPickActive && world && replayOpen && (
+            <div className="pointer-events-none absolute left-1/2 top-3 z-20 max-w-[calc(100vw-11rem)] -translate-x-1/2">
+              <MapReplayScrubber
+                available={Boolean(hasCompletedWeek && replayData?.available)}
+                isLoading={hasCompletedWeek && lastWeekReplayQuery.isLoading}
+                weekIndex={replayData?.weekIndex ?? null}
+                weekStartMinute={replayWeekStartMinute}
+                offsetMinute={replayOffsetMinute}
+                playing={replayPlaying}
+                speed={replaySpeed}
+                tzMode={replayTzMode}
+                homeBaseIata={homeBaseIata}
+                homeBaseUtcOffsetMinutes={homeBaseUtcOffsetMinutes}
+                airborneCount={airborneReplayCount}
+                totalWeekFlights={replayMapFlights.length}
+                locale={locale}
+                timeFormat={timeFormat}
+                onTogglePlay={() => {
+                  setReplayPlaying((prev) => {
+                    const next = !prev;
+                    if (!next) {
+                      stopReplayLoopImmediately();
+                    }
+                    return next;
+                  });
+                }}
+                onScrubOffset={(nextOffset) => {
+                  setReplayOffsetMinute(nextOffset);
+                }}
+                onChangeSpeed={(nextSpeed) => {
+                  setReplaySpeed(nextSpeed);
+                }}
+                onToggleTzMode={() => {
+                  setReplayTzMode((prev) => (prev === 'utc' ? 'base_local' : 'utc'));
+                }}
+                onClose={() => {
+                  stopReplayLoopImmediately();
+                  setReplayPlaying(false);
+                  setReplayOpen(false);
+                }}
+              />
+            </div>
+          )}
+
           {!isMapPickActive && world && (
-            <div className="pointer-events-none absolute bottom-3 left-3 z-20 max-w-[min(40rem,calc(100vw-1.5rem))]">
+            <div className="pointer-events-none absolute bottom-3 left-3 z-20 flex max-w-[min(40rem,calc(100vw-1.5rem))] flex-col items-start gap-2">
+              {feasibilityEvaluation && feasibilityRefBase && feasibilityAircraftType && (
+                <MapFeasibilityPanel
+                  referenceBase={feasibilityRefBase}
+                  aircraftType={feasibilityAircraftType}
+                  evaluation={feasibilityEvaluation}
+                  inspectedAirport={inspectedFeasibilityAirport}
+                  inspectedResult={inspectedFeasibilityResult}
+                  locale={locale}
+                  onChangePayloadMode={(payloadMode) => {
+                    patchMapFeasibilityOverlay({ payloadMode });
+                  }}
+                  onClose={() => {
+                    setHoveredFeasibilityAirportId(null);
+                    closeMapFeasibilityOverlay();
+                  }}
+                />
+              )}
               <div
                 data-testid="live-map-selection-bar"
                 className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-2 text-xs text-[var(--text-primary)] shadow-xl"

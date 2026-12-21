@@ -19,6 +19,7 @@ import {
   ForecastResponseSchema,
   GetFleetResponseSchema,
   GetJobResponseSchema,
+  GetLastWeekReplayResponseSchema,
   GetReportsResponseSchema,
   JobIdSchema,
   ListAirportsQuerySchema,
@@ -215,6 +216,14 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     const query = ReportsQuerySchema.parse(request.query);
     const reports = await worldService.getReports(worldId, query);
     return reply.status(200).send(GetReportsResponseSchema.parse(reports));
+  });
+
+  // GET /api/v1/worlds/:id/replay/last-week
+  app.get('/api/v1/worlds/:id/replay/last-week', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const replay = await worldService.getLastWeekReplay(worldId);
+    return reply.status(200).send(GetLastWeekReplayResponseSchema.parse(replay));
   });
 
   // GET /api/v1/worlds/:id/export

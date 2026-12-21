@@ -3,6 +3,7 @@ import {
   normalizeGeographicPair,
   type AircraftCabinConfig,
   type AircraftId,
+  type AircraftTypeId,
   type AirlineId,
   type AirportId,
   type ApiErrorEnvelope,
@@ -18,7 +19,11 @@ import {
   clampRivalOpacity,
   type MapRouteLayerPreferences,
 } from '../map/routePairs.js';
-import type { MapLabelMode, MapProjectionMode } from '../map/types.js';
+import type {
+  FeasibilityPayloadMode,
+  MapLabelMode,
+  MapProjectionMode,
+} from '../map/types.js';
 import {
   ACCENT_PRESETS,
   DEFAULT_ACCENT_PRESET,
@@ -382,6 +387,23 @@ export interface FlightLineEditorTarget {
   readonly initialServiceId?: string | null;
 }
 
+export interface MapFeasibilityOverlayState {
+  readonly enabled: boolean;
+  readonly referenceBaseId: AirportId | null;
+  readonly aircraftTypeId: AircraftTypeId | null;
+  readonly payloadMode: FeasibilityPayloadMode;
+  readonly cabinConfig: AircraftCabinConfig | null;
+  readonly focusNonce: number;
+}
+
+export interface OpenMapFeasibilityOverlayInput {
+  readonly referenceBaseId: AirportId;
+  readonly aircraftTypeId: AircraftTypeId;
+  readonly payloadMode?: FeasibilityPayloadMode;
+  readonly cabinConfig?: AircraftCabinConfig | null;
+  readonly focusMap?: boolean;
+}
+
 export interface AppUiState {
   readonly mainMenuView: MainMenuSubView;
   readonly activeScreen: AppScreenId;
@@ -394,6 +416,7 @@ export interface AppUiState {
   readonly mapLabelMode: MapLabelMode;
   readonly mapRouteFilter: MapRouteFilter;
   readonly mapLayerPrefs: MapRouteLayerPreferences;
+  readonly mapFeasibilityOverlay: MapFeasibilityOverlayState;
   readonly airportModalAirportId: AirportId | null;
   readonly routePairModalTarget: RoutePairModalTarget | null;
   readonly flightLineEditorTarget: FlightLineEditorTarget | null;
@@ -436,6 +459,9 @@ export interface AppUiState {
   setMapLayerPrefs: (patch: Partial<MapRouteLayerPreferences>) => void;
   toggleHighlightedRival: (airlineId: AirlineId) => void;
   resetMapLayerPrefs: () => void;
+  openMapFeasibilityOverlay: (input: OpenMapFeasibilityOverlayInput) => void;
+  patchMapFeasibilityOverlay: (patch: Partial<Omit<MapFeasibilityOverlayState, 'focusNonce'>>) => void;
+  closeMapFeasibilityOverlay: () => void;
   openAirportModal: (airportId: AirportId) => void;
   closeAirportModal: () => void;
   openRoutePairModal: (
@@ -547,6 +573,15 @@ const DEFAULT_ROUTE_DRAFT: RouteEditorDraftState = {
   effectiveFromMinute: '',
 };
 
+const DEFAULT_MAP_FEASIBILITY_OVERLAY: MapFeasibilityOverlayState = {
+  enabled: false,
+  referenceBaseId: null,
+  aircraftTypeId: null,
+  payloadMode: 'full_cabin',
+  cabinConfig: null,
+  focusNonce: 0,
+};
+
 const DEFAULT_AIRPORT_MARKET_FILTERS: AirportMarketFilterState = {
   search: '',
   regionFilter: 'ALL',
@@ -635,6 +670,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   mapLabelMode: readPersistedMapLabelMode(),
   mapRouteFilter: 'all',
   mapLayerPrefs: readPersistedMapLayerPrefs(),
+  mapFeasibilityOverlay: DEFAULT_MAP_FEASIBILITY_OVERLAY,
   airportModalAirportId: null,
   routePairModalTarget: null,
   flightLineEditorTarget: null,
@@ -684,6 +720,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       selectedScheduleTailKey: null,
       pendingScheduleHandoff: null,
       hoveredRoutePairKey: null,
+      mapFeasibilityOverlay: DEFAULT_MAP_FEASIBILITY_OVERLAY,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -711,6 +748,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
       pendingScheduleHandoff: null,
       corridorDraftsByWorldId: {},
       hoveredRoutePairKey: null,
+      mapFeasibilityOverlay: DEFAULT_MAP_FEASIBILITY_OVERLAY,
       lastError: null,
       staleNoticeVersion: null,
       routeEditorDirty: false,
@@ -777,6 +815,42 @@ export const useAppStore = create<AppUiState>((set, get) => ({
   resetMapLayerPrefs: () => {
     persistMapLayerPrefs(DEFAULT_MAP_LAYER_PREFERENCES);
     set({ mapLayerPrefs: DEFAULT_MAP_LAYER_PREFERENCES });
+  },
+  openMapFeasibilityOverlay: (input) => {
+    set((state) => ({
+      activeScreen: 'map',
+      airportModalAirportId: null,
+      routePairModalTarget: null,
+      flightLineEditorTarget: null,
+      flightLineEditorDirty: false,
+      mapFeasibilityOverlay: {
+        enabled: true,
+        referenceBaseId: input.referenceBaseId,
+        aircraftTypeId: input.aircraftTypeId,
+        payloadMode: input.payloadMode ?? state.mapFeasibilityOverlay.payloadMode,
+        cabinConfig: input.cabinConfig ?? null,
+        focusNonce:
+          input.focusMap === false
+            ? state.mapFeasibilityOverlay.focusNonce
+            : state.mapFeasibilityOverlay.focusNonce + 1,
+      },
+    }));
+  },
+  patchMapFeasibilityOverlay: (patch) => {
+    set((state) => ({
+      mapFeasibilityOverlay: {
+        ...state.mapFeasibilityOverlay,
+        ...patch,
+      },
+    }));
+  },
+  closeMapFeasibilityOverlay: () => {
+    set((state) => ({
+      mapFeasibilityOverlay: {
+        ...state.mapFeasibilityOverlay,
+        enabled: false,
+      },
+    }));
   },
   openAirportModal: (airportId) => {
     set({
@@ -1218,6 +1292,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
         corridorDraftsByWorldId: nextCorridors,
         hoveredRoutePairKey: null,
         recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
+        mapFeasibilityOverlay: DEFAULT_MAP_FEASIBILITY_OVERLAY,
         lastError: null,
         staleNoticeVersion: null,
         routeEditorDirty: false,
@@ -1264,6 +1339,7 @@ export const useAppStore = create<AppUiState>((set, get) => ({
         corridorDraftsByWorldId: nextCorridors,
         hoveredRoutePairKey: null,
         recentAirportIds: appendRecentAirports(state.recentAirportIds, [homeAirportId]),
+        mapFeasibilityOverlay: DEFAULT_MAP_FEASIBILITY_OVERLAY,
         lastError: null,
         staleNoticeVersion: null,
         routeEditorDirty: false,

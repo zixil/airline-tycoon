@@ -190,6 +190,24 @@ export interface MapRouteLayerDebugSnapshot {
   readonly geometryComputeCount: number;
 }
 
+export type FeasibilityAirportStatus =
+  | 'reference_base'
+  | 'feasible_full'
+  | 'payload_capped'
+  | 'incompatible'
+  | 'out_of_range';
+
+export type FeasibilityPayloadMode = 'full_cabin' | 'allow_payload_cap';
+
+export interface MapFeasibilityOverlayRenderData {
+  readonly key: string;
+  readonly referenceBase: MapGeoPoint;
+  readonly fullCabinRangeMeters: number;
+  readonly maxFuelRangeMeters: number;
+  readonly payloadMode: FeasibilityPayloadMode;
+  readonly statusByAirportId: ReadonlyMap<string, FeasibilityAirportStatus>;
+}
+
 export interface MapRendererProps {
   readonly catalogId?: string;
   readonly airports: readonly MapAirportView[];
@@ -212,9 +230,12 @@ export interface MapRendererProps {
   readonly accentColorHex?: string;
   /** When true, disables world repetition in Mercator so continents never duplicate horizontally. */
   readonly singleWorldMercator?: boolean;
+  /** Optional active aircraftEnvelope feasibility overlay (`P1-2`). Null/undefined = zero cost. */
+  readonly feasibilityOverlay?: MapFeasibilityOverlayRenderData | null;
   /** Suspends hover picking and unnecessary redraws while the canvas is covered by an opaque workspace. */
   readonly suspended?: boolean;
   readonly onSelectAirport?: (airportId: AirportId | null) => void;
+  readonly onHoverAirport?: (airportId: AirportId | null) => void;
   readonly onPickRoutePairs?: (result: MapRoutePickResult) => void;
   readonly onTelemetry?: (telemetry: MapRuntimeTelemetry) => void;
 }

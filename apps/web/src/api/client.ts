@@ -10,6 +10,7 @@ import {
   ForecastResponseSchema,
   GetFleetResponseSchema,
   GetJobResponseSchema,
+  GetLastWeekReplayResponseSchema,
   GetReportsResponseSchema,
   ListAirportsResponseSchema,
   ListRoutePairsResponseSchema,
@@ -45,6 +46,7 @@ import {
   type ForecastResponse,
   type GetFleetResponse,
   type GetJobResponse,
+  type GetLastWeekReplayResponse,
   type GetReportsResponse,
   type JobId,
   type ListAirportsResponse,
@@ -333,6 +335,13 @@ export async function getReports(
   return requestJson(
     `/api/v1/worlds/${encodeURIComponent(worldId)}/reports${suffix}`,
     GetReportsResponseSchema,
+  );
+}
+
+export async function getLastWeekReplay(worldId: WorldId): Promise<GetLastWeekReplayResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/replay/last-week`,
+    GetLastWeekReplayResponseSchema,
   );
 }
 

@@ -2,10 +2,13 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import type { AirportId } from '@airline-tycoon/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { GlobeStarfieldBackdrop } from './GlobeStarfieldBackdrop.js';
 import { MapLibreDeckAdapter, detectWebGL2Support } from './maplibreDeckAdapter.js';
+import { GLOBE_SPACE_BACKGROUND_HEX, MERCATOR_OCEAN_BACKGROUND_HEX } from './starfield.js';
 import type {
   MapCameraController,
   MapDebugBridge,
+  MapProjectionMode,
   MapRendererAdapter,
   MapRendererProps,
   MapRoutePickResult,
@@ -42,8 +45,10 @@ export function WorldMapCanvas({
   initialCamera,
   accentColorHex,
   singleWorldMercator,
+  feasibilityOverlay,
   suspended = false,
   onSelectAirport,
+  onHoverAirport,
   onPickRoutePairs,
   onTelemetry,
   heightPx = 520,
@@ -55,6 +60,7 @@ export function WorldMapCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const adapterRef = useRef<MapRendererAdapter | null>(null);
   const onSelectAirportRef = useRef<MapRendererProps['onSelectAirport']>(onSelectAirport);
+  const onHoverAirportRef = useRef<MapRendererProps['onHoverAirport']>(onHoverAirport);
   const onPickRoutePairsRef = useRef<MapRendererProps['onPickRoutePairs']>(onPickRoutePairs);
   const onTelemetryRef = useRef<MapRendererProps['onTelemetry']>(onTelemetry);
   const onControllerReadyRef = useRef<WorldMapCanvasProps['onControllerReady']>(onControllerReady);
@@ -62,13 +68,26 @@ export function WorldMapCanvas({
   const initialCameraRef = useRef<MapRendererProps['initialCamera']>(initialCamera);
   const skipFirstUpdateRef = useRef<boolean>(false);
   const [webgl2Available] = useState<boolean>(() => detectWebGL2Support());
+  const [debugProjectionOverride, setDebugProjectionOverride] = useState<{
+    readonly sourceProp: MapProjectionMode;
+    readonly mode: MapProjectionMode;
+  } | null>(null);
+  const effectiveProjection: MapProjectionMode =
+    debugProjectionOverride && debugProjectionOverride.sourceProp === projection
+      ? debugProjectionOverride.mode
+      : projection;
 
   const hasSelectAirportListener = onSelectAirport !== undefined;
+  const hasHoverAirportListener = onHoverAirport !== undefined;
   const hasPickRoutePairsListener = onPickRoutePairs !== undefined;
   const hasTelemetryListener = onTelemetry !== undefined;
 
   const stableOnSelectAirport = useCallback((airportId: AirportId | null) => {
     onSelectAirportRef.current?.(airportId);
+  }, []);
+
+  const stableOnHoverAirport = useCallback((airportId: AirportId | null) => {
+    onHoverAirportRef.current?.(airportId);
   }, []);
 
   const stableOnPickRoutePairs = useCallback((result: MapRoutePickResult) => {
@@ -97,7 +116,9 @@ export function WorldMapCanvas({
       ...(selectedAirportId !== undefined ? { selectedAirportId } : {}),
       ...(accentColorHex !== undefined ? { accentColorHex } : {}),
       ...(singleWorldMercator !== undefined ? { singleWorldMercator } : {}),
+      ...(feasibilityOverlay !== undefined ? { feasibilityOverlay } : {}),
       ...(hasSelectAirportListener ? { onSelectAirport: stableOnSelectAirport } : {}),
+      ...(hasHoverAirportListener ? { onHoverAirport: stableOnHoverAirport } : {}),
       ...(hasPickRoutePairsListener ? { onPickRoutePairs: stableOnPickRoutePairs } : {}),
       ...(hasTelemetryListener ? { onTelemetry: stableOnTelemetry } : {}),
     }),
@@ -118,10 +139,13 @@ export function WorldMapCanvas({
       selectedAirportId,
       accentColorHex,
       singleWorldMercator,
+      feasibilityOverlay,
       hasSelectAirportListener,
+      hasHoverAirportListener,
       hasPickRoutePairsListener,
       hasTelemetryListener,
       stableOnSelectAirport,
+      stableOnHoverAirport,
       stableOnPickRoutePairs,
       stableOnTelemetry,
     ],
@@ -132,6 +156,10 @@ export function WorldMapCanvas({
   useEffect(() => {
     onSelectAirportRef.current = onSelectAirport;
   }, [onSelectAirport]);
+
+  useEffect(() => {
+    onHoverAirportRef.current = onHoverAirport;
+  }, [onHoverAirport]);
 
   useEffect(() => {
     onPickRoutePairsRef.current = onPickRoutePairs;
@@ -193,6 +221,10 @@ export function WorldMapCanvas({
       measureCardinalProbes: () => adapterRef.current?.measureCardinalProbes() ?? [],
       setProjection: (mode) => {
         adapterRef.current?.setProjection(mode);
+        setDebugProjectionOverride({
+          sourceProp: latestUpdatePropsRef.current?.projection ?? mode,
+          mode,
+        });
       },
       setCamera: (camera) => {
         adapterRef.current?.setCamera(camera);
@@ -258,22 +290,26 @@ export function WorldMapCanvas({
     );
   }
 
+  const isGlobeView = effectiveProjection === 'globe';
+
   return (
     <div
       data-testid="world-map-canvas-wrapper"
+      data-map-projection={effectiveProjection}
       style={{
         position: 'relative',
         width: '100%',
         height: fullViewport ? '100%' : `${String(heightPx)}px`,
         borderRadius: fullViewport ? '0px' : '8px',
         overflow: 'hidden',
-        background: '#0D0E10',
+        background: isGlobeView ? GLOBE_SPACE_BACKGROUND_HEX : MERCATOR_OCEAN_BACKGROUND_HEX,
       }}
     >
+      <GlobeStarfieldBackdrop visible={isGlobeView} />
       <div
         ref={containerRef}
         data-testid="world-map-container"
-        style={{ width: '100%', height: '100%' }}
+        style={{ position: 'relative', zIndex: 1, width: '100%', height: '100%' }}
       />
     </div>
   );

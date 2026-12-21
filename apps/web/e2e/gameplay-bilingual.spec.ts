@@ -3271,4 +3271,138 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await harness.close();
     }
   });
+
+  test('P1-2: Globe starfield, aircraftEnvelope map feasibility overlays & Last-Week Replay scrubber with flat idle frameCount', async ({
+    page,
+  }) => {
+    test.setTimeout(180_000);
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    try {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-airline-name').fill('Starfield Air');
+      await page.getByTestId('setup-world-name').fill('P1-2 Overlays World');
+      await page.getByTestId('setup-seed').fill('p12-e2e-replay-seed');
+      await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await waitForMapShell(page);
+
+      const frameHelpers = await createMapFrameHelpers(page);
+
+      // 1. Mercator default hides Globe starfield; toggling to Globe reveals static #080808 starfield with flat idle frameCount
+      await expect(page.getByTestId('globe-starfield-backdrop')).toHaveCount(0);
+      await page.getByTestId('map-projection-toggle-btn').click();
+      await expect(page.getByTestId('globe-starfield-backdrop')).toBeVisible();
+      const globeIdleFramesBefore = await frameHelpers.waitIdleFrames();
+      await page.waitForTimeout(500);
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const globeIdleFramesAfter = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(globeIdleFramesAfter).toBe(globeIdleFramesBefore);
+
+      // Switch back to Mercator and verify starfield hides cleanly
+      await page.getByTestId('map-projection-toggle-btn').click();
+      await expect(page.getByTestId('globe-starfield-backdrop')).toHaveCount(0);
+
+      // 2. Toggle aircraftEnvelope Feasibility Overlay from MapControls (Layers popover)
+      await page.getByTestId('map-layers-toggle-btn').click();
+      await expect(page.getByTestId('map-feasibility-controls')).toBeVisible();
+      await page.getByTestId('map-feasibility-toggle').check();
+      await expect(page.getByTestId('map-feasibility-overlay-panel')).toBeVisible();
+      await expect(page.getByTestId('map-feasibility-counts')).toBeVisible();
+      // Close layers popover and overlay cleanly
+      await page.getByTestId('map-layers-toggle-btn').click();
+      await page.getByTestId('map-feasibility-close-btn').click();
+      await expect(page.getByTestId('map-feasibility-overlay-panel')).toHaveCount(0);
+
+      // Trigger Feasibility Overlay from Aircraft Market -> Selected Aircraft Inspector -> "Preview Range on Map"
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-inspector-panel')).toBeVisible();
+      await page.getByTestId('aircraft-inspector-preview-range-btn').click();
+      await waitForMapShell(page);
+      await expect(page.getByTestId('map-feasibility-overlay-panel')).toBeVisible();
+      await page.getByTestId('map-feasibility-close-btn').click();
+      await expect(page.getByTestId('map-feasibility-overlay-panel')).toHaveCount(0);
+
+      // 3. Last-Week Replay before Week 1 shows empty state
+      await page.getByTestId('map-replay-toggle-btn').click();
+      await expect(page.getByTestId('map-replay-empty-state')).toBeVisible();
+      await page.getByTestId('map-replay-close-btn').click();
+      await expect(page.getByTestId('map-replay-empty-state')).toHaveCount(0);
+
+      // Advance past Week 1 (AI rivals operate flights in Week 1)
+      await page.getByTestId('advance-week-btn').click();
+      await expect(page.getByTestId('header-week')).toContainText('Week 2', { timeout: 45_000 });
+
+      // Open Last-Week Replay -> verify populated scrubber, scrubbing, speed, TZ toggle, 24h vs 12h & flat paused frameCount
+      await page.getByTestId('map-replay-toggle-btn').click();
+      await expect(page.getByTestId('map-replay-scrubber')).toBeVisible();
+      await expect(page.getByTestId('map-replay-week-badge')).toContainText('1');
+      await expect(page.getByTestId('map-replay-clock')).toContainText('00:00');
+      await expect(page.getByTestId('map-replay-clock')).toContainText('UTC');
+
+      // Scrub slider to 14:30 (minute 870) and verify 24h display
+      await page.getByTestId('map-replay-slider').fill('870');
+      await expect(page.getByTestId('map-replay-clock')).toContainText('14:30');
+      const clockUtc870 = (await page.getByTestId('map-replay-clock').textContent()) ?? '';
+
+      // Toggle UTC -> Home Base Local and back
+      await page.getByTestId('map-replay-tz-toggle').click();
+      await expect(page.getByTestId('map-replay-clock')).not.toHaveText(clockUtc870);
+      await page.getByTestId('map-replay-tz-toggle').click();
+      await expect(page.getByTestId('map-replay-clock')).toHaveText(clockUtc870);
+
+      // Play briefly at 16x, verify cursor advances, then Pause and assert frameCount stays flat
+      await page.getByTestId('map-replay-speed-16x').click();
+      await page.getByTestId('map-replay-play-btn').click();
+      await page.waitForTimeout(350);
+      await page.getByTestId('map-replay-play-btn').click();
+      const clockAfterPlay = (await page.getByTestId('map-replay-clock').textContent()) ?? '';
+      expect(clockAfterPlay).not.toContain('14:30');
+
+      const pausedIdleBefore = await frameHelpers.waitIdleFrames();
+      await page.waitForTimeout(500);
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const pausedIdleAfter = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(pausedIdleAfter).toBe(pausedIdleBefore);
+
+      // Switch timeFormat to 12h in Settings -> verify Replay scrubber updates to 12h AM/PM
+      await openSettingsFromMenu(page);
+      await expect(page.getByTestId('appearance-time-format-12h')).toBeVisible();
+      await page.getByTestId('appearance-time-format-12h').click();
+      await backToMap(page);
+      await expect(page.getByTestId('map-replay-scrubber')).toBeVisible();
+      await page.getByTestId('map-replay-slider').fill('870');
+      await expect(page.getByTestId('map-replay-clock')).toContainText('2:30 PM');
+
+      // Close Replay -> assert idle frameCount stays strictly flat
+      await page.getByTestId('map-replay-close-btn').click();
+      await expect(page.getByTestId('map-replay-scrubber')).toHaveCount(0);
+      const closedIdleBefore = await frameHelpers.waitIdleFrames();
+      await page.waitForTimeout(500);
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const closedIdleAfter = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(closedIdleAfter).toBe(closedIdleBefore);
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

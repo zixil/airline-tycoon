@@ -1,4 +1,10 @@
-import type { AirlineId, AirportId, PublicRivalSummary } from '@airline-tycoon/shared';
+import type {
+  AircraftTypeFixture,
+  AircraftTypeId,
+  AirlineId,
+  AirportId,
+  PublicRivalSummary,
+} from '@airline-tycoon/shared';
 import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { shouldIgnoreShortcutEvent } from '../hooks/useKeyboardShortcuts.js';
@@ -6,6 +12,7 @@ import type { SupportedLocale } from '../i18n/index.js';
 import {
   resolveLocalizedAirportName,
   resolveRivalHighlightHex,
+  type FeasibilityPayloadMode,
   type MapAirportView,
   type MapLabelMode,
   type MapProjectionMode,
@@ -13,6 +20,19 @@ import {
   type PartitionedRoutePair,
 } from '../map/index.js';
 import { getAirportByIdMap, resolveLocalizedCountryName, searchAirports } from './airportSearch.js';
+
+export interface MapControlsFeasibilityProps {
+  readonly enabled: boolean;
+  readonly referenceBaseId: AirportId | null;
+  readonly aircraftTypeId: AircraftTypeId | null;
+  readonly payloadMode: FeasibilityPayloadMode;
+  readonly baseOptions: readonly MapAirportView[];
+  readonly aircraftTypes: readonly AircraftTypeFixture[];
+  readonly onToggle: (enabled: boolean) => void;
+  readonly onChangeReferenceBase: (airportId: AirportId) => void;
+  readonly onChangeAircraftType: (aircraftTypeId: AircraftTypeId) => void;
+  readonly onChangePayloadMode: (mode: FeasibilityPayloadMode) => void;
+}
 
 export interface MapControlsProps {
   readonly airports: readonly MapAirportView[];
@@ -23,6 +43,10 @@ export interface MapControlsProps {
   readonly layerPrefs: MapRouteLayerPreferences;
   readonly rivals: readonly PublicRivalSummary[];
   readonly eligibleRoutePairs: readonly PartitionedRoutePair[];
+  readonly feasibility?: MapControlsFeasibilityProps;
+  readonly replayOpen?: boolean;
+  readonly replayHasCompletedWeek?: boolean;
+  readonly onToggleReplay?: () => void;
   readonly onSetProjection: (projection: MapProjectionMode) => void;
   readonly onSetLabelMode: (mode: MapLabelMode) => void;
   readonly onSetLayerPrefs: (patch: Partial<MapRouteLayerPreferences>) => void;
@@ -49,6 +73,10 @@ export function MapControls({
   layerPrefs,
   rivals,
   eligibleRoutePairs,
+  feasibility,
+  replayOpen = false,
+  replayHasCompletedWeek = false,
+  onToggleReplay,
   onSetProjection,
   onSetLabelMode,
   onSetLayerPrefs,
@@ -326,7 +354,7 @@ export function MapControls({
           role="region"
           aria-label={t('map.layersTitle')}
           data-testid="map-layers-popover"
-          className="pointer-events-auto w-72 space-y-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 p-3 shadow-2xl"
+          className="pointer-events-auto max-h-[calc(100vh-11rem)] w-72 space-y-3 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 p-3 shadow-2xl"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-[var(--text-primary)]">
@@ -568,6 +596,120 @@ export function MapControls({
               )}
             </div>
           )}
+
+          {!pickMode && feasibility && feasibility.aircraftTypes.length > 0 && (
+            <div
+              data-testid="map-feasibility-controls"
+              className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5"
+            >
+              <label className="flex cursor-pointer items-center justify-between gap-2 text-xs font-medium text-[var(--text-primary)]">
+                <span>{t('map.feasibilityToggleLabel')}</span>
+                <input
+                  type="checkbox"
+                  data-testid="map-feasibility-toggle"
+                  checked={feasibility.enabled}
+                  onChange={(e) => {
+                    feasibility.onToggle(e.target.checked);
+                  }}
+                  className="h-3.5 w-3.5 accent-[var(--accent)]"
+                />
+              </label>
+
+              {feasibility.enabled && (
+                <div className="space-y-2 text-xs">
+                  <div>
+                    <label
+                      htmlFor="map-feasibility-base-select"
+                      className="block text-[10px] font-medium text-[var(--text-secondary)]"
+                    >
+                      {t('map.feasibilityBaseLabel')}
+                    </label>
+                    <select
+                      id="map-feasibility-base-select"
+                      data-testid="map-feasibility-base-select"
+                      value={feasibility.referenceBaseId ?? ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          feasibility.onChangeReferenceBase(e.target.value as AirportId);
+                        }
+                      }}
+                      className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                      {feasibility.baseOptions.map((ap) => (
+                        <option key={ap.id} value={ap.id}>
+                          {ap.iataCode} — {resolveLocalizedAirportName(ap, locale)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="map-feasibility-model-select"
+                      className="block text-[10px] font-medium text-[var(--text-secondary)]"
+                    >
+                      {t('map.feasibilityModelLabel')}
+                    </label>
+                    <select
+                      id="map-feasibility-model-select"
+                      data-testid="map-feasibility-model-select"
+                      value={feasibility.aircraftTypeId ?? ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          feasibility.onChangeAircraftType(e.target.value as AircraftTypeId);
+                        }
+                      }}
+                      className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                      {feasibility.aircraftTypes.map((ac) => (
+                        <option key={ac.id} value={ac.id}>
+                          {ac.name} ({ac.modelCode})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <span className="block text-[10px] font-medium text-[var(--text-secondary)]">
+                      {t('map.feasibilityPayloadModeLabel')}
+                    </span>
+                    <div className="mt-1 grid grid-cols-2 overflow-hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-workspace)] text-[10px]">
+                      <button
+                        type="button"
+                        data-testid="map-feasibility-mode-full"
+                        aria-pressed={feasibility.payloadMode === 'full_cabin'}
+                        onClick={() => {
+                          feasibility.onChangePayloadMode('full_cabin');
+                        }}
+                        className={`px-1.5 py-1 font-medium ${
+                          feasibility.payloadMode === 'full_cabin'
+                            ? 'at-accent-btn font-semibold'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {t('map.feasibilityModeFullCabin')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="map-feasibility-mode-capped"
+                        aria-pressed={feasibility.payloadMode === 'allow_payload_cap'}
+                        onClick={() => {
+                          feasibility.onChangePayloadMode('allow_payload_cap');
+                        }}
+                        className={`border-l border-[var(--border-subtle)] px-1.5 py-1 font-medium ${
+                          feasibility.payloadMode === 'allow_payload_cap'
+                            ? 'at-accent-btn font-semibold'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {t('map.feasibilityModePayloadCapped')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -656,6 +798,28 @@ export function MapControls({
           </svg>
           <span>{t('map.layersButtonLabel')}</span>
         </button>
+
+        {!pickMode && onToggleReplay && (
+          <button
+            type="button"
+            data-testid="map-replay-toggle-btn"
+            aria-pressed={replayOpen}
+            title={
+              replayHasCompletedWeek ? t('map.replayButtonTooltip') : t('map.replayNoCompletedWeek')
+            }
+            onClick={onToggleReplay}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium shadow-lg transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] ${
+              replayOpen
+                ? 'at-accent-btn border-transparent font-semibold'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]'
+            }`}
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.9">
+              <polygon points="6,4 20,12 6,20" strokeLinejoin="round" />
+            </svg>
+            <span>{t('map.replayButtonLabel')}</span>
+          </button>
+        )}
       </div>
     </div>
   );

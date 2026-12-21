@@ -8,7 +8,9 @@
       "@airline-tycoon/simulation": ["../packages/simulation/src/index.ts"],
       "@airline-tycoon/ai": ["../packages/ai/src/index.ts"],
       "@airline-tycoon/database": ["../packages/database/src/index.ts"],
-      "@airline-tycoon/server": ["../apps/server/src/index.ts"]
+      "@airline-tycoon/server": ["../apps/server/src/index.ts"],
+      "@airline-tycoon/web/map/routePairs": ["../apps/web/src/map/routePairs.ts"],
+      "@airline-tycoon/web/map/types": ["../apps/web/src/map/types.ts"]
     }
   },
   "include": ["./**/*.ts"]

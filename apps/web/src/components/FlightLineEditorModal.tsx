@@ -131,6 +131,7 @@ export function FlightLineEditorModal({
   const queryClient = useQueryClient();
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const startMapPick = useAppStore((s) => s.startMapPick);
+  const openMapFeasibilityOverlay = useAppStore((s) => s.openMapFeasibilityOverlay);
   const setFlightLineEditorDirty = useAppStore((s) => s.setFlightLineEditorDirty);
   const openNonce = useAppStore((s) => s.flightLineEditorOpenNonce);
   const timeFormat = useAppStore((s) => s.timeFormat);
@@ -1989,6 +1990,25 @@ export function FlightLineEditorModal({
               >
                 {t('common:flightLine.pickChainOnMap')}
               </button>
+
+              {stopSlots[0] && selectedAircraftType && (
+                <button
+                  type="button"
+                  data-testid="fl-preview-range-btn"
+                  onClick={() => {
+                    const anchorBase = stopSlots[0];
+                    if (!anchorBase) return;
+                    openMapFeasibilityOverlay({
+                      referenceBaseId: asAirportId(anchorBase),
+                      aircraftTypeId: selectedAircraftType.id,
+                    });
+                    onClose();
+                  }}
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                >
+                  {t('common:map.previewRangeOnMapAction')}
+                </button>
+              )}
             </div>
 
             {/* Right: Compact Aircraft Model Selector Pill + Inline 144-Model Searchable Popover */}

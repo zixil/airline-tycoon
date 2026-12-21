@@ -142,6 +142,7 @@ export default defineConfig(
                 { to: { element: { type: 'ai' } } },
                 { to: { element: { type: 'database' } } },
                 { to: { element: { type: 'server' } } },
+                { to: { element: { type: 'web' } } },
                 { to: { element: { type: 'shared' } } },
               ],
             },

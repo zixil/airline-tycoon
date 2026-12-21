@@ -87,6 +87,7 @@ interface AircraftMarketWorkspaceProps {
 function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps) {
   const { t } = useTranslation(['common', 'errors']);
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
+  const openMapFeasibilityOverlay = useAppStore((s) => s.openMapFeasibilityOverlay);
   const setLastError = useAppStore((s) => s.setLastError);
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
@@ -297,6 +298,21 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
             <div className="flex flex-wrap items-center gap-2">
               {inspectedAircraft.icaoTypeCode && (
                 <StatusBadge tone="info" label={inspectedAircraft.icaoTypeCode} />
+              )}
+              {deliveryBaseAirport && (
+                <button
+                  type="button"
+                  data-testid="aircraft-inspector-preview-range-btn"
+                  onClick={() => {
+                    openMapFeasibilityOverlay({
+                      referenceBaseId: deliveryBaseAirport.id,
+                      aircraftTypeId: inspectedAircraft.id,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                >
+                  <span>{t('common:map.previewRangeOnMapAction')}</span>
+                </button>
               )}
               {inspectedAircraft.highPlateauCertified && (
                 <AviationStatusIcon

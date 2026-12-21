@@ -7,7 +7,14 @@ import {
   computeSpatiallyThinnedDotMinZooms,
   type MultiAirportCityIndex,
 } from './airportLabels.js';
-import type { MapAirportView, MapProjectionMode } from './types.js';
+import { parseMapHexToRgb } from './colorUtils.js';
+import type {
+  FeasibilityAirportStatus,
+  MapAirportView,
+  MapProjectionMode,
+} from './types.js';
+
+export { parseMapHexToRgb };
 
 export const BASEMAP_LAND_SOURCE_ID = 'offline-world-land';
 export const BASEMAP_BORDERS_SOURCE_ID = 'offline-world-borders';
@@ -368,18 +375,6 @@ export function buildCountryFillColorExpression(
 
 const DEFAULT_MAP_ACCENT_HEX = '#C9A66B';
 
-export function parseMapHexToRgb(hex: string | undefined): readonly [number, number, number] {
-  const clean = (hex ?? DEFAULT_MAP_ACCENT_HEX).trim();
-  if (/^#[0-9A-Fa-f]{6}$/.test(clean)) {
-    return [
-      Number.parseInt(clean.slice(1, 3), 16),
-      Number.parseInt(clean.slice(3, 5), 16),
-      Number.parseInt(clean.slice(5, 7), 16),
-    ];
-  }
-  return [201, 166, 107];
-}
-
 export function buildAirportHubHaloFillColor(accentColorHex?: string): string {
   const [r, g, b] = parseMapHexToRgb(accentColorHex);
   return `rgba(${String(r)}, ${String(g)}, ${String(b)}, 0.22)`;
@@ -398,6 +393,16 @@ export function buildAirportPointColorExpression(accentColorHex?: string): Expre
     '#F5F5F5',
     ['==', ['get', 'isHovered'], 1],
     '#E8E8E8',
+    ['==', ['get', 'feasibilityStatus'], 'reference_base'],
+    accent,
+    ['==', ['get', 'feasibilityStatus'], 'feasible_full'],
+    '#34D399',
+    ['==', ['get', 'feasibilityStatus'], 'payload_capped'],
+    '#F59E0B',
+    ['==', ['get', 'feasibilityStatus'], 'incompatible'],
+    '#EF4444',
+    ['==', ['get', 'feasibilityStatus'], 'out_of_range'],
+    '#4B5563',
     ['==', ['get', 'isBase'], 1],
     accent,
     ['==', ['get', 'isPlannedBase'], 1],
@@ -454,6 +459,7 @@ export interface BuildAirportsGeoJsonOptions {
   readonly hoveredAirportId?: string | null;
   readonly selectedCountryIso2?: string | null;
   readonly accentColorHex?: string;
+  readonly feasibilityStatusByAirportId?: ReadonlyMap<string, FeasibilityAirportStatus> | null;
 }
 
 export function buildAirportsGeoJson(
@@ -504,6 +510,8 @@ export function buildAirportsGeoJson(
             isRouteEndpoint: meta.isRouteEndpoint ? 1 : 0,
             isSelected: meta.isSelected ? 1 : 0,
             isHovered: meta.isHovered ? 1 : 0,
+            feasibilityStatus:
+              options?.feasibilityStatusByAirportId?.get(ap.id) ?? 'none',
             sortKey: meta.sortKey,
           },
           geometry: {

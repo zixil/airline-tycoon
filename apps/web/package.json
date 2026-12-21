@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./map/routePairs": "./src/map/routePairs.ts",
+    "./map/types": "./src/map/types.ts"
+  },
   "scripts": {
     "dev": "vite --configLoader native",
     "typecheck": "tsc -p tsconfig.json --noEmit",
