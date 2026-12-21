@@ -1,10 +1,14 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
+  areCabinFaresBigIntEqual,
   asEventId,
   asSimMinute,
+  cabinFaresNumberToBigInt,
   compareCodepoint,
   type AirlineId,
   type AirportId,
+  type CabinFaresCents,
   type ServiceId,
   type SimMinute,
   type ThroughServiceId,
@@ -147,6 +151,7 @@ export function applyUpsertService(params: {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: number;
+  readonly cabinFaresCents?: CabinFaresCents | undefined;
   readonly maxBoardedPassengers?: number | null | undefined;
   readonly nextBoundaryMinute: SimMinute;
   readonly catalog: CatalogIndex;
@@ -158,6 +163,7 @@ export function applyUpsertService(params: {
     originId,
     destinationId,
     fareCents,
+    cabinFaresCents,
     maxBoardedPassengers,
     nextBoundaryMinute,
     catalog,
@@ -172,6 +178,21 @@ export function applyUpsertService(params: {
       },
     };
   }
+  if (cabinFaresCents !== undefined) {
+    for (const cabin of CABIN_CLASS4_ORDER) {
+      const value = cabinFaresCents[cabin];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Service cabinFaresCents.${cabin} must be a nonnegative safe integer, received ${String(value)}`,
+          },
+        };
+      }
+    }
+  }
+  const normalizedCabinFares = cabinFaresNumberToBigInt(cabinFaresCents);
   if (
     maxBoardedPassengers !== undefined &&
     maxBoardedPassengers !== null &&
@@ -244,7 +265,8 @@ export function applyUpsertService(params: {
     }
 
     const nextHistory =
-      existing.fareCents === fareBig
+      existing.fareCents === fareBig &&
+      areCabinFaresBigIntEqual(existing.cabinFaresCents, normalizedCabinFares)
         ? existing.fareHistory
         : [...existing.fareHistory, { fareCents: fareBig, effectiveAtMinute: nextBoundaryMinute }];
 
@@ -261,6 +283,7 @@ export function applyUpsertService(params: {
       originId,
       destinationId,
       fareCents: fareBig,
+      ...(normalizedCabinFares !== undefined ? { cabinFaresCents: normalizedCabinFares } : {}),
       ...(resolvedCap !== undefined ? { maxBoardedPassengers: resolvedCap } : {}),
       fareHistory: nextHistory,
       lifecycle: existing.lifecycle,
@@ -285,6 +308,7 @@ export function applyUpsertService(params: {
     originId,
     destinationId,
     fareCents: fareBig,
+    ...(normalizedCabinFares !== undefined ? { cabinFaresCents: normalizedCabinFares } : {}),
     ...(typeof maxBoardedPassengers === 'number' ? { maxBoardedPassengers } : {}),
     fareHistory: [{ fareCents: fareBig, effectiveAtMinute: nextBoundaryMinute }],
     lifecycle: 'active',
@@ -309,11 +333,20 @@ export function applyUpsertThroughService(params: {
   readonly throughServiceId: ThroughServiceId;
   readonly legServiceIds: readonly ServiceId[];
   readonly fareCents: number;
+  readonly cabinFaresCents?: CabinFaresCents | undefined;
   readonly nextBoundaryMinute: SimMinute;
   readonly catalog: CatalogIndex;
 }): ValidationResult<WorldState> {
-  const { state, airlineId, throughServiceId, legServiceIds, fareCents, nextBoundaryMinute, catalog } =
-    params;
+  const {
+    state,
+    airlineId,
+    throughServiceId,
+    legServiceIds,
+    fareCents,
+    cabinFaresCents,
+    nextBoundaryMinute,
+    catalog,
+  } = params;
 
   if (!Number.isSafeInteger(fareCents) || fareCents < 0) {
     return {
@@ -324,6 +357,21 @@ export function applyUpsertThroughService(params: {
       },
     };
   }
+  if (cabinFaresCents !== undefined) {
+    for (const cabin of CABIN_CLASS4_ORDER) {
+      const value = cabinFaresCents[cabin];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Through-service cabinFaresCents.${cabin} must be a nonnegative safe integer, received ${String(value)}`,
+          },
+        };
+      }
+    }
+  }
+  const normalizedCabinFares = cabinFaresNumberToBigInt(cabinFaresCents);
 
   if (legServiceIds.length < 2) {
     return {
@@ -465,7 +513,9 @@ export function applyUpsertThroughService(params: {
 
   const fareBig = BigInt(fareCents);
   const nextHistory =
-    existing && existing.fareCents === fareBig
+    existing &&
+    existing.fareCents === fareBig &&
+    areCabinFaresBigIntEqual(existing.cabinFaresCents, normalizedCabinFares)
       ? existing.fareHistory
       : [...(existing?.fareHistory ?? []), { fareCents: fareBig, effectiveAtMinute: nextBoundaryMinute }];
 
@@ -474,6 +524,7 @@ export function applyUpsertThroughService(params: {
     airlineId,
     legServiceIds: [...legServiceIds],
     fareCents: fareBig,
+    ...(normalizedCabinFares !== undefined ? { cabinFaresCents: normalizedCabinFares } : {}),
     fareHistory: nextHistory,
     lifecycle: existing?.lifecycle ?? 'active',
     discontinueEffectiveMinute: existing?.discontinueEffectiveMinute ?? null,

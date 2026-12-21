@@ -31,16 +31,20 @@ import {
   applyFlightLineLegDepEdit,
   buildCandidateTailGhostLayer,
   buildFlightLineCycleRotation,
+  buildFlightLineDayRotations,
   buildFlightLineGhostOverlayOnTail,
   computeFlightLineCycleUtcDeparture,
+  computeFlightLineDailyWaves,
   computeFlightLineTimings,
   computeGreedyAssignAllFitDays,
   deriveApexSafeThroughCandidates,
   evaluateTailForFlightLine,
   expandSymmetricStopChain,
+  formatCompactCabinFaresDisplay,
   formatFlightLineLegTimeSubtitle,
   getScheduledMinTurnaroundMinutes,
   packGanttRowSubLanes,
+  resolveFlightLineActiveCabins,
   resolveFlightLineCycleAssignments,
   type EffectiveTailSnapshot,
 } from './flightLineHelpers.js';
@@ -943,5 +947,295 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
         timeFormat: '12h',
       }),
     ).toBe('HKG 2:30 AM+1 (UTC+08:00)');
+  });
+
+  it('P1-1.7: resolves active cabins by priority (assigned -> Stop 1 compatible -> catalog default), formats multi-cabin fares, auto-sums through cabin fares, and materializes R daily repeats', () => {
+    // 1. Active cabin resolution priority
+    const tailEconOnly = makeTail({
+      aircraftId: asAircraftId('AC_ECON'),
+      typeId: NB_TYPE.id,
+      cabinConfig: { sections: [{ seatClassId: 'standard_economy', seats: 180, abreast: 6 }] },
+    });
+    const tailTwoClass = makeTail({
+      aircraftId: asAircraftId('AC_BIZ'),
+      typeId: NB_TYPE.id,
+      cabinConfig: {
+        sections: [
+          { seatClassId: 'standard_economy', seats: 140, abreast: 6 },
+          { seatClassId: 'regional_business', seats: 16, abreast: 4 },
+        ],
+      },
+    });
+    const tailThreeClassOtherBase = makeTail({
+      aircraftId: asAircraftId('AC_OTHER_BASE'),
+      baseId: SHA.id,
+      typeId: NB_TYPE.id,
+      cabinConfig: {
+        sections: [
+          { seatClassId: 'standard_economy', seats: 120, abreast: 6 },
+          { seatClassId: 'premium_economy', seats: 24, abreast: 5 },
+          { seatClassId: 'lie_flat_business', seats: 12, abreast: 4 },
+        ],
+      },
+    });
+
+    // Assigned tail takes precedence over other compatible Stop 1 tails
+    expect(
+      resolveFlightLineActiveCabins({
+        assignedTails: [tailEconOnly],
+        compatibleBaseTails: [tailEconOnly, tailTwoClass],
+        aircraftType: NB_TYPE,
+      }),
+    ).toEqual(['economy']);
+
+    // 0 assigned -> union of compatible Stop 1 tails (ignores other-base tails)
+    expect(
+      resolveFlightLineActiveCabins({
+        assignedTails: [],
+        compatibleBaseTails: [tailEconOnly, tailTwoClass],
+        aircraftType: NB_TYPE,
+      }),
+    ).toEqual(['economy', 'business']);
+
+    // 0 assigned and 0 Stop 1 compatible -> catalog default (Economy only on NB_TYPE)
+    expect(
+      resolveFlightLineActiveCabins({
+        assignedTails: [],
+        compatibleBaseTails: [],
+        aircraftType: NB_TYPE,
+      }),
+    ).toEqual(['economy']);
+    expect(tailThreeClassOtherBase.baseId).toBe(SHA.id);
+
+    // 2. Compact multi-cabin fare formatting
+    const singleDisplay = formatCompactCabinFaresDisplay('17600', undefined, 'en');
+    expect(singleDisplay.isMultiClass).toBe(false);
+    expect(singleDisplay.compactText).toContain('176');
+
+    const multiDisplay = formatCompactCabinFaresDisplay(
+      '17600',
+      { economy: '17600', business: '49000' },
+      'en',
+    );
+    expect(multiDisplay.isMultiClass).toBe(true);
+    expect(multiDisplay.compactText).toContain('/');
+    expect(multiDisplay.entries.map((e) => e.cabin)).toEqual(['economy', 'business']);
+
+    // 3. Short-haul repeatsPerDay = 2 materializes ROT_FL_R1_D1 + ROT_FL_R1_D1_R2 and daily waves
+    const flId = asFlightLineId('FL_R1');
+    const legSvcs = [asServiceId('SVC_R1_PS'), asServiceId('SVC_R1_SP')];
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 420, // 07:00
+      legDwellMinutes: [45, 45],
+      legFlightNumbers: ['PA201', 'PA202'],
+      legServiceIds: legSvcs,
+      existingServices: [],
+    });
+    expect(timings.maxRepeatsPerDay).toBeGreaterThanOrEqual(2);
+    const waves = computeFlightLineDailyWaves({
+      departureMinute: 420,
+      totalCycleMinutes: timings.totalCycleMinutes,
+      finalDwellMinutes: 45,
+      repeatsPerDay: 2,
+    });
+    expect(waves).toHaveLength(2);
+    expect(waves[0]?.depRefMinuteOfDay).toBe(420);
+    expect(waves[1]?.depRefMinuteOfDay).toBe((420 + timings.totalCycleMinutes) % 1440);
+
+    const dayRots = buildFlightLineDayRotations({
+      flightLineId: flId,
+      weekdayIndex: 0,
+      aircraftRef: { aircraftId: asAircraftId('AC_0001') },
+      firstDepartureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
+        weekdayIndex: 0,
+        departureMinute: 420,
+        timeReference: 'base_local',
+        baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      }),
+      legServiceIds: legSvcs,
+      legDwellMinutes: [45, 45],
+      singleCycleMinutes: timings.totalCycleMinutes,
+      repeatsPerDay: 2,
+    });
+    expect(dayRots.map((r) => r.rotationId)).toEqual(['ROT_FL_R1_D1', 'ROT_FL_R1_D1_R2']);
+
+    // R=1 preserves exact legacy rotation ID without _R suffix
+    const singleRots = buildFlightLineDayRotations({
+      flightLineId: flId,
+      weekdayIndex: 0,
+      aircraftRef: { aircraftId: asAircraftId('AC_0001') },
+      firstDepartureMinuteOfWeek: 420,
+      legServiceIds: legSvcs,
+      legDwellMinutes: [45, 45],
+      singleCycleMinutes: timings.totalCycleMinutes,
+      repeatsPerDay: 1,
+    });
+    expect(singleRots.map((r) => r.rotationId)).toEqual(['ROT_FL_R1_D1']);
+
+    // 4. Multi-cabin through-fares auto-sum per cabin class across component legs
+    const triSvcs = [
+      asServiceId('SVC_TRI_1'),
+      asServiceId('SVC_TRI_2'),
+      asServiceId('SVC_TRI_3'),
+      asServiceId('SVC_TRI_4'),
+    ];
+    const triTimings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [45, 60, 45, 60],
+      legFlightNumbers: ['PA401', 'PA402', 'PA403', 'PA404'],
+      legServiceIds: triSvcs,
+      existingServices: [],
+      activeCabins: ['economy', 'business'],
+      legOverrides: {
+        0: { cabinFareDollars: { economy: '180', business: '500' } },
+        1: { cabinFareDollars: { economy: '180', business: '500' } },
+        2: { cabinFareDollars: { economy: '190', business: '520' } },
+        3: { cabinFareDollars: { economy: '190', business: '520' } },
+      },
+    });
+    const throughMulti = deriveApexSafeThroughCandidates({
+      flightLineId: asFlightLineId('FL_TRI'),
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      legs: triTimings.legs,
+      existingThroughServices: [],
+      airportById: AIRPORT_BY_ID,
+    });
+    expect(throughMulti[0]?.cabinFaresCents).toEqual({
+      economy: 36_000,
+      business: 100_000,
+    });
+    expect(throughMulti[1]?.cabinFaresCents).toEqual({
+      economy: 38_000,
+      business: 104_000,
+    });
+  });
+
+  it('P1-1.7a: expands repeatsPerDay=2 into 4 independently editable legs with distinct flight numbers, ServiceIds, per-run ThroughServices, and exact rotation slicing', () => {
+    const ids = allocateFlightLineIdentifiers({
+      existingFlightLines: [],
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      repeatsPerDay: 2,
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    expect(ids.legFlightNumbers).toEqual(['PA101', 'PA102', 'PA103', 'PA104']);
+    expect(ids.legServiceIds).toEqual([
+      'SVC_FL01_PEK_SHA',
+      'SVC_FL01_SHA_PEK',
+      'SVC_FL01_R2_PEK_SHA',
+      'SVC_FL01_R2_SHA_PEK',
+    ]);
+
+    // Independent timing & fares on Run 1 vs Run 2
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 420,
+      legDwellMinutes: [45, 90, 50, 60], // 90m base turnaround between Run 1 & Run 2
+      legFlightNumbers: ids.legFlightNumbers,
+      legServiceIds: ids.legServiceIds,
+      existingServices: [],
+      repeatsPerDay: 2,
+      activeCabins: ['economy', 'business'],
+      legOverrides: {
+        0: { cabinFareDollars: { economy: '160', business: '440' } },
+        1: { cabinFareDollars: { economy: '165', business: '450' } },
+        2: { cabinFareDollars: { economy: '190', business: '520' } },
+        3: { cabinFareDollars: { economy: '195', business: '530' } },
+      },
+    });
+    expect(timings.legs).toHaveLength(4);
+    expect(timings.legs.map((l) => l.runIndex)).toEqual([0, 0, 1, 1]);
+    expect(timings.legs[2]?.depOffsetMinutes).toBe(timings.runStartOffsetsMinutes[1]);
+    expect(timings.legs[2]?.fareCents).toBe(19_000);
+    expect(timings.legs[0]?.fareCents).toBe(16_000);
+
+    // Editing Run 2 leg 0 Dep by +30m adjusts Run 1's final base turnaround (index 1: 90 -> 120)
+    const run2Dep = timings.legs[2]?.depRefMinuteOfDay ?? 0;
+    const edited = applyFlightLineLegDepEdit({
+      legIndex: 2,
+      targetMinuteOfDay: (run2Dep + 30) % 1440,
+      inputTimeMode: 'reference',
+      timeReference: 'base_local',
+      baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+      departureMinute: 420,
+      legDwellMinutes: [45, 90, 50, 60],
+      legs: timings.legs,
+      minTurnaroundMinutes: 45,
+      cascadeDwells: true,
+    });
+    expect(edited.legDwellMinutes[1]).toBe(120);
+
+    // buildFlightLineDayRotations slices expanded legs cleanly into Run 1 and Run 2 rotations
+    const rots = buildFlightLineDayRotations({
+      flightLineId: ids.flightLineId,
+      weekdayIndex: 0,
+      aircraftRef: { aircraftId: asAircraftId('AC_0001') },
+      firstDepartureMinuteOfWeek: 420,
+      singleCycleMinutes: timings.firstRunCycleMinutes,
+      repeatsPerDay: 2,
+      runStartOffsetsMinutes: timings.runStartOffsetsMinutes,
+      legsPerRun: 2,
+      legServiceIds: ids.legServiceIds,
+      legDwellMinutes: [45, 90, 50, 60],
+    });
+    expect(rots.map((r) => r.rotationId)).toEqual(['ROT_FL_01_D1', 'ROT_FL_01_D1_R2']);
+    expect(rots[0]?.legs.map((l) => l.serviceId)).toEqual([
+      'SVC_FL01_PEK_SHA',
+      'SVC_FL01_SHA_PEK',
+    ]);
+    expect(rots[1]?.legs.map((l) => l.serviceId)).toEqual([
+      'SVC_FL01_R2_PEK_SHA',
+      'SVC_FL01_R2_SHA_PEK',
+    ]);
+    expect(rots[1]?.departureMinuteOfWeek).toBe(420 + (timings.runStartOffsetsMinutes[1] ?? 0));
+
+    // 3-stop repeatsPerDay=2 creates run-scoped ThroughServices strictly within Run 1 & Run 2
+    const triIds = allocateFlightLineIdentifiers({
+      existingFlightLines: [],
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      repeatsPerDay: 2,
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    const triTimings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 360,
+      legDwellMinutes: [45, 45, 45, 45, 45, 45, 45, 45],
+      legFlightNumbers: triIds.legFlightNumbers,
+      legServiceIds: triIds.legServiceIds,
+      existingServices: [],
+      repeatsPerDay: 2,
+    });
+    const triThru = deriveApexSafeThroughCandidates({
+      flightLineId: triIds.flightLineId,
+      stopAirportIds: [PEK.id, SHA.id, CAN.id],
+      legs: triTimings.legs,
+      existingThroughServices: [],
+      airportById: AIRPORT_BY_ID,
+    });
+    // 2 offers in Run 1 (PEK->CAN, CAN->PEK) + 2 offers in Run 2 (PEK->CAN, CAN->PEK), never crossing base or apex
+    expect(triThru).toHaveLength(4);
+    expect(triThru.map((o) => String(o.throughServiceId))).toEqual([
+      'THRU_FL01_PEK_SHA_CAN',
+      'THRU_FL01_CAN_SHA_PEK',
+      'THRU_FL01_R2_PEK_SHA_CAN',
+      'THRU_FL01_R2_CAN_SHA_PEK',
+    ]);
   });
 });

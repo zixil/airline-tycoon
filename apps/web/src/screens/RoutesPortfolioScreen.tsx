@@ -2,6 +2,8 @@ import {
   MINUTES_PER_WEEK,
   compareCodepoint,
   type AircraftTypeFixture,
+  type CabinFaresCents,
+  type CabinFaresCentsString,
   type FlightLineView,
   type PublicAirportView,
   type RouteServiceView,
@@ -22,7 +24,6 @@ import {
   formatClockTimeOfDay,
   formatDecimalCentsString,
   formatIntegerCount,
-  formatUsdCents,
   parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
@@ -31,8 +32,10 @@ import {
   buildEffectiveTailSnapshots,
   computeFlightLineTimings,
   deriveApexSafeThroughCandidates,
+  formatCompactCabinFaresDisplay,
   formatDayOffsetBadge,
   formatDurationMinutes,
+  isFlightLineExpandedRuns,
   resolveFlightLineCycleAssignments,
   synthesizeLegacyFlightLines,
   type CycleTailOwner,
@@ -93,6 +96,9 @@ interface SingleLegFlightRow {
   readonly baseId: string;
   readonly baseIata: string;
   readonly fareCents: number;
+  readonly cabinFaresCents?: CabinFaresCentsString | undefined;
+  readonly runIndex: number | null;
+  readonly repeatsPerDay: number;
   readonly maxBoardedPassengers: number | null;
   readonly activeWeekdays: readonly number[];
   readonly ownerByWeekday: Readonly<Record<number, CycleTailOwner | null>>;
@@ -285,6 +291,14 @@ export function RoutesPortfolioScreen({
     return map;
   }, [routesQuery.data?.services]);
 
+  const effectiveOwnServiceById = useMemo(() => {
+    const map = new Map<string, (typeof effectiveServicesBundle.services)[number]>();
+    for (const svc of effectiveServicesBundle.services) {
+      map.set(String(svc.id), svc);
+    }
+    return map;
+  }, [effectiveServicesBundle]);
+
   // Expand every Flight Line into its individual single-leg flights
   const allLegRows = useMemo<readonly SingleLegFlightRow[]>(() => {
     const rows: SingleLegFlightRow[] = [];
@@ -301,6 +315,7 @@ export function RoutesPortfolioScreen({
         legFlightNumbers: fl.legFlightNumbers,
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,
+        repeatsPerDay: fl.repeatsPerDay,
       });
       const ownership = ownershipByFlId.get(fl.id);
       const ownerByWeekday = ownership?.ownerByWeekday ?? {};
@@ -308,11 +323,15 @@ export function RoutesPortfolioScreen({
       const unassignedCount = Math.max(0, fl.activeWeekdays.length - assignedCount);
       const baseAp = airportById.get(fl.baseId);
       const isQueuedOnly = !committedFlIdSet.has(String(fl.id));
+      const repeatsPerDay = Math.max(1, fl.repeatsPerDay ?? 1);
+      const expandedRuns = isFlightLineExpandedRuns(fl);
+      const rowFreqMultiplier = expandedRuns ? 1 : repeatsPerDay;
 
       for (const leg of timings.legs) {
         const origAp = airportById.get(leg.originId);
         const destAp = airportById.get(leg.destinationId);
         const svcMeta = committedOwnServiceById.get(String(leg.serviceId));
+        const effSvc = effectiveOwnServiceById.get(String(leg.serviceId));
         const traffic = latestTrafficByServiceId.get(String(leg.serviceId));
         const svcTraffic = svcMeta?.lastWeekTraffic ?? null;
         const ownFin = svcMeta?.ownLastWeekFinancials ?? null;
@@ -320,7 +339,7 @@ export function RoutesPortfolioScreen({
           leg.maxBoardedPassengers !== null && acType
             ? Math.min(leg.maxBoardedPassengers, acType.economySeats)
             : (acType?.economySeats ?? 0);
-        const projectedSeats = assignedCount * perFlightSeats;
+        const projectedSeats = assignedCount * rowFreqMultiplier * perFlightSeats;
         const weeklySeatCapacity =
           svcMeta?.weeklySeatCapacity !== undefined && svcMeta.weeklySeatCapacity > 0
             ? svcMeta.weeklySeatCapacity
@@ -353,6 +372,9 @@ export function RoutesPortfolioScreen({
           baseId: fl.baseId,
           baseIata: baseAp?.iataCode ?? String(fl.baseId),
           fareCents: leg.fareCents,
+          cabinFaresCents: effSvc?.cabinFaresCents ?? svcMeta?.cabinFaresCents,
+          runIndex: expandedRuns ? leg.runIndex : null,
+          repeatsPerDay: expandedRuns ? 1 : repeatsPerDay,
           maxBoardedPassengers: leg.maxBoardedPassengers,
           activeWeekdays: fl.activeWeekdays,
           ownerByWeekday,
@@ -381,6 +403,7 @@ export function RoutesPortfolioScreen({
     committedFlIdSet,
     timeFormat,
     committedOwnServiceById,
+    effectiveOwnServiceById,
     effectiveServicesBundle.services,
     latestTrafficByServiceId,
     ownershipByFlId,
@@ -504,6 +527,7 @@ export function RoutesPortfolioScreen({
       readonly viaIatas: readonly string[];
       readonly legCount: number;
       readonly fareCents: bigint;
+      readonly cabinFaresCents?: CabinFaresCentsString | CabinFaresCents | undefined;
       readonly status: 'active' | 'pending_plane' | 'dwell_over_180m' | 'detour_exceeded';
     }[] = [];
 
@@ -521,6 +545,7 @@ export function RoutesPortfolioScreen({
         legFlightNumbers: fl.legFlightNumbers,
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,
+        repeatsPerDay: fl.repeatsPerDay,
       });
       const offers = deriveApexSafeThroughCandidates({
         flightLineId: fl.id,
@@ -552,6 +577,7 @@ export function RoutesPortfolioScreen({
           viaIatas: offer.viaIatas,
           legCount: offer.serviceIds.length,
           fareCents: activeTs ? parseDecimalBigInt(activeTs.fareCents) : BigInt(offer.fareCents),
+          cabinFaresCents: activeTs?.cabinFaresCents ?? offer.cabinFaresCents,
           status,
         });
       }
@@ -576,6 +602,7 @@ export function RoutesPortfolioScreen({
         viaIatas: [],
         legCount: ts.legServiceIds.length,
         fareCents: parseDecimalBigInt(ts.fareCents),
+        cabinFaresCents: ts.cabinFaresCents,
         status: 'active',
       });
     }
@@ -612,10 +639,26 @@ export function RoutesPortfolioScreen({
       >
         {/* Flight Number & Parent Flight Line */}
         <td className="px-3 py-2.5 align-top">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-mono text-xs font-bold text-[var(--text-primary)]">
               {row.flightNumber}
             </span>
+            {row.runIndex !== null && (
+              <span
+                data-testid={`routes-run-badge-${row.serviceId}`}
+                className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
+              >
+                {t('flightLine.waveRunLabel', { n: row.runIndex + 1 })}
+              </span>
+            )}
+            {row.repeatsPerDay > 1 && (
+              <span
+                data-testid={`routes-repeats-badge-${row.serviceId}`}
+                className="rounded border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
+              >
+                {t('flightLine.repeatsBadgeShort', { count: row.repeatsPerDay })}
+              </span>
+            )}
             {row.isQueuedOnly && (
               <StatusBadge tone="info" label={t('routes.status.queued')} />
             )}
@@ -659,7 +702,46 @@ export function RoutesPortfolioScreen({
 
         {/* Fare & Pax Cap */}
         <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
-          <div>{formatUsdCents(BigInt(row.fareCents), locale)}</div>
+          {(() => {
+            const fareDisplay = formatCompactCabinFaresDisplay(
+              row.fareCents,
+              row.cabinFaresCents,
+              locale,
+            );
+            const fareTooltip = fareDisplay.isMultiClass
+              ? fareDisplay.entries
+                  .map((e) => `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`)
+                  .join(' · ')
+              : undefined;
+            return (
+              <div
+                data-testid={`route-fare-${row.serviceId}`}
+                title={fareTooltip}
+                className={
+                  fareDisplay.isMultiClass
+                    ? 'flex flex-col gap-0.5 cursor-help'
+                    : undefined
+                }
+              >
+                {fareDisplay.isMultiClass ? (
+                  fareDisplay.entries.map((entry) => (
+                    <div
+                      key={entry.cabin}
+                      data-testid={`route-fare-${row.serviceId}-${entry.cabin}`}
+                      className="flex items-center gap-1.5 text-[11px] leading-tight whitespace-nowrap"
+                    >
+                      <span className="inline-block min-w-[2.2rem] font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
+                        {t(`cabin.shortLabels.${entry.cabin}`)}
+                      </span>
+                      <span>{entry.formatted}</span>
+                    </div>
+                  ))
+                ) : (
+                  <span>{fareDisplay.compactText}</span>
+                )}
+              </div>
+            );
+          })()}
           {row.maxBoardedPassengers !== null && (
             <div className="text-[10px] text-[#FDE68A]">
               {t('flightLine.capShort', { pax: row.maxBoardedPassengers })}
@@ -790,7 +872,7 @@ export function RoutesPortfolioScreen({
           )}
         </td>
 
-        {/* Whole-Flight-Line Actions */}
+        {/* Whole-Flight-Line Action (Single unified Edit CTA, P1-1.7) */}
         <td className="px-3 py-2.5 align-top text-right">
           <div className="flex flex-wrap justify-end gap-1.5">
             <button
@@ -801,21 +883,9 @@ export function RoutesPortfolioScreen({
                   initialStep: 1,
                 }); }
               }
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-            >
-              {t('actions.edit')}
-            </button>
-            <button
-              type="button"
-              data-testid={`route-assign-fl-${row.serviceId}`}
-              onClick={() => { openFlightLineEditor({
-                  flightLineId: row.flightLine.id,
-                  initialStep: 4,
-                }); }
-              }
               className="rounded-lg border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
             >
-              {t('flightLine.assignPlanesAction')}
+              {t('actions.edit')}
             </button>
           </div>
         </td>
@@ -1027,7 +1097,46 @@ export function RoutesPortfolioScreen({
                             {svc.weeklyFrequency ?? 0}×/wk
                           </td>
                           <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
-                            {formatDecimalCentsString(svc.fareCents, locale)}
+                            {(() => {
+                              const fd = formatCompactCabinFaresDisplay(
+                                svc.fareCents,
+                                svc.cabinFaresCents,
+                                locale,
+                              );
+                              const tip = fd.isMultiClass
+                                ? fd.entries
+                                    .map(
+                                      (e) => `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`,
+                                    )
+                                    .join(' · ')
+                                : undefined;
+                              return (
+                                <div
+                                  title={tip}
+                                  className={
+                                    fd.isMultiClass
+                                      ? 'flex flex-col items-end gap-0.5 cursor-help'
+                                      : undefined
+                                  }
+                                >
+                                  {fd.isMultiClass ? (
+                                    fd.entries.map((entry) => (
+                                      <div
+                                        key={entry.cabin}
+                                        className="flex items-center gap-1.5 text-[11px] leading-tight whitespace-nowrap"
+                                      >
+                                        <span className="font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
+                                          {t(`cabin.shortLabels.${entry.cabin}`)}
+                                        </span>
+                                        <span>{entry.formatted}</span>
+                                      </div>
+                                    ))
+                                  ) : (
+                                    <span>{fd.compactText}</span>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="px-3 py-2 align-top text-right font-mono tabular-nums">
                             <div className="text-[var(--text-primary)]">
@@ -1250,17 +1359,11 @@ export function RoutesPortfolioScreen({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
+                        data-testid={`route-group-edit-fl-${fl.id}`}
                         onClick={() => { openFlightLineEditor({ flightLineId: fl.id, initialStep: 1 }); }}
-                        className="rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--bg-surface-hover)]"
+                        className="rounded border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
                       >
                         {t('actions.edit')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { openFlightLineEditor({ flightLineId: fl.id, initialStep: 4 }); }}
-                        className="rounded border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold"
-                      >
-                        {t('flightLine.assignPlanesAction')}
                       </button>
                     </div>
                   </div>
@@ -1331,9 +1434,26 @@ export function RoutesPortfolioScreen({
                     }
                     label={t(`flightLine.throughStatus.${row.status}`)}
                   />
-                  <span className="font-mono font-semibold text-[var(--text-primary)]">
-                    {formatUsdCents(row.fareCents, locale)}
-                  </span>
+                  {(() => {
+                    const throughFareDisplay = formatCompactCabinFaresDisplay(
+                      row.fareCents.toString(10),
+                      row.cabinFaresCents,
+                      locale,
+                    );
+                    const throughTooltip = throughFareDisplay.isMultiClass
+                      ? throughFareDisplay.entries
+                          .map((e) => `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`)
+                          .join(' · ')
+                      : undefined;
+                    return (
+                      <span
+                        title={throughTooltip}
+                        className="font-mono font-semibold text-[var(--text-primary)]"
+                      >
+                        {throughFareDisplay.compactText}
+                      </span>
+                    );
+                  })()}
                   <span className="text-[10px] text-[var(--text-muted)]">
                     {t('flightLine.throughAutoSumTag')}
                   </span>
@@ -1346,7 +1466,7 @@ export function RoutesPortfolioScreen({
                     }}
                     className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
                   >
-                    {t('flightLine.editParentFlightLine')}
+                    {t('actions.edit')}
                   </button>
                 )}
               </div>

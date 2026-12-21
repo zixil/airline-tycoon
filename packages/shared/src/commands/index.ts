@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AircraftCabinConfigSchema } from '../contracts/core.js';
+import { AircraftCabinConfigSchema, CabinFaresCentsSchema } from '../contracts/core.js';
 import {
   AircraftIdSchema,
   AircraftTypeIdSchema,
@@ -62,6 +62,7 @@ export const FlightLineThroughDraftFareSchema = z.object({
   throughServiceId: ThroughServiceIdSchema,
   legServiceIds: z.array(ServiceIdSchema).min(2),
   fareCents: z.number().int().min(0),
+  cabinFaresCents: CabinFaresCentsSchema.optional(),
   enabled: z.boolean(),
 });
 export type FlightLineThroughDraftFare = z.infer<typeof FlightLineThroughDraftFareSchema>;
@@ -69,25 +70,30 @@ export type FlightLineThroughDraftFare = z.infer<typeof FlightLineThroughDraftFa
 export const FlightLineTemplateObjectSchema = z.object({
   id: FlightLineIdSchema,
   flightNumberPrefix: z.string().trim().min(1).max(12),
-  legFlightNumbers: z.array(z.string().trim().min(1).max(16)).min(2).max(8),
+  legFlightNumbers: z.array(z.string().trim().min(1).max(16)).min(2).max(192),
   baseId: AirportIdSchema,
   stopAirportIds: z.array(AirportIdSchema).min(2).max(5),
   aircraftTypeId: AircraftTypeIdSchema,
   timeReference: FlightLineTimeReferenceSchema,
   departureMinute: z.number().int().min(0).max(MINUTES_PER_DAY - 1),
-  legDwellMinutes: z.array(z.number().int().min(1).max(MINUTES_PER_WEEK)).min(2).max(8),
+  legDwellMinutes: z.array(z.number().int().min(1).max(MINUTES_PER_WEEK)).min(2).max(192),
   legExtraFlightMinutes: z
     .array(z.number().int().min(0).max(MAX_EXTRA_FLIGHT_MINUTES_CAP))
     .min(2)
-    .max(8)
+    .max(192)
     .optional(),
+  repeatsPerDay: z.number().int().min(1).max(24).optional(),
   activeWeekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
-  legServiceIds: z.array(ServiceIdSchema).min(2).max(8),
-  throughDraftFares: z.array(FlightLineThroughDraftFareSchema).max(16).optional(),
+  legServiceIds: z.array(ServiceIdSchema).min(2).max(192),
+  cabinFaresCents: CabinFaresCentsSchema.optional(),
+  throughDraftFares: z.array(FlightLineThroughDraftFareSchema).max(192).optional(),
 });
 
 export const FlightLineTemplateSchema = FlightLineTemplateObjectSchema.superRefine((fl, ctx) => {
-  const expectedLegs = 2 * (fl.stopAirportIds.length - 1);
+  const legsPerRun = 2 * (fl.stopAirportIds.length - 1);
+  const repeats = fl.repeatsPerDay ?? 1;
+  const expandedLegs = legsPerRun * repeats;
+  const isValidLegCount = (len: number): boolean => len === expandedLegs || len === legsPerRun;
   if (fl.stopAirportIds[0] !== fl.baseId) {
     ctx.addIssue({
       code: 'custom',
@@ -108,32 +114,35 @@ export const FlightLineTemplateSchema = FlightLineTemplateObjectSchema.superRefi
     }
     seenStops.add(s);
   }
-  if (fl.legDwellMinutes.length !== expectedLegs) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['legDwellMinutes'],
-      message: `FlightLine "${fl.id}" legDwellMinutes length (${String(fl.legDwellMinutes.length)}) must equal ${String(expectedLegs)}`,
-    });
-  }
-  if (fl.legExtraFlightMinutes !== undefined && fl.legExtraFlightMinutes.length !== expectedLegs) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['legExtraFlightMinutes'],
-      message: `FlightLine "${fl.id}" legExtraFlightMinutes length (${String(fl.legExtraFlightMinutes.length)}) must equal ${String(expectedLegs)}`,
-    });
-  }
-  if (fl.legServiceIds.length !== expectedLegs) {
+  const targetLen = isValidLegCount(fl.legServiceIds.length)
+    ? fl.legServiceIds.length
+    : expandedLegs;
+  if (!isValidLegCount(fl.legServiceIds.length)) {
     ctx.addIssue({
       code: 'custom',
       path: ['legServiceIds'],
-      message: `FlightLine "${fl.id}" legServiceIds length (${String(fl.legServiceIds.length)}) must equal ${String(expectedLegs)}`,
+      message: `FlightLine "${fl.id}" legServiceIds length (${String(fl.legServiceIds.length)}) must equal ${String(expandedLegs)} (or ${String(legsPerRun)})`,
     });
   }
-  if (fl.legFlightNumbers.length !== expectedLegs) {
+  if (fl.legDwellMinutes.length !== targetLen) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['legDwellMinutes'],
+      message: `FlightLine "${fl.id}" legDwellMinutes length (${String(fl.legDwellMinutes.length)}) must equal ${String(targetLen)}`,
+    });
+  }
+  if (fl.legExtraFlightMinutes !== undefined && fl.legExtraFlightMinutes.length !== targetLen) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['legExtraFlightMinutes'],
+      message: `FlightLine "${fl.id}" legExtraFlightMinutes length (${String(fl.legExtraFlightMinutes.length)}) must equal ${String(targetLen)}`,
+    });
+  }
+  if (fl.legFlightNumbers.length !== targetLen) {
     ctx.addIssue({
       code: 'custom',
       path: ['legFlightNumbers'],
-      message: `FlightLine "${fl.id}" legFlightNumbers length (${String(fl.legFlightNumbers.length)}) must equal ${String(expectedLegs)}`,
+      message: `FlightLine "${fl.id}" legFlightNumbers length (${String(fl.legFlightNumbers.length)}) must equal ${String(targetLen)}`,
     });
   }
   const seenDays = new Set<number>();
@@ -180,6 +189,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     originId: AirportIdSchema,
     destinationId: AirportIdSchema,
     fareCents: z.number().int().min(0),
+    cabinFaresCents: CabinFaresCentsSchema.optional(),
     maxBoardedPassengers: z.number().int().min(1).nullable().optional(),
   }),
   z.object({
@@ -187,6 +197,7 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     throughServiceId: ThroughServiceIdSchema,
     legServiceIds: z.array(ServiceIdSchema).min(2),
     fareCents: z.number().int().min(0),
+    cabinFaresCents: CabinFaresCentsSchema.optional(),
   }),
   z.object({
     kind: z.literal('SetAircraftSchedule'),

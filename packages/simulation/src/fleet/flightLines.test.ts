@@ -754,4 +754,238 @@ describe('Flight Line commands, canonicalization, invariants, and isolation (ADR
       expect(tooHighRes.error.details?.reason).toBe('EXTRA_FLIGHT_MINUTES_OUT_OF_RANGE');
     }
   });
+
+  it('P1-1.7: validates repeatsPerDay against singleCycleMinutes, omits repeatsPerDay=1 from canonical state, and rejects exceeding maxRepeatsPerDay', () => {
+    const initial = makeWorld();
+    const baseAp = catalog.airports.get(asAirportId('APT_BASE'));
+    const midAp = catalog.airports.get(asAirportId('APT_MID'));
+    const nb = catalog.aircraftTypes.get(asAircraftTypeId('AC_NB'));
+    expect(baseAp && midAp && nb).toBeTruthy();
+    if (!baseAp || !midAp || !nb) return;
+
+    const legMinBlock = computeLegBlockMinutes(
+      catalog.getPairDistanceMeters(baseAp.id, midAp.id),
+      nb.cruiseKmh,
+    );
+    const singleCycleMinutes = 2 * (legMinBlock + 45);
+    const maxRepeats = Math.floor(1440 / singleCycleMinutes);
+    expect(maxRepeats).toBeGreaterThanOrEqual(2);
+
+    const makeRepeatBatch = (batchId: string, repeatsPerDay?: number): CommandBatch => ({
+      id: asBatchId(batchId),
+      commands: [
+        {
+          id: asCommandId(`CMD_S1_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_R_BM'),
+            originId: asAirportId('APT_BASE'),
+            destinationId: asAirportId('APT_MID'),
+            fareCents: 18_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_S2_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_R_MB'),
+            originId: asAirportId('APT_MID'),
+            destinationId: asAirportId('APT_BASE'),
+            fareCents: 18_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_FL_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertFlightLine',
+            flightLine: {
+              id: asFlightLineId('FL_REP'),
+              flightNumberPrefix: 'PA300',
+              legFlightNumbers: ['PA301', 'PA302'],
+              baseId: asAirportId('APT_BASE'),
+              stopAirportIds: [asAirportId('APT_BASE'), asAirportId('APT_MID')],
+              aircraftTypeId: asAircraftTypeId('AC_NB'),
+              timeReference: 'base_local',
+              departureMinute: 420,
+              legDwellMinutes: [45, 45],
+              activeWeekdays: [0, 1, 2, 3, 4],
+              legServiceIds: [asServiceId('SVC_R_BM'), asServiceId('SVC_R_MB')],
+              throughDraftFares: [],
+              ...(repeatsPerDay !== undefined ? { repeatsPerDay } : {}),
+            },
+          },
+        },
+      ],
+    });
+
+    // 1. repeatsPerDay = 1 produces exact same canonical JSON/hash as omitted and does not emit key
+    const omittedRes = applyCommandBatch({
+      state: initial,
+      batch: makeRepeatBatch('B_REP_OMIT'),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    const oneRes = applyCommandBatch({
+      state: initial,
+      batch: makeRepeatBatch('B_REP_1', 1),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(omittedRes.ok).toBe(true);
+    expect(oneRes.ok).toBe(true);
+    if (!omittedRes.ok || !oneRes.ok) return;
+    expect(computeWorldStateHash(oneRes.state)).toBe(computeWorldStateHash(omittedRes.state));
+    expect(serializeCanonicalWorldState(oneRes.state)).not.toContain('repeatsPerDay');
+
+    // 2. repeatsPerDay = maxRepeats succeeds, validates invariants, and serde round-trips identically
+    const validRepeatRes = applyCommandBatch({
+      state: initial,
+      batch: makeRepeatBatch('B_REP_MAX', maxRepeats),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(validRepeatRes.ok).toBe(true);
+    if (!validRepeatRes.ok) return;
+    expect(validRepeatRes.state.airlines[PLAYER]?.flightLines?.['FL_REP']?.repeatsPerDay).toBe(
+      maxRepeats,
+    );
+    expect(validateWorldStateInvariants({ state: validRepeatRes.state, catalog }).ok).toBe(true);
+    const rt = deserializeWorldStateFromJson(serializeWorldStateToJson(validRepeatRes.state));
+    expect(computeWorldStateHash(rt)).toBe(computeWorldStateHash(validRepeatRes.state));
+
+    // 3. repeatsPerDay = maxRepeats + 1 is rejected
+    const tooManyRes = applyCommandBatch({
+      state: initial,
+      batch: makeRepeatBatch('B_REP_OVER', maxRepeats + 1),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(tooManyRes.ok).toBe(false);
+    if (!tooManyRes.ok) {
+      expect(tooManyRes.error.details?.reason).toBe('REPEATS_PER_DAY_EXCEEDS_CYCLE_LIMIT');
+    }
+
+    // 4. P1-1.7a: Expanded per-run Flight Line (repeatsPerDay = 2 with 4 distinct ServiceIds & independent dwells)
+    const makeExpandedBatch = (batchId: string, run2BaseDwell: number): CommandBatch => ({
+      id: asBatchId(batchId),
+      commands: [
+        {
+          id: asCommandId(`CMD_E1_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_ER1_BM'),
+            originId: asAirportId('APT_BASE'),
+            destinationId: asAirportId('APT_MID'),
+            fareCents: 18_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_E2_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_ER1_MB'),
+            originId: asAirportId('APT_MID'),
+            destinationId: asAirportId('APT_BASE'),
+            fareCents: 18_500,
+          },
+        },
+        {
+          id: asCommandId(`CMD_E3_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_ER2_BM'),
+            originId: asAirportId('APT_BASE'),
+            destinationId: asAirportId('APT_MID'),
+            fareCents: 21_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_E4_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertService',
+            serviceId: asServiceId('SVC_ER2_MB'),
+            originId: asAirportId('APT_MID'),
+            destinationId: asAirportId('APT_BASE'),
+            fareCents: 22_000,
+          },
+        },
+        {
+          id: asCommandId(`CMD_EFL_${batchId}`),
+          worldId: WORLD_ID,
+          airlineId: PLAYER,
+          expectedVersion: initial.currentVersion,
+          command: {
+            kind: 'UpsertFlightLine',
+            flightLine: {
+              id: asFlightLineId('FL_EXP'),
+              flightNumberPrefix: 'PA400',
+              legFlightNumbers: ['PA401', 'PA402', 'PA403', 'PA404'],
+              baseId: asAirportId('APT_BASE'),
+              stopAirportIds: [asAirportId('APT_BASE'), asAirportId('APT_MID')],
+              aircraftTypeId: asAircraftTypeId('AC_NB'),
+              timeReference: 'base_local',
+              departureMinute: 420,
+              legDwellMinutes: [45, 90, 50, run2BaseDwell],
+              repeatsPerDay: 2,
+              activeWeekdays: [0, 1, 2, 3, 4],
+              legServiceIds: [
+                asServiceId('SVC_ER1_BM'),
+                asServiceId('SVC_ER1_MB'),
+                asServiceId('SVC_ER2_BM'),
+                asServiceId('SVC_ER2_MB'),
+              ],
+              throughDraftFares: [],
+            },
+          },
+        },
+      ],
+    });
+
+    const expOk = applyCommandBatch({
+      state: initial,
+      batch: makeExpandedBatch('B_EXP_OK', 60),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(expOk.ok).toBe(true);
+    if (expOk.ok) {
+      expect(expOk.state.airlines[PLAYER]?.flightLines?.['FL_EXP']?.legServiceIds).toHaveLength(4);
+      expect(validateWorldStateInvariants({ state: expOk.state, catalog }).ok).toBe(true);
+      const rtExp = deserializeWorldStateFromJson(serializeWorldStateToJson(expOk.state));
+      expect(computeWorldStateHash(rtExp)).toBe(computeWorldStateHash(expOk.state));
+    }
+
+    // Expanded 2-run Flight Line whose total daily duration exceeds 1440m is rejected
+    const expOver24h = applyCommandBatch({
+      state: initial,
+      batch: makeExpandedBatch('B_EXP_OVER', 1200),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(expOver24h.ok).toBe(false);
+    if (!expOver24h.ok) {
+      expect(expOver24h.error.details?.reason).toBe('REPEATS_PER_DAY_EXCEEDS_CYCLE_LIMIT');
+    }
+  });
 });

@@ -1,12 +1,22 @@
-import { compareCodepoint, type ScheduleRevision } from '@airline-tycoon/shared';
+import {
+  CABIN_CLASS4_ORDER,
+  compareCodepoint,
+  normalizeCabinFaresBigInt,
+  normalizeCabinFaresNumber,
+  type CabinClass4,
+  type ScheduleRevision,
+} from '@airline-tycoon/shared';
 import { canonicalJsonStringify, sha256Hex } from '../hash/index.js';
 import {
   getAirlineOperatingBaseIds,
   type AircraftScheduleState,
   type AirlineState,
   type BookingManifestState,
+  type CommercialServiceState,
   type FlightLineState,
   type QueuedSimulationEvent,
+  type ScheduledLegState,
+  type ThroughServiceState,
   type WeeklyAirlineMetricsBucket,
   type WeeklyMetricsAccumulator,
   type WorldSettings,
@@ -72,9 +82,92 @@ function canonicalizeScheduleState(schedule: AircraftScheduleState): AircraftSch
 }
 
 function canonicalizeBooking(booking: BookingManifestState): BookingManifestState {
+  const itin = booking.itinerary;
   return {
     ...booking,
+    itinerary: {
+      id: itin.id,
+      nestOwnerAirlineId: itin.nestOwnerAirlineId,
+      legOccurrenceIds: [...itin.legOccurrenceIds],
+      connectionKinds: [...itin.connectionKinds],
+      totalFareCents: itin.totalFareCents,
+      departureMinute: itin.departureMinute,
+      arrivalMinute: itin.arrivalMinute,
+      ...(itin.cabinClass !== undefined ? { cabinClass: itin.cabinClass } : {}),
+    },
     settledLegOccurrenceIds: [...booking.settledLegOccurrenceIds].sort(compareCodepoint),
+  };
+}
+
+function canonicalizeService(service: CommercialServiceState): Record<string, unknown> {
+  const cabinFares = normalizeCabinFaresBigInt(service.cabinFaresCents);
+  return {
+    id: service.id,
+    airlineId: service.airlineId,
+    originId: service.originId,
+    destinationId: service.destinationId,
+    fareCents: service.fareCents,
+    ...(cabinFares !== undefined ? { cabinFaresCents: cabinFares } : {}),
+    ...(service.maxBoardedPassengers !== undefined
+      ? { maxBoardedPassengers: service.maxBoardedPassengers }
+      : {}),
+    fareHistory: service.fareHistory,
+    lifecycle: service.lifecycle,
+    discontinueEffectiveMinute: service.discontinueEffectiveMinute,
+  };
+}
+
+function canonicalizeThroughService(ts: ThroughServiceState): Record<string, unknown> {
+  const cabinFares = normalizeCabinFaresBigInt(ts.cabinFaresCents);
+  return {
+    id: ts.id,
+    airlineId: ts.airlineId,
+    legServiceIds: [...ts.legServiceIds],
+    fareCents: ts.fareCents,
+    ...(cabinFares !== undefined ? { cabinFaresCents: cabinFares } : {}),
+    ...(ts.maxBoardedPassengers !== undefined
+      ? { maxBoardedPassengers: ts.maxBoardedPassengers }
+      : {}),
+    fareHistory: ts.fareHistory,
+    lifecycle: ts.lifecycle,
+    discontinueEffectiveMinute: ts.discontinueEffectiveMinute,
+  };
+}
+
+function canonicalizeOccurrence(occ: ScheduledLegState): Record<string, unknown> {
+  let normalizedByCabin: Partial<Record<CabinClass4, number>> | undefined;
+  if (occ.reservedSeatsByCabin) {
+    const out: Partial<Record<CabinClass4, number>> = {};
+    let hasAny = false;
+    for (const cls of CABIN_CLASS4_ORDER) {
+      const cnt = occ.reservedSeatsByCabin[cls];
+      if (cnt !== undefined && cnt > 0) {
+        out[cls] = cnt;
+        hasAny = true;
+      }
+    }
+    if (hasAny) {
+      normalizedByCabin = out;
+    }
+  }
+  return {
+    id: occ.id,
+    rotationId: occ.rotationId,
+    revisionId: occ.revisionId,
+    legId: occ.legId,
+    absoluteRotationStartWeek: occ.absoluteRotationStartWeek,
+    serviceId: occ.serviceId,
+    aircraftId: occ.aircraftId,
+    operatingAirlineId: occ.operatingAirlineId,
+    originId: occ.originId,
+    destinationId: occ.destinationId,
+    departureMinute: occ.departureMinute,
+    arrivalMinute: occ.arrivalMinute,
+    reservedDwellAfterArrivalMinutes: occ.reservedDwellAfterArrivalMinutes,
+    capacity: occ.capacity,
+    reservedSeats: occ.reservedSeats,
+    ...(normalizedByCabin !== undefined ? { reservedSeatsByCabin: normalizedByCabin } : {}),
+    frozen: occ.frozen,
   };
 }
 
@@ -123,11 +216,23 @@ function canonicalizeWeekAccumulator(
 
 function canonicalizeFlightLine(fl: FlightLineState): Record<string, unknown> {
   const sortedWeekdays = [...fl.activeWeekdays].sort((a, b) => a - b);
-  const sortedThrough = [...fl.throughDraftFares].sort((a, b) =>
-    compareCodepoint(a.chainKey, b.chainKey),
-  );
+  const sortedThrough = [...fl.throughDraftFares]
+    .sort((a, b) => compareCodepoint(a.chainKey, b.chainKey))
+    .map((draft) => {
+      const draftCabinFares = normalizeCabinFaresNumber(draft.cabinFaresCents);
+      return {
+        chainKey: draft.chainKey,
+        throughServiceId: draft.throughServiceId,
+        legServiceIds: [...draft.legServiceIds],
+        fareCents: draft.fareCents,
+        ...(draftCabinFares !== undefined ? { cabinFaresCents: draftCabinFares } : {}),
+        enabled: draft.enabled,
+      };
+    });
   const legExtra = fl.legExtraFlightMinutes;
   const hasNonZeroExtra = legExtra !== undefined && legExtra.some((m) => m > 0);
+  const repeatsPerDay = fl.repeatsPerDay !== undefined && fl.repeatsPerDay > 1 ? fl.repeatsPerDay : undefined;
+  const flCabinFares = normalizeCabinFaresNumber(fl.cabinFaresCents);
   return {
     id: fl.id,
     flightNumberPrefix: fl.flightNumberPrefix,
@@ -139,8 +244,10 @@ function canonicalizeFlightLine(fl: FlightLineState): Record<string, unknown> {
     departureMinute: fl.departureMinute,
     legDwellMinutes: [...fl.legDwellMinutes],
     ...(hasNonZeroExtra ? { legExtraFlightMinutes: [...legExtra] } : {}),
+    ...(repeatsPerDay !== undefined ? { repeatsPerDay } : {}),
     activeWeekdays: sortedWeekdays,
     legServiceIds: [...fl.legServiceIds],
+    ...(flCabinFares !== undefined ? { cabinFaresCents: flCabinFares } : {}),
     throughDraftFares: sortedThrough,
   };
 }
@@ -207,10 +314,10 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
     cohortGenerationWatermarkMinute: state.cohortGenerationWatermarkMinute,
     airlines: sortRecordByKey(state.airlines, canonicalizeAirline),
     fleet: sortRecordByKey(state.fleet),
-    services: sortRecordByKey(state.services),
-    throughServices: sortRecordByKey(state.throughServices),
+    services: sortRecordByKey(state.services, canonicalizeService),
+    throughServices: sortRecordByKey(state.throughServices, canonicalizeThroughService),
     schedules: sortRecordByKey(state.schedules, canonicalizeScheduleState),
-    occurrences: sortRecordByKey(state.occurrences),
+    occurrences: sortRecordByKey(state.occurrences, canonicalizeOccurrence),
     bookings: sortRecordByKey(state.bookings, canonicalizeBooking),
     partnershipOffers: sortRecordByKey(state.partnershipOffers),
     partnerships: sortRecordByKey(state.partnerships),

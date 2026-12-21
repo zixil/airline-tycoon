@@ -1,26 +1,25 @@
 import {
-  asBatchId,
-  asCommandId,
   asSimMinute,
   asUtcOffsetMinutes,
+  type AircraftTypeFixture,
   type AirportId,
-  type CommandBatch,
-  type ForecastResponse,
+  type CabinFaresCentsString,
+  type FlightLineView,
+  type PublicAirportView,
+  type PublicServiceWeeklyTraffic,
   type RoutePairFlightPattern,
+  type RoutePairOwnFinancials,
   type RoutePairServiceSummary,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useQueryClient } from '@tanstack/react-query';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ApiClientError,
-  getTrackedPlanQueueRevision,
+  useAirportsQuery,
   useFleetQuery,
-  useForecastBatchMutation,
   usePlanProjectionQuery,
   useRoutePairDetailQuery,
-  useSubmitCommandBatchMutation,
+  useRoutesQuery,
 } from '../api/index.js';
 import {
   formatAirportLocalTime,
@@ -32,25 +31,30 @@ import {
   formatIntegerCount,
   formatWeekNumber,
   parseDecimalBigInt,
-  translateApiError,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
-import { findPendingSchedulePlanForCommittedTail } from '../screens/pendingPlanCompiler.js';
 import {
-  computeServicesSevenDayCoverage,
-  estimateBlockMinutes,
-  type AircraftScheduleSnapshotForCoverage,
-  type ServiceAircraftAssignmentChip,
-  type ServiceSevenDayCoverage,
-} from '../screens/scheduleHelpers.js';
+  buildEffectiveTailSnapshots,
+  computeFlightLineDailyWaves,
+  computeFlightLineTimings,
+  formatCompactCabinFaresDisplay,
+  formatDayOffsetBadge,
+  formatDurationMinutes,
+  isFlightLineExpandedRuns,
+  resolveFlightLineCycleAssignments,
+  synthesizeLegacyFlightLines,
+  type CycleTailOwner,
+} from '../screens/flightLineHelpers.js';
+import {
+  extractPendingBaseByAircraftId,
+  extractPendingRotationsByAircraftId,
+  resolveEffectiveOwnFlightLinesFromPlans,
+  resolveEffectiveOwnServicesFromPlans,
+} from '../screens/pendingPlanCompiler.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { resolveSearchAirportName } from './airportSearch.js';
 import { AirfieldElevationIcon } from './AirfieldElevationIcon.js';
 import { GameDialog } from './GameDialog.js';
-import {
-  AssignedAircraftChips,
-  RouteCoverageStrip,
-} from './RouteCoverageStrip.js';
 import { StatusBadge } from './UiPrimitives.js';
 
 export interface SinglePairModalProps {
@@ -83,12 +87,32 @@ type PairDirectionFilter = 'both' | 'A_TO_B' | 'B_TO_A';
 
 const DAY_KEYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
 
-function parseDollarsToCents(raw: string): bigint | null {
-  const trimmed = raw.trim();
-  if (!/^[0-9]+(\.[0-9]{1,2})?$/.test(trimmed)) return null;
-  const [wholeStr, fracStr = ''] = trimmed.split('.');
-  const cents = BigInt(wholeStr ?? '0') * 100n + BigInt(fracStr.padEnd(2, '0'));
-  return cents > 0n ? cents : null;
+interface UnifiedOwnPairFlightRow {
+  readonly rowKey: string;
+  readonly flightLineId: FlightLineView['id'] | null;
+  readonly serviceId: string;
+  readonly flightNumber: string;
+  readonly runIndex: number | null;
+  readonly repeatsPerDay: number;
+  readonly waveTimesText: string | null;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly originIata: string;
+  readonly destinationIata: string;
+  readonly depTimeLabel: string;
+  readonly arrTimeLabel: string;
+  readonly blockMinutes: number | null;
+  readonly aircraftModelLabel: string;
+  readonly activeWeekdays: readonly number[];
+  readonly ownerByWeekday: Readonly<Record<number, CycleTailOwner | null>>;
+  readonly fareCents: string;
+  readonly cabinFaresCents?: CabinFaresCentsString | undefined;
+  readonly weeklyFlights: number;
+  readonly weeklySeats: number;
+  readonly lastWeekTraffic: PublicServiceWeeklyTraffic | null;
+  readonly ownLastWeekFinancials: RoutePairOwnFinancials | null;
+  readonly isQueuedOnly: boolean;
+  readonly lifecycle: string;
 }
 
 function computeProfitMarginBps(revenueCents: string, contributionCents: string): number | null {
@@ -115,8 +139,6 @@ function SinglePairModalInner({
   onOpenInSchedule,
 }: SinglePairModalInnerProps) {
   const { t } = useTranslation(['common', 'errors']);
-  const queryClient = useQueryClient();
-  const setLastError = useAppStore((s) => s.setLastError);
   const highlightedRivalIds = useAppStore((s) => s.mapLayerPrefs.highlightedRivalIds);
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
   const timeFormat = useAppStore((s) => s.timeFormat);
@@ -126,12 +148,6 @@ function SinglePairModalInner({
   const [activeTab, setActiveTab] = useState<PairTabId>(initialTab);
   const [directionFilter, setDirectionFilter] = useState<PairDirectionFilter>('both');
   const [expandedPatterns, setExpandedPatterns] = useState<Readonly<Record<string, boolean>>>({});
-  const [fareDrafts, setFareDrafts] = useState<Readonly<Record<string, string>>>({});
-  const [fareForecastBySvc, setFareForecastBySvc] = useState<
-    Readonly<Record<string, ForecastResponse>>
-  >({});
-  const [notice, setNotice] = useState<string | null>(null);
-  const seqRef = useRef(1);
 
   const detailQuery = useRoutePairDetailQuery(
     world.worldId,
@@ -141,84 +157,124 @@ function SinglePairModalInner({
     airportBId,
     true,
   );
+  const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
+  const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
     world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
-  const forecastMutation = useForecastBatchMutation(world.worldId);
-  const submitMutation = useSubmitCommandBatchMutation(world.worldId);
 
   const detail = detailQuery.data ?? null;
 
-  const ownCoverageByServiceId = useMemo<ReadonlyMap<string, ServiceSevenDayCoverage>>(() => {
-    if (!detail) return new Map<string, ServiceSevenDayCoverage>();
-    const pairAirportMap = new Map([
-      [detail.airportA.id, detail.airportA],
-      [detail.airportB.id, detail.airportB],
-    ]);
-    const pendingPlans = planProjectionQuery.data?.pendingPlans ?? [];
-    const fleet = (fleetQuery.data?.fleet ?? []).filter((ac) => ac.lifecycle !== 'sold');
-    const plannedFleet = planProjectionQuery.data?.plannedFleet ?? [];
-    const snapshots: AircraftScheduleSnapshotForCoverage[] = [];
-
-    for (const ac of fleet) {
-      const pendingMatch = findPendingSchedulePlanForCommittedTail(ac.id, pendingPlans);
-      const latestRev =
-        ac.pendingRevisions[ac.pendingRevisions.length - 1] ?? ac.activeRevision;
-      snapshots.push({
-        chipKey: ac.id,
-        kind: 'committed',
-        aircraftId: ac.id,
-        label: ac.id,
-        isQueued: Boolean(pendingMatch),
-        rotations: pendingMatch ? pendingMatch.rotations : (latestRev?.rotations ?? []),
-      });
+  const airportById = useMemo(() => {
+    const map = new Map<string, PublicAirportView>();
+    for (const ap of airportsQuery.data?.airports ?? []) {
+      map.set(ap.id, ap);
     }
-    for (const pf of plannedFleet) {
-      snapshots.push({
-        chipKey: `planned:${pf.planningKey}`,
-        kind: 'planned',
-        planningKey: pf.planningKey,
-        batchRef: pf.batchRef,
-        label: pf.batchRef,
-        isQueued: true,
-        rotations: pf.plannedScheduleRevision?.rotations ?? [],
-      });
+    if (detail) {
+      map.set(detail.airportA.id, detail.airportA);
+      map.set(detail.airportB.id, detail.airportB);
     }
+    return map;
+  }, [airportsQuery.data?.airports, detail]);
 
-    const estBlock = estimateBlockMinutes(detail.distanceMeters, 830);
-    const ownSvcs = detail.services.filter((s) => s.relationship === 'own');
-    const blockBySvc = new Map(ownSvcs.map((s) => [s.serviceId, estBlock] as const));
+  const aircraftTypeById = useMemo(() => {
+    const map = new Map<string, AircraftTypeFixture>();
+    for (const at of fleetQuery.data?.aircraftTypes ?? []) {
+      map.set(at.id, at);
+    }
+    return map;
+  }, [fleetQuery.data?.aircraftTypes]);
 
-    return computeServicesSevenDayCoverage({
-      services: ownSvcs.map((s) => ({
-        id: s.serviceId,
-        originId: s.originId,
-        destinationId: s.destinationId,
-      })),
-      aircraftSchedules: snapshots,
-      airportById: pairAirportMap,
-      blockMinutesByServiceId: blockBySvc,
-      fallbackBlockMinutes: estBlock,
+  const pendingPlans = useMemo(
+    () => planProjectionQuery.data?.pendingPlans ?? [],
+    [planProjectionQuery.data?.pendingPlans],
+  );
+  const plannedFleet = useMemo(
+    () => planProjectionQuery.data?.plannedFleet ?? [],
+    [planProjectionQuery.data?.plannedFleet],
+  );
+
+  const effectiveServicesBundle = useMemo(
+    () =>
+      resolveEffectiveOwnServicesFromPlans({
+        committedServices: routesQuery.data?.services ?? [],
+        committedThroughServices: routesQuery.data?.throughServices ?? [],
+        pendingPlans,
+        airlineId: world.playerAirlineId,
+      }),
+    [
+      pendingPlans,
+      routesQuery.data?.services,
+      routesQuery.data?.throughServices,
+      world.playerAirlineId,
+    ],
+  );
+
+  const effectiveTails = useMemo(
+    () =>
+      buildEffectiveTailSnapshots({
+        fleet: fleetQuery.data?.fleet ?? [],
+        plannedFleet,
+        aircraftTypesById: aircraftTypeById,
+        pendingRotationsByAircraftId: extractPendingRotationsByAircraftId(pendingPlans),
+        pendingBaseByAircraftId: extractPendingBaseByAircraftId(pendingPlans),
+      }),
+    [aircraftTypeById, fleetQuery.data?.fleet, pendingPlans, plannedFleet],
+  );
+
+  const persistedFlightLines = useMemo(() => {
+    if (planProjectionQuery.data?.plannedFlightLines) {
+      return planProjectionQuery.data.plannedFlightLines;
+    }
+    return resolveEffectiveOwnFlightLinesFromPlans({
+      committedFlightLines: routesQuery.data?.flightLines ?? [],
+      pendingPlans,
+      airlineId: world.playerAirlineId,
     });
   }, [
-    detail,
-    fleetQuery.data?.fleet,
-    planProjectionQuery.data?.pendingPlans,
-    planProjectionQuery.data?.plannedFleet,
+    pendingPlans,
+    planProjectionQuery.data?.plannedFlightLines,
+    routesQuery.data?.flightLines,
+    world.playerAirlineId,
   ]);
 
-  const handleSelectChip = (chip: ServiceAircraftAssignmentChip) => {
-    const targetId =
-      chip.kind === 'planned' && chip.planningKey
-        ? `planned:${chip.planningKey}`
-        : (chip.aircraftId ?? '');
-    if (!targetId) return;
-    openTailSchedule(targetId);
-    onClose();
-  };
+  const committedFlIdSet = useMemo(
+    () => new Set<string>((routesQuery.data?.flightLines ?? []).map((fl) => String(fl.id))),
+    [routesQuery.data?.flightLines],
+  );
+
+  const allOwnFlightLines = useMemo(
+    () =>
+      synthesizeLegacyFlightLines({
+        persistedFlightLines,
+        tails: effectiveTails,
+        ownServices: effectiveServicesBundle.services,
+        airportById,
+        airlineId: world.playerAirlineId,
+        airlineName: world.player.name,
+      }),
+    [
+      airportById,
+      effectiveServicesBundle.services,
+      effectiveTails,
+      persistedFlightLines,
+      world.player.name,
+      world.playerAirlineId,
+    ],
+  );
+
+  const ownershipByFlId = useMemo(
+    () =>
+      resolveFlightLineCycleAssignments({
+        flightLines: allOwnFlightLines,
+        tails: effectiveTails,
+        airportById,
+      }),
+    [airportById, allOwnFlightLines, effectiveTails],
+  );
 
   const filteredPatterns = useMemo(() => {
     if (!detail) return [];
@@ -258,150 +314,197 @@ function SinglePairModalInner({
     [filteredPatterns],
   );
 
+  const unifiedOwnFlightRows = useMemo<readonly UnifiedOwnPairFlightRow[]>(() => {
+    if (!detail) return [];
+    const pairServiceById = new Map<string, RoutePairServiceSummary>();
+    for (const svc of ownServices) {
+      pairServiceById.set(String(svc.serviceId), svc);
+    }
+    const effServiceById = new Map<string, (typeof effectiveServicesBundle.services)[number]>();
+    for (const svc of effectiveServicesBundle.services) {
+      effServiceById.set(String(svc.id), svc);
+    }
+    const matchesDirection = (origId: AirportId, destId: AirportId): boolean => {
+      const isAB = origId === detail.airportAId && destId === detail.airportBId;
+      const isBA = origId === detail.airportBId && destId === detail.airportAId;
+      if (!isAB && !isBA) return false;
+      if (directionFilter === 'A_TO_B') return isAB;
+      if (directionFilter === 'B_TO_A') return isBA;
+      return true;
+    };
+
+    const rows: UnifiedOwnPairFlightRow[] = [];
+    const coveredServiceIds = new Set<string>();
+
+    for (const fl of allOwnFlightLines) {
+      const acType = aircraftTypeById.get(fl.aircraftTypeId) ?? null;
+      const timings = computeFlightLineTimings({
+        stopAirportIds: fl.stopAirportIds,
+        aircraftType: acType,
+        airportById,
+        timeReference: fl.timeReference,
+        departureMinute: fl.departureMinute,
+        legDwellMinutes: fl.legDwellMinutes,
+        legExtraFlightMinutes: fl.legExtraFlightMinutes,
+        legFlightNumbers: fl.legFlightNumbers,
+        legServiceIds: fl.legServiceIds,
+        existingServices: effectiveServicesBundle.services,
+        repeatsPerDay: fl.repeatsPerDay,
+      });
+      const ownership = ownershipByFlId.get(fl.id);
+      const ownerByWeekday = ownership?.ownerByWeekday ?? {};
+      const assignedCount = ownership?.assignedCount ?? 0;
+      const repeatsPerDay = Math.max(1, fl.repeatsPerDay ?? 1);
+      const expandedRuns = isFlightLineExpandedRuns(fl);
+      const rowFreqMultiplier = expandedRuns ? 1 : repeatsPerDay;
+      const isQueuedOnly = !committedFlIdSet.has(String(fl.id));
+
+      for (const leg of timings.legs) {
+        if (!matchesDirection(leg.originId, leg.destinationId)) continue;
+        const svcIdStr = String(leg.serviceId);
+        coveredServiceIds.add(svcIdStr);
+        const pairSvc = pairServiceById.get(svcIdStr);
+        const effSvc = effServiceById.get(svcIdStr);
+        const perFlightSeats =
+          leg.maxBoardedPassengers !== null && acType
+            ? Math.min(leg.maxBoardedPassengers, acType.economySeats)
+            : (acType?.economySeats ?? 0);
+        const weeklyFlights =
+          pairSvc && pairSvc.weeklyFrequency > 0
+            ? pairSvc.weeklyFrequency
+            : assignedCount * rowFreqMultiplier;
+        const weeklySeats =
+          pairSvc && (pairSvc.weeklySeatCapacity ?? 0) > 0
+            ? (pairSvc.weeklySeatCapacity ?? 0)
+            : assignedCount * rowFreqMultiplier * perFlightSeats;
+
+        let waveTimesText: string | null = null;
+        if (!expandedRuns && repeatsPerDay > 1) {
+          const waves = computeFlightLineDailyWaves({
+            departureMinute: leg.depDisplayMinuteOfDay,
+            totalCycleMinutes: timings.firstRunCycleMinutes,
+            finalDwellMinutes: timings.firstRunCycleMinutes - leg.blockMinutes,
+            repeatsPerDay,
+          });
+          waveTimesText = waves
+            .map((w) => formatClockTimeOfDay(w.depRefMinuteOfDay, timeFormat))
+            .join(' · ');
+        }
+
+        rows.push({
+          rowKey: `fl:${String(fl.id)}:${String(leg.legIndex)}:${svcIdStr}`,
+          flightLineId: fl.id,
+          serviceId: svcIdStr,
+          flightNumber: leg.flightNumber,
+          runIndex: expandedRuns ? leg.runIndex : null,
+          repeatsPerDay: expandedRuns ? 1 : repeatsPerDay,
+          waveTimesText,
+          originId: leg.originId,
+          destinationId: leg.destinationId,
+          originIata: leg.originIata,
+          destinationIata: leg.destinationIata,
+          depTimeLabel: `${formatClockTimeOfDay(leg.depDisplayMinuteOfDay, timeFormat)}${formatDayOffsetBadge(leg.depDayOffset)}`,
+          arrTimeLabel: `${formatClockTimeOfDay(leg.arrDisplayMinuteOfDay, timeFormat)}${formatDayOffsetBadge(leg.arrDayOffset)}`,
+          blockMinutes: leg.blockMinutes,
+          aircraftModelLabel: acType ? acType.name : fl.aircraftTypeId,
+          activeWeekdays: fl.activeWeekdays,
+          ownerByWeekday,
+          fareCents: pairSvc?.fareCents ?? effSvc?.fareCents ?? String(leg.fareCents),
+          cabinFaresCents: pairSvc?.cabinFaresCents ?? effSvc?.cabinFaresCents,
+          weeklyFlights,
+          weeklySeats,
+          lastWeekTraffic: pairSvc?.lastWeekTraffic ?? null,
+          ownLastWeekFinancials: pairSvc?.ownLastWeekFinancials ?? null,
+          isQueuedOnly: pairSvc?.isQueuedOnly ?? isQueuedOnly,
+          lifecycle: pairSvc?.lifecycle ?? effSvc?.lifecycle ?? 'active',
+        });
+      }
+    }
+
+    // Fallback for any standalone legacy own service on this pair not owned by a Flight Line
+    for (const svc of ownServices) {
+      if (coveredServiceIds.has(String(svc.serviceId))) continue;
+      const origAp = svc.originId === detail.airportAId ? detail.airportA : detail.airportB;
+      const destAp = svc.destinationId === detail.airportAId ? detail.airportA : detail.airportB;
+      const matchingPatterns = ownPatterns.filter((p) => p.serviceId === svc.serviceId);
+      const firstPat = matchingPatterns[0];
+      const daySet = new Set<number>();
+      const ownerByWeekday: Record<number, CycleTailOwner | null> = {};
+      for (const pat of matchingPatterns) {
+        const tailLabel = pat.aircraftId ?? pat.plannedAircraft?.batchRef ?? null;
+        const tailKey = pat.aircraftId
+          ? pat.aircraftId
+          : pat.plannedAircraft
+            ? `planned:${pat.plannedAircraft.planId}:${pat.plannedAircraft.batchRef}`
+            : null;
+        for (const d of pat.operatingDays) {
+          daySet.add(d);
+          if (tailLabel && tailKey && !ownerByWeekday[d]) {
+            ownerByWeekday[d] = {
+              tailKey,
+              kind: pat.source === 'queued' && pat.plannedAircraft ? 'planned' : 'committed',
+              aircraftId: pat.aircraftId,
+              planId: pat.plannedAircraft?.planId ?? null,
+              batchRef: pat.plannedAircraft?.batchRef ?? null,
+              label: tailLabel,
+              rotationId: '',
+            };
+          }
+        }
+      }
+      const firstModelId = svc.aircraftTypeIds[0] ?? firstPat?.aircraftTypeId ?? null;
+      const acType = firstModelId ? (aircraftTypeById.get(firstModelId) ?? null) : null;
+
+      rows.push({
+        rowKey: `svc:${String(svc.serviceId)}`,
+        flightLineId: null,
+        serviceId: String(svc.serviceId),
+        flightNumber: String(svc.serviceId),
+        runIndex: null,
+        repeatsPerDay: 1,
+        waveTimesText: null,
+        originId: svc.originId,
+        destinationId: svc.destinationId,
+        originIata: origAp.iataCode,
+        destinationIata: destAp.iataCode,
+        depTimeLabel: firstPat
+          ? formatClockTimeOfDay(firstPat.localDepartureMinuteOfDay, timeFormat)
+          : '—',
+        arrTimeLabel: firstPat
+          ? `${formatClockTimeOfDay(firstPat.localArrivalMinuteOfDay, timeFormat)}${formatDayOffsetBadge(firstPat.localArrivalDayOffset)}`
+          : '—',
+        blockMinutes: null,
+        aircraftModelLabel: acType ? acType.name : (firstModelId ?? '—'),
+        activeWeekdays: [...daySet].sort((a, b) => a - b),
+        ownerByWeekday,
+        fareCents: svc.fareCents,
+        cabinFaresCents: svc.cabinFaresCents,
+        weeklyFlights: svc.weeklyFrequency,
+        weeklySeats: svc.weeklySeatCapacity ?? 0,
+        lastWeekTraffic: svc.lastWeekTraffic,
+        ownLastWeekFinancials: svc.ownLastWeekFinancials,
+        isQueuedOnly: svc.isQueuedOnly,
+        lifecycle: svc.lifecycle,
+      });
+    }
+
+    return rows;
+  }, [
+    aircraftTypeById,
+    airportById,
+    allOwnFlightLines,
+    committedFlIdSet,
+    detail,
+    directionFilter,
+    effectiveServicesBundle,
+    ownPatterns,
+    ownServices,
+    ownershipByFlId,
+    timeFormat,
+  ]);
+
   const togglePatternExpand = (patternKey: string) => {
     setExpandedPatterns((prev) => ({ ...prev, [patternKey]: !prev[patternKey] }));
-  };
-
-  const buildFareUpdateBatch = (svc: RoutePairServiceSummary, fareCents: bigint): CommandBatch => {
-    const seq = seqRef.current;
-    seqRef.current += 1;
-    const suffix = `pair-fare-${String(world.stateVersion)}-${String(seq)}`;
-    return {
-      id: asBatchId(`batch-${suffix}`),
-      commands: [
-        {
-          id: asCommandId(`cmd-${suffix}`),
-          worldId: world.worldId,
-          airlineId: world.playerAirlineId,
-          expectedVersion: world.stateVersion,
-          command: {
-            kind: 'UpsertService',
-            serviceId: svc.serviceId,
-            originId: svc.originId,
-            destinationId: svc.destinationId,
-            fareCents: Number(fareCents),
-            ...(svc.maxBoardedPassengers !== null
-              ? { maxBoardedPassengers: svc.maxBoardedPassengers }
-              : {}),
-          },
-        },
-      ],
-    };
-  };
-
-  const handleForecastFare = async (svc: RoutePairServiceSummary) => {
-    setLastError(null);
-    setNotice(null);
-    const rawDollars = fareDrafts[svc.serviceId] ?? (Number(svc.fareCents) / 100).toFixed(2);
-    const cents = parseDollarsToCents(rawDollars);
-    if (cents === null) {
-      setLastError({ code: 'INVALID_INPUT', message: t('common:pairModal.invalidFareInput') });
-      return;
-    }
-    try {
-      const batch = buildFareUpdateBatch(svc, cents);
-      const expectedQueueRevision = getTrackedPlanQueueRevision(
-        queryClient,
-        world.worldId,
-        world.stateVersion,
-        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
-      );
-      const res = await forecastMutation.mutateAsync({
-        batch,
-        expectedQueueRevision,
-      });
-      setFareForecastBySvc((prev) => ({ ...prev, [svc.serviceId]: res }));
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
-
-  const handleQueueFareUpdate = async (svc: RoutePairServiceSummary) => {
-    setLastError(null);
-    setNotice(null);
-    const rawDollars = fareDrafts[svc.serviceId] ?? (Number(svc.fareCents) / 100).toFixed(2);
-    const cents = parseDollarsToCents(rawDollars);
-    if (cents === null) {
-      setLastError({ code: 'INVALID_INPUT', message: t('common:pairModal.invalidFareInput') });
-      return;
-    }
-    try {
-      const batch = buildFareUpdateBatch(svc, cents);
-      const expectedQueueRevision = getTrackedPlanQueueRevision(
-        queryClient,
-        world.worldId,
-        world.stateVersion,
-        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
-      );
-      const receipt = await submitMutation.mutateAsync({
-        batch,
-        expectedQueueRevision,
-      });
-      setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
-  };
-
-  const handleDiscontinueService = async (svc: RoutePairServiceSummary) => {
-    if (!detail) return;
-    setLastError(null);
-    setNotice(null);
-    const seq = seqRef.current;
-    seqRef.current += 1;
-    const suffix = `pair-cancel-${String(world.stateVersion)}-${String(seq)}`;
-    try {
-      const expectedQueueRevision = getTrackedPlanQueueRevision(
-        queryClient,
-        world.worldId,
-        world.stateVersion,
-        planProjectionQuery.data?.planQueueRevision ?? world.planQueueRevision ?? 0,
-      );
-      const receipt = await submitMutation.mutateAsync({
-        batch: {
-          id: asBatchId(`batch-${suffix}`),
-          commands: [
-            {
-              id: asCommandId(`cmd-${suffix}`),
-              worldId: world.worldId,
-              airlineId: world.playerAirlineId,
-              expectedVersion: world.stateVersion,
-              command: {
-                kind: 'CancelService',
-                serviceId: svc.serviceId,
-                effectiveFromMinute: detail.nextBoundaryMinute + 10_080,
-              },
-            },
-          ],
-        },
-        expectedQueueRevision,
-      });
-      setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
-      );
-    } catch (err) {
-      if (err instanceof ApiClientError) {
-        setLastError(err.toEnvelopeError());
-      } else {
-        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
-      }
-    }
   };
 
   const renderPatternList = (patterns: readonly RoutePairFlightPattern[], showHighlightToggle = false) => {
@@ -483,9 +586,29 @@ function SinglePairModalInner({
                       {formatIntegerCount(pat.weeklyFrequency * pat.capacity, locale)}{' '}
                       {t('common:pairModal.seatsPerWeekShort')})
                     </span>
-                    <span className="font-mono tabular-nums">
-                      {formatDecimalCentsString(pat.fareCents, locale)}
-                    </span>
+                    {(() => {
+                      const fd = formatCompactCabinFaresDisplay(
+                        pat.fareCents,
+                        pat.cabinFaresCents,
+                        locale,
+                      );
+                      const tip = fd.isMultiClass
+                        ? fd.entries
+                            .map(
+                              (e) =>
+                                `${t(`common:cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`,
+                            )
+                            .join(' · ')
+                        : undefined;
+                      return (
+                        <span
+                          title={tip}
+                          className={`font-mono tabular-nums ${fd.isMultiClass ? 'cursor-help' : ''}`}
+                        >
+                          {fd.compactText}
+                        </span>
+                      );
+                    })()}
                     {pat.maxBoardedPassengers !== null && (
                       <span className="text-[#EDD49F]">
                         {t('common:pairModal.boardingCapInline', { cap: pat.maxBoardedPassengers })}
@@ -653,7 +776,7 @@ function SinglePairModalInner({
       open
       titleId="single-pair-modal-title"
       testId="single-pair-modal"
-      maxWidthClass="max-w-3xl"
+      maxWidthClass="max-w-5xl"
       onClose={onClose}
     >
       {/* Header */}
@@ -713,7 +836,7 @@ function SinglePairModalInner({
               { id: 'overview', label: t('common:pairModal.tabOverview') },
               {
                 id: 'own',
-                label: `${t('common:pairModal.tabMyFlights')} (${String(ownPatterns.length > 0 ? ownPatterns.length : ownServices.length)})`,
+                label: `${t('common:pairModal.tabMyFlights')} (${String(unifiedOwnFlightRows.length)})`,
               },
               { id: 'partners', label: `${t('common:pairModal.tabPartners')} (${String(partnerPatterns.length)})` },
               { id: 'competition', label: `${t('common:pairModal.tabCompetition')} (${String(rivalPatterns.length)})` },
@@ -796,15 +919,6 @@ function SinglePairModalInner({
 
       {/* Scrollable Body */}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4 text-xs">
-        {notice && (
-          <div
-            data-testid="single-pair-notice"
-            className="rounded border border-[var(--status-positive)]/50 bg-[var(--status-positive)]/12 px-3 py-2 text-[#A7DFBF]"
-          >
-            {notice}
-          </div>
-        )}
-
         {detailQuery.isLoading ? (
           <p className="py-4 text-xs text-[var(--text-secondary)]">{t('common:states.loading')}</p>
         ) : detailQuery.isError || !detail ? (
@@ -1188,235 +1302,299 @@ function SinglePairModalInner({
 
             {activeTab === 'own' && (
               <div className="space-y-3" data-testid="pair-own-panel">
-                {ownServices.length > 0 && (
-                  <div className="space-y-2">
-                    <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                      {t('common:pairModal.ownServicesManageTitle')}
-                    </h3>
-                    {ownServices.map((svc) => {
-                      const origAp = svc.originId === detail.airportAId ? detail.airportA : detail.airportB;
-                      const destAp = svc.destinationId === detail.airportAId ? detail.airportA : detail.airportB;
-                      const draftVal =
-                        fareDrafts[svc.serviceId] ?? (Number(svc.fareCents) / 100).toFixed(2);
-                      const fc = fareForecastBySvc[svc.serviceId];
-                      const cov = ownCoverageByServiceId.get(svc.serviceId);
-                      return (
-                        <div
-                          key={svc.serviceId}
-                          data-testid={`pair-own-service-${svc.serviceId}`}
-                          className="space-y-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] p-3"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono font-semibold text-[var(--accent)]">
-                                {origAp.iataCode} → {destAp.iataCode}
-                              </span>
-                              <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                                {svc.serviceId}
-                              </span>
-                              {svc.isQueuedOnly && (
-                                <StatusBadge tone="info" label={t('common:map.relQueuedOwn')} />
-                              )}
-                              {svc.lifecycle === 'discontinuing' && (
-                                <StatusBadge
-                                  tone="warning"
-                                  label={t('common:lifecycle.discontinuing')}
-                                />
-                              )}
-                            </div>
+                {unifiedOwnFlightRows.length === 0 ? (
+                  <p
+                    data-testid="pair-own-flights-empty"
+                    className="py-3 text-xs text-[var(--text-secondary)]"
+                  >
+                    {t('common:pairModal.noFlightsInView')}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
+                    <table
+                      data-testid="pair-own-flights-table"
+                      className="w-full min-w-[820px] text-left text-[11px]"
+                    >
+                      <thead className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)]">
+                        <tr>
+                          <th className="px-2.5 py-2">{t('common:flightLine.colFlightNumber')}</th>
+                          <th className="px-2.5 py-2">{t('common:flightLine.colLeg')}</th>
+                          <th className="px-2.5 py-2">{t('common:flightLine.colSchedule')}</th>
+                          <th className="px-2.5 py-2">{t('common:flightLine.colModel')}</th>
+                          <th className="px-2.5 py-2">{t('common:flightLine.colWeeklyCycles')}</th>
+                          <th className="px-2.5 py-2">{t('common:flightLine.colFare')}</th>
+                          <th className="px-2.5 py-2 text-right">
+                            {t('common:routes.colCapacityLoad')}
+                          </th>
+                          <th className="px-2.5 py-2 text-right">
+                            {t('common:routes.colFinancials')}
+                          </th>
+                          <th className="px-2.5 py-2 text-right">
+                            {t('common:flightLine.colActions')}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-subtle)]/60">
+                        {unifiedOwnFlightRows.map((row) => {
+                          const fareDisplay = formatCompactCabinFaresDisplay(
+                            row.fareCents,
+                            row.cabinFaresCents,
+                            locale,
+                          );
+                          const fareTooltip = fareDisplay.isMultiClass
+                            ? fareDisplay.entries
+                                .map(
+                                  (e) =>
+                                    `${t(`common:cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`,
+                                )
+                                .join(' · ')
+                            : undefined;
+                          const fin = row.ownLastWeekFinancials;
+                          const marginBps = fin
+                            ? computeProfitMarginBps(fin.legRevenueCents, fin.legContributionCents)
+                            : null;
+                          const contribBig = fin ? parseDecimalBigInt(fin.legContributionCents) : null;
 
-                            {svc.lifecycle === 'active' && (
-                              <div className="flex flex-wrap items-center gap-1.5">
+                          return (
+                            <tr
+                              key={row.rowKey}
+                              data-testid={`pair-own-flight-row-${row.serviceId}`}
+                              className="hover:bg-[var(--bg-surface-hover)]/40"
+                            >
+                              {/* Flight # (+ R×/day & wave times) */}
+                              <td className="px-2.5 py-2 align-top">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <span className="font-mono font-bold text-[var(--text-primary)]">
+                                    {row.flightNumber}
+                                  </span>
+                                  {row.runIndex !== null && (
+                                    <span className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]">
+                                      {t('common:flightLine.waveRunLabel', {
+                                        n: row.runIndex + 1,
+                                      })}
+                                    </span>
+                                  )}
+                                  {row.repeatsPerDay > 1 && (
+                                    <span className="rounded border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]">
+                                      {t('common:flightLine.repeatsBadgeShort', {
+                                        count: row.repeatsPerDay,
+                                      })}
+                                    </span>
+                                  )}
+                                  {row.isQueuedOnly && (
+                                    <StatusBadge tone="info" label={t('common:map.relQueuedOwn')} />
+                                  )}
+                                  {row.lifecycle === 'discontinuing' && (
+                                    <StatusBadge
+                                      tone="warning"
+                                      label={t('common:lifecycle.discontinuing')}
+                                    />
+                                  )}
+                                </div>
+                                {row.waveTimesText && (
+                                  <div className="mt-0.5 font-mono text-[9px] text-[var(--text-muted)] tabular-nums">
+                                    {row.waveTimesText}
+                                  </div>
+                                )}
+                              </td>
+
+                              {/* Origin -> Dest */}
+                              <td className="px-2.5 py-2 align-top font-mono font-semibold text-[var(--accent)] whitespace-nowrap">
+                                {row.originIata} → {row.destinationIata}
+                              </td>
+
+                              {/* Dep -> Arr */}
+                              <td className="px-2.5 py-2 align-top font-mono text-[var(--text-primary)] whitespace-nowrap tabular-nums">
+                                <div>
+                                  {row.depTimeLabel} → {row.arrTimeLabel}
+                                </div>
+                                {row.blockMinutes !== null && (
+                                  <div className="text-[9px] text-[var(--text-muted)]">
+                                    {formatDurationMinutes(row.blockMinutes)}
+                                  </div>
+                                )}
+                              </td>
+
+                              {/* Aircraft Model */}
+                              <td className="px-2.5 py-2 align-top text-[var(--text-primary)]">
+                                <div className="max-w-[120px] truncate font-medium">
+                                  {row.aircraftModelLabel}
+                                </div>
+                              </td>
+
+                              {/* Mon..Sun Tail-Assignment Strip */}
+                              <td className="px-2.5 py-2 align-top">
+                                <div className="flex flex-wrap items-center gap-0.5">
+                                  {DAY_KEYS.map((dayKey, dayIdx) => {
+                                    const isActive = row.activeWeekdays.includes(dayIdx);
+                                    if (!isActive) {
+                                      return (
+                                        <span
+                                          key={dayKey}
+                                          title={`${t(`common:schedule.weekdays.${dayKey}`)}: —`}
+                                          className="inline-flex h-5 w-6 items-center justify-center rounded border border-[var(--border-subtle)]/35 bg-[var(--bg-canvas)]/30 text-[9px] text-[var(--text-muted)] opacity-45"
+                                        >
+                                          —
+                                        </span>
+                                      );
+                                    }
+                                    const owner = row.ownerByWeekday[dayIdx] ?? null;
+                                    if (owner) {
+                                      return (
+                                        <button
+                                          key={dayKey}
+                                          type="button"
+                                          title={`${t(`common:schedule.weekdays.${dayKey}`)}: ${owner.label}`}
+                                          onClick={() => {
+                                            openTailSchedule(owner.tailKey);
+                                            onClose();
+                                          }}
+                                          className={`inline-flex h-5 min-w-[1.8rem] flex-col items-center justify-center rounded border px-1 text-[8px] font-semibold leading-none transition hover:brightness-110 ${
+                                            owner.kind === 'planned'
+                                              ? 'border-dashed border-[#38BDF8] bg-[#0EA5E9]/20 text-[#BAE6FD]'
+                                              : 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#BFDBFE]'
+                                          }`}
+                                        >
+                                          <span>{t(`common:schedule.weekdays.${dayKey}`)}</span>
+                                          <span className="max-w-[2.6rem] truncate text-[7px] opacity-85">
+                                            {owner.label.replace(/^AC_/, '')}
+                                          </span>
+                                        </button>
+                                      );
+                                    }
+                                    return (
+                                      <span
+                                        key={dayKey}
+                                        title={`${t(`common:schedule.weekdays.${dayKey}`)}: ${t('common:flightLine.noPlaneShort')}`}
+                                        className="inline-flex h-5 w-6 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[8px] font-semibold leading-none text-[#FDE68A]"
+                                      >
+                                        <span>{t(`common:schedule.weekdays.${dayKey}`)}</span>
+                                        <span>○</span>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+
+                              {/* Cabin Fare(s) — P1-1.7a: class-labeled per cabin */}
+                              <td className="px-2.5 py-2 align-top font-mono text-[var(--text-primary)] whitespace-nowrap tabular-nums">
+                                <div
+                                  data-testid={`pair-own-fare-${row.serviceId}`}
+                                  title={fareTooltip}
+                                  className={
+                                    fareDisplay.isMultiClass
+                                      ? 'flex flex-col gap-0.5 cursor-help'
+                                      : undefined
+                                  }
+                                >
+                                  {fareDisplay.isMultiClass ? (
+                                    fareDisplay.entries.map((entry) => (
+                                      <div
+                                        key={entry.cabin}
+                                        data-testid={`pair-own-fare-${row.serviceId}-${entry.cabin}`}
+                                        className="flex items-center gap-1.5 text-[10px] leading-tight"
+                                      >
+                                        <span className="inline-block min-w-[2.2rem] font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
+                                          {t(`common:cabin.shortLabels.${entry.cabin}`)}
+                                        </span>
+                                        <span>{entry.formatted}</span>
+                                      </div>
+                                    ))
+                                  ) : (
+                                    <span>{fareDisplay.compactText}</span>
+                                  )}
+                                </div>
+                              </td>
+
+                              {/* Flights/wk, Seats/wk & Last-Week Load */}
+                              <td className="px-2.5 py-2 align-top text-right font-mono whitespace-nowrap tabular-nums">
+                                <div className="text-[var(--text-primary)]">
+                                  {row.weeklyFlights}×/wk ·{' '}
+                                  {formatIntegerCount(row.weeklySeats, locale)}{' '}
+                                  <span className="text-[9px] text-[var(--text-muted)]">
+                                    {t('common:pairModal.seatsPerWeekShort')}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-[var(--text-secondary)]">
+                                  {row.lastWeekTraffic
+                                    ? `${formatIntegerCount(row.lastWeekTraffic.boardedPassengers, locale)} (${formatBpsPercent(row.lastWeekTraffic.loadFactorBps, locale)})`
+                                    : '—'}
+                                </div>
+                              </td>
+
+                              {/* Income, Cost, Profit + Margin % (3 stacked lines, P1-1.7a) */}
+                              <td
+                                data-testid={`pair-own-financials-${row.serviceId}`}
+                                className="px-2.5 py-2 align-top text-right font-mono whitespace-nowrap tabular-nums"
+                              >
+                                {fin && contribBig !== null ? (
+                                  <div className="flex flex-col items-end gap-0.5 text-[10px] leading-tight">
+                                    <div
+                                      data-testid={`pair-own-fin-income-${row.serviceId}`}
+                                      className="text-[var(--text-secondary)]"
+                                    >
+                                      {t('common:pairModal.incomeShort')}{' '}
+                                      <span className="text-[var(--text-primary)]">
+                                        {formatDecimalCentsString(fin.legRevenueCents, locale)}
+                                      </span>
+                                    </div>
+                                    <div
+                                      data-testid={`pair-own-fin-cost-${row.serviceId}`}
+                                      className="text-[var(--text-secondary)]"
+                                    >
+                                      {t('common:pairModal.costShort')}{' '}
+                                      <span>
+                                        {formatDecimalCentsString(
+                                          fin.legOperatingCostCents,
+                                          locale,
+                                        )}
+                                      </span>
+                                    </div>
+                                    <div
+                                      data-testid={`pair-own-fin-profit-${row.serviceId}`}
+                                      className={`font-semibold ${
+                                        contribBig < 0n ? 'text-[#FCA5A5]' : 'text-[#A7DFBF]'
+                                      }`}
+                                    >
+                                      {t('common:pairModal.profitShort')}{' '}
+                                      {formatDecimalCentsString(fin.legContributionCents, locale)}{' '}
+                                      <span className="text-[9px] font-normal text-[var(--text-secondary)]">
+                                        ({formatSignedMarginBps(marginBps, locale)})
+                                      </span>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="text-[var(--text-muted)]">—</span>
+                                )}
+                              </td>
+
+                              {/* Single Edit Button */}
+                              <td className="px-2.5 py-2 align-top text-right">
                                 <button
                                   type="button"
-                                  data-testid={`pair-assign-aircraft-btn-${svc.serviceId}`}
+                                  data-testid={`pair-own-edit-${row.serviceId}`}
                                   onClick={() => {
                                     openFlightLineEditor({
-                                      initialServiceId: svc.serviceId,
-                                      initialBaseId: svc.originId,
-                                      initialDestinationId: svc.destinationId,
-                                      initialStep: 4,
+                                      flightLineId: row.flightLineId,
+                                      initialServiceId: row.serviceId,
+                                      initialBaseId: row.originId,
+                                      initialDestinationId: row.destinationId,
+                                      initialStep: 1,
                                     });
+                                    onClose();
                                   }}
-                                  className="at-accent-outline rounded border px-2 py-1 text-[11px] font-semibold"
+                                  className="rounded border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
                                 >
-                                  {t('common:routesPortfolio.assignAircraftAction')}
+                                  {t('common:actions.edit')}
                                 </button>
-                                <label className="sr-only" htmlFor={`fare-input-${svc.serviceId}`}>
-                                  {t('common:routesPortfolio.colFare')}
-                                </label>
-                                <input
-                                  id={`fare-input-${svc.serviceId}`}
-                                  data-testid={`pair-fare-input-${svc.serviceId}`}
-                                  type="text"
-                                  inputMode="decimal"
-                                  value={draftVal}
-                                  onChange={(e) => {
-                                    setFareDrafts((prev) => ({
-                                      ...prev,
-                                      [svc.serviceId]: e.target.value,
-                                    }));
-                                  }}
-                                  className="w-20 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] tabular-nums"
-                                />
-                                <button
-                                  type="button"
-                                  data-testid={`pair-fare-forecast-btn-${svc.serviceId}`}
-                                  disabled={forecastMutation.isPending}
-                                  onClick={() => {
-                                    void handleForecastFare(svc);
-                                  }}
-                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
-                                >
-                                  {t('common:pairModal.forecastAction')}
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`pair-fare-queue-btn-${svc.serviceId}`}
-                                  disabled={submitMutation.isPending}
-                                  onClick={() => {
-                                    void handleQueueFareUpdate(svc);
-                                  }}
-                                  className="at-accent-btn rounded px-2.5 py-1 text-[11px] font-semibold"
-                                >
-                                  {t('common:pairModal.queueFareAction')}
-                                </button>
-                                {!svc.isQueuedOnly && (
-                                  <button
-                                    type="button"
-                                    data-testid={`pair-discontinue-btn-${svc.serviceId}`}
-                                    disabled={submitMutation.isPending}
-                                    onClick={() => {
-                                      void handleDiscontinueService(svc);
-                                    }}
-                                    className="rounded border border-[var(--status-negative)]/60 bg-[var(--status-negative)]/12 px-2 py-1 text-[11px] text-[#F4B6B6] hover:bg-[var(--status-negative)]/22"
-                                  >
-                                    {t('common:routesPortfolio.discontinueAction')}
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Per-Service Capacity, Load & Own Financials */}
-                          <div
-                            data-testid={`pair-own-service-metrics-${svc.serviceId}`}
-                            className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)] font-mono tabular-nums"
-                          >
-                            <span>
-                              {svc.weeklyFrequency}×/wk ·{' '}
-                              {formatIntegerCount(svc.weeklySeatCapacity ?? 0, locale)}{' '}
-                              {t('common:pairModal.seatsPerWeekShort')}
-                            </span>
-                            {svc.lastWeekTraffic ? (
-                              <span>
-                                {t('common:pairModal.lastWeekTrafficInline', {
-                                  boarded: formatIntegerCount(
-                                    svc.lastWeekTraffic.boardedPassengers,
-                                    locale,
-                                  ),
-                                  offered: formatIntegerCount(
-                                    svc.lastWeekTraffic.offeredSeats,
-                                    locale,
-                                  ),
-                                  lf: formatBpsPercent(svc.lastWeekTraffic.loadFactorBps, locale),
-                                })}
-                              </span>
-                            ) : (
-                              <span>{t('common:pairModal.noCompletedTripsYet')}</span>
-                            )}
-                            {svc.ownLastWeekFinancials && (() => {
-                              const fin = svc.ownLastWeekFinancials;
-                              const marginBps = computeProfitMarginBps(
-                                fin.legRevenueCents,
-                                fin.legContributionCents,
-                              );
-                              const contribBig = parseDecimalBigInt(fin.legContributionCents);
-                              return (
-                                <>
-                                  <span className="text-[var(--text-primary)]">
-                                    {t('common:pairModal.incomeInline', {
-                                      amount: formatDecimalCentsString(fin.legRevenueCents, locale),
-                                    })}
-                                  </span>
-                                  <span>
-                                    {t('common:pairModal.costInline', {
-                                      amount: formatDecimalCentsString(
-                                        fin.legOperatingCostCents,
-                                        locale,
-                                      ),
-                                    })}
-                                  </span>
-                                  <span
-                                    className={
-                                      contribBig < 0n ? 'text-[#FCA5A5]' : 'text-[#A7DFBF]'
-                                    }
-                                  >
-                                    {t('common:pairModal.profitInline', {
-                                      amount: formatDecimalCentsString(
-                                        fin.legContributionCents,
-                                        locale,
-                                      ),
-                                    })}
-                                  </span>
-                                  <span>
-                                    {t('common:pairModal.marginInline', {
-                                      margin: formatSignedMarginBps(marginBps, locale),
-                                    })}
-                                  </span>
-                                </>
-                              );
-                            })()}
-                          </div>
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/60 pt-2">
-                            <RouteCoverageStrip
-                              serviceId={svc.serviceId}
-                              dayCounts={cov?.dayCounts ?? [0, 0, 0, 0, 0, 0, 0]}
-                              totalWeeklyFrequency={cov?.totalWeeklyFrequency ?? svc.weeklyFrequency}
-                              originUtcOffsetMinutes={origAp.utcOffsetMinutes}
-                              testIdPrefix="pair-coverage"
-                            />
-                            <AssignedAircraftChips
-                              serviceId={svc.serviceId}
-                              chips={cov?.assignedAircraft ?? []}
-                              onSelectChip={(chip) => {
-                                handleSelectChip(chip);
-                              }}
-                            />
-                          </div>
-
-                          {fc && (
-                            <div
-                              data-testid={`pair-fare-forecast-result-${svc.serviceId}`}
-                              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px]"
-                            >
-                              {fc.valid ? (
-                                <span className="text-[#A7DFBF]">
-                                  {t('common:pairModal.forecastPreviewValid', {
-                                    pax: formatIntegerCount(fc.totals.estimatedPassengers, locale),
-                                    contrib: formatDecimalCentsString(
-                                      fc.totals.estimatedContributionCents,
-                                      locale,
-                                    ),
-                                  })}
-                                </span>
-                              ) : (
-                                <span className="text-[#F4B6B6]">
-                                  {fc.conflicts[0]
-                                    ? translateApiError(t, fc.conflicts[0], locale)
-                                    : t('common:states.error')}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
                 )}
-
-                {renderPatternList(ownPatterns, false)}
               </div>
             )}
 

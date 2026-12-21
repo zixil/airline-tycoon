@@ -8,6 +8,7 @@ import {
   asSimMinute,
   asUtcOffsetMinutes,
   buildGeographicPairKey,
+  cabinFaresBigIntToStringRecord,
   compareCodepoint,
   divRoundHalfAwayFromZero,
   floorDiv,
@@ -18,6 +19,7 @@ import {
   type AirlineId,
   type AirportId,
   type AirportSummaryResponse,
+  type CabinFaresCentsString,
   type ListRoutePairsResponse,
   type OccurrenceId,
   type OwnServiceWeeklyTraffic,
@@ -389,6 +391,7 @@ interface PatternAccumulator {
   readonly localArrivalDayOffset: number;
   readonly capacity: number;
   readonly fareCents: string;
+  readonly cabinFaresCents?: CabinFaresCentsString;
   readonly maxBoardedPassengers: number | null;
   readonly effectiveFromMinute: number | null;
   readonly lastWeekTraffic: PublicServiceWeeklyTraffic | null;
@@ -601,6 +604,7 @@ export function buildRoutePairDetail(params: {
     readonly ownPlannedAircraft: RoutePairPlannedAircraftRef | null;
     readonly ownPendingRevisions: readonly RoutePairPendingRevisionRef[];
     readonly fareCents: string;
+    readonly cabinFaresCents?: CabinFaresCentsString | undefined;
     readonly maxBoardedPassengers: number | null;
     readonly effectiveFromMinute: number | null;
     readonly discontinueEffectiveMinute: number | null;
@@ -677,6 +681,7 @@ export function buildRoutePairDetail(params: {
         localArrivalDayOffset,
         capacity: input.leg.capacity,
         fareCents: input.fareCents,
+        ...(input.cabinFaresCents !== undefined ? { cabinFaresCents: input.cabinFaresCents } : {}),
         maxBoardedPassengers: input.maxBoardedPassengers,
         effectiveFromMinute: input.effectiveFromMinute,
         lastWeekTraffic: publicTrafficByServiceId.get(input.leg.serviceId) ?? null,
@@ -771,6 +776,8 @@ export function buildRoutePairDetail(params: {
           ? Number(svc.discontinueEffectiveMinute)
           : null;
 
+      const svcCabinFares = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+
       recordPatternOccurrence({
         leg,
         aircraftTypeId: ac.typeId,
@@ -779,6 +786,7 @@ export function buildRoutePairDetail(params: {
         ownPlannedAircraft: null,
         ownPendingRevisions: pendingRevs,
         fareCents: svc.fareCents.toString(10),
+        cabinFaresCents: svcCabinFares,
         maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
         effectiveFromMinute: revEffective,
         discontinueEffectiveMinute: safeDiscontinue,
@@ -887,6 +895,7 @@ export function buildRoutePairDetail(params: {
             ]
           : [],
         fareCents: svc?.fareCents ?? '0',
+        cabinFaresCents: svc?.cabinFaresCents,
         maxBoardedPassengers: svc?.maxBoardedPassengers ?? null,
         effectiveFromMinute: pf.effectiveFromMinute,
         discontinueEffectiveMinute: svc?.discontinueEffectiveMinute ?? null,
@@ -943,6 +952,7 @@ export function buildRoutePairDetail(params: {
           ownPlannedAircraft: null,
           ownPendingRevisions: pendingRevs,
           fareCents: svc.fareCents.toString(10),
+          cabinFaresCents: cabinFaresBigIntToStringRecord(svc.cabinFaresCents),
           maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
           effectiveFromMinute: revEffective,
           discontinueEffectiveMinute:
@@ -965,6 +975,8 @@ export function buildRoutePairDetail(params: {
     const airlineName = projected.airlines[svc.airlineId]?.name ?? svc.airlineId;
     const relationship = resolveRelationship(svc.airlineId, actorAirlineId, activePartnerIds);
 
+    const svcCabinFares = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+
     serviceSummaries.push({
       serviceId: svc.id,
       airlineId: svc.airlineId,
@@ -975,6 +987,7 @@ export function buildRoutePairDetail(params: {
       destinationId: svc.destinationId,
       throughServiceIds: throughServiceIdsByServiceId.get(svc.id) ?? [],
       fareCents: svc.fareCents.toString(10),
+      ...(svcCabinFares !== undefined ? { cabinFaresCents: svcCabinFares } : {}),
       maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
       lifecycle: svc.lifecycle,
       weeklyFrequency: serviceFreqCount.get(svc.id) ?? 0,
@@ -1008,6 +1021,7 @@ export function buildRoutePairDetail(params: {
       destinationId: svc.destinationId,
       throughServiceIds: [],
       fareCents: svc.fareCents,
+      ...(svc.cabinFaresCents !== undefined ? { cabinFaresCents: svc.cabinFaresCents } : {}),
       maxBoardedPassengers: svc.maxBoardedPassengers ?? null,
       lifecycle: svc.lifecycle,
       weeklyFrequency: serviceFreqCount.get(svc.id) ?? 0,
@@ -1057,6 +1071,7 @@ export function buildRoutePairDetail(params: {
         weeklyFrequency: sortedOccurrences.length,
         capacity: acc.capacity,
         fareCents: acc.fareCents,
+        ...(acc.cabinFaresCents !== undefined ? { cabinFaresCents: acc.cabinFaresCents } : {}),
         maxBoardedPassengers: acc.maxBoardedPassengers,
         effectiveFromMinute: acc.effectiveFromMinute,
         lastWeekTraffic: acc.lastWeekTraffic,

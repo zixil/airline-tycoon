@@ -1,10 +1,15 @@
-import type {
-  AircraftCabinConfig,
-  AircraftTypeFixture,
-  AirportFixture,
-  CabinLayoutSection,
-  PlateauCategory,
-  SeatClassId,
+import {
+  CABIN_CLASS4_ORDER,
+  type AircraftCabinConfig,
+  type AircraftTypeFixture,
+  type AirportFixture,
+  type CabinClass4,
+  type CabinFaresBigIntCents,
+  type CabinFaresCents,
+  type CabinFaresCentsString,
+  type CabinLayoutSection,
+  type PlateauCategory,
+  type SeatClassId,
 } from '../contracts/core.js';
 
 export const PLATEAU_ELEVATION_METERS = 1_524;
@@ -197,23 +202,46 @@ export interface CabinGeometryAircraftSpec {
 }
 
 /**
+ * Returns the physical valid seats-abreast options `[1 .. maxAbreast]` for a given seat class
+ * and fuselage geometry, returning `[]` when the fuselage width minus minimum aisle width cannot
+ * physically fit even 1 seat abreast of that seat class.
+ */
+export function getValidAbreastOptionsForClass(
+  aircraft: CabinGeometryAircraftSpec,
+  seatClassId: SeatClassId,
+): readonly number[] {
+  const seatSpec = SEAT_CLASS_SPECS[seatClassId];
+  let rawMax: number;
+  if (seatClassId === 'slimline_economy') {
+    rawMax = aircraft.maxEconomyAbreast;
+  } else if (seatClassId === 'standard_economy') {
+    rawMax = aircraft.standardEconomyAbreast;
+  } else {
+    const minAisleCm = aircraft.cabinWidthCm < 200 ? 34 : aircraft.aisleCount === 2 ? 88 : 46;
+    const usableWidthCm = aircraft.cabinWidthCm - minAisleCm;
+    rawMax = Math.min(
+      aircraft.maxEconomyAbreast,
+      Math.floor(usableWidthCm / seatSpec.lateralEnvelopeCm),
+    );
+  }
+  if (!Number.isFinite(rawMax) || rawMax < 1) {
+    return [];
+  }
+  return Array.from({ length: Math.trunc(rawMax) }, (_, idx) => idx + 1);
+}
+
+/**
  * Computes maximum allowed seats abreast for a given seat class and fuselage geometry.
  */
 export function computeMaxSeatsAbreastForClass(
   aircraft: CabinGeometryAircraftSpec,
   seatClassId: SeatClassId,
 ): number {
-  const seatSpec = SEAT_CLASS_SPECS[seatClassId];
-  if (seatClassId === 'slimline_economy') {
-    return aircraft.maxEconomyAbreast;
+  const validOptions = getValidAbreastOptionsForClass(aircraft, seatClassId);
+  if (validOptions.length > 0) {
+    return validOptions[validOptions.length - 1] ?? 1;
   }
-  if (seatClassId === 'standard_economy') {
-    return aircraft.standardEconomyAbreast;
-  }
-  const minAisleCm = aircraft.cabinWidthCm < 200 ? 34 : aircraft.aisleCount === 2 ? 88 : 46;
-  const usableWidthCm = Math.max(50, aircraft.cabinWidthCm - minAisleCm);
-  const geometricMax = Math.max(1, Math.floor(usableWidthCm / seatSpec.lateralEnvelopeCm));
-  return Math.min(aircraft.maxEconomyAbreast, geometricMax);
+  return 1;
 }
 
 /**
@@ -882,4 +910,396 @@ export function computeBlockFuelBurnKg(
     reserveFuelKg: Number(reserveFuelBig),
     upliftFuelKg: Number(upliftFuelBig),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 4-Class Commercial Cabin Mapping, Reference Fares, Eligibility & Daily Repeats (P1-1.7)
+// ---------------------------------------------------------------------------
+
+export const SEAT_CLASS_TO_CABIN_CLASS4: Readonly<Record<SeatClassId, CabinClass4>> = Object.freeze({
+  slimline_economy: 'economy',
+  standard_economy: 'economy',
+  premium_economy: 'premiumEconomy',
+  regional_business: 'business',
+  lie_flat_business: 'business',
+  first_suite: 'first',
+});
+
+/**
+ * Calibrated per-cabin reference fare multipliers (in basis points relative to Economy 1.0x = 10,000 bps).
+ * Tuned against `SEGMENT_COEFFICIENTS` and `SEAT_CLASS_SPECS` comfort multipliers so reference fares
+ * yield healthy load factors across leisure, business, and premium travelers.
+ */
+export const CABIN_REFERENCE_FARE_MULTIPLIERS_BPS: Readonly<Record<CabinClass4, number>> = Object.freeze({
+  economy: 10_000,
+  premiumEconomy: 15_500,
+  business: 28_000,
+  first: 45_000,
+});
+
+export function computeCabinReferenceFareBigInt(
+  economyReferenceFareCents: bigint,
+  cabinClass: CabinClass4,
+): bigint {
+  if (economyReferenceFareCents <= 0n) return 0n;
+  const mult = BigInt(CABIN_REFERENCE_FARE_MULTIPLIERS_BPS[cabinClass]);
+  return divRoundHalfAwayFromZero(economyReferenceFareCents * mult, 10_000n);
+}
+
+export function computeCabinReferenceFaresBigInt(
+  economyReferenceFareCents: bigint,
+): Readonly<Record<CabinClass4, bigint>> {
+  return {
+    economy: computeCabinReferenceFareBigInt(economyReferenceFareCents, 'economy'),
+    premiumEconomy: computeCabinReferenceFareBigInt(economyReferenceFareCents, 'premiumEconomy'),
+    business: computeCabinReferenceFareBigInt(economyReferenceFareCents, 'business'),
+    first: computeCabinReferenceFareBigInt(economyReferenceFareCents, 'first'),
+  };
+}
+
+export function computeCabinReferenceFares(
+  economyReferenceFareCents: number,
+): Readonly<Record<CabinClass4, number>> {
+  const safeBase = BigInt(Math.max(0, Math.round(economyReferenceFareCents)));
+  const big = computeCabinReferenceFaresBigInt(safeBase);
+  return {
+    economy: Number(big.economy),
+    premiumEconomy: Number(big.premiumEconomy),
+    business: Number(big.business),
+    first: Number(big.first),
+  };
+}
+
+export interface CabinClass4SeatCounts {
+  readonly economy: number;
+  readonly premiumEconomy: number;
+  readonly business: number;
+  readonly first: number;
+}
+
+/**
+ * Maps an aircraft's 6-field `AircraftCabinConfig` (or default catalog layout) into the 4 commercial
+ * seat buckets: `economy = slimline + standard`, `premiumEconomy`, `business = regional + lieFlat`, `first`.
+ */
+export function resolveCabinClass4SeatCounts(
+  aircraftType: AircraftTypeFixture,
+  cabinConfig?: AircraftCabinConfig,
+): CabinClass4SeatCounts {
+  if (!hasRealAircraftPhysics(aircraftType)) {
+    if (!cabinConfig || cabinConfig.sections.length === 0) {
+      return { economy: aircraftType.economySeats, premiumEconomy: 0, business: 0, first: 0 };
+    }
+    let economy = 0;
+    let premiumEconomy = 0;
+    let business = 0;
+    let first = 0;
+    for (const sec of cabinConfig.sections) {
+      if (sec.seats <= 0) continue;
+      const bucket = SEAT_CLASS_TO_CABIN_CLASS4[sec.seatClassId];
+      if (bucket === 'economy') economy += sec.seats;
+      else if (bucket === 'premiumEconomy') premiumEconomy += sec.seats;
+      else if (bucket === 'business') business += sec.seats;
+      else first += sec.seats;
+    }
+    return economy + premiumEconomy + business + first > 0
+      ? { economy, premiumEconomy, business, first }
+      : { economy: aircraftType.economySeats, premiumEconomy: 0, business: 0, first: 0 };
+  }
+
+  const resolved = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+  let economy = 0;
+  let premiumEconomy = 0;
+  let business = 0;
+  let first = 0;
+  for (const sec of resolved.sections) {
+    if (sec.seats <= 0) continue;
+    const bucket = SEAT_CLASS_TO_CABIN_CLASS4[sec.seatClassId];
+    if (bucket === 'economy') economy += sec.seats;
+    else if (bucket === 'premiumEconomy') premiumEconomy += sec.seats;
+    else if (bucket === 'business') business += sec.seats;
+    else first += sec.seats;
+  }
+  return { economy, premiumEconomy, business, first };
+}
+
+/**
+ * Resolves effective per-cabin seat capacity honoring optional route-level `maxBoardedPassengers`.
+ * Excess seats above the boarding cap are trimmed deterministically from lowest cabin first
+ * (`economy -> premiumEconomy -> business -> first`), guaranteeing:
+ * - `0 <= cap[c] <= physicalSeats[c]` for every cabin `c`
+ * - `sum(cap[c]) === min(configuredSeats, maxBoardedPassengers ?? configuredSeats)`.
+ */
+export function resolveEffectiveCabinClass4Capacities(
+  aircraftType: AircraftTypeFixture,
+  cabinConfig?: AircraftCabinConfig,
+  maxBoardedPassengers?: number | null,
+): CabinClass4SeatCounts {
+  const physical = resolveCabinClass4SeatCounts(aircraftType, cabinConfig);
+  const total = physical.economy + physical.premiumEconomy + physical.business + physical.first;
+  if (
+    maxBoardedPassengers === undefined ||
+    maxBoardedPassengers === null ||
+    maxBoardedPassengers >= total
+  ) {
+    return physical;
+  }
+  let excess = Math.max(0, total - Math.max(0, Math.trunc(maxBoardedPassengers)));
+  const caps: Record<CabinClass4, number> = {
+    economy: physical.economy,
+    premiumEconomy: physical.premiumEconomy,
+    business: physical.business,
+    first: physical.first,
+  };
+  for (const cls of CABIN_CLASS4_ORDER) {
+    if (excess <= 0) break;
+    const trim = Math.min(caps[cls], excess);
+    caps[cls] -= trim;
+    excess -= trim;
+  }
+  return caps;
+}
+
+/**
+ * Returns the ordered active commercial cabin classes (`seats > 0`) for an aircraft layout.
+ */
+export function resolveActiveCabinClasses4(
+  aircraftType: AircraftTypeFixture,
+  cabinConfig?: AircraftCabinConfig,
+): readonly CabinClass4[] {
+  const counts = resolveCabinClass4SeatCounts(aircraftType, cabinConfig);
+  return CABIN_CLASS4_ORDER.filter((cls) => counts[cls] > 0);
+}
+
+/**
+ * Computes seat-weighted integer average `comfortMultiplierBps` per commercial cabin class,
+ * preserving hardware quality differences (`slimline_economy` 9300 vs `standard_economy` 10000,
+ * `regional_business` 13500 vs `lie_flat_business` 16500).
+ */
+export function resolveCabinClass4ComfortBps(
+  aircraftType: AircraftTypeFixture,
+  cabinConfig?: AircraftCabinConfig,
+): Readonly<Record<CabinClass4, number>> {
+  const defaults: Record<CabinClass4, number> = {
+    economy: SEAT_CLASS_SPECS.standard_economy.comfortMultiplierBps,
+    premiumEconomy: SEAT_CLASS_SPECS.premium_economy.comfortMultiplierBps,
+    business: SEAT_CLASS_SPECS.regional_business.comfortMultiplierBps,
+    first: SEAT_CLASS_SPECS.first_suite.comfortMultiplierBps,
+  };
+  const sections = hasRealAircraftPhysics(aircraftType)
+    ? resolveAircraftCabinConfig(aircraftType, cabinConfig).sections
+    : (cabinConfig?.sections ?? []);
+  if (sections.length === 0) {
+    return defaults;
+  }
+
+  const weightedSum: Record<CabinClass4, bigint> = {
+    economy: 0n,
+    premiumEconomy: 0n,
+    business: 0n,
+    first: 0n,
+  };
+  const seatSum: Record<CabinClass4, bigint> = {
+    economy: 0n,
+    premiumEconomy: 0n,
+    business: 0n,
+    first: 0n,
+  };
+  for (const sec of sections) {
+    if (sec.seats <= 0) continue;
+    const bucket = SEAT_CLASS_TO_CABIN_CLASS4[sec.seatClassId];
+    const bps = BigInt(SEAT_CLASS_SPECS[sec.seatClassId].comfortMultiplierBps);
+    const seats = BigInt(sec.seats);
+    weightedSum[bucket] += seats * bps;
+    seatSum[bucket] += seats;
+  }
+
+  return {
+    economy:
+      seatSum.economy > 0n
+        ? Number(divRoundHalfAwayFromZero(weightedSum.economy, seatSum.economy))
+        : defaults.economy,
+    premiumEconomy:
+      seatSum.premiumEconomy > 0n
+        ? Number(divRoundHalfAwayFromZero(weightedSum.premiumEconomy, seatSum.premiumEconomy))
+        : defaults.premiumEconomy,
+    business:
+      seatSum.business > 0n
+        ? Number(divRoundHalfAwayFromZero(weightedSum.business, seatSum.business))
+        : defaults.business,
+    first:
+      seatSum.first > 0n
+        ? Number(divRoundHalfAwayFromZero(weightedSum.first, seatSum.first))
+        : defaults.first,
+  };
+}
+
+/**
+ * Physical cabin feasibility for any `SeatClassId` based strictly on cabin width / abreast
+ * geometry (`getValidAbreastOptionsForClass`) and single-row pitch length (`cabinLengthCm >= pitchCm`).
+ */
+export function canAircraftSupportSeatClass(
+  aircraft: Pick<RealPhysicsAircraftType, 'cabinLengthCm' | 'cabinWidthCm'> &
+    Partial<Pick<RealPhysicsAircraftType, 'aisleCount' | 'standardEconomyAbreast' | 'maxEconomyAbreast'>>,
+  seatClassId: SeatClassId,
+): boolean {
+  const spec = SEAT_CLASS_SPECS[seatClassId];
+  if (aircraft.cabinLengthCm < spec.pitchCm) {
+    return false;
+  }
+  const geom: CabinGeometryAircraftSpec = {
+    cabinWidthCm: aircraft.cabinWidthCm,
+    aisleCount: aircraft.aisleCount ?? (aircraft.cabinWidthCm >= 420 ? 2 : 1),
+    standardEconomyAbreast: aircraft.standardEconomyAbreast ?? 6,
+    maxEconomyAbreast: aircraft.maxEconomyAbreast ?? 10,
+  };
+  return getValidAbreastOptionsForClass(geom, seatClassId).length > 0;
+}
+
+/**
+ * Physical fuselage eligibility for Lie-Flat Business seats (`78cm` lateral envelope + aisle, `152cm` pitch).
+ */
+export function canAircraftSupportLieFlatBusiness(
+  aircraft: Pick<RealPhysicsAircraftType, 'cabinLengthCm' | 'cabinWidthCm'> &
+    Partial<Pick<RealPhysicsAircraftType, 'aisleCount' | 'standardEconomyAbreast' | 'maxEconomyAbreast'>>,
+): boolean {
+  return canAircraftSupportSeatClass(aircraft, 'lie_flat_business');
+}
+
+/**
+ * Physical fuselage eligibility for First Class Suites (`102cm` lateral envelope + aisle, `208cm` pitch).
+ * Single-aisle mainline jets (e.g. Airbus A321neo at 370cm width) physically support First Class.
+ */
+export function canAircraftSupportFirstClass(
+  aircraft: Pick<RealPhysicsAircraftType, 'cabinLengthCm' | 'cabinWidthCm'> &
+    Partial<Pick<RealPhysicsAircraftType, 'aisleCount' | 'standardEconomyAbreast' | 'maxEconomyAbreast'>>,
+): boolean {
+  return canAircraftSupportSeatClass(aircraft, 'first_suite');
+}
+
+/**
+ * Normalizes optional numeric `cabinFaresCents` into canonical `CABIN_CLASS4_ORDER` or `undefined` if empty.
+ */
+export function normalizeCabinFaresNumber(
+  raw: CabinFaresCents | undefined | null,
+): CabinFaresCents | undefined {
+  if (!raw) return undefined;
+  const out: Partial<Record<CabinClass4, number>> = {};
+  let count = 0;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = raw[cls];
+    if (val !== undefined && Number.isSafeInteger(val) && val >= 0) {
+      out[cls] = val;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+/**
+ * Normalizes optional bigint `cabinFaresCents` into canonical `CABIN_CLASS4_ORDER` or `undefined` if empty.
+ */
+export function normalizeCabinFaresBigInt(
+  raw: CabinFaresBigIntCents | undefined | null,
+): CabinFaresBigIntCents | undefined {
+  if (!raw) return undefined;
+  const out: Partial<Record<CabinClass4, bigint>> = {};
+  let count = 0;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = raw[cls];
+    if (val !== undefined && val >= 0n) {
+      out[cls] = val;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function cabinFaresNumberToBigInt(
+  raw: CabinFaresCents | undefined | null,
+): CabinFaresBigIntCents | undefined {
+  const norm = normalizeCabinFaresNumber(raw);
+  if (!norm) return undefined;
+  const out: Partial<Record<CabinClass4, bigint>> = {};
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = norm[cls];
+    if (val !== undefined) {
+      out[cls] = BigInt(val);
+    }
+  }
+  return out;
+}
+
+export function cabinFaresBigIntToStringRecord(
+  raw: CabinFaresBigIntCents | undefined | null,
+): CabinFaresCentsString | undefined {
+  const norm = normalizeCabinFaresBigInt(raw);
+  if (!norm) return undefined;
+  const out: Partial<Record<CabinClass4, string>> = {};
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = norm[cls];
+    if (val !== undefined) {
+      out[cls] = val.toString(10);
+    }
+  }
+  return out;
+}
+
+export function cabinFaresNumberToStringRecord(
+  raw: CabinFaresCents | undefined | null,
+): CabinFaresCentsString | undefined {
+  const norm = normalizeCabinFaresNumber(raw);
+  if (!norm) return undefined;
+  const out: Partial<Record<CabinClass4, string>> = {};
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = norm[cls];
+    if (val !== undefined) {
+      out[cls] = String(val);
+    }
+  }
+  return out;
+}
+
+export function areCabinFaresBigIntEqual(
+  a: CabinFaresBigIntCents | undefined,
+  b: CabinFaresBigIntCents | undefined,
+): boolean {
+  for (const cls of CABIN_CLASS4_ORDER) {
+    if (a?.[cls] !== b?.[cls]) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves the backward-compatible primary scalar `fareCents` from `cabinFaresCents`:
+ * uses `economy` when present, otherwise the lowest active cabin fare (`premiumEconomy -> business -> first`),
+ * falling back to `fallbackFareCents`.
+ */
+export function resolvePrimaryFareFromCabinFares(
+  cabinFares: CabinFaresCents | undefined | null,
+  fallbackFareCents: number,
+): number {
+  if (!cabinFares) return fallbackFareCents;
+  if (cabinFares.economy !== undefined && cabinFares.economy >= 0) {
+    return cabinFares.economy;
+  }
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = cabinFares[cls];
+    if (val !== undefined && val >= 0) {
+      return val;
+    }
+  }
+  return fallbackFareCents;
+}
+
+/**
+ * Computes maximum same-plane daily repeats for a Flight Line with `singleCycleMinutes`
+ * (including final return leg's post-arrival base turnaround).
+ * Lines with `singleCycleMinutes >= 1440` (or `> 720`, i.e. `floor(1440 / singleCycleMinutes) <= 1`)
+ * are strictly non-repeatable (`1`).
+ */
+export function computeMaxRepeatsPerDay(singleCycleMinutes: number): number {
+  if (!Number.isFinite(singleCycleMinutes) || singleCycleMinutes <= 0 || singleCycleMinutes >= 1440) {
+    return 1;
+  }
+  return Math.max(1, Math.min(24, Math.floor(1440 / Math.trunc(singleCycleMinutes))));
 }

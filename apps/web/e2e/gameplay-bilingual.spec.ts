@@ -1839,7 +1839,35 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('buy-aircraft-AC_NB_180').click();
       await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
       await expect(page.getByTestId('hud-queued-plans-count')).toHaveText('1');
-      await expect(page.getByTestId('hud-planned-fleet-cue')).toContainText('+1 planned');
+      await expect(page.getByTestId('hud-cash-icon')).toBeVisible();
+      await expect(page.getByTestId('hud-cash-metric')).not.toContainText('Cash');
+      await expect(page.getByTestId('hud-fleet-icon')).toBeVisible();
+      await expect(page.getByTestId('hud-fleet-count')).not.toContainText('Fleet');
+      await expect(page.getByTestId('hud-fleet-count')).not.toContainText('planned');
+      await expect(page.getByTestId('hud-planned-fleet-cue')).toHaveText('+1');
+      await page.getByTestId('hud-fleet-count').hover();
+      await expect(page.getByTestId('hud-fleet-tooltip')).toContainText('0 owned · 1 planned');
+      // P1-1.7a: Verify top-bar portaled tooltips center directly beneath both Fleet and Cash metric pills (<= 4px)
+      const fleetTriggerBox = await page.getByTestId('hud-fleet-count').boundingBox();
+      const fleetTipBox = await page.getByTestId('hud-fleet-tooltip').boundingBox();
+      expect(fleetTriggerBox).not.toBeNull();
+      expect(fleetTipBox).not.toBeNull();
+      if (fleetTriggerBox && fleetTipBox) {
+        const trigCenter = fleetTriggerBox.x + fleetTriggerBox.width / 2;
+        const tipCenter = fleetTipBox.x + fleetTipBox.width / 2;
+        expect(Math.abs(tipCenter - trigCenter)).toBeLessThanOrEqual(4);
+      }
+      await page.getByTestId('hud-cash-metric').hover();
+      await expect(page.getByTestId('hud-cash-tooltip')).toContainText('Cash');
+      const cashTriggerBox = await page.getByTestId('hud-cash-metric').boundingBox();
+      const cashTipBox = await page.getByTestId('hud-cash-tooltip').boundingBox();
+      expect(cashTriggerBox).not.toBeNull();
+      expect(cashTipBox).not.toBeNull();
+      if (cashTriggerBox && cashTipBox) {
+        const trigCenter = cashTriggerBox.x + cashTriggerBox.width / 2;
+        const tipCenter = cashTipBox.x + cashTipBox.width / 2;
+        expect(Math.abs(tipCenter - trigCenter)).toBeLessThanOrEqual(4);
+      }
       await expect(page.getByTestId('hud-projected-cash')).toBeVisible();
 
       // Verify Planned Fleet appears in Fleet workspace AND in Schedule's tail tabs
@@ -2602,12 +2630,13 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('single-pair-modal-heading')).toContainText('PAC');
       await expect(page.getByTestId('single-pair-modal-heading')).toContainText('WST');
 
-      // My Flights tab shows committed own service, traffic, and own-only Booked column
+      // P1-1.7: My Flights tab shows ONE unified table (no split two-section duplication) and single Edit button
       await page.getByTestId('pair-tab-own').click();
       await expect(page.getByTestId('pair-own-panel')).toBeVisible();
-      await expect(page.locator('[data-testid^="pair-pattern-traffic-"]').first()).toBeVisible();
-      await page.locator('[data-testid^="pair-expand-occ-"]').first().click();
-      await expect(page.getByTestId('pair-own-panel')).toContainText('Booked');
+      await expect(page.getByTestId('pair-own-flights-table')).toBeVisible();
+      await expect(page.getByTestId('pair-own-panel').getByTestId('pair-patterns-list')).toHaveCount(0);
+      await expect(page.locator('[data-testid^="pair-own-flight-row-"]').first()).toBeVisible();
+      await expect(page.locator('[data-testid^="pair-own-edit-"]').first()).toHaveText('Edit');
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('single-pair-modal')).toHaveCount(0);
 
@@ -2944,9 +2973,11 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         { timeout: 15_000 },
       );
 
-      // 4. Open Edit / Assign Planes directly from FL_01 return leg -> buy 2x AC_TP_78 INLINE without leaving FlightLineEditorModal!
+      // 4. Open single unified Edit CTA directly from FL_01 return leg -> buy 2x AC_TP_78 INLINE without leaving FlightLineEditorModal!
       await page.getByTestId('nav-routes').click();
-      await page.getByTestId('route-assign-fl-SVC_FL01_PAC_WST').click();
+      await expect(page.getByTestId('route-assign-fl-SVC_FL01_PAC_WST')).toHaveCount(0);
+      await expect(page.getByTestId('route-edit-fl-SVC_FL01_PAC_WST')).toHaveText('Edit');
+      await page.getByTestId('route-edit-fl-SVC_FL01_PAC_WST').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
       await expect(page.getByTestId('fl-single-page-body')).toBeVisible();
       await expect(page.getByTestId('fl-inline-buy-aircraft-btn')).toBeVisible();
@@ -2989,7 +3020,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       // Open FL_02 (where tail1 already owns FL_01 Mon/Wed/Fri), hover tail1 to populate Ghost Overlay,
       // and verify the candidate tail card & weekday row stay completely stationary (Δy < 0.5px, Δh < 0.5px)
       // while the rendered ghost bar lies strictly inside its parent weekday row without vertical clipping.
-      await page.getByTestId('route-assign-fl-SVC_FL02_WST_PAC').click();
+      await page.getByTestId('route-edit-fl-SVC_FL02_WST_PAC').click();
       await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveAttribute(
         'data-vertical-align',
@@ -3076,6 +3107,52 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       }
       await page.getByTestId('routes-scope-own').click();
 
+      // P1-1.7 / P1-1.7a E2E: (a) 2x daily repeats expands FL_01 into 4 independently editable rows (Run 1 & Run 2),
+      // (b) 4-row Cabin Configurator always shows First + silent no-op Save, (c) zero Fare/Boarding Cap overlap at 1280x720
+      await page.getByTestId('route-edit-fl-SVC_FL01_WST_PAC').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('fl-repeats-value')).toHaveText('1×');
+      await expect(page.locator('[data-testid^="fl-leg-row-"]')).toHaveCount(2);
+      if (await page.getByTestId('fl-repeats-inc').isEnabled()) {
+        await page.getByTestId('fl-repeats-inc').click();
+        await expect(page.getByTestId('fl-repeats-value')).toHaveText('2×');
+        await expect(page.getByTestId('fl-daily-waves-summary')).toContainText('Run 2');
+        await expect(page.getByTestId('fl-run-header-0')).toBeVisible();
+        await expect(page.getByTestId('fl-run-header-1')).toBeVisible();
+        await expect(page.locator('[data-testid^="fl-leg-row-"]')).toHaveCount(4);
+        const fn0 = await page.getByTestId('fl-leg-flightnum-0').inputValue();
+        const fn2 = await page.getByTestId('fl-leg-flightnum-2').inputValue();
+        expect(fn0).not.toBe(fn2);
+        await page.getByTestId('fl-repeats-dec').click();
+        await expect(page.getByTestId('fl-repeats-value')).toHaveText('1×');
+        await expect(page.locator('[data-testid^="fl-leg-row-"]')).toHaveCount(2);
+      }
+      await page.getByTestId('fl-close-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
+
+      // Buy an idle aircraft and verify 4-row Cabin Configurator always renders First + silent no-op Save
+      await page.getByTestId('nav-aircraft').click();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('fleet-batch-notice')).toBeVisible();
+      const queuedCountBeforeNoop = await page.getByTestId('hud-queued-plans-count').textContent();
+      await page.getByTestId('nav-fleet').click();
+      const cfgCabinBtn = page.locator('[data-testid^="planned-fleet-configure-cabin-"]').first();
+      if ((await cfgCabinBtn.count()) > 0) {
+        await cfgCabinBtn.click();
+        await expect(page.getByTestId('cabin-configurator-modal')).toBeVisible();
+        await expect(page.getByTestId('cabin-class-row-economy')).toBeVisible();
+        await expect(page.getByTestId('cabin-class-row-premiumEconomy')).toBeVisible();
+        await expect(page.getByTestId('cabin-class-row-business')).toBeVisible();
+        await expect(page.getByTestId('cabin-class-row-first')).toBeVisible();
+        await expect(page.getByTestId('cabin-submit-disabled-reason')).toHaveCount(0);
+        await expect(page.getByTestId('cabin-submit-btn')).toBeEnabled();
+        await page.getByTestId('cabin-submit-btn').click();
+        await expect(page.getByTestId('cabin-configurator-modal')).toHaveCount(0);
+        await expect(page.getByTestId('hud-queued-plans-count')).toHaveText(
+          queuedCountBeforeNoop ?? '1',
+        );
+      }
+
       // Switch to zh-CN at 1280x720 and verify zero overflow + docked Gantt & Compatible Tails stay visible together on 5-stop (8-leg) route
       await page.setViewportSize({ width: 1280, height: 720 });
       await switchInGameLocale(page, 'zh-CN', 'nav-routes');
@@ -3118,13 +3195,23 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         expect(ganttBox.y + ganttBox.height).toBeLessThanOrEqual(720);
       }
 
-      // P1-1.6g: Verify 2-line non-redundant Dep/Arr subtitles (no old 3rd line, same-TZ renders exact "WST UTC-08:00" without repeating clock time, cross-TZ PAC -> TXH shows both UTC-06:00 and WST)
+      // P1-1.7a: Verify zero timezone subtitle elements under Dep/Arr and zero Fare -> Boarding Cap bounding-box overlap at 1280x720
       await expect(page.getByTestId('fl-leg-dep-local-0')).toHaveCount(0);
       await expect(page.getByTestId('fl-leg-dep-ref-0')).toHaveCount(0);
-      const leg0DepSub = (await page.getByTestId('fl-leg-dep-sub-0').textContent()) ?? '';
-      expect(leg0DepSub.trim()).toBe('WST UTC-08:00');
-      await expect(page.getByTestId('fl-leg-arr-sub-1')).toContainText('UTC-06:00');
-      await expect(page.getByTestId('fl-leg-arr-sub-1')).toContainText('WST');
+      await expect(page.getByTestId('fl-leg-dep-sub-0')).toHaveCount(0);
+      await expect(page.getByTestId('fl-leg-arr-sub-1')).toHaveCount(0);
+      const fareCellBox = await page.getByTestId('fl-leg-fare-cell-0').boundingBox();
+      const capCellBox = await page.getByTestId('fl-leg-cap-cell-0').boundingBox();
+      const fareInputBox = await page.getByTestId('fl-leg-fare-0').boundingBox();
+      const capInputBox = await page.getByTestId('fl-leg-cap-0').boundingBox();
+      expect(fareCellBox).not.toBeNull();
+      expect(capCellBox).not.toBeNull();
+      expect(fareInputBox).not.toBeNull();
+      expect(capInputBox).not.toBeNull();
+      if (fareCellBox && capCellBox && fareInputBox && capInputBox) {
+        expect(fareCellBox.x + fareCellBox.width).toBeLessThanOrEqual(capCellBox.x + 1);
+        expect(fareInputBox.x + fareInputBox.width).toBeLessThanOrEqual(capInputBox.x);
+      }
 
       // P1-1.6f: Verify 0 native <input type="time"> controls, 2h Gantt ticks, 12h/24h toggle, and ±5m/Shift+±1h steppers
       await expect(page.locator('input[type="time"]')).toHaveCount(0);

@@ -8,6 +8,9 @@ import {
   type AirlineId,
   type AirportId,
   type BookingId,
+  type CabinClass4,
+  type CabinFaresBigIntCents,
+  type CabinFaresCents,
   type CatalogId,
   type CohortId,
   type CommandBatch,
@@ -102,8 +105,10 @@ export interface FlightLineState {
   readonly departureMinute: number;
   readonly legDwellMinutes: readonly number[];
   readonly legExtraFlightMinutes?: readonly number[];
+  readonly repeatsPerDay?: number;
   readonly activeWeekdays: readonly number[];
   readonly legServiceIds: readonly ServiceId[];
+  readonly cabinFaresCents?: CabinFaresCents;
   readonly throughDraftFares: readonly FlightLineThroughDraftFare[];
 }
 
@@ -166,6 +171,7 @@ export interface CommercialServiceState {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: bigint;
+  readonly cabinFaresCents?: CabinFaresBigIntCents;
   readonly maxBoardedPassengers?: number;
   readonly fareHistory: readonly FareSnapshot[];
   readonly lifecycle: ServiceLifecycle;
@@ -177,6 +183,7 @@ export interface ThroughServiceState {
   readonly airlineId: AirlineId;
   readonly legServiceIds: readonly ServiceId[];
   readonly fareCents: bigint;
+  readonly cabinFaresCents?: CabinFaresBigIntCents;
   readonly maxBoardedPassengers?: number;
   readonly fareHistory: readonly FareSnapshot[];
   readonly lifecycle: ServiceLifecycle;
@@ -206,6 +213,7 @@ export interface ScheduledLegState {
   readonly reservedDwellAfterArrivalMinutes: number;
   readonly capacity: number;
   readonly reservedSeats: number;
+  readonly reservedSeatsByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
   readonly frozen: boolean;
 }
 
@@ -221,6 +229,7 @@ export interface PassengerItineraryState {
   readonly totalFareCents: bigint;
   readonly departureMinute: SimMinute;
   readonly arrivalMinute: SimMinute;
+  readonly cabinClass?: CabinClass4;
 }
 
 export interface BookingManifestState {

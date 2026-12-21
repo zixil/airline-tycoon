@@ -114,6 +114,25 @@ const A380_800: RealPhysicsAircraftType = {
   maxExitSeats: 853,
   rangeMeters: 14_800_000,
   purchasePriceCents: '21500000000',
+  cabinLengthCm: 4990,
+  cabinWidthCm: 650,
+  aisleCount: 2,
+  standardEconomyAbreast: 10,
+  maxEconomyAbreast: 11,
+  bareEmptyWeightKg: 277_000,
+  operatingEmptyWeightKg: 285_000,
+  maxZeroFuelWeightKg: 369_000,
+  maxLandingWeightKg: 394_000,
+  maxTakeoffWeightKg: 575_000,
+  maxFuelCapacityKg: 253_983,
+  defaultCabinLayout: {
+    slimline_economy: 0,
+    standard_economy: 399,
+    premium_economy: 0,
+    regional_business: 0,
+    lie_flat_business: 76,
+    first_suite: 14,
+  },
   highPlateauCertified: false,
 };
 
@@ -677,5 +696,152 @@ describe('AircraftMarketPicker & CabinConfiguratorModal UI components', () => {
       expect(local1.timeText).toBe('05:00');
       expect(local1.offsetText).toBe('UTC-05:00');
     }
+  });
+
+  it('P1-1.7 / P1-1.7a: always renders all 4 cabin rows, enables First on Airbus A321neo (370cm width), disables physically infeasible rows on ultra-narrow commuters, omits unchanged-layout banner, and silent no-op Saves when unchanged', async () => {
+    const i18n = await createWebI18n('en', { bindReact: true });
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const A321NEO: RealPhysicsAircraftType = {
+      ...A320NEO,
+      id: asAircraftTypeId('AC_A321NEO'),
+      modelCode: 'A321NEO',
+      icaoTypeCode: 'A21N',
+      name: 'Airbus A321neo',
+      economySeats: 210,
+      maxExitSeats: 244,
+      bareEmptyWeightKg: 46_200,
+      operatingEmptyWeightKg: 49_500,
+      maxZeroFuelWeightKg: 75_600,
+      maxLandingWeightKg: 79_200,
+      maxTakeoffWeightKg: 93_500,
+      cabinLengthCm: 2952,
+      cabinWidthCm: 370,
+      aisleCount: 1,
+      defaultCabinLayout: {
+        slimline_economy: 0,
+        standard_economy: 210,
+        premium_economy: 0,
+        regional_business: 0,
+        lie_flat_business: 0,
+        first_suite: 0,
+      },
+    };
+
+    const BN2B_ISLANDER: RealPhysicsAircraftType = {
+      ...L410NG,
+      id: asAircraftTypeId('AC_BN2B'),
+      modelCode: 'BN2B',
+      icaoTypeCode: 'BN2P',
+      name: 'Britten-Norman BN-2B Islander',
+      economySeats: 9,
+      maxExitSeats: 9,
+      cabinLengthCm: 395,
+      cabinWidthCm: 110, // usableWidth = 110 - 34 = 76cm (< 78cm lie-flat & < 102cm first)
+      aisleCount: 1,
+      standardEconomyAbreast: 2,
+      maxEconomyAbreast: 2,
+      defaultCabinLayout: {
+        slimline_economy: 0,
+        standard_economy: 9,
+        premium_economy: 0,
+        regional_business: 0,
+        lie_flat_business: 0,
+        first_suite: 0,
+      },
+    };
+
+    // 1. Airbus A321neo (single-aisle 370cm width): ALL 4 rows rendered including enabled First Class!
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          aircraft={makeOwnedAircraft({ typeId: A321NEO.id })}
+          aircraftType={A321NEO}
+          availableCashCents="5000000000"
+          nextBoundaryMinute={10_080}
+          locale="en"
+          isSubmitting={false}
+          onClose={onClose}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByTestId('cabin-class-row-economy')).toBeTruthy();
+    expect(screen.getByTestId('cabin-class-row-premiumEconomy')).toBeTruthy();
+    expect(screen.getByTestId('cabin-class-row-business')).toBeTruthy();
+    expect(screen.getByTestId('cabin-class-row-first')).toBeTruthy();
+    expect(screen.getByTestId<HTMLInputElement>('cabin-seats-first').disabled).toBe(false);
+
+    // No unchanged-layout warning banner; Save stays enabled and performs silent no-op (closes without calling onSubmit)
+    expect(screen.queryByTestId('cabin-submit-disabled-reason')).toBeNull();
+    expect(screen.getByTestId<HTMLButtonElement>('cabin-submit-btn').disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('cabin-submit-btn'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Configure First Class seats on A321neo (reduce Economy + add First) and submit cleanly
+    fireEvent.change(screen.getByTestId('cabin-seats-economy'), { target: { value: '150' } });
+    fireEvent.click(screen.getByTestId('cabin-inc-first'));
+    expect(Number(screen.getByTestId<HTMLInputElement>('cabin-seats-first').value)).toBeGreaterThan(
+      0,
+    );
+    fireEvent.click(screen.getByTestId('cabin-subtype-slimline_economy'));
+    fireEvent.click(screen.getByTestId('cabin-submit-btn'));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    const submittedCfg = onSubmit.mock.calls[0]?.[0] as AircraftCabinConfig;
+    expect(submittedCfg.sections).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ seatClassId: 'slimline_economy', seats: 150 }),
+        expect.objectContaining({ seatClassId: 'first_suite' }),
+      ]),
+    );
+
+    // 2. Ultra-narrow BN-2B Islander (110cm width): ALL 4 rows STILL rendered, First row disabled with inline physical-width note, Lie-Flat disabled
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          aircraft={makeOwnedAircraft({ typeId: BN2B_ISLANDER.id })}
+          aircraftType={BN2B_ISLANDER}
+          availableCashCents="5000000000"
+          nextBoundaryMinute={10_080}
+          locale="en"
+          isSubmitting={false}
+          onClose={onClose}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('cabin-class-row-first')).toBeTruthy();
+    expect(screen.getByTestId<HTMLInputElement>('cabin-seats-first').disabled).toBe(true);
+    expect(screen.getByTestId('cabin-row-unsupported-first')).toBeTruthy();
+    expect(screen.getByTestId<HTMLButtonElement>('cabin-subtype-lie_flat_business').disabled).toBe(
+      true,
+    );
+
+    // 3. Widebody/Jumbo A380-800 renders all 4 commercial rows with First & Lie-Flat Business enabled
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          aircraft={makeOwnedAircraft({ typeId: A380_800.id })}
+          aircraftType={A380_800}
+          availableCashCents="5000000000"
+          nextBoundaryMinute={10_080}
+          locale="en"
+          isSubmitting={false}
+          onClose={onClose}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('cabin-class-row-economy')).toBeTruthy();
+    expect(screen.getByTestId('cabin-class-row-premiumEconomy')).toBeTruthy();
+    expect(screen.getByTestId('cabin-class-row-business')).toBeTruthy();
+    expect(screen.getByTestId('cabin-class-row-first')).toBeTruthy();
+    expect(screen.getByTestId<HTMLInputElement>('cabin-seats-first').disabled).toBe(false);
+    expect(screen.getByTestId<HTMLButtonElement>('cabin-subtype-lie_flat_business').disabled).toBe(
+      false,
+    );
   });
 });

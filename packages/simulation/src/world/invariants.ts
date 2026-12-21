@@ -1,9 +1,11 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   asSimMinute,
   compareCodepoint,
   computeConfiguredCabinStats,
   computeMaxExtraFlightMinutes,
+  computeMaxRepeatsPerDay,
   hasRealAircraftPhysics,
 } from '@airline-tycoon/shared';
 import {
@@ -179,46 +181,84 @@ export function validateWorldStateInvariants(params: {
             `FlightLine "${fl.id}" references unknown aircraftTypeId "${fl.aircraftTypeId}"`,
           );
         }
-        const expectedLegs = 2 * (fl.stopAirportIds.length - 1);
+        const legsPerRun = 2 * (fl.stopAirportIds.length - 1);
+        const repeats = fl.repeatsPerDay ?? 1;
+        if (!Number.isSafeInteger(repeats) || repeats < 1 || repeats > 24) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `FlightLine "${fl.id}" repeatsPerDay (${String(repeats)}) out of [1, 24]`,
+          );
+        }
+        const expandedLegs = legsPerRun * repeats;
+        const actualLegs = fl.legServiceIds.length;
+        const isExpandedRuns = actualLegs === expandedLegs;
+        const isCompactLegacyRuns = actualLegs === legsPerRun;
         if (
-          fl.legDwellMinutes.length !== expectedLegs ||
-          fl.legServiceIds.length !== expectedLegs ||
-          fl.legFlightNumbers.length !== expectedLegs ||
-          (fl.legExtraFlightMinutes !== undefined &&
-            fl.legExtraFlightMinutes.length !== expectedLegs)
+          (!isExpandedRuns && !isCompactLegacyRuns) ||
+          fl.legDwellMinutes.length !== actualLegs ||
+          fl.legFlightNumbers.length !== actualLegs ||
+          (fl.legExtraFlightMinutes !== undefined && fl.legExtraFlightMinutes.length !== actualLegs)
         ) {
           return fail(
             'LIFECYCLE_INTEGRITY',
-            `FlightLine "${fl.id}" leg arrays must have length ${String(expectedLegs)}`,
+            `FlightLine "${fl.id}" leg arrays must have length ${String(expandedLegs)} (or ${String(legsPerRun)})`,
           );
         }
         const stopSeq: string[] = [
           ...fl.stopAirportIds,
           ...fl.stopAirportIds.slice(0, -1).reverse(),
         ];
-        for (let i = 0; i < expectedLegs; i += 1) {
+        let totalScheduledMinutes = 0;
+        for (let i = 0; i < actualLegs; i += 1) {
+          const legInRun = i % legsPerRun;
           const svcId = fl.legServiceIds[i];
           const svc = svcId ? state.services[svcId] : undefined;
           if (
             !svc ||
             svc.airlineId !== airline.id ||
-            svc.originId !== stopSeq[i] ||
-            svc.destinationId !== stopSeq[i + 1]
+            svc.originId !== stopSeq[legInRun] ||
+            svc.destinationId !== stopSeq[legInRun + 1]
           ) {
             return fail(
               'LIFECYCLE_INTEGRITY',
               `FlightLine "${fl.id}" leg ${String(i + 1)} service "${svcId ?? ''}" does not match airline/endpoints`,
             );
           }
+          const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+          const minBlock = computeLegBlockMinutes(dist, flAircraftType.cruiseKmh);
+          let extra = 0;
           if (fl.legExtraFlightMinutes !== undefined) {
-            const extra = fl.legExtraFlightMinutes[i];
-            const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
-            const minBlock = computeLegBlockMinutes(dist, flAircraftType.cruiseKmh);
+            const rawExtra = fl.legExtraFlightMinutes[i];
             const maxExtra = computeMaxExtraFlightMinutes(minBlock);
-            if (extra === undefined || !Number.isSafeInteger(extra) || extra < 0 || extra > maxExtra) {
+            if (
+              rawExtra === undefined ||
+              !Number.isSafeInteger(rawExtra) ||
+              rawExtra < 0 ||
+              rawExtra > maxExtra
+            ) {
               return fail(
                 'LIFECYCLE_INTEGRITY',
-                `FlightLine "${fl.id}" leg ${String(i + 1)} extraFlightMinutes (${String(extra)}) out of [0, ${String(maxExtra)}]`,
+                `FlightLine "${fl.id}" leg ${String(i + 1)} extraFlightMinutes (${String(rawExtra)}) out of [0, ${String(maxExtra)}]`,
+              );
+            }
+            extra = rawExtra;
+          }
+          totalScheduledMinutes += minBlock + extra + (fl.legDwellMinutes[i] ?? 0);
+        }
+        if (repeats > 1) {
+          if (isExpandedRuns) {
+            if (totalScheduledMinutes > 1440) {
+              return fail(
+                'LIFECYCLE_INTEGRITY',
+                `FlightLine "${fl.id}" ${String(repeats)} daily runs total ${String(totalScheduledMinutes)}m (> 1440m 24h limit)`,
+              );
+            }
+          } else {
+            const maxRepeats = computeMaxRepeatsPerDay(totalScheduledMinutes);
+            if (repeats > maxRepeats) {
+              return fail(
+                'LIFECYCLE_INTEGRITY',
+                `FlightLine "${fl.id}" repeatsPerDay (${String(repeats)}) out of [1, ${String(maxRepeats)}] for ${String(totalScheduledMinutes)}m cycle`,
               );
             }
           }
@@ -550,6 +590,27 @@ export function validateWorldStateInvariants(params: {
         'SEAT_AND_MANIFEST_CONSERVATION',
         `Occurrence "${occ.id}" reservedSeats (${String(occ.reservedSeats)}) !== booked manifest sum (${String(manifestTotal)})`,
       );
+    }
+    if (occ.reservedSeatsByCabin !== undefined) {
+      let cabinReservedSum = 0;
+      for (const cabin of CABIN_CLASS4_ORDER) {
+        const count = occ.reservedSeatsByCabin[cabin];
+        if (count !== undefined) {
+          if (!Number.isSafeInteger(count) || count < 0) {
+            return fail(
+              'SEAT_AND_MANIFEST_CONSERVATION',
+              `Occurrence "${occ.id}" has invalid reservedSeatsByCabin.${cabin} (${String(count)})`,
+            );
+          }
+          cabinReservedSum += count;
+        }
+      }
+      if (cabinReservedSum > occ.reservedSeats) {
+        return fail(
+          'SEAT_AND_MANIFEST_CONSERVATION',
+          `Occurrence "${occ.id}" reservedSeatsByCabin sum (${String(cabinReservedSum)}) exceeds reservedSeats (${String(occ.reservedSeats)})`,
+        );
+      }
     }
     if (occ.originId === occ.destinationId || occ.arrivalMinute <= occ.departureMinute) {
       return fail(

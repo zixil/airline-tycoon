@@ -84,6 +84,34 @@ export const SeatClassIdSchema = z.enum([
 ]);
 export type SeatClassId = z.infer<typeof SeatClassIdSchema>;
 
+export const CABIN_CLASS4_ORDER = [
+  'economy',
+  'premiumEconomy',
+  'business',
+  'first',
+] as const;
+
+export const CabinClass4Schema = z.enum(CABIN_CLASS4_ORDER);
+export type CabinClass4 = z.infer<typeof CabinClass4Schema>;
+
+export const CabinFaresCentsSchema = z.object({
+  economy: z.number().int().min(0).optional(),
+  premiumEconomy: z.number().int().min(0).optional(),
+  business: z.number().int().min(0).optional(),
+  first: z.number().int().min(0).optional(),
+});
+export type CabinFaresCents = z.infer<typeof CabinFaresCentsSchema>;
+
+export const CabinFaresCentsStringSchema = z.object({
+  economy: z.string().regex(/^-?[0-9]+$/).optional(),
+  premiumEconomy: z.string().regex(/^-?[0-9]+$/).optional(),
+  business: z.string().regex(/^-?[0-9]+$/).optional(),
+  first: z.string().regex(/^-?[0-9]+$/).optional(),
+});
+export type CabinFaresCentsString = z.infer<typeof CabinFaresCentsStringSchema>;
+
+export type CabinFaresBigIntCents = Partial<Readonly<Record<CabinClass4, bigint>>>;
+
 export const DefaultCabinLayoutSchema = z.object({
   slimline_economy: z.number().int().min(0),
   standard_economy: z.number().int().min(0),

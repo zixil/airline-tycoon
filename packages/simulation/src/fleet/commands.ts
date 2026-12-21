@@ -1,4 +1,5 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   areCabinConfigsEqual,
   asAircraftId,
@@ -9,8 +10,10 @@ import {
   computeCabinRefitCostCents,
   computeConfiguredCabinStats,
   computeMaxExtraFlightMinutes,
+  computeMaxRepeatsPerDay,
   hasRealAircraftPhysics,
   isAircraftHighPlateauUncertifiedForAirport,
+  normalizeCabinFaresNumber,
   resolveAircraftCabinConfig,
   type AircraftCabinConfig,
   type AircraftId,
@@ -2073,31 +2076,35 @@ function isContiguousApexSafeSubchain(
   outboundLegCount: number,
 ): boolean {
   if (subServiceIds.length < 2) return false;
-  // Check contiguous match strictly inside outbound [0 .. outboundLegCount - 1]
-  for (let start = 0; start + subServiceIds.length <= outboundLegCount; start += 1) {
-    let match = true;
-    for (let offset = 0; offset < subServiceIds.length; offset += 1) {
-      if (legServiceIds[start + offset] !== subServiceIds[offset]) {
-        match = false;
-        break;
+  const legsPerRun = outboundLegCount * 2;
+  if (legsPerRun <= 0 || legServiceIds.length % legsPerRun !== 0) return false;
+  const runCount = legServiceIds.length / legsPerRun;
+  for (let runIdx = 0; runIdx < runCount; runIdx += 1) {
+    const runStart = runIdx * legsPerRun;
+    const outboundEnd = runStart + outboundLegCount;
+    const inboundEnd = runStart + legsPerRun;
+    // Check contiguous match strictly inside this run's outbound [runStart .. outboundEnd - 1]
+    for (let start = runStart; start + subServiceIds.length <= outboundEnd; start += 1) {
+      let match = true;
+      for (let offset = 0; offset < subServiceIds.length; offset += 1) {
+        if (legServiceIds[start + offset] !== subServiceIds[offset]) {
+          match = false;
+          break;
+        }
       }
+      if (match) return true;
     }
-    if (match) return true;
-  }
-  // Check contiguous match strictly inside inbound [outboundLegCount .. legCount - 1]
-  for (
-    let start = outboundLegCount;
-    start + subServiceIds.length <= legServiceIds.length;
-    start += 1
-  ) {
-    let match = true;
-    for (let offset = 0; offset < subServiceIds.length; offset += 1) {
-      if (legServiceIds[start + offset] !== subServiceIds[offset]) {
-        match = false;
-        break;
+    // Check contiguous match strictly inside this run's inbound [outboundEnd .. inboundEnd - 1]
+    for (let start = outboundEnd; start + subServiceIds.length <= inboundEnd; start += 1) {
+      let match = true;
+      for (let offset = 0; offset < subServiceIds.length; offset += 1) {
+        if (legServiceIds[start + offset] !== subServiceIds[offset]) {
+          match = false;
+          break;
+        }
       }
+      if (match) return true;
     }
-    if (match) return true;
   }
   return false;
 }
@@ -2231,19 +2238,38 @@ export function applyUpsertFlightLine(params: {
   }
 
   const outboundLegCount = stopCount - 1;
-  const expectedLegCount = outboundLegCount * 2;
+  const legsPerRun = outboundLegCount * 2;
+  const rawRepeatsPerDay = flightLine.repeatsPerDay ?? 1;
+  if (!Number.isInteger(rawRepeatsPerDay) || rawRepeatsPerDay < 1 || rawRepeatsPerDay > 24) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Flight Line "${flightLine.id}" repeatsPerDay (${String(rawRepeatsPerDay)}) must be in [1, 24]`,
+        details: {
+          reason: 'REPEATS_PER_DAY_EXCEEDS_CYCLE_LIMIT',
+          flightLineId: flightLine.id,
+          repeatsPerDay: rawRepeatsPerDay,
+        },
+      },
+    };
+  }
+  const expandedLegCount = legsPerRun * rawRepeatsPerDay;
+  const actualLegCount = flightLine.legServiceIds.length;
+  const isExpandedRuns = actualLegCount === expandedLegCount;
+  const isCompactLegacyRuns = actualLegCount === legsPerRun;
   if (
-    flightLine.legServiceIds.length !== expectedLegCount ||
-    flightLine.legDwellMinutes.length !== expectedLegCount ||
-    flightLine.legFlightNumbers.length !== expectedLegCount ||
+    (!isExpandedRuns && !isCompactLegacyRuns) ||
+    flightLine.legDwellMinutes.length !== actualLegCount ||
+    flightLine.legFlightNumbers.length !== actualLegCount ||
     (flightLine.legExtraFlightMinutes !== undefined &&
-      flightLine.legExtraFlightMinutes.length !== expectedLegCount)
+      flightLine.legExtraFlightMinutes.length !== actualLegCount)
   ) {
     return {
       ok: false,
       error: {
         code: 'INVALID_INPUT',
-        message: `Flight Line "${flightLine.id}" leg arrays must have length ${String(expectedLegCount)}`,
+        message: `Flight Line "${flightLine.id}" leg arrays must have length ${String(expandedLegCount)} (or ${String(legsPerRun)})`,
         details: { reason: 'INVALID_LEG_COUNT', flightLineId: flightLine.id },
       },
     };
@@ -2289,7 +2315,8 @@ export function applyUpsertFlightLine(params: {
     };
   }
 
-  for (let i = 0; i < expectedLegCount; i += 1) {
+  let totalScheduledMinutes = 0;
+  for (let i = 0; i < actualLegCount; i += 1) {
     const dwell = flightLine.legDwellMinutes[i];
     if (
       dwell === undefined ||
@@ -2326,7 +2353,7 @@ export function applyUpsertFlightLine(params: {
       };
     }
 
-    const endpoints = getExpectedSymmetricLegEndpoints(flightLine.stopAirportIds, i);
+    const endpoints = getExpectedSymmetricLegEndpoints(flightLine.stopAirportIds, i % legsPerRun);
     if (
       !endpoints ||
       service.originId !== endpoints[0] ||
@@ -2347,25 +2374,82 @@ export function applyUpsertFlightLine(params: {
       };
     }
 
+    const dist = catalog.getPairDistanceMeters(endpoints[0], endpoints[1]);
+    const minBlock = computeLegBlockMinutes(dist, aircraftType.cruiseKmh);
+    let extra = 0;
     if (flightLine.legExtraFlightMinutes !== undefined) {
-      const extra = flightLine.legExtraFlightMinutes[i];
-      const dist = catalog.getPairDistanceMeters(endpoints[0], endpoints[1]);
-      const minBlock = computeLegBlockMinutes(dist, aircraftType.cruiseKmh);
+      const rawExtra = flightLine.legExtraFlightMinutes[i];
       const maxExtra = computeMaxExtraFlightMinutes(minBlock);
-      if (extra === undefined || !Number.isInteger(extra) || extra < 0 || extra > maxExtra) {
+      if (rawExtra === undefined || !Number.isInteger(rawExtra) || rawExtra < 0 || rawExtra > maxExtra) {
         return {
           ok: false,
           error: {
             code: 'INVALID_INPUT',
-            message: `Flight Line "${flightLine.id}" leg ${String(i)} extraFlightMinutes (${String(extra)}m) must be in [0, ${String(maxExtra)}m]`,
+            message: `Flight Line "${flightLine.id}" leg ${String(i)} extraFlightMinutes (${String(rawExtra)}m) must be in [0, ${String(maxExtra)}m]`,
             details: {
               reason: 'EXTRA_FLIGHT_MINUTES_OUT_OF_RANGE',
               flightLineId: flightLine.id,
               legIndex: i,
-              extraFlightMinutes: extra,
+              extraFlightMinutes: rawExtra,
               maxExtraMinutes: maxExtra,
               minBlockMinutes: minBlock,
             },
+          },
+        };
+      }
+      extra = rawExtra;
+    }
+    totalScheduledMinutes += minBlock + extra + dwell;
+  }
+
+  if (rawRepeatsPerDay > 1) {
+    if (isExpandedRuns) {
+      if (totalScheduledMinutes > 1440) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Flight Line "${flightLine.id}" ${String(rawRepeatsPerDay)} daily runs total ${String(totalScheduledMinutes)}m (> 1440m 24h limit)`,
+            details: {
+              reason: 'REPEATS_PER_DAY_EXCEEDS_CYCLE_LIMIT',
+              flightLineId: flightLine.id,
+              repeatsPerDay: rawRepeatsPerDay,
+              totalDailyMinutes: totalScheduledMinutes,
+            },
+          },
+        };
+      }
+    } else {
+      const maxRepeatsPerDay = computeMaxRepeatsPerDay(totalScheduledMinutes);
+      if (rawRepeatsPerDay > maxRepeatsPerDay) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Flight Line "${flightLine.id}" repeatsPerDay (${String(rawRepeatsPerDay)}) exceeds daily limit (${String(maxRepeatsPerDay)}) for a ${String(totalScheduledMinutes)}m cycle`,
+            details: {
+              reason: 'REPEATS_PER_DAY_EXCEEDS_CYCLE_LIMIT',
+              flightLineId: flightLine.id,
+              repeatsPerDay: rawRepeatsPerDay,
+              maxRepeatsPerDay,
+              singleCycleMinutes: totalScheduledMinutes,
+            },
+          },
+        };
+      }
+    }
+  }
+
+  if (flightLine.cabinFaresCents !== undefined) {
+    for (const cabin of CABIN_CLASS4_ORDER) {
+      const value = flightLine.cabinFaresCents[cabin];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Flight Line "${flightLine.id}" cabinFaresCents.${cabin} must be a nonnegative safe integer`,
+            details: { reason: 'INVALID_CABIN_FARE', flightLineId: flightLine.id },
           },
         };
       }
@@ -2382,6 +2466,21 @@ export function applyUpsertFlightLine(params: {
           details: { reason: 'INVALID_THROUGH_FARE', flightLineId: flightLine.id },
         },
       };
+    }
+    if (draft.cabinFaresCents !== undefined) {
+      for (const cabin of CABIN_CLASS4_ORDER) {
+        const value = draft.cabinFaresCents[cabin];
+        if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+          return {
+            ok: false,
+            error: {
+              code: 'INVALID_INPUT',
+              message: `Flight Line "${flightLine.id}" through-fare cabinFaresCents.${cabin} must be a nonnegative safe integer`,
+              details: { reason: 'INVALID_THROUGH_FARE', flightLineId: flightLine.id },
+            },
+          };
+        }
+      }
     }
     if (
       !isContiguousApexSafeSubchain(
@@ -2404,6 +2503,7 @@ export function applyUpsertFlightLine(params: {
   const hasNonZeroExtra =
     flightLine.legExtraFlightMinutes !== undefined &&
     flightLine.legExtraFlightMinutes.some((m) => m > 0);
+  const normalizedLineCabinFares = normalizeCabinFaresNumber(flightLine.cabinFaresCents);
 
   const normalizedFlightLine: FlightLineState = {
     id: flightLine.id,
@@ -2418,15 +2518,23 @@ export function applyUpsertFlightLine(params: {
     ...(hasNonZeroExtra && flightLine.legExtraFlightMinutes
       ? { legExtraFlightMinutes: [...flightLine.legExtraFlightMinutes] }
       : {}),
+    ...(rawRepeatsPerDay > 1 ? { repeatsPerDay: rawRepeatsPerDay } : {}),
     activeWeekdays: [...seenDays].sort((a, b) => a - b),
     legServiceIds: [...flightLine.legServiceIds],
-    throughDraftFares: (flightLine.throughDraftFares ?? []).map((draft) => ({
-      chainKey: draft.chainKey.trim(),
-      throughServiceId: draft.throughServiceId,
-      legServiceIds: [...draft.legServiceIds],
-      fareCents: draft.fareCents,
-      enabled: draft.enabled,
-    })),
+    ...(normalizedLineCabinFares !== undefined ? { cabinFaresCents: normalizedLineCabinFares } : {}),
+    throughDraftFares: (flightLine.throughDraftFares ?? []).map((draft) => {
+      const normalizedDraftCabinFares = normalizeCabinFaresNumber(draft.cabinFaresCents);
+      return {
+        chainKey: draft.chainKey.trim(),
+        throughServiceId: draft.throughServiceId,
+        legServiceIds: [...draft.legServiceIds],
+        fareCents: draft.fareCents,
+        ...(normalizedDraftCabinFares !== undefined
+          ? { cabinFaresCents: normalizedDraftCabinFares }
+          : {}),
+        enabled: draft.enabled,
+      };
+    }),
   };
 
   const existingFlightLines = airline.flightLines ?? {};
@@ -2736,6 +2844,7 @@ export function applyCommandBatch(params: {
           originId: cmd.originId,
           destinationId: cmd.destinationId,
           fareCents: cmd.fareCents,
+          cabinFaresCents: cmd.cabinFaresCents,
           maxBoardedPassengers: cmd.maxBoardedPassengers,
           nextBoundaryMinute,
           catalog,
@@ -2769,6 +2878,7 @@ export function applyCommandBatch(params: {
           throughServiceId: cmd.throughServiceId,
           legServiceIds: cmd.legServiceIds,
           fareCents: cmd.fareCents,
+          cabinFaresCents: cmd.cabinFaresCents,
           nextBoundaryMinute,
           catalog,
         });

@@ -1,13 +1,18 @@
 import {
+  CABIN_CLASS4_ORDER,
   SEAT_CLASS_ORDER,
   SEAT_CLASS_SPECS,
   areCabinConfigsEqual,
+  canAircraftSupportLieFlatBusiness,
+  canAircraftSupportSeatClass,
   computeAllowedFlightEnvelope,
   computeCabinRefitCostCents,
   computeConfiguredCabinStats,
   computeMaxSeatsAbreastForClass,
+  getValidAbreastOptionsForClass,
   resolveAircraftCabinConfig,
   type AircraftCabinConfig,
+  type CabinClass4,
   type CabinLayoutSection,
   type OwnAircraftView,
   type PlannedAircraftView,
@@ -58,43 +63,131 @@ export interface CabinConfiguratorModalProps {
   readonly onSubmit: (nextConfig: AircraftCabinConfig) => Promise<void>;
 }
 
-interface DraftClassRow {
-  readonly seats: number;
-  readonly abreast: number;
+type EconomySubtype = 'slimline_economy' | 'standard_economy';
+type BusinessSubtype = 'regional_business' | 'lie_flat_business';
+
+interface DraftCabin4State {
+  readonly economy: {
+    readonly subtype: EconomySubtype;
+    readonly seats: number;
+    readonly abreast: number;
+  };
+  readonly premiumEconomy: {
+    readonly seats: number;
+    readonly abreast: number;
+  };
+  readonly business: {
+    readonly subtype: BusinessSubtype;
+    readonly seats: number;
+    readonly abreast: number;
+  };
+  readonly first: {
+    readonly seats: number;
+    readonly abreast: number;
+  };
 }
 
-type DraftCabinMap = Readonly<Record<SeatClassId, DraftClassRow>>;
+function getSeatClassIdForRow(draft: DraftCabin4State, cabin: CabinClass4): SeatClassId {
+  if (cabin === 'economy') return draft.economy.subtype;
+  if (cabin === 'premiumEconomy') return 'premium_economy';
+  if (cabin === 'business') return draft.business.subtype;
+  return 'first_suite';
+}
 
-function configToDraftMap(
+function configToDraft4(
   aircraftType: RealPhysicsAircraftType,
   config: AircraftCabinConfig,
-): DraftCabinMap {
+): DraftCabin4State {
   const byClass = new Map<SeatClassId, CabinLayoutSection>();
   for (const sec of config.sections) {
     byClass.set(sec.seatClassId, sec);
   }
-  const map = {} as Record<SeatClassId, DraftClassRow>;
-  for (const cls of SEAT_CLASS_ORDER) {
-    const maxAbreast = computeMaxSeatsAbreastForClass(aircraftType, cls);
-    const sec = byClass.get(cls);
-    map[cls] = {
-      seats: sec?.seats ?? 0,
-      abreast: Math.max(1, Math.min(maxAbreast, sec?.abreast ?? maxAbreast)),
-    };
-  }
-  return map;
+
+  const slimSec = byClass.get('slimline_economy');
+  const stdSec = byClass.get('standard_economy');
+  const slimSeats = slimSec?.seats ?? 0;
+  const stdSeats = stdSec?.seats ?? 0;
+  const econSubtype: EconomySubtype = slimSeats > stdSeats ? 'slimline_economy' : 'standard_economy';
+  const econMaxAbreast = computeMaxSeatsAbreastForClass(aircraftType, econSubtype);
+  const econSourceAbreast =
+    econSubtype === 'slimline_economy' ? slimSec?.abreast : stdSec?.abreast;
+
+  const premSec = byClass.get('premium_economy');
+  const premMaxAbreast = computeMaxSeatsAbreastForClass(aircraftType, 'premium_economy');
+
+  const regSec = byClass.get('regional_business');
+  const lfSec = byClass.get('lie_flat_business');
+  const regSeats = regSec?.seats ?? 0;
+  const lfSeats = lfSec?.seats ?? 0;
+  const lieFlatSupported = canAircraftSupportLieFlatBusiness(aircraftType);
+  const bizSubtype: BusinessSubtype =
+    lfSeats > regSeats && (lieFlatSupported || lfSeats > 0)
+      ? 'lie_flat_business'
+      : 'regional_business';
+  const bizMaxAbreast = computeMaxSeatsAbreastForClass(aircraftType, bizSubtype);
+  const bizSourceAbreast =
+    bizSubtype === 'lie_flat_business' ? lfSec?.abreast : regSec?.abreast;
+
+  const firstSec = byClass.get('first_suite');
+  const firstMaxAbreast = computeMaxSeatsAbreastForClass(aircraftType, 'first_suite');
+
+  return {
+    economy: {
+      subtype: econSubtype,
+      seats: slimSeats + stdSeats,
+      abreast: Math.max(1, Math.min(econMaxAbreast, econSourceAbreast ?? econMaxAbreast)),
+    },
+    premiumEconomy: {
+      seats: premSec?.seats ?? 0,
+      abreast: Math.max(1, Math.min(premMaxAbreast, premSec?.abreast ?? premMaxAbreast)),
+    },
+    business: {
+      subtype: bizSubtype,
+      seats: regSeats + lfSeats,
+      abreast: Math.max(1, Math.min(bizMaxAbreast, bizSourceAbreast ?? bizMaxAbreast)),
+    },
+    first: {
+      seats: firstSec?.seats ?? 0,
+      abreast: Math.max(1, Math.min(firstMaxAbreast, firstSec?.abreast ?? firstMaxAbreast)),
+    },
+  };
 }
 
-function draftMapToCabinConfig(draft: DraftCabinMap): AircraftCabinConfig {
+function draft4ToCabinConfig(draft: DraftCabin4State): AircraftCabinConfig {
+  const map = new Map<SeatClassId, CabinLayoutSection>();
+  if (draft.economy.seats > 0) {
+    map.set(draft.economy.subtype, {
+      seatClassId: draft.economy.subtype,
+      seats: draft.economy.seats,
+      abreast: draft.economy.abreast,
+    });
+  }
+  if (draft.premiumEconomy.seats > 0) {
+    map.set('premium_economy', {
+      seatClassId: 'premium_economy',
+      seats: draft.premiumEconomy.seats,
+      abreast: draft.premiumEconomy.abreast,
+    });
+  }
+  if (draft.business.seats > 0) {
+    map.set(draft.business.subtype, {
+      seatClassId: draft.business.subtype,
+      seats: draft.business.seats,
+      abreast: draft.business.abreast,
+    });
+  }
+  if (draft.first.seats > 0) {
+    map.set('first_suite', {
+      seatClassId: 'first_suite',
+      seats: draft.first.seats,
+      abreast: draft.first.abreast,
+    });
+  }
   const sections: CabinLayoutSection[] = [];
   for (const cls of SEAT_CLASS_ORDER) {
-    const row = draft[cls];
-    if (row.seats > 0) {
-      sections.push({
-        seatClassId: cls,
-        seats: row.seats,
-        abreast: row.abreast,
-      });
+    const sec = map.get(cls);
+    if (sec) {
+      sections.push(sec);
     }
   }
   return { sections };
@@ -142,16 +235,23 @@ export function CabinConfiguratorModal({
   );
 
   const [prevTargetKey, setPrevTargetKey] = useState(targetKey);
-  const [draft, setDraft] = useState<DraftCabinMap>(() =>
-    configToDraftMap(aircraftType, currentConfig),
+  const [draft, setDraft] = useState<DraftCabin4State>(() =>
+    configToDraft4(aircraftType, currentConfig),
   );
 
   if (prevTargetKey !== targetKey) {
     setPrevTargetKey(targetKey);
-    setDraft(configToDraftMap(aircraftType, currentConfig));
+    setDraft(configToDraft4(aircraftType, currentConfig));
   }
 
-  const draftConfig = useMemo(() => draftMapToCabinConfig(draft), [draft]);
+  const lieFlatSupported = useMemo(
+    () => canAircraftSupportLieFlatBusiness(aircraftType),
+    [aircraftType],
+  );
+  // P1-1.7a: Always render all 4 commercial cabin rows; physically infeasible rows stay visible & disabled.
+  const visibleCabins: readonly CabinClass4[] = CABIN_CLASS4_ORDER;
+
+  const draftConfig = useMemo(() => draft4ToCabinConfig(draft), [draft]);
 
   const stats = useMemo(
     () => computeConfiguredCabinStats(aircraftType, draftConfig.sections),
@@ -265,9 +365,6 @@ export function CabinConfiguratorModal({
         maxPax: formatIntegerCount(maxPaxWithinMzfw, locale),
       });
     }
-    if (!draftPurchaseLabel && isUnchanged) {
-      return t('cabin.disabledUnchanged');
-    }
     if (refitCostCents > effectiveCashCentsBig) {
       return t('cabin.disabledInsufficientCash', {
         required: formatDecimalCentsString(refitCostCents, locale),
@@ -280,11 +377,9 @@ export function CabinConfiguratorModal({
     aircraftType.cabinLengthCm,
     aircraftType.maxExitSeats,
     aircraftType.maxZeroFuelWeightKg,
-    draftPurchaseLabel,
     effectiveCashCentsBig,
     hasAssignedSchedule,
     hasOutstandingCommitments,
-    isUnchanged,
     locale,
     maxPaxWithinMzfw,
     refitCostCents,
@@ -301,13 +396,17 @@ export function CabinConfiguratorModal({
 
   const handleApplyPreset = (presetId: CabinPresetId) => {
     const presetConfig = buildCabinPresetConfig(aircraftType, presetId);
-    setDraft(configToDraftMap(aircraftType, presetConfig));
+    setDraft(configToDraft4(aircraftType, presetConfig));
   };
 
-  const handleUpdateClass = (cls: SeatClassId, patch: Partial<DraftClassRow>) => {
-    const maxAbreast = computeMaxSeatsAbreastForClass(aircraftType, cls);
+  const handleUpdateCabin = (
+    cabin: CabinClass4,
+    patch: { readonly seats?: number; readonly abreast?: number },
+  ) => {
     setDraft((prev) => {
-      const current = prev[cls];
+      const seatClassId = getSeatClassIdForRow(prev, cabin);
+      const maxAbreast = computeMaxSeatsAbreastForClass(aircraftType, seatClassId);
+      const current = prev[cabin];
       const nextSeats =
         patch.seats !== undefined
           ? Math.max(0, Math.min(aircraftType.maxExitSeats, Math.trunc(patch.seats)))
@@ -318,8 +417,76 @@ export function CabinConfiguratorModal({
           : current.abreast;
       return {
         ...prev,
-        [cls]: {
+        [cabin]: {
+          ...current,
           seats: nextSeats,
+          abreast: nextAbreast,
+        },
+      };
+    });
+  };
+
+  const computeOtherCabinsUsage = (
+    prev: DraftCabin4State,
+    excludeCabin: CabinClass4,
+  ): { readonly floorCm: number; readonly seats: number } => {
+    let floorCm = 0;
+    let seats = 0;
+    for (const cabin of CABIN_CLASS4_ORDER) {
+      if (cabin === excludeCabin) continue;
+      const row = prev[cabin];
+      if (row.seats <= 0) continue;
+      const clsId = getSeatClassIdForRow(prev, cabin);
+      const spec = SEAT_CLASS_SPECS[clsId];
+      floorCm += Math.ceil(row.seats / row.abreast) * spec.pitchCm;
+      seats += row.seats;
+    }
+    return { floorCm, seats };
+  };
+
+  const handleToggleEconomySubtype = (nextSubtype: EconomySubtype) => {
+    setDraft((prev) => {
+      if (prev.economy.subtype === nextSubtype) return prev;
+      const maxAbreast = computeMaxSeatsAbreastForClass(aircraftType, nextSubtype);
+      const nextAbreast = Math.max(1, Math.min(maxAbreast, prev.economy.abreast));
+      const spec = SEAT_CLASS_SPECS[nextSubtype];
+      const others = computeOtherCabinsUsage(prev, 'economy');
+      const remainingFloorCm = Math.max(0, aircraftType.cabinLengthCm - others.floorCm);
+      const maxRows = Math.floor(remainingFloorCm / spec.pitchCm);
+      const maxByFloor = maxRows * nextAbreast;
+      const maxByExit = Math.max(0, aircraftType.maxExitSeats - others.seats);
+      const clampedSeats = Math.max(0, Math.min(prev.economy.seats, maxByFloor, maxByExit));
+      return {
+        ...prev,
+        economy: {
+          subtype: nextSubtype,
+          seats: clampedSeats,
+          abreast: nextAbreast,
+        },
+      };
+    });
+  };
+
+  const handleToggleBusinessSubtype = (nextSubtype: BusinessSubtype) => {
+    if (nextSubtype === 'lie_flat_business' && !lieFlatSupported) {
+      return;
+    }
+    setDraft((prev) => {
+      if (prev.business.subtype === nextSubtype) return prev;
+      const maxAbreast = computeMaxSeatsAbreastForClass(aircraftType, nextSubtype);
+      const nextAbreast = Math.max(1, Math.min(maxAbreast, prev.business.abreast));
+      const spec = SEAT_CLASS_SPECS[nextSubtype];
+      const others = computeOtherCabinsUsage(prev, 'business');
+      const remainingFloorCm = Math.max(0, aircraftType.cabinLengthCm - others.floorCm);
+      const maxRows = Math.floor(remainingFloorCm / spec.pitchCm);
+      const maxByFloor = maxRows * nextAbreast;
+      const maxByExit = Math.max(0, aircraftType.maxExitSeats - others.seats);
+      const clampedSeats = Math.max(0, Math.min(prev.business.seats, maxByFloor, maxByExit));
+      return {
+        ...prev,
+        business: {
+          subtype: nextSubtype,
+          seats: clampedSeats,
           abreast: nextAbreast,
         },
       };
@@ -422,7 +589,7 @@ export function CabinConfiguratorModal({
           </div>
         </div>
 
-        {/* 6 Seat Classes Editor */}
+        {/* 4 Commercial Cabin Classes Editor (P1-1.7) */}
         <div className="overflow-x-auto rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)]">
           <table className="w-full min-w-[640px] text-left text-xs">
             <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
@@ -435,23 +602,131 @@ export function CabinConfiguratorModal({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]/70">
-              {SEAT_CLASS_ORDER.map((cls) => {
+              {visibleCabins.map((cabin) => {
+                const cls = getSeatClassIdForRow(draft, cabin);
                 const spec = SEAT_CLASS_SPECS[cls];
-                const maxAbreast = computeMaxSeatsAbreastForClass(aircraftType, cls);
-                const row = draft[cls];
+                const validAbreastOptions = getValidAbreastOptionsForClass(aircraftType, cls);
+                const rowSupported =
+                  cabin === 'business'
+                    ? canAircraftSupportSeatClass(aircraftType, 'regional_business') ||
+                      canAircraftSupportSeatClass(aircraftType, 'lie_flat_business')
+                    : canAircraftSupportSeatClass(aircraftType, cls);
+                const rowDisabled = !rowSupported;
+                const row = draft[cabin];
                 const rowsUsed = row.seats > 0 ? Math.ceil(row.seats / row.abreast) : 0;
                 const classFloorCm = rowsUsed * spec.pitchCm;
+                const cabinLabel = t(`cabin.commercialClasses.${cabin}`);
 
                 return (
-                  <tr key={cls} data-testid={`cabin-class-row-${cls}`}>
+                  <tr
+                    key={cabin}
+                    data-testid={`cabin-class-row-${cabin}`}
+                    className={rowDisabled ? 'opacity-55' : undefined}
+                  >
                     <td className="px-3 py-2">
-                      <div className="font-medium text-[var(--text-primary)]">
-                        {t(`cabin.seatClasses.${cls}`)}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--text-primary)]">{cabinLabel}</span>
+                        {cabin === 'economy' && (
+                          <div
+                            role="group"
+                            aria-label={t('cabin.economySubtypeAria')}
+                            className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[10px]"
+                          >
+                            <button
+                              type="button"
+                              data-testid="cabin-subtype-slimline_economy"
+                              aria-pressed={draft.economy.subtype === 'slimline_economy'}
+                              disabled={rowDisabled}
+                              onClick={() => {
+                                handleToggleEconomySubtype('slimline_economy');
+                              }}
+                              className={`px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                                draft.economy.subtype === 'slimline_economy'
+                                  ? 'bg-[var(--accent)] text-[#0E131A]'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {t('cabin.subtypes.slimline')}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="cabin-subtype-standard_economy"
+                              aria-pressed={draft.economy.subtype === 'standard_economy'}
+                              disabled={rowDisabled}
+                              onClick={() => {
+                                handleToggleEconomySubtype('standard_economy');
+                              }}
+                              className={`border-l border-[var(--border-subtle)] px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                                draft.economy.subtype === 'standard_economy'
+                                  ? 'bg-[var(--accent)] text-[#0E131A]'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {t('cabin.subtypes.standard')}
+                            </button>
+                          </div>
+                        )}
+                        {cabin === 'business' && (
+                          <div
+                            role="group"
+                            aria-label={t('cabin.businessSubtypeAria')}
+                            className="inline-flex overflow-hidden rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[10px]"
+                          >
+                            <button
+                              type="button"
+                              data-testid="cabin-subtype-regional_business"
+                              aria-pressed={draft.business.subtype === 'regional_business'}
+                              disabled={
+                                !canAircraftSupportSeatClass(aircraftType, 'regional_business')
+                              }
+                              onClick={() => {
+                                handleToggleBusinessSubtype('regional_business');
+                              }}
+                              className={`px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                                draft.business.subtype === 'regional_business'
+                                  ? 'bg-[var(--accent)] text-[#0E131A]'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {t('cabin.subtypes.regional')}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="cabin-subtype-lie_flat_business"
+                              aria-pressed={draft.business.subtype === 'lie_flat_business'}
+                              disabled={!lieFlatSupported}
+                              title={
+                                !lieFlatSupported ? t('cabin.lieFlatUnsupportedTooltip') : undefined
+                              }
+                              onClick={() => {
+                                handleToggleBusinessSubtype('lie_flat_business');
+                              }}
+                              className={`border-l border-[var(--border-subtle)] px-2 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                                draft.business.subtype === 'lie_flat_business'
+                                  ? 'bg-[var(--accent)] text-[#0E131A]'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {t('cabin.subtypes.lieFlat')}
+                            </button>
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[11px] text-[var(--text-secondary)]">
-                        {t('cabin.installCostPerSeat', {
-                          cost: formatDecimalCentsString(spec.installCostCents, locale),
-                        })}
+                      <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        {rowDisabled ? (
+                          <span
+                            data-testid={`cabin-row-unsupported-${cabin}`}
+                            className="text-[var(--status-warning)]"
+                          >
+                            {t('cabin.physicalWidthUnsupported', {
+                              widthCm: aircraftType.cabinWidthCm,
+                            })}
+                          </span>
+                        ) : (
+                          t('cabin.installCostPerSeat', {
+                            cost: formatDecimalCentsString(spec.installCostCents, locale),
+                          })
+                        )}
                       </div>
                     </td>
 
@@ -468,16 +743,17 @@ export function CabinConfiguratorModal({
                     <td className="px-3 py-2 whitespace-nowrap">
                       <select
                         aria-label={t('cabin.abreastAria', {
-                          seatClass: t(`cabin.seatClasses.${cls}`),
+                          seatClass: cabinLabel,
                         })}
-                        data-testid={`cabin-abreast-${cls}`}
+                        data-testid={`cabin-abreast-${cabin}`}
+                        disabled={rowDisabled}
                         value={row.abreast}
                         onChange={(e) => {
-                          handleUpdateClass(cls, { abreast: Number(e.target.value) });
+                          handleUpdateCabin(cabin, { abreast: Number(e.target.value) });
                         }}
-                        className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                        className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {Array.from({ length: maxAbreast }, (_, idx) => idx + 1).map((val) => (
+                        {(validAbreastOptions.length > 0 ? validAbreastOptions : [1]).map((val) => (
                           <option key={val} value={val}>
                             {t('cabin.abreastOption', { count: val })}
                           </option>
@@ -490,15 +766,16 @@ export function CabinConfiguratorModal({
                         <button
                           type="button"
                           aria-label={t('cabin.decrementRowAria', {
-                            seatClass: t(`cabin.seatClasses.${cls}`),
+                            seatClass: cabinLabel,
                           })}
-                          data-testid={`cabin-dec-${cls}`}
+                          data-testid={`cabin-dec-${cabin}`}
+                          disabled={rowDisabled}
                           onClick={() => {
-                            handleUpdateClass(cls, {
+                            handleUpdateCabin(cabin, {
                               seats: Math.max(0, row.seats - row.abreast),
                             });
                           }}
-                          className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                          className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           −{row.abreast}
                         </button>
@@ -507,27 +784,29 @@ export function CabinConfiguratorModal({
                           min={0}
                           max={aircraftType.maxExitSeats}
                           aria-label={t('cabin.seatsAria', {
-                            seatClass: t(`cabin.seatClasses.${cls}`),
+                            seatClass: cabinLabel,
                           })}
-                          data-testid={`cabin-seats-${cls}`}
-                          value={row.seats}
+                          data-testid={`cabin-seats-${cabin}`}
+                          disabled={rowDisabled}
+                          value={rowDisabled ? 0 : row.seats}
                           onChange={(e) => {
-                            handleUpdateClass(cls, { seats: Number(e.target.value) || 0 });
+                            handleUpdateCabin(cabin, { seats: Number(e.target.value) || 0 });
                           }}
-                          className="w-20 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-center font-mono text-[var(--text-primary)] tabular-nums"
+                          className="w-20 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-center font-mono text-[var(--text-primary)] tabular-nums disabled:cursor-not-allowed disabled:opacity-50"
                         />
                         <button
                           type="button"
                           aria-label={t('cabin.incrementRowAria', {
-                            seatClass: t(`cabin.seatClasses.${cls}`),
+                            seatClass: cabinLabel,
                           })}
-                          data-testid={`cabin-inc-${cls}`}
+                          data-testid={`cabin-inc-${cabin}`}
+                          disabled={rowDisabled}
                           onClick={() => {
-                            handleUpdateClass(cls, {
+                            handleUpdateCabin(cabin, {
                               seats: row.seats + row.abreast,
                             });
                           }}
-                          className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                          className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           +{row.abreast}
                         </button>
@@ -748,6 +1027,10 @@ export function CabinConfiguratorModal({
             data-testid="cabin-submit-btn"
             disabled={isSubmitting || disabledReason !== null}
             onClick={() => {
+              if (!draftPurchaseLabel && isUnchanged) {
+                onClose();
+                return;
+              }
               void onSubmit(draftConfig);
             }}
             className="at-accent-btn rounded-[4px] px-4 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"

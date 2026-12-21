@@ -2,6 +2,7 @@ import {
   MINUTES_PER_WEEK,
   asAirlineId,
   asSimMinute,
+  cabinFaresBigIntToStringRecord,
   compareCodepoint,
   computeCabinRefitCostCents,
   getAircraftConfiguredSeats,
@@ -418,25 +419,29 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
     const plannedServices: RouteServiceView[] = Object.values(workingState.services)
       .filter((svc) => svc.airlineId === actorAirlineId && svc.lifecycle !== 'discontinued')
       .sort((a, b) => compareCodepoint(a.id, b.id))
-      .map((svc) => ({
-        id: svc.id,
-        airlineId: asAirlineId(svc.airlineId),
-        originId: svc.originId,
-        destinationId: svc.destinationId,
-        fareCents: svc.fareCents.toString(10),
-        ...(svc.maxBoardedPassengers !== undefined
-          ? { maxBoardedPassengers: svc.maxBoardedPassengers }
-          : {}),
-        lifecycle: svc.lifecycle,
-        discontinueEffectiveMinute:
-          svc.discontinueEffectiveMinute !== null
-            ? Number(svc.discontinueEffectiveMinute)
-            : null,
-        fareHistory: svc.fareHistory.map((snap) => ({
-          fareCents: snap.fareCents.toString(10),
-          effectiveAtMinute: Number(snap.effectiveAtMinute),
-        })),
-      }));
+      .map((svc) => {
+        const cabinFaresStr = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+        return {
+          id: svc.id,
+          airlineId: asAirlineId(svc.airlineId),
+          originId: svc.originId,
+          destinationId: svc.destinationId,
+          fareCents: svc.fareCents.toString(10),
+          ...(cabinFaresStr !== undefined ? { cabinFaresCents: cabinFaresStr } : {}),
+          ...(svc.maxBoardedPassengers !== undefined
+            ? { maxBoardedPassengers: svc.maxBoardedPassengers }
+            : {}),
+          lifecycle: svc.lifecycle,
+          discontinueEffectiveMinute:
+            svc.discontinueEffectiveMinute !== null
+              ? Number(svc.discontinueEffectiveMinute)
+              : null,
+          fareHistory: svc.fareHistory.map((snap) => ({
+            fareCents: snap.fareCents.toString(10),
+            effectiveAtMinute: Number(snap.effectiveAtMinute),
+          })),
+        };
+      });
 
     // Count projected weekly flights per queued own route pair in [horizonStartMin, horizonEndMin),
     // falling back to scheduled leg counts in active/pending revisions if effectiveFromMinute > horizonStartMin.
@@ -498,13 +503,20 @@ function validateAndProjectQueue(input: ValidateAndProjectQueueInput): Validated
             ...(fl.legExtraFlightMinutes && fl.legExtraFlightMinutes.some((m) => m > 0)
               ? { legExtraFlightMinutes: [...fl.legExtraFlightMinutes] }
               : {}),
+            ...(fl.repeatsPerDay !== undefined && fl.repeatsPerDay > 1
+              ? { repeatsPerDay: fl.repeatsPerDay }
+              : {}),
             activeWeekdays: [...fl.activeWeekdays],
             legServiceIds: [...fl.legServiceIds],
+            ...(fl.cabinFaresCents !== undefined ? { cabinFaresCents: { ...fl.cabinFaresCents } } : {}),
             throughDraftFares: fl.throughDraftFares.map((draft) => ({
               chainKey: draft.chainKey,
               throughServiceId: draft.throughServiceId,
               legServiceIds: [...draft.legServiceIds],
               fareCents: draft.fareCents,
+              ...(draft.cabinFaresCents !== undefined
+                ? { cabinFaresCents: { ...draft.cabinFaresCents } }
+                : {}),
               enabled: draft.enabled,
             })),
           }))

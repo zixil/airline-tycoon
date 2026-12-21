@@ -9,6 +9,7 @@ import {
   asServiceId,
   asSimMinute,
   asWorldId,
+  cabinFaresBigIntToStringRecord,
   compareCodepoint,
   createSeededRng,
   getAircraftConfiguredSeats,
@@ -1726,11 +1727,13 @@ export class WorldService {
           ts.lifecycle === 'discontinuing' &&
           ts.discontinueEffectiveMinute !== null &&
           ts.discontinueEffectiveMinute > state.clock.simMinute;
+        const tsCabinFaresStr = cabinFaresBigIntToStringRecord(ts.cabinFaresCents);
         return {
           id: ts.id,
           airlineId: ts.airlineId,
           legServiceIds: [...ts.legServiceIds],
           fareCents: ts.fareCents.toString(10),
+          ...(tsCabinFaresStr !== undefined ? { cabinFaresCents: tsCabinFaresStr } : {}),
           lifecycle: hideFutureDiscontinue ? 'active' : ts.lifecycle,
           discontinueEffectiveMinute: hideFutureDiscontinue
             ? null
@@ -1913,6 +1916,8 @@ export class WorldService {
       const odShareMap = marketShareByOdAndAirline.get(odKey);
       const odMarketShareBps = odShareMap ? (odShareMap.get(svc.airlineId) ?? 0) : null;
 
+      const svcCabinFaresStr = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+
       return {
         id: svc.id,
         airlineId: svc.airlineId,
@@ -1921,6 +1926,7 @@ export class WorldService {
         originId: svc.originId,
         destinationId: svc.destinationId,
         fareCents: svc.fareCents.toString(10),
+        ...(svcCabinFaresStr !== undefined ? { cabinFaresCents: svcCabinFaresStr } : {}),
         ...(svc.maxBoardedPassengers !== undefined
           ? { maxBoardedPassengers: svc.maxBoardedPassengers }
           : {}),
@@ -1975,13 +1981,22 @@ export class WorldService {
               ...(fl.legExtraFlightMinutes && fl.legExtraFlightMinutes.some((m) => m > 0)
                 ? { legExtraFlightMinutes: [...fl.legExtraFlightMinutes] }
                 : {}),
+              ...(fl.repeatsPerDay !== undefined && fl.repeatsPerDay > 1
+                ? { repeatsPerDay: fl.repeatsPerDay }
+                : {}),
               activeWeekdays: [...fl.activeWeekdays],
               legServiceIds: [...fl.legServiceIds],
+              ...(fl.cabinFaresCents !== undefined
+                ? { cabinFaresCents: { ...fl.cabinFaresCents } }
+                : {}),
               throughDraftFares: fl.throughDraftFares.map((draft) => ({
                 chainKey: draft.chainKey,
                 throughServiceId: draft.throughServiceId,
                 legServiceIds: [...draft.legServiceIds],
                 fareCents: draft.fareCents,
+                ...(draft.cabinFaresCents !== undefined
+                  ? { cabinFaresCents: { ...draft.cabinFaresCents } }
+                  : {}),
                 enabled: draft.enabled,
               })),
             }))

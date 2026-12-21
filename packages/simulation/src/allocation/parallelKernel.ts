@@ -193,7 +193,10 @@ export function getOrPackEpochPoolBuffers(
   const odCellsSorted =
     pool.reachableOdIndices ?? Uint32Array.from([...byOdCell.keys()].sort((a, b) => a - b));
   const odCount = odCellsSorted.length;
-  const occStride = Math.max(1, (pool.poolOccurrenceIds?.length ?? 0) + 1);
+  const occStride = Math.max(
+    1,
+    (pool.poolSeatSlots?.length ?? pool.poolOccurrenceIds?.length ?? 0) + 1,
+  );
 
   let totalOffers = 0;
   let totalLegs = 0;

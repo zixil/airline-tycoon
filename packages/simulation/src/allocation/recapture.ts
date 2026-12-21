@@ -1,4 +1,5 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   WEIGHT_SCALE_BIGINT,
   allocateLargestRemainder,
@@ -6,12 +7,15 @@ import {
   asCohortId,
   asWeightFixed,
   compareCodepoint,
+  computeCabinReferenceFareBigInt,
   createSeededRng,
   divRoundHalfAwayFromZero,
   floorDiv,
+  resolveEffectiveCabinClass4Capacities,
   type AircraftId,
   type AirlineId,
   type BookingId,
+  type CabinClass4,
   type CohortId,
   type CostFixed,
   type OccurrenceId,
@@ -1025,11 +1029,79 @@ export function allocateBookingEpoch(params: {
     profiler?.recordCounter?.('itineraryPoolCacheMisses', 1);
   }
 
+  const resolveStandaloneFareForOffer = (
+    svc: WorldState['services'][string],
+    cabinClass: CabinClass4 | undefined,
+  ): bigint => {
+    if (cabinClass !== undefined && svc.cabinFaresCents !== undefined) {
+      return (
+        svc.cabinFaresCents[cabinClass] ??
+        (cabinClass === 'economy'
+          ? svc.fareCents
+          : computeCabinReferenceFareBigInt(svc.fareCents, cabinClass))
+      );
+    }
+    return svc.fareCents;
+  };
+
+  const computeInitialSlotRemaining = (
+    seatSlots: NonNullable<typeof pool.poolSeatSlots>,
+  ): Int32Array => {
+    const out = new Int32Array(seatSlots.length);
+    const cabinRemByOcc = new Map<OccurrenceId, Record<CabinClass4, number>>();
+    for (let i = 0; i < seatSlots.length; i += 1) {
+      const slot = seatSlots[i];
+      if (!slot) continue;
+      const occ = materializedState.occurrences[slot.occurrenceId];
+      if (!occ) {
+        out[i] = 0;
+        continue;
+      }
+      if (slot.cabinClass === undefined) {
+        out[i] = Math.max(0, occ.capacity - occ.reservedSeats);
+        continue;
+      }
+      let remRecord = cabinRemByOcc.get(slot.occurrenceId);
+      if (!remRecord) {
+        const ac = materializedState.fleet[occ.aircraftId];
+        const acType = ac ? catalog.aircraftTypes.get(ac.typeId) : undefined;
+        const caps =
+          ac && acType
+            ? resolveEffectiveCabinClass4Capacities(acType, ac.cabinConfig, occ.capacity)
+            : { economy: occ.capacity, premiumEconomy: 0, business: 0, first: 0 };
+        const totalRem = Math.max(0, occ.capacity - occ.reservedSeats);
+        remRecord = {
+          economy: Math.max(0, caps.economy - (occ.reservedSeatsByCabin?.economy ?? 0)),
+          premiumEconomy: Math.max(
+            0,
+            caps.premiumEconomy - (occ.reservedSeatsByCabin?.premiumEconomy ?? 0),
+          ),
+          business: Math.max(0, caps.business - (occ.reservedSeatsByCabin?.business ?? 0)),
+          first: Math.max(0, caps.first - (occ.reservedSeatsByCabin?.first ?? 0)),
+        };
+        let excess =
+          remRecord.economy + remRecord.premiumEconomy + remRecord.business + remRecord.first - totalRem;
+        if (excess > 0) {
+          for (const cabin of CABIN_CLASS4_ORDER) {
+            if (excess <= 0) break;
+            const take = Math.min(remRecord[cabin], excess);
+            remRecord[cabin] -= take;
+            excess -= take;
+          }
+        }
+        cabinRemByOcc.set(slot.occurrenceId, remRecord);
+      }
+      out[i] = remRecord[slot.cabinClass];
+    }
+    return out;
+  };
+
   if (usePackedAllocator && pool.byOdCell && pool.poolOccurrenceIds) {
     const scopedKeysForPacked = onlyOdKeys
       ? new Set([...pool.reachableOdPairKeys].filter((k) => onlyOdKeys.has(k)))
       : undefined;
     const poolOccIds = pool.poolOccurrenceIds;
+    const poolSeatSlots = pool.poolSeatSlots;
     const EMPTY_SETTLED_LEGS: readonly OccurrenceId[] = [];
     const useSharedMem = Boolean(
       parallelExecutor && parallelExecutor.useSharedMemory && parallelExecutor.workerCount > 1,
@@ -1102,7 +1174,7 @@ export function allocateBookingEpoch(params: {
         }
         return {
           occurrenceId: occId,
-          standaloneFareCents: svc.fareCents,
+          standaloneFareCents: resolveStandaloneFareForOffer(svc, offer.cabinClass),
           distanceMeters: catalog.getPairDistanceMeters(occ.originId, occ.destinationId),
         };
       });
@@ -1174,16 +1246,22 @@ export function allocateBookingEpoch(params: {
       const serializedLogit = serializeNestedLogitParams(logitParams);
       const enableEqualCostCapacitySplit = params.enableEqualCostCapacitySplit ?? true;
 
-      const liveSeats = new Int32Array(poolOccIds.length);
-      for (let i = 0; i < poolOccIds.length; i += 1) {
-        const occId = poolOccIds[i];
-        const occ = occId ? materializedState.occurrences[occId] : undefined;
-        liveSeats[i] = occ ? Math.max(0, occ.capacity - occ.reservedSeats) : 0;
+      const initialSlotRemaining = poolSeatSlots ? computeInitialSlotRemaining(poolSeatSlots) : null;
+      const seatSlotCount = poolSeatSlots ? poolSeatSlots.length : poolOccIds.length;
+      const liveSeats = new Int32Array(seatSlotCount);
+      if (initialSlotRemaining) {
+        liveSeats.set(initialSlotRemaining);
+      } else {
+        for (let i = 0; i < poolOccIds.length; i += 1) {
+          const occId = poolOccIds[i];
+          const occ = occId ? materializedState.occurrences[occId] : undefined;
+          liveSeats[i] = occ ? Math.max(0, occ.capacity - occ.reservedSeats) : 0;
+        }
       }
       const roundStartSeats = getOrGrowArenaTypedArray(
         'recap.roundStartSeats',
         Int32Array,
-        poolOccIds.length,
+        seatSlotCount,
         useSharedMem,
       );
 
@@ -1792,6 +1870,7 @@ export function allocateBookingEpoch(params: {
           generatedCohortCount: N,
           roundsExecuted,
           liveSeats,
+          initialSlotRemaining,
           totals: {
             potentialDemand: packed.totalPotentialDemand,
             unreachable: packed.unreachableDemand,
@@ -1838,6 +1917,7 @@ export function allocateBookingEpoch(params: {
         generatedCohortCount: N,
         roundsExecuted,
         liveSeats,
+        initialSlotRemaining,
         totals: {
           potentialDemand: packed.totalPotentialDemand,
           unreachable: packed.unreachableDemand,
@@ -1853,25 +1933,87 @@ export function allocateBookingEpoch(params: {
     const nextOccurrences: Record<string, ScheduledLegState> = { ...materializedState.occurrences };
     const newlyBookedRotations = new Set<string>();
 
-    for (let i = 0; i < poolOccIds.length; i += 1) {
-      const occId = poolOccIds[i];
-      if (!occId) continue;
-      const prevOcc = nextOccurrences[occId];
-      if (!prevOcc) continue;
-      const finalRemaining = recaptureOut.liveSeats[i] ?? 0;
-      const newReserved = prevOcc.capacity - finalRemaining;
-      if (newReserved < prevOcc.reservedSeats || newReserved > prevOcc.capacity) {
-        throw new Error(`Invalid seat reservation update on "${occId}"`);
+    if (poolSeatSlots && recaptureOut.initialSlotRemaining) {
+      const deltaTotalByOcc = new Map<OccurrenceId, number>();
+      const deltaCabinByOcc = new Map<OccurrenceId, Partial<Record<CabinClass4, number>>>();
+      for (let i = 0; i < poolSeatSlots.length; i += 1) {
+        const slot = poolSeatSlots[i];
+        if (!slot) continue;
+        const initRem = recaptureOut.initialSlotRemaining[i] ?? 0;
+        const finalRem = recaptureOut.liveSeats[i] ?? 0;
+        const booked = initRem - finalRem;
+        if (booked < 0) {
+          throw new Error(`Invalid seat reservation update on "${slot.slotKey}"`);
+        }
+        if (booked === 0) continue;
+        deltaTotalByOcc.set(
+          slot.occurrenceId,
+          (deltaTotalByOcc.get(slot.occurrenceId) ?? 0) + booked,
+        );
+        if (slot.cabinClass !== undefined) {
+          let cabinRec = deltaCabinByOcc.get(slot.occurrenceId);
+          if (!cabinRec) {
+            cabinRec = {};
+            deltaCabinByOcc.set(slot.occurrenceId, cabinRec);
+          }
+          cabinRec[slot.cabinClass] = (cabinRec[slot.cabinClass] ?? 0) + booked;
+        }
       }
-      if (newReserved > prevOcc.reservedSeats) {
+      for (const [occId, deltaTotal] of deltaTotalByOcc.entries()) {
+        const prevOcc = nextOccurrences[occId];
+        if (!prevOcc) continue;
+        const newReserved = prevOcc.reservedSeats + deltaTotal;
+        if (newReserved < prevOcc.reservedSeats || newReserved > prevOcc.capacity) {
+          throw new Error(`Invalid seat reservation update on "${occId}"`);
+        }
+        const cabinDeltas = deltaCabinByOcc.get(occId);
+        let mergedCabinReserved: Partial<Record<CabinClass4, number>> | undefined =
+          prevOcc.reservedSeatsByCabin;
+        if (cabinDeltas) {
+          const nextCabin: Partial<Record<CabinClass4, number>> = {
+            ...(prevOcc.reservedSeatsByCabin ?? {}),
+          };
+          for (const cabin of CABIN_CLASS4_ORDER) {
+            const add = cabinDeltas[cabin];
+            if (add !== undefined && add > 0) {
+              nextCabin[cabin] = (nextCabin[cabin] ?? 0) + add;
+            }
+          }
+          mergedCabinReserved = nextCabin;
+        }
         nextOccurrences[occId] = {
           ...prevOcc,
           reservedSeats: newReserved,
+          ...(mergedCabinReserved !== undefined
+            ? { reservedSeatsByCabin: mergedCabinReserved }
+            : {}),
           frozen: true,
         };
         newlyBookedRotations.add(
           `${prevOcc.aircraftId}|${prevOcc.revisionId}|${prevOcc.rotationId}|${String(prevOcc.absoluteRotationStartWeek)}`,
         );
+      }
+    } else {
+      for (let i = 0; i < poolOccIds.length; i += 1) {
+        const occId = poolOccIds[i];
+        if (!occId) continue;
+        const prevOcc = nextOccurrences[occId];
+        if (!prevOcc) continue;
+        const finalRemaining = recaptureOut.liveSeats[i] ?? 0;
+        const newReserved = prevOcc.capacity - finalRemaining;
+        if (newReserved < prevOcc.reservedSeats || newReserved > prevOcc.capacity) {
+          throw new Error(`Invalid seat reservation update on "${occId}"`);
+        }
+        if (newReserved > prevOcc.reservedSeats) {
+          nextOccurrences[occId] = {
+            ...prevOcc,
+            reservedSeats: newReserved,
+            frozen: true,
+          };
+          newlyBookedRotations.add(
+            `${prevOcc.aircraftId}|${prevOcc.revisionId}|${prevOcc.rotationId}|${String(prevOcc.absoluteRotationStartWeek)}`,
+          );
+        }
       }
     }
 
@@ -2008,7 +2150,7 @@ export function allocateBookingEpoch(params: {
             }
             return {
               occurrenceId: occId,
-              standaloneFareCents: svc.fareCents,
+              standaloneFareCents: resolveStandaloneFareForOffer(svc, offer.cabinClass),
               distanceMeters: catalog.getPairDistanceMeters(occ.originId, occ.destinationId),
             };
           });
@@ -2097,9 +2239,19 @@ export function allocateBookingEpoch(params: {
   profiler?.recordCounter?.('reachableOdPairs', scopedReachableOdKeys.size);
 
   const initialLegCapacities = new Map<OccurrenceId, number>();
-  for (const occ of Object.values(materializedState.occurrences)) {
-    if (occ.departureMinute >= bookingEpochMinute) {
-      initialLegCapacities.set(occ.id, Math.max(0, occ.capacity - occ.reservedSeats));
+  const refSeatSlots = pool.poolSeatSlots;
+  const refInitialSlotRemaining = refSeatSlots ? computeInitialSlotRemaining(refSeatSlots) : null;
+  if (refSeatSlots && refInitialSlotRemaining) {
+    for (let i = 0; i < refSeatSlots.length; i += 1) {
+      const slot = refSeatSlots[i];
+      if (!slot) continue;
+      initialLegCapacities.set(slot.slotKey, refInitialSlotRemaining[i] ?? 0);
+    }
+  } else {
+    for (const occ of Object.values(materializedState.occurrences)) {
+      if (occ.departureMinute >= bookingEpochMinute) {
+        initialLegCapacities.set(occ.id, Math.max(0, occ.capacity - occ.reservedSeats));
+      }
     }
   }
 
@@ -2126,7 +2278,7 @@ export function allocateBookingEpoch(params: {
             id: item.offer.id,
             nestOwnerAirlineId: item.offer.nestOwnerAirlineId,
             generalizedCost: item.generalizedCost,
-            legOccurrenceIds: item.offer.legOccurrenceIds,
+            legOccurrenceIds: item.offer.legSlotKeys ?? item.offer.legOccurrenceIds,
             offer: item.offer,
             segment: cohort.segment,
           }),
@@ -2155,22 +2307,84 @@ export function allocateBookingEpoch(params: {
   const nextOccurrences: Record<string, ScheduledLegState> = { ...materializedState.occurrences };
   const newlyBookedRotations = new Set<string>();
 
-  for (const [occId, finalRemaining] of allocation.remainingSeatsByOccurrence.entries()) {
-    const prevOcc = nextOccurrences[occId];
-    if (!prevOcc) continue;
-    const newReserved = prevOcc.capacity - finalRemaining;
-    if (newReserved < prevOcc.reservedSeats || newReserved > prevOcc.capacity) {
-      throw new Error(`Invalid seat reservation update on "${occId}"`);
+  if (refSeatSlots && refInitialSlotRemaining) {
+    const deltaTotalByOcc = new Map<OccurrenceId, number>();
+    const deltaCabinByOcc = new Map<OccurrenceId, Partial<Record<CabinClass4, number>>>();
+    for (let i = 0; i < refSeatSlots.length; i += 1) {
+      const slot = refSeatSlots[i];
+      if (!slot) continue;
+      const initRem = refInitialSlotRemaining[i] ?? 0;
+      const finalRem = allocation.remainingSeatsByOccurrence.get(slot.slotKey) ?? 0;
+      const booked = initRem - finalRem;
+      if (booked < 0) {
+        throw new Error(`Invalid seat reservation update on "${slot.slotKey}"`);
+      }
+      if (booked === 0) continue;
+      deltaTotalByOcc.set(
+        slot.occurrenceId,
+        (deltaTotalByOcc.get(slot.occurrenceId) ?? 0) + booked,
+      );
+      if (slot.cabinClass !== undefined) {
+        let cabinRec = deltaCabinByOcc.get(slot.occurrenceId);
+        if (!cabinRec) {
+          cabinRec = {};
+          deltaCabinByOcc.set(slot.occurrenceId, cabinRec);
+        }
+        cabinRec[slot.cabinClass] = (cabinRec[slot.cabinClass] ?? 0) + booked;
+      }
     }
-    if (newReserved > prevOcc.reservedSeats) {
+    for (const [occId, deltaTotal] of deltaTotalByOcc.entries()) {
+      const prevOcc = nextOccurrences[occId];
+      if (!prevOcc) continue;
+      const newReserved = prevOcc.reservedSeats + deltaTotal;
+      if (newReserved < prevOcc.reservedSeats || newReserved > prevOcc.capacity) {
+        throw new Error(`Invalid seat reservation update on "${occId}"`);
+      }
+      const cabinDeltas = deltaCabinByOcc.get(occId);
+      let mergedCabinReserved: Partial<Record<CabinClass4, number>> | undefined =
+        prevOcc.reservedSeatsByCabin;
+      if (cabinDeltas) {
+        const nextCabin: Partial<Record<CabinClass4, number>> = {
+          ...(prevOcc.reservedSeatsByCabin ?? {}),
+        };
+        for (const cabin of CABIN_CLASS4_ORDER) {
+          const add = cabinDeltas[cabin];
+          if (add !== undefined && add > 0) {
+            nextCabin[cabin] = (nextCabin[cabin] ?? 0) + add;
+          }
+        }
+        mergedCabinReserved = nextCabin;
+      }
       nextOccurrences[occId] = {
         ...prevOcc,
         reservedSeats: newReserved,
+        ...(mergedCabinReserved !== undefined
+          ? { reservedSeatsByCabin: mergedCabinReserved }
+          : {}),
         frozen: true,
       };
       newlyBookedRotations.add(
         `${prevOcc.aircraftId}|${prevOcc.revisionId}|${prevOcc.rotationId}|${String(prevOcc.absoluteRotationStartWeek)}`,
       );
+    }
+  } else {
+    for (const [occId, finalRemaining] of allocation.remainingSeatsByOccurrence.entries()) {
+      const prevOcc = nextOccurrences[occId];
+      if (!prevOcc) continue;
+      const newReserved = prevOcc.capacity - finalRemaining;
+      if (newReserved < prevOcc.reservedSeats || newReserved > prevOcc.capacity) {
+        throw new Error(`Invalid seat reservation update on "${occId}"`);
+      }
+      if (newReserved > prevOcc.reservedSeats) {
+        nextOccurrences[occId] = {
+          ...prevOcc,
+          reservedSeats: newReserved,
+          frozen: true,
+        };
+        newlyBookedRotations.add(
+          `${prevOcc.aircraftId}|${prevOcc.revisionId}|${prevOcc.rotationId}|${String(prevOcc.absoluteRotationStartWeek)}`,
+        );
+      }
     }
   }
 
@@ -2203,7 +2417,7 @@ export function allocateBookingEpoch(params: {
       }
       return {
         occurrenceId: occId,
-        standaloneFareCents: svc.fareCents,
+        standaloneFareCents: resolveStandaloneFareForOffer(svc, offer.cabinClass),
         distanceMeters: catalog.getPairDistanceMeters(occ.originId, occ.destinationId),
       };
     });

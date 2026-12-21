@@ -44,8 +44,8 @@ import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import {
   buildEffectiveTailSnapshots,
-  buildFlightLineCycleRotation,
   buildFlightLineCycleRotationId,
+  buildFlightLineDayRotations,
   buildFlightLineGhostOverlayOnTail,
   computeFlightLineCycleUtcDeparture,
   computeFlightLineTimings,
@@ -357,8 +357,13 @@ export function RouteEditorScreen({
   const flightLineLabelByRotationId = useMemo(() => {
     const map = new Map<string, string>();
     for (const fl of allFlightLines) {
+      const label = `${fl.flightNumberPrefix} (${fl.id})`;
+      const R = Math.max(1, fl.repeatsPerDay ?? 1);
       for (let d = 0; d < 7; d += 1) {
-        map.set(`ROT_${String(fl.id)}_D${String(d + 1)}`, `${fl.flightNumberPrefix} (${fl.id})`);
+        map.set(`ROT_${String(fl.id)}_D${String(d + 1)}`, label);
+        for (let r = 1; r < R; r += 1) {
+          map.set(`ROT_${String(fl.id)}_D${String(d + 1)}_R${String(r + 1)}`, label);
+        }
       }
     }
     return map;
@@ -470,6 +475,7 @@ export function RouteEditorScreen({
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,
         cabinConfig: selectedTail.cabinConfig,
+        repeatsPerDay: fl.repeatsPerDay,
       });
       const ownership = ownershipByFlId.get(fl.id);
       const assignedDaysHere = fl.activeWeekdays.filter(
@@ -563,40 +569,54 @@ export function RouteEditorScreen({
     if (!selectedTail) return;
     const baseOffset = airportById.get(fl.baseId)?.utcOffsetMinutes ?? 0;
     const expectedRotId = String(buildFlightLineCycleRotationId(fl.id, day));
+    const expectedDayPrefix = `${expectedRotId}_R`;
     const depUtc = computeFlightLineCycleUtcDeparture({
       weekdayIndex: day,
       departureMinute: fl.departureMinute,
       timeReference: fl.timeReference,
       baseUtcOffsetMinutes: baseOffset,
     });
-    const existsHere = selectedTail.rotations.some(
-      (rot) =>
-        String(rot.rotationId) === expectedRotId ||
-        (rotationBelongsToFlightLine({ rotation: rot, flightLine: fl }) &&
-          rot.departureMinuteOfWeek === depUtc),
-    );
+    const matchesDay = (rot: RotationTemplate): boolean =>
+      String(rot.rotationId) === expectedRotId ||
+      String(rot.rotationId).startsWith(expectedDayPrefix) ||
+      (rotationBelongsToFlightLine({ rotation: rot, flightLine: fl }) &&
+        rot.departureMinuteOfWeek === depUtc);
+
+    const existsHere = selectedTail.rotations.some(matchesDay);
     if (existsHere) {
-      updateSelectedTailRotations(
-        selectedTail.rotations.filter(
-          (rot) =>
-            !(
-              String(rot.rotationId) === expectedRotId ||
-              (rotationBelongsToFlightLine({ rotation: rot, flightLine: fl }) &&
-                rot.departureMinuteOfWeek === depUtc)
-            ),
-        ),
-      );
+      updateSelectedTailRotations(selectedTail.rotations.filter((rot) => !matchesDay(rot)));
     } else {
-      const added = buildFlightLineCycleRotation({
+      const detail = compatibleFlDetails.find((d) => d.flightLine.id === fl.id);
+      const flTimings =
+        detail?.timings ??
+        computeFlightLineTimings({
+          stopAirportIds: fl.stopAirportIds,
+          aircraftType: selectedAircraftType,
+          airportById,
+          timeReference: fl.timeReference,
+          departureMinute: fl.departureMinute,
+          legDwellMinutes: fl.legDwellMinutes,
+          legExtraFlightMinutes: fl.legExtraFlightMinutes,
+          legFlightNumbers: fl.legFlightNumbers,
+          legServiceIds: fl.legServiceIds,
+          existingServices: effectiveServicesBundle.services,
+          cabinConfig: selectedTail.cabinConfig,
+          repeatsPerDay: fl.repeatsPerDay,
+        });
+      const added = buildFlightLineDayRotations({
         flightLineId: fl.id,
         weekdayIndex: day,
         aircraftRef: selectedTail.aircraftRef,
-        departureMinuteOfWeek: depUtc,
+        firstDepartureMinuteOfWeek: depUtc,
+        singleCycleMinutes: flTimings.firstRunCycleMinutes,
+        repeatsPerDay: fl.repeatsPerDay,
+        runStartOffsetsMinutes: flTimings.runStartOffsetsMinutes,
+        legsPerRun: flTimings.legsPerRun,
         legServiceIds: fl.legServiceIds,
         legDwellMinutes: fl.legDwellMinutes,
         legExtraFlightMinutes: fl.legExtraFlightMinutes,
       });
-      updateSelectedTailRotations([...selectedTail.rotations, added]);
+      updateSelectedTailRotations([...selectedTail.rotations, ...added]);
     }
   };
 
@@ -627,17 +647,21 @@ export function RouteEditorScreen({
     });
     if (addedDays.length === 0) return;
     const baseOffset = airportById.get(fl.baseId)?.utcOffsetMinutes ?? 0;
-    const addedRots = addedDays.map((day) =>
-      buildFlightLineCycleRotation({
+    const addedRots = addedDays.flatMap((day) =>
+      buildFlightLineDayRotations({
         flightLineId: fl.id,
         weekdayIndex: day,
         aircraftRef: selectedTail.aircraftRef,
-        departureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
+        firstDepartureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
           weekdayIndex: day,
           departureMinute: fl.departureMinute,
           timeReference: fl.timeReference,
           baseUtcOffsetMinutes: baseOffset,
         }),
+        singleCycleMinutes: detail.timings.firstRunCycleMinutes,
+        repeatsPerDay: fl.repeatsPerDay,
+        runStartOffsetsMinutes: detail.timings.runStartOffsetsMinutes,
+        legsPerRun: detail.timings.legsPerRun,
         legServiceIds: fl.legServiceIds,
         legDwellMinutes: fl.legDwellMinutes,
         legExtraFlightMinutes: fl.legExtraFlightMinutes,
@@ -689,6 +713,7 @@ export function RouteEditorScreen({
         legFlightNumbers: fl.legFlightNumbers,
         legServiceIds: fl.legServiceIds,
         existingServices: effectiveServicesBundle.services,
+        repeatsPerDay: fl.repeatsPerDay,
       });
       const offers = deriveApexSafeThroughCandidates({
         flightLineId: fl.id,

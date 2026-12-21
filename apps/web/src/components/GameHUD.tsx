@@ -16,6 +16,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import type { AppScreenId } from '../state/useAppStore.js';
+import { AviationGlyphSvg, HudPortaledTooltip } from './AviationStatusIcon.js';
 
 export interface HudSaveStatusBadge {
   readonly tone: 'success' | 'info' | 'warning';
@@ -224,24 +225,57 @@ export function GameHUD({
 
         {/* Center: Cash, Last Weekly Profit, Fleet Count */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-[11px] text-[var(--text-secondary)]">{t('header.cashLabel')}</span>
-            <span
-              className="font-mono font-semibold text-[#A7DFBF] tabular-nums"
-              data-testid="header-cash"
-            >
-              {formatDecimalCentsString(world.player.cashCents, locale)}
-            </span>
-            {hasQueuedCashDelta && (
-              <span
-                data-testid="hud-projected-cash"
-                className="font-mono text-[11px] text-[#EDD49F] tabular-nums"
-                title={t('queuedPlans.projectedCashLabel')}
+          <HudPortaledTooltip
+            title={t('header.cashLabel')}
+            detail={
+              hasQueuedCashDelta
+                ? t('hud.cashTooltipProjected', {
+                    committed: formatDecimalCentsString(world.player.cashCents, locale),
+                    projected: formatDecimalCentsString(
+                      planProjection.projectedRemainingCashCents,
+                      locale,
+                    ),
+                  })
+                : undefined
+            }
+            tooltipTestId="hud-cash-tooltip"
+          >
+            {({ ref, describedBy, onMouseEnter, onMouseLeave, onFocus, onBlur }) => (
+              <div
+                ref={ref}
+                tabIndex={0}
+                aria-label={t('header.cashLabel')}
+                aria-describedby={describedBy}
+                data-testid="hud-cash-metric"
+                onMouseEnter={onMouseEnter}
+                onMouseLeave={onMouseLeave}
+                onFocus={onFocus}
+                onBlur={onBlur}
+                className="flex cursor-default items-center gap-1.5 rounded-[4px] px-1 py-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)]"
               >
-                → {formatDecimalCentsString(planProjection.projectedRemainingCashCents, locale)}
-              </span>
+                <span
+                  data-testid="hud-cash-icon"
+                  className="inline-flex shrink-0 items-center text-[#A7DFBF]"
+                >
+                  <AviationGlyphSvg category="cash" size={16} />
+                </span>
+                <span
+                  className="font-mono font-semibold text-[#A7DFBF] tabular-nums"
+                  data-testid="header-cash"
+                >
+                  {formatDecimalCentsString(world.player.cashCents, locale)}
+                </span>
+                {hasQueuedCashDelta && (
+                  <span
+                    data-testid="hud-projected-cash"
+                    className="font-mono text-[11px] text-[#EDD49F] tabular-nums"
+                  >
+                    → {formatDecimalCentsString(planProjection.projectedRemainingCashCents, locale)}
+                  </span>
+                )}
+              </div>
             )}
-          </div>
+          </HudPortaledTooltip>
 
           <span aria-hidden="true" className="hidden h-4 w-px bg-[var(--border-subtle)] md:inline-block" />
 
@@ -265,28 +299,65 @@ export function GameHUD({
 
           <span aria-hidden="true" className="hidden h-4 w-px bg-[var(--border-subtle)] md:inline-block" />
 
-          <button
-            type="button"
-            data-testid="hud-fleet-count"
-            disabled={isShellLocked}
-            onClick={() => {
-              onOpenScreen('fleet');
-            }}
-            className="flex items-baseline gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
+          <HudPortaledTooltip
+            title={
+              plannedFleetCount > 0
+                ? t('hud.fleetTooltipWithPlanned', {
+                    owned: world.player.fleetCount,
+                    planned: plannedFleetCount,
+                  })
+                : t('hud.fleetTooltipOwnedOnly', { owned: world.player.fleetCount })
+            }
+            tooltipTestId="hud-fleet-tooltip"
           >
-            <span className="text-[11px] text-[var(--text-secondary)]">{t('hud.fleetLabel')}</span>
-            <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
-              {world.player.fleetCount}
-            </span>
-            {plannedFleetCount > 0 && (
-              <span
-                data-testid="hud-planned-fleet-cue"
-                className="font-mono text-[11px] font-medium text-[#EDD49F] tabular-nums"
+            {({ ref, describedBy, onMouseEnter, onMouseLeave, onFocus, onBlur }) => (
+              <div
+                ref={ref}
+                onMouseEnter={onMouseEnter}
+                onMouseLeave={onMouseLeave}
+                className="inline-flex"
               >
-                {t('hud.plannedFleetSuffix', { count: plannedFleetCount })}
-              </span>
+                <button
+                  type="button"
+                  data-testid="hud-fleet-count"
+                  aria-label={
+                    plannedFleetCount > 0
+                      ? t('hud.fleetTooltipWithPlanned', {
+                          owned: world.player.fleetCount,
+                          planned: plannedFleetCount,
+                        })
+                      : t('hud.fleetTooltipOwnedOnly', { owned: world.player.fleetCount })
+                  }
+                  aria-describedby={describedBy}
+                  disabled={isShellLocked}
+                  onFocus={onFocus}
+                  onBlur={onBlur}
+                  onClick={() => {
+                    onOpenScreen('fleet');
+                  }}
+                  className="flex items-center gap-1.5 rounded-[4px] px-1.5 py-0.5 hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-focus)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span
+                    data-testid="hud-fleet-icon"
+                    className="inline-flex shrink-0 items-center text-[var(--text-secondary)]"
+                  >
+                    <AviationGlyphSvg category="fleet" size={16} />
+                  </span>
+                  <span className="inline-flex items-baseline font-mono font-semibold tabular-nums">
+                    <span className="text-[var(--text-primary)]">{world.player.fleetCount}</span>
+                    {plannedFleetCount > 0 && (
+                      <span
+                        data-testid="hud-planned-fleet-cue"
+                        className="text-[#FBBF24]"
+                      >
+                        +{plannedFleetCount}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              </div>
             )}
-          </button>
+          </HudPortaledTooltip>
         </div>
 
         {/* Right: Updating cue (in-flight only), Week / UTC, Save badge (when applicable), Queued Plans, Advance Week */}

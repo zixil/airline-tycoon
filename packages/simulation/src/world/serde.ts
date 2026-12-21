@@ -1,5 +1,6 @@
 import {
   AircraftCabinConfigSchema,
+  CABIN_CLASS4_ORDER,
   FlightLineTemplateSchema,
   RngStateSnapshotSchema,
   ScheduleRevisionSchema,
@@ -22,6 +23,9 @@ import {
   asThroughServiceId,
   asWorldId,
   compareCodepoint,
+  normalizeCabinFaresNumber,
+  type CabinClass4,
+  type CabinFaresBigIntCents,
   type Difficulty,
   type SimMinute,
 } from '@airline-tycoon/shared';
@@ -189,6 +193,56 @@ function parseConnectionKind(val: unknown, label: string): ConnectionKind {
     return val;
   }
   throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseCabinClass4(val: unknown, label: string): CabinClass4 {
+  if (val === 'economy' || val === 'premiumEconomy' || val === 'business' || val === 'first') {
+    return val;
+  }
+  throw new RangeError(`Invalid ${label}: "${String(val)}"`);
+}
+
+function parseOptionalCabinFaresBigInt(
+  raw: unknown,
+  label: string,
+): CabinFaresBigIntCents | undefined {
+  if (raw === undefined) return undefined;
+  const obj = asObj(raw, label);
+  const out: Partial<Record<CabinClass4, bigint>> = {};
+  let count = 0;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const v = obj[cls];
+    if (v !== undefined) {
+      const parsed = asDecimalBigInt(v, `${label}.${cls}`);
+      if (parsed < 0n) {
+        throw new RangeError(`${label}.${cls} must be nonnegative`);
+      }
+      out[cls] = parsed;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function parseOptionalReservedSeatsByCabin(
+  raw: unknown,
+  label: string,
+): Partial<Readonly<Record<CabinClass4, number>>> | undefined {
+  if (raw === undefined) return undefined;
+  const obj = asObj(raw, label);
+  const out: Partial<Record<CabinClass4, number>> = {};
+  let count = 0;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const v = obj[cls];
+    if (v !== undefined) {
+      const n = asSafeInt(v, `${label}.${cls}`, 0);
+      if (n > 0) {
+        out[cls] = n;
+        count += 1;
+      }
+    }
+  }
+  return count > 0 ? out : undefined;
 }
 
 function parsePassengerSegment(val: unknown, label: string): PassengerSegment {
@@ -424,6 +478,11 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         const hasNonZeroExtra =
           parsedFl.legExtraFlightMinutes !== undefined &&
           parsedFl.legExtraFlightMinutes.some((m) => m > 0);
+        const repeatsPerDay =
+          parsedFl.repeatsPerDay !== undefined && parsedFl.repeatsPerDay > 1
+            ? parsedFl.repeatsPerDay
+            : undefined;
+        const flCabinFares = normalizeCabinFaresNumber(parsedFl.cabinFaresCents);
         parsedMap[flKey] = {
           id: parsedFl.id,
           flightNumberPrefix: parsedFl.flightNumberPrefix,
@@ -437,11 +496,23 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           ...(hasNonZeroExtra && parsedFl.legExtraFlightMinutes
             ? { legExtraFlightMinutes: [...parsedFl.legExtraFlightMinutes] }
             : {}),
+          ...(repeatsPerDay !== undefined ? { repeatsPerDay } : {}),
           activeWeekdays: [...parsedFl.activeWeekdays].sort((a, b) => a - b),
           legServiceIds: [...parsedFl.legServiceIds],
-          throughDraftFares: [...(parsedFl.throughDraftFares ?? [])].sort((a, b) =>
-            compareCodepoint(a.chainKey, b.chainKey),
-          ),
+          ...(flCabinFares !== undefined ? { cabinFaresCents: flCabinFares } : {}),
+          throughDraftFares: [...(parsedFl.throughDraftFares ?? [])]
+            .sort((a, b) => compareCodepoint(a.chainKey, b.chainKey))
+            .map((draft) => {
+              const draftCabinFares = normalizeCabinFaresNumber(draft.cabinFaresCents);
+              return {
+                chainKey: draft.chainKey,
+                throughServiceId: draft.throughServiceId,
+                legServiceIds: [...draft.legServiceIds],
+                fareCents: draft.fareCents,
+                ...(draftCabinFares !== undefined ? { cabinFaresCents: draftCabinFares } : {}),
+                enabled: draft.enabled,
+              };
+            }),
         };
       }
       if (Object.keys(parsedMap).length > 0) {
@@ -539,12 +610,17 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       obj.maxBoardedPassengers === undefined
         ? undefined
         : asSafeInt(obj.maxBoardedPassengers, `services.${key}.maxBoardedPassengers`, 1);
+    const cabinFaresCents = parseOptionalCabinFaresBigInt(
+      obj.cabinFaresCents,
+      `services.${key}.cabinFaresCents`,
+    );
     services[key] = {
       id,
       airlineId: asAirlineId(asNonEmptyStr(obj.airlineId, `services.${key}.airlineId`)),
       originId: asAirportId(asNonEmptyStr(obj.originId, `services.${key}.originId`)),
       destinationId: asAirportId(asNonEmptyStr(obj.destinationId, `services.${key}.destinationId`)),
       fareCents: asDecimalBigInt(obj.fareCents, `services.${key}.fareCents`),
+      ...(cabinFaresCents !== undefined ? { cabinFaresCents } : {}),
       ...(maxBoardedPassengers !== undefined ? { maxBoardedPassengers } : {}),
       fareHistory: parseFareHistory(obj.fareHistory, `services.${key}.fareHistory`),
       lifecycle: parseServiceLifecycle(obj.lifecycle, `services.${key}.lifecycle`),
@@ -566,6 +642,10 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     if (!Array.isArray(obj.legServiceIds) || obj.legServiceIds.length < 2) {
       throw new RangeError(`throughServices.${key}.legServiceIds must have >= 2 legs`);
     }
+    const tsCabinFaresCents = parseOptionalCabinFaresBigInt(
+      obj.cabinFaresCents,
+      `throughServices.${key}.cabinFaresCents`,
+    );
     throughServices[key] = {
       id,
       airlineId: asAirlineId(asNonEmptyStr(obj.airlineId, `throughServices.${key}.airlineId`)),
@@ -573,6 +653,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         asServiceId(asNonEmptyStr(s, `throughServices.${key}.legServiceIds[${String(idx)}]`)),
       ),
       fareCents: asDecimalBigInt(obj.fareCents, `throughServices.${key}.fareCents`),
+      ...(tsCabinFaresCents !== undefined ? { cabinFaresCents: tsCabinFaresCents } : {}),
       fareHistory: parseFareHistory(obj.fareHistory, `throughServices.${key}.fareHistory`),
       lifecycle: parseServiceLifecycle(obj.lifecycle, `throughServices.${key}.lifecycle`),
       discontinueEffectiveMinute: asOptionalSimMin(
@@ -665,6 +746,13 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       ),
       capacity: asSafeInt(obj.capacity, `occurrences.${key}.capacity`),
       reservedSeats: asSafeInt(obj.reservedSeats, `occurrences.${key}.reservedSeats`),
+      ...(() => {
+        const byCabin = parseOptionalReservedSeatsByCabin(
+          obj.reservedSeatsByCabin,
+          `occurrences.${key}.reservedSeatsByCabin`,
+        );
+        return byCabin !== undefined ? { reservedSeatsByCabin: byCabin } : {};
+      })(),
       frozen: asBool(obj.frozen, `occurrences.${key}.frozen`),
     };
   }
@@ -703,6 +791,9 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         `bookings.${key}.itinerary.departureMinute`,
       ),
       arrivalMinute: asSimMin(itinObj.arrivalMinute, `bookings.${key}.itinerary.arrivalMinute`),
+      ...(itinObj.cabinClass !== undefined
+        ? { cabinClass: parseCabinClass4(itinObj.cabinClass, `bookings.${key}.itinerary.cabinClass`) }
+        : {}),
     };
 
     if (!Array.isArray(obj.legRevenueCents) || !Array.isArray(obj.settledLegOccurrenceIds)) {

@@ -1,10 +1,14 @@
 import {
+  CABIN_CLASS4_ORDER,
   asBatchId,
   asCommandId,
   asRevisionId,
   asServiceId,
   asThroughServiceId,
+  cabinFaresNumberToStringRecord,
   compareCodepoint,
+  normalizeCabinFaresNumber,
+  resolvePrimaryFareFromCabinFares,
   shouldEmitCabinReconfiguration,
   type AircraftCabinConfig,
   type AircraftId,
@@ -13,6 +17,8 @@ import {
   type AirlineId,
   type AirportId,
   type BatchId,
+  type CabinClass4,
+  type CabinFaresCents,
   type CommandBatch,
   type CommandEnvelope,
   type FlightLineTemplate,
@@ -26,7 +32,7 @@ import {
 } from '@airline-tycoon/shared';
 import { MAX_THROUGH_DWELL_MINUTES } from './scheduleHelpers.js';
 import {
-  buildFlightLineCycleRotation,
+  buildFlightLineDayRotations,
   computeFlightLineCycleUtcDeparture,
   rotationBelongsToFlightLine,
   type ApexSafeThroughOffer,
@@ -448,12 +454,14 @@ export function resolveEffectiveOwnServicesFromPlans(params: {
       const cmd = env.command;
       if (cmd.kind === 'UpsertService') {
         const prev = serviceMap.get(cmd.serviceId);
+        const cabinFaresStr = cabinFaresNumberToStringRecord(cmd.cabinFaresCents);
         serviceMap.set(cmd.serviceId, {
           id: cmd.serviceId,
           airlineId: params.airlineId,
           originId: cmd.originId,
           destinationId: cmd.destinationId,
           fareCents: String(cmd.fareCents),
+          ...(cabinFaresStr !== undefined ? { cabinFaresCents: cabinFaresStr } : {}),
           maxBoardedPassengers:
             cmd.maxBoardedPassengers !== undefined
               ? cmd.maxBoardedPassengers
@@ -478,11 +486,13 @@ export function resolveEffectiveOwnServicesFromPlans(params: {
         }
       } else if (cmd.kind === 'UpsertThroughService') {
         const prev = throughMap.get(cmd.throughServiceId);
+        const cabinFaresStr = cabinFaresNumberToStringRecord(cmd.cabinFaresCents);
         throughMap.set(cmd.throughServiceId, {
           id: cmd.throughServiceId,
           airlineId: params.airlineId,
           legServiceIds: [...cmd.legServiceIds],
           fareCents: String(cmd.fareCents),
+          ...(cabinFaresStr !== undefined ? { cabinFaresCents: cabinFaresStr } : {}),
           maxBoardedPassengers: prev?.maxBoardedPassengers ?? null,
           lifecycle: 'active',
           discontinueEffectiveMinute: null,
@@ -1057,6 +1067,22 @@ export function compileFlightLineSubmissionPlan(params: {
   const resultingAllRotations: RotationTemplate[] = [];
   let maxAffectedEffectiveMinute = nextBoundaryMinute;
 
+  const repeatsPerDay = Math.max(1, Math.trunc(flightLine.repeatsPerDay ?? 1));
+  const legsPerRun = 2 * Math.max(0, flightLine.stopAirportIds.length - 1);
+  const isExpandedRuns =
+    repeatsPerDay > 1 && legsPerRun > 0 && flightLine.legServiceIds.length === repeatsPerDay * legsPerRun;
+  const runStartOffsetsMinutes: number[] = [];
+  if (isExpandedRuns) {
+    for (let r = 0; r < repeatsPerDay; r += 1) {
+      runStartOffsetsMinutes.push(legs[r * legsPerRun]?.depOffsetMinutes ?? 0);
+    }
+  }
+  const singleCycleMinutes = isExpandedRuns
+    ? legs
+        .slice(0, legsPerRun)
+        .reduce((sum, leg) => sum + leg.blockMinutes + leg.dwellAfterArrivalMinutes, 0)
+    : legs.reduce((sum, leg) => sum + leg.blockMinutes + leg.dwellAfterArrivalMinutes, 0);
+
   for (const tail of allTails) {
     const keptRotations = tail.rotations.filter((rot) => {
       if (rotationBelongsToFlightLine({ rotation: rot, flightLine })) return false;
@@ -1070,17 +1096,21 @@ export function compileFlightLineSubmissionPlan(params: {
     });
 
     const assignedDays = (weekdaysByTailKey.get(tail.tailKey) ?? []).sort((a, b) => a - b);
-    const addedRotations: RotationTemplate[] = assignedDays.map((day) =>
-      buildFlightLineCycleRotation({
+    const addedRotations: RotationTemplate[] = assignedDays.flatMap((day) =>
+      buildFlightLineDayRotations({
         flightLineId: flightLine.id,
         weekdayIndex: day,
         aircraftRef: tail.aircraftRef,
-        departureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
+        firstDepartureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
           weekdayIndex: day,
           departureMinute: flightLine.departureMinute,
           timeReference: flightLine.timeReference,
           baseUtcOffsetMinutes,
         }),
+        singleCycleMinutes,
+        repeatsPerDay,
+        ...(runStartOffsetsMinutes.length > 0 ? { runStartOffsetsMinutes } : {}),
+        legsPerRun: legsPerRun > 0 ? legsPerRun : flightLine.legServiceIds.length,
         legServiceIds: flightLine.legServiceIds,
         legDwellMinutes: flightLine.legDwellMinutes,
         legExtraFlightMinutes: flightLine.legExtraFlightMinutes,
@@ -1126,6 +1156,9 @@ export function compileFlightLineSubmissionPlan(params: {
       originId: leg.originId,
       destinationId: leg.destinationId,
       fareCents: leg.fareCents,
+      ...(leg.activeCabinFaresCents !== undefined
+        ? { cabinFaresCents: leg.activeCabinFaresCents }
+        : {}),
       ...(leg.maxBoardedPassengers !== null
         ? { maxBoardedPassengers: leg.maxBoardedPassengers }
         : leg.clearsExistingCap
@@ -1134,11 +1167,11 @@ export function compileFlightLineSubmissionPlan(params: {
     },
   }));
 
-  // P1-1.6c: Auto-sum component leg fares for every eligible same-direction through-service
-  // (detour <= 2.5x and intermediate dwell <= 180m) whenever >= 1 cycle is assigned.
-  const legFareByServiceId = new Map<string, number>();
+  // P1-1.6c + P1-1.7: Auto-sum component leg fares (and per-cabin fares) for every eligible
+  // same-direction through-service (detour <= 2.5x and intermediate dwell <= 180m) whenever >= 1 cycle is assigned.
+  const legByServiceId = new Map<string, ComputedFlightLineLeg>();
   for (const leg of legs) {
-    legFareByServiceId.set(String(leg.serviceId), leg.fareCents);
+    legByServiceId.set(String(leg.serviceId), leg);
   }
   const activeThroughOffers =
     totalAssignedCycles > 0
@@ -1147,10 +1180,30 @@ export function compileFlightLineSubmissionPlan(params: {
   const activeThroughIds = new Set<string>(activeThroughOffers.map((o) => String(o.throughServiceId)));
 
   const throughServiceEnvelopes: CommandEnvelope[] = activeThroughOffers.map((offer, idx) => {
-    const autoSumFareCents = offer.serviceIds.reduce(
-      (sum, sid) => sum + (legFareByServiceId.get(String(sid)) ?? 0),
-      0,
-    );
+    const matchedLegs = offer.serviceIds
+      .map((sid) => legByServiceId.get(String(sid)))
+      .filter((l): l is ComputedFlightLineLeg => l !== undefined);
+    const autoSumFareCents = matchedLegs.reduce((sum, l) => sum + l.fareCents, 0);
+    let autoSumCabinFares: CabinFaresCents | undefined = offer.cabinFaresCents;
+    if (matchedLegs.some((l) => l.activeCabinFaresCents !== undefined)) {
+      const summed: Partial<Record<CabinClass4, number>> = {};
+      for (const cabin of CABIN_CLASS4_ORDER) {
+        if (!matchedLegs.some((l) => l.activeCabinFaresCents?.[cabin] !== undefined)) continue;
+        summed[cabin] = matchedLegs.reduce(
+          (sum, l) => sum + (l.activeCabinFaresCents?.[cabin] ?? l.cabinFaresCents[cabin]),
+          0,
+        );
+      }
+      autoSumCabinFares = normalizeCabinFaresNumber(summed);
+    }
+    const resolvedThroughFareCents = autoSumCabinFares
+      ? resolvePrimaryFareFromCabinFares(
+          autoSumCabinFares,
+          autoSumFareCents > 0 ? autoSumFareCents : offer.fareCents,
+        )
+      : autoSumFareCents > 0
+        ? autoSumFareCents
+        : offer.fareCents;
     return {
       id: asCommandId(`cmd-${batchTag}-thru-${String(idx + 1)}`),
       worldId,
@@ -1160,7 +1213,8 @@ export function compileFlightLineSubmissionPlan(params: {
         kind: 'UpsertThroughService',
         throughServiceId: offer.throughServiceId,
         legServiceIds: [...offer.serviceIds],
-        fareCents: autoSumFareCents > 0 ? autoSumFareCents : offer.fareCents,
+        fareCents: resolvedThroughFareCents,
+        ...(autoSumCabinFares !== undefined ? { cabinFaresCents: autoSumCabinFares } : {}),
       },
     };
   });

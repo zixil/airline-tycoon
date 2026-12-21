@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 export type AviationIconCategory =
@@ -9,7 +9,8 @@ export type AviationIconCategory =
   | 'runway_short'
   | 'weight_limit'
   | 'cash'
-  | 'insufficient_cash';
+  | 'insufficient_cash'
+  | 'fleet';
 
 export type AviationIconVariant = 'certified' | 'airport' | 'capped' | 'blocked';
 
@@ -340,6 +341,23 @@ export function AviationGlyphSvg({
           )}
         </svg>
       );
+    case 'fleet':
+      return (
+        <svg
+          width={size}
+          height={size}
+          viewBox="0 0 16 16"
+          fill="none"
+          aria-hidden="true"
+          className={className}
+        >
+          {/* Crisp 16x16 commercial aircraft top-down silhouette */}
+          <path
+            d="M8 1.5C8.55 1.5 9 1.95 9 2.5V6.1L14.2 9.1V10.6L9 9.1V12.2L11 13.5V14.6L8 13.8L5 14.6V13.5L7 12.2V9.1L1.8 10.6V9.1L7 6.1V2.5C7 1.95 7.45 1.5 8 1.5Z"
+            fill="currentColor"
+          />
+        </svg>
+      );
   }
 }
 
@@ -363,6 +381,7 @@ export function AviationStatusIcon({
 }: AviationStatusIconProps) {
   const tooltipId = useId();
   const triggerRef = useRef<HTMLSpanElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<TooltipCoords | null>(null);
 
@@ -370,20 +389,28 @@ export function AviationStatusIcon({
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const estHeight = detail ? 88 : 48;
     const placeAbove = rect.top > estHeight + TOOLTIP_VIEWPORT_MARGIN;
-    const rawLeft = rect.left + rect.width / 2 - TOOLTIP_MAX_WIDTH / 2;
-    const clampedLeft = Math.max(
-      TOOLTIP_VIEWPORT_MARGIN,
-      Math.min(vw - TOOLTIP_MAX_WIDTH - TOOLTIP_VIEWPORT_MARGIN, rawLeft),
-    );
     setCoords({
       top: placeAbove ? rect.top - 8 : rect.bottom + 8,
-      left: clampedLeft,
+      left: rect.left + rect.width / 2,
       placement: placeAbove ? 'top' : 'bottom',
     });
   }, [detail]);
+
+  useLayoutEffect(() => {
+    if (!open || !coords) return;
+    const tipEl = tooltipRef.current;
+    if (!tipEl) return;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const tipWidth = tipEl.getBoundingClientRect().width;
+    const halfW = tipWidth / 2;
+    const clampedCenter = Math.max(
+      TOOLTIP_VIEWPORT_MARGIN + halfW,
+      Math.min(vw - TOOLTIP_VIEWPORT_MARGIN - halfW, coords.left),
+    );
+    tipEl.style.left = `${String(clampedCenter)}px`;
+  }, [coords, open]);
 
   const handleOpen = useCallback(() => {
     computeCoords();
@@ -438,6 +465,7 @@ export function AviationStatusIcon({
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            ref={tooltipRef}
             id={tooltipId}
             role="tooltip"
             data-testid={tooltipTestId}
@@ -448,12 +476,133 @@ export function AviationStatusIcon({
               top: `${String(coords.top)}px`,
               left: `${String(coords.left)}px`,
               maxWidth: `${String(TOOLTIP_MAX_WIDTH)}px`,
-              transform: coords.placement === 'top' ? 'translateY(-100%)' : 'none',
+              transform:
+                coords.placement === 'top' ? 'translate(-50%, -100%)' : 'translateX(-50%)',
             }}
             className={`pointer-events-none z-[9999] rounded-lg border px-2.5 py-2 text-[11px] shadow-2xl ${getTooltipToneClasses(category, variant)}`}
           >
             <div className="font-semibold leading-tight">{title}</div>
             {detail && <div className="mt-0.5 text-[10px] leading-snug opacity-90">{detail}</div>}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+export interface HudPortaledTooltipProps {
+  readonly title: string;
+  readonly detail?: string | undefined;
+  readonly tooltipTestId: string;
+  readonly children: (bind: {
+    readonly ref: React.RefObject<HTMLDivElement | null>;
+    readonly describedBy: string | undefined;
+    readonly onMouseEnter: () => void;
+    readonly onMouseLeave: () => void;
+    readonly onFocus: () => void;
+    readonly onBlur: () => void;
+  }) => React.ReactNode;
+}
+
+/**
+ * Viewport-portaled hover/focus tooltip wrapper for compact top-HUD icon metrics (`P1-1.7`).
+ */
+export function HudPortaledTooltip({
+  title,
+  detail,
+  tooltipTestId,
+  children,
+}: HudPortaledTooltipProps) {
+  const tooltipId = useId();
+  const triggerRef = useRef<HTMLDivElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState<TooltipCoords | null>(null);
+
+  const computeCoords = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const estHeight = detail ? 64 : 40;
+    const placeAbove = rect.top > estHeight + TOOLTIP_VIEWPORT_MARGIN;
+    setCoords({
+      top: placeAbove ? rect.top - 8 : rect.bottom + 8,
+      left: rect.left + rect.width / 2,
+      placement: placeAbove ? 'top' : 'bottom',
+    });
+  }, [detail]);
+
+  useLayoutEffect(() => {
+    if (!open || !coords) return;
+    const tipEl = tooltipRef.current;
+    if (!tipEl) return;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const tipWidth = tipEl.getBoundingClientRect().width;
+    const halfW = tipWidth / 2;
+    const clampedCenter = Math.max(
+      TOOLTIP_VIEWPORT_MARGIN + halfW,
+      Math.min(vw - TOOLTIP_VIEWPORT_MARGIN - halfW, coords.left),
+    );
+    tipEl.style.left = `${String(clampedCenter)}px`;
+  }, [coords, open]);
+
+  const handleOpen = useCallback(() => {
+    computeCoords();
+    setOpen(true);
+  }, [computeCoords]);
+
+  const handleClose = useCallback(() => {
+    setOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onScrollOrResize = () => {
+      computeCoords();
+    };
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [computeCoords, open]);
+
+  return (
+    <>
+      {children({
+        ref: triggerRef,
+        describedBy: open ? tooltipId : undefined,
+        onMouseEnter: handleOpen,
+        onMouseLeave: handleClose,
+        onFocus: handleOpen,
+        onBlur: handleClose,
+      })}
+      {open &&
+        coords &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={tooltipRef}
+            id={tooltipId}
+            role="tooltip"
+            data-testid={tooltipTestId}
+            style={{
+              position: 'fixed',
+              top: `${String(coords.top)}px`,
+              left: `${String(coords.left)}px`,
+              maxWidth: `${String(TOOLTIP_MAX_WIDTH)}px`,
+              transform:
+                coords.placement === 'top' ? 'translate(-50%, -100%)' : 'translateX(-50%)',
+            }}
+            className="pointer-events-none z-[9999] whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-2.5 py-1.5 text-center text-[11px] text-[var(--text-primary)] shadow-2xl"
+          >
+            <div className="font-semibold leading-tight">{title}</div>
+            {detail && (
+              <div className="mt-0.5 text-[10px] leading-snug text-[var(--text-secondary)]">
+                {detail}
+              </div>
+            )}
           </div>,
           document.body,
         )}

@@ -357,15 +357,12 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       expect(screen.getByTestId('routes-leg-row-SVC_FL01_JFK_HKG')).toBeTruthy();
     });
 
-    // Clicking Assign Planes opens FlightLineEditorModal directly on Step 4 for the whole parent Flight Line
-    fireEvent.click(screen.getByTestId('route-assign-fl-SVC_FL01_HKG_JFK'));
-    expect(useAppStore.getState().flightLineEditorTarget).toEqual({
-      flightLineId: SAMPLE_FL.id,
-      initialStep: 4,
-    });
+    // P1-1.7: single unified Edit button (no duplicate Edit / Assign Planes CTA)
+    expect(screen.queryByTestId('route-assign-fl-SVC_FL01_HKG_JFK')).toBeNull();
+    const editBtn = screen.getByTestId('route-edit-fl-SVC_FL01_HKG_JFK');
+    expect(editBtn.textContent.trim()).toBe('Edit');
 
-    // Clicking Edit opens Step 1 for the whole parent Flight Line
-    fireEvent.click(screen.getByTestId('route-edit-fl-SVC_FL01_JFK_HKG'));
+    fireEvent.click(editBtn);
     expect(useAppStore.getState().flightLineEditorTarget).toEqual({
       flightLineId: SAMPLE_FL.id,
       initialStep: 1,
@@ -677,21 +674,28 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       </QueryClientProvider>,
     );
 
-    // Switch to My Flights tab to reach Assign Planes
+    // P1-1.7: My Flights tab shows ONE unified table (both HKG->JFK and JFK->HKG legs of SAMPLE_FL, no split two-section duplication) and single Edit button
     await waitFor(() => {
-      expect(screen.getByTestId('pair-tab-own')).toBeTruthy();
+      expect(screen.getByTestId('pair-tab-own').textContent).toContain('(2)');
     });
     fireEvent.click(screen.getByTestId('pair-tab-own'));
     await waitFor(() => {
-      expect(screen.getByTestId('pair-assign-aircraft-btn-SVC_FL01_HKG_JFK')).toBeTruthy();
+      expect(screen.getByTestId('pair-own-flights-table')).toBeTruthy();
+      expect(screen.getByTestId('pair-own-flight-row-SVC_FL01_HKG_JFK')).toBeTruthy();
+      expect(screen.getByTestId('pair-own-flight-row-SVC_FL01_JFK_HKG')).toBeTruthy();
+      expect(screen.getByTestId('pair-own-edit-SVC_FL01_HKG_JFK')).toBeTruthy();
     });
-    fireEvent.click(screen.getByTestId('pair-assign-aircraft-btn-SVC_FL01_HKG_JFK'));
+    expect(screen.queryByTestId('pair-patterns-list')).toBeNull();
+    expect(screen.queryByTestId('pair-assign-aircraft-btn-SVC_FL01_HKG_JFK')).toBeNull();
+    expect(screen.getByTestId('pair-own-edit-SVC_FL01_HKG_JFK').textContent.trim()).toBe('Edit');
+
+    fireEvent.click(screen.getByTestId('pair-own-edit-SVC_FL01_HKG_JFK'));
     expect(useAppStore.getState().flightLineEditorTarget).toEqual({
-      flightLineId: null,
+      flightLineId: SAMPLE_FL.id,
       initialServiceId: asServiceId('SVC_FL01_HKG_JFK'),
       initialBaseId: HKG.id,
       initialDestinationId: JFK.id,
-      initialStep: 4,
+      initialStep: 1,
     });
   });
 
@@ -1385,23 +1389,16 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       screen.getByTestId('fl-single-page-body').contains(screen.getByTestId('fl-docked-gantt-region')),
     ).toBe(false);
 
-    // 2. Concise 2-line Dep/Arr subtitle:
-    // - Same-timezone HKG (UTC+08:00) on Base Local HKG omits duplicate input clock value
-    const hkgDepSub = screen.getByTestId('fl-leg-dep-sub-0').textContent;
-    expect(hkgDepSub).toBe('HKG UTC+08:00');
+    // 2. P1-1.7a: Zero timezone subtitle elements under Dep/Arr; Input Timezone toggle still switches clock inputs cleanly
+    expect(screen.queryByTestId('fl-leg-dep-sub-0')).toBeNull();
+    expect(screen.queryByTestId('fl-leg-arr-sub-1')).toBeNull();
     expect(screen.queryByTestId('fl-leg-dep-local-0')).toBeNull();
     expect(screen.queryByTestId('fl-leg-dep-ref-0')).toBeNull();
-    // - Cross-timezone TPE (UTC+08:00) -> JFK (UTC-05:00) appends Ref Axis comparison
-    const jfkArrSub = screen.getByTestId('fl-leg-arr-sub-1').textContent;
-    expect(jfkArrSub).toContain('JFK UTC-05:00');
-    expect(jfkArrSub).toContain('HKG');
     // Switching input timezone toggle between Airport Local and Ref Axis changes input value on JFK arrival
     const jfkArrInput = screen.getByTestId<HTMLInputElement>('fl-leg-arr-1');
     const jfkLocalVal = jfkArrInput.value;
     fireEvent.click(screen.getByTestId('fl-input-tz-ref'));
     expect(jfkArrInput.value).not.toBe(jfkLocalVal);
-    // In Ref Axis mode, subtitle shows JFK local time instead of repeating Ref Axis time
-    expect(screen.getByTestId('fl-leg-arr-sub-1').textContent).toContain(`JFK ${jfkLocalVal}`);
     fireEvent.click(screen.getByTestId('fl-input-tz-local'));
     expect(jfkArrInput.value).toBe(jfkLocalVal);
 
@@ -2522,5 +2519,388 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       ).toBe('insufficient_cash');
     });
     unmountFl();
+  });
+
+  it('P1-1.7: GameHUD renders Cash SVG icon + <FleetIcon> 0+1 with localized portaled tooltips and no Cash/Fleet/planned text in bar', async () => {
+    mockBaseApis({ fleet: [] });
+    const zeroFleetWorld: WorldSummaryResponse = {
+      ...WORLD,
+      player: {
+        ...WORLD.player,
+        fleetCount: 0,
+      },
+    };
+    const plannedTail: PlannedAircraftView = {
+      planId: asBatchId('batch-hud-buy'),
+      batchRef: 'nb-1',
+      planningKey: 'batch-hud-buy:nb-1',
+      typeId: NB_TYPE.id,
+      plannedBaseId: HKG.id,
+      configuredSeats: 180,
+      purchasePriceCents: '5000000000',
+      cabinRefitCostCents: '0',
+      plannedScheduleRevision: null,
+      effectiveFromMinute: 20_160,
+      plannedOccurrences: [],
+    };
+    const projection = {
+      stateVersion: 1,
+      planQueueRevision: 2,
+      airlineId: WORLD.playerAirlineId,
+      nextBoundaryMinute: 20_160,
+      queuedOutflowCents: '5000000000',
+      projectedRemainingCashCents: '20000000000',
+      pendingPlans: [],
+      plannedOperatingBaseIds: [HKG.id],
+      plannedFleet: [plannedTail],
+      plannedServices: [],
+      plannedFlightLines: [],
+      queuedOwnRoutePairs: [],
+    };
+    const advanceController = {
+      isAdvancing: false,
+      elapsedSeconds: 0,
+      activeStepSummary: null,
+      triggerAdvance: () => undefined,
+      reset: () => undefined,
+    } as never;
+
+    const { qc, i18n } = await makeTestWrapper();
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <GameHUD
+            world={zeroFleetWorld}
+            planProjection={projection}
+            locale="en"
+            activeScreen="map"
+            advanceController={advanceController}
+            saveStatusBadge={null}
+            isExiting={false}
+            onOpenQueuedPlans={() => undefined}
+            onOpenSaveLoad={() => undefined}
+            onOpenScreen={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    const cashMetric = screen.getByTestId('hud-cash-metric');
+    expect(screen.getByTestId('hud-cash-icon')).toBeTruthy();
+    expect(cashMetric.textContent).not.toContain('Cash');
+
+    const fleetMetric = screen.getByTestId('hud-fleet-count');
+    expect(screen.getByTestId('hud-fleet-icon')).toBeTruthy();
+    expect(fleetMetric.textContent).not.toContain('Fleet');
+    expect(fleetMetric.textContent).not.toContain('planned');
+    expect(screen.getByTestId('hud-planned-fleet-cue').textContent).toBe('+1');
+
+    // Hovering cash & fleet metrics opens viewport-portaled tooltips
+    fireEvent.mouseEnter(cashMetric);
+    await waitFor(() => {
+      expect(screen.getByTestId('hud-cash-tooltip').textContent).toContain('Cash');
+    });
+    fireEvent.mouseLeave(cashMetric);
+
+    fireEvent.mouseEnter(fleetMetric);
+    await waitFor(() => {
+      expect(screen.getByTestId('hud-fleet-tooltip').textContent).toContain('0 owned · 1 planned');
+    });
+    fireEvent.mouseLeave(fleetMetric);
+
+    // Simplified Chinese parity on portaled Fleet tooltip
+    const i18nZh = await createWebI18n('zh-CN', { bindReact: true });
+    rerender(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18nZh}>
+          <GameHUD
+            world={zeroFleetWorld}
+            planProjection={projection}
+            locale="zh-CN"
+            activeScreen="map"
+            advanceController={advanceController}
+            saveStatusBadge={null}
+            isExiting={false}
+            onOpenQueuedPlans={() => undefined}
+            onOpenSaveLoad={() => undefined}
+            onOpenScreen={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.mouseEnter(screen.getByTestId('hud-fleet-count'));
+    await waitFor(() => {
+      expect(screen.getByTestId('hud-fleet-tooltip').textContent).toContain('已拥有 0 · 计划中 1');
+    });
+  });
+
+  it('P1-1.7: FlightLineEditorModal dynamically shows active multi-cabin fare inputs, locks repeatsPerDay at 1x for >=24h lines, and supports 2x repeats with daily waves on short-haul lines', async () => {
+    const fourCabinTail: OwnAircraftView = {
+      ...COMMITTED_AC1,
+      id: asAircraftId('AC_WB_4C'),
+      typeId: WB_TYPE.id,
+      cabinConfig: {
+        sections: [
+          { seatClassId: 'standard_economy', seats: 180, abreast: 9 },
+          { seatClassId: 'premium_economy', seats: 30, abreast: 8 },
+          { seatClassId: 'lie_flat_business', seats: 24, abreast: 4 },
+          { seatClassId: 'first_suite', seats: 8, abreast: 4 },
+        ],
+      },
+    };
+    const shortHaulNbTail: OwnAircraftView = {
+      ...COMMITTED_AC1,
+      id: asAircraftId('AC_NB_1C'),
+      typeId: NB_TYPE.id,
+      cabinConfig: {
+        sections: [{ seatClassId: 'standard_economy', seats: 180, abreast: 6 }],
+      },
+    };
+    mockBaseApis({
+      airports: [HKG, TPE, JFK],
+      aircraftTypes: [NB_TYPE, WB_TYPE],
+      fleet: [fourCabinTail, shortHaulNbTail],
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+
+    // 1. Long-haul >= 24h HKG <-> JFK Flight Line with 4-class widebody at Stop 1:
+    //    shows all 4 active cabin fare inputs AND locks repeatsPerDay at 1x!
+    const { unmount: unmountLong } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: SAMPLE_FL.id }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-leg-cabin-fares-0')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-cabin-row-0-economy')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-cabin-row-0-premiumEconomy')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-cabin-row-0-business')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-cabin-row-0-first')).toBeTruthy();
+      expect(screen.getByTestId('fl-repeats-value').textContent).toBe('1×');
+      expect(screen.getByTestId<HTMLButtonElement>('fl-repeats-inc').disabled).toBe(true);
+    });
+    unmountLong();
+
+    // 2. Short-haul HKG <-> TPE: switching model to Economy-only Narrowbody 180 dynamically collapses
+    //    the 4-cabin fare grid to a clean single fare input AND allows incrementing repeatsPerDay to 2x!
+    const { qc: qcShort } = await makeTestWrapper();
+    const { unmount: unmountShort } = render(
+      <QueryClientProvider client={qcShort}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{
+              flightLineId: null,
+              initialBaseId: HKG.id,
+              initialDestinationId: TPE.id,
+            }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-model-picker-toggle')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-cabin-fares-0')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('fl-model-picker-toggle'));
+    await waitFor(() => {
+      expect(screen.getByTestId(`fl-model-card-${NB_TYPE.id}`)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId(`fl-model-card-${NB_TYPE.id}`));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-leg-fare-0')).toBeTruthy();
+      expect(screen.queryByTestId('fl-leg-cabin-fares-0')).toBeNull();
+      expect(screen.getByTestId<HTMLButtonElement>('fl-repeats-inc').disabled).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId('fl-repeats-inc'));
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-repeats-value').textContent).toBe('2×');
+      expect(screen.getByTestId('fl-daily-waves-summary').textContent).toContain('Run 2');
+      // P1-1.7a: 2x expands into 4 independently editable rows (Run 1: 2 legs, Run 2: 2 legs) with distinct flight numbers
+      expect(screen.getByTestId('fl-run-header-0')).toBeTruthy();
+      expect(screen.getByTestId('fl-run-header-1')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-row-0')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-row-1')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-row-2')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-row-3')).toBeTruthy();
+      expect(screen.getByTestId<HTMLInputElement>('fl-leg-flightnum-0').value).not.toBe(
+        screen.getByTestId<HTMLInputElement>('fl-leg-flightnum-2').value,
+      );
+      expect(screen.queryByTestId('fl-leg-dep-sub-0')).toBeNull();
+      expect(screen.queryByTestId('fl-leg-arr-sub-0')).toBeNull();
+    });
+    unmountShort();
+  });
+
+  it('P1-1.7a: SinglePairModal My Flights renders class-labeled multi-cabin fares and 3-line financials (Income, Cost, Profit + Margin)', async () => {
+    mockBaseApis({
+      services: [
+        {
+          id: asServiceId('SVC_FL01_HKG_JFK'),
+          airlineId: WORLD.playerAirlineId,
+          originId: HKG.id,
+          destinationId: JFK.id,
+          fareCents: '17600',
+          cabinFaresCents: { economy: '17600', business: '49300' },
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+        },
+        {
+          id: asServiceId('SVC_FL01_JFK_HKG'),
+          airlineId: WORLD.playerAirlineId,
+          originId: JFK.id,
+          destinationId: HKG.id,
+          fareCents: '17600',
+          cabinFaresCents: { economy: '17600', business: '49300' },
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+        },
+      ],
+    });
+    const emptyHourly = Array.from({ length: 24 }, (_, localHour) => ({
+      localHour,
+      totalDemand: '0',
+      businessDemand: '0',
+      leisureDemand: '0',
+      premiumDemand: '0',
+    }));
+    vi.spyOn(apiClient, 'getRoutePairDetail').mockResolvedValue({
+      stateVersion: 1,
+      planQueueRevision: 2,
+      simMinute: 10_080,
+      nextBoundaryMinute: 20_160,
+      pairKey: `${HKG.id}__${JFK.id}`,
+      airportAId: HKG.id,
+      airportBId: JFK.id,
+      airportA: HKG,
+      airportB: JFK,
+      distanceMeters: 12_950_000,
+      demandAtoB: {
+        originId: HKG.id,
+        destinationId: JFK.id,
+        originUtcOffsetMinutes: HKG.utcOffsetMinutes,
+        weeklyPotentialDemand: '1000',
+        hourly: emptyHourly,
+      },
+      demandBtoA: {
+        originId: JFK.id,
+        destinationId: HKG.id,
+        originUtcOffsetMinutes: JFK.utcOffsetMinutes,
+        weeklyPotentialDemand: '1000',
+        hourly: emptyHourly,
+      },
+      marketShare: { latestWeekIndex: 0, aToB: [], bToA: [] },
+      totals: {
+        airlineCount: 1,
+        ownAirlineActive: true,
+        partnerAirlineCount: 0,
+        rivalAirlineCount: 0,
+        weeklyCommittedFlights: 7,
+        weeklyQueuedOwnFlights: 0,
+      },
+      services: [
+        {
+          serviceId: asServiceId('SVC_FL01_HKG_JFK'),
+          airlineId: WORLD.playerAirlineId,
+          airlineName: WORLD.player.name,
+          relationship: 'own',
+          direction: 'A_TO_B',
+          originId: HKG.id,
+          destinationId: JFK.id,
+          throughServiceIds: [],
+          fareCents: '17600',
+          cabinFaresCents: { economy: '17600', business: '49300' },
+          maxBoardedPassengers: null,
+          lifecycle: 'active',
+          weeklyFrequency: 7,
+          aircraftTypeIds: [WB_TYPE.id],
+          effectiveFromMinute: null,
+          lastWeekTraffic: {
+            serviceId: asServiceId('SVC_FL01_HKG_JFK'),
+            airlineId: WORLD.playerAirlineId,
+            originId: HKG.id,
+            destinationId: JFK.id,
+            departures: 7,
+            offeredSeats: '2240',
+            boardedPassengers: '1900',
+            loadFactorBps: 8482,
+          },
+          discontinueEffectiveMinute: null,
+          isQueuedOnly: false,
+          queuedChanges: [],
+          ownLastWeekFinancials: {
+            legRevenueCents: '45000000',
+            legOperatingCostCents: '31000000',
+            legContributionCents: '14000000',
+          },
+        },
+      ],
+      patterns: [],
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <SinglePairModal
+            open
+            airportAId={HKG.id}
+            airportBId={JFK.id}
+            world={WORLD}
+            locale="en"
+            onClose={() => undefined}
+            onOpenCreateService={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pair-tab-own').textContent).toContain('(2)');
+    });
+    fireEvent.click(screen.getByTestId('pair-tab-own'));
+    await waitFor(() => {
+      expect(screen.getByTestId('pair-own-fare-SVC_FL01_HKG_JFK')).toBeTruthy();
+    });
+
+    // Class-labeled fares (Econ $176.00 + Biz $493.00, NOT bare slash "$176.00 / $493.00")
+    const fareCell = screen.getByTestId('pair-own-fare-SVC_FL01_HKG_JFK');
+    expect(fareCell.textContent).not.toContain('/');
+    expect(screen.getByTestId('pair-own-fare-SVC_FL01_HKG_JFK-economy').textContent).toContain(
+      'Econ',
+    );
+    expect(screen.getByTestId('pair-own-fare-SVC_FL01_HKG_JFK-business').textContent).toContain(
+      'Biz',
+    );
+
+    // 3-line stacked financials (Income / Cost / Profit + Margin)
+    expect(screen.getByTestId('pair-own-fin-income-SVC_FL01_HKG_JFK').textContent).toContain(
+      'Income',
+    );
+    expect(screen.getByTestId('pair-own-fin-cost-SVC_FL01_HKG_JFK').textContent).toContain('Cost');
+    expect(screen.getByTestId('pair-own-fin-profit-SVC_FL01_HKG_JFK').textContent).toContain(
+      'Profit',
+    );
+    expect(screen.getByTestId('pair-own-fin-profit-SVC_FL01_HKG_JFK').textContent).toContain('%');
   });
 });
