@@ -465,6 +465,49 @@ export interface CancelPendingCommandBatchesResult {
   readonly amendedBatchIds: readonly BatchId[];
 }
 
+export interface RealtimeAppliedBatchInput {
+  readonly batch: CommandBatch;
+  readonly expectedVersion: number;
+  readonly appliedVersion: number;
+  readonly idempotencyKey?: string | null;
+  readonly label?: string | null;
+  readonly outcomeJson: unknown;
+}
+
+export interface RealtimeEventDeltaInput {
+  readonly version?: number;
+  readonly sequence: number;
+  readonly eventId: string;
+  readonly simMinute: SimMinute;
+  readonly type: string;
+  readonly payload: unknown;
+}
+
+export interface RealtimeLedgerEntryInput extends LedgerEntryInput {
+  readonly version?: number;
+}
+
+export interface CommitRealtimeCheckpointInput {
+  readonly worldId: WorldId;
+  readonly expectedDurableVersion: number;
+  readonly newVersion: number;
+  readonly simMinute: SimMinute;
+  readonly eventCursor: string;
+  readonly snapshot: {
+    readonly schemaVersion: number;
+    readonly stateJson: unknown;
+    readonly stateHash: string;
+  };
+  readonly events?: readonly RealtimeEventDeltaInput[];
+  readonly ledgerEntries?: readonly RealtimeLedgerEntryInput[];
+  readonly weeklyReports?: readonly WeeklyReportInput[];
+  readonly appliedBatches?: readonly RealtimeAppliedBatchInput[];
+  readonly lastWeekReplay?: {
+    readonly weekIndex: number;
+    readonly payloadJson: unknown;
+  } | null;
+}
+
 export interface WorldRepository {
   upsertCatalog(bundle: CatalogBundle, contentHash: string): Promise<void>;
   getCatalogBundle(catalogId: CatalogId): Promise<{ bundle: CatalogBundle; contentHash: string } | null>;
@@ -487,6 +530,10 @@ export interface WorldRepository {
     input: CancelPendingCommandBatchesInput,
   ): Promise<CancelPendingCommandBatchesResult>;
   getCommandBatch(worldId: WorldId, batchId: BatchId): Promise<PersistedBatchRecord | null>;
+  findCommandBatchByIdempotencyKey(
+    worldId: WorldId,
+    idempotencyKey: string,
+  ): Promise<PersistedBatchRecord | null>;
   listCommandBatches(worldId: WorldId, limit?: number): Promise<PersistedBatchRecord[]>;
   listPendingCommandBatches(worldId: WorldId, expectedVersion?: number): Promise<CommandBatch[]>;
   listPendingPlans(
@@ -509,6 +556,7 @@ export interface WorldRepository {
   renewAdvanceJobLease(input: RenewAdvanceJobLeaseInput): Promise<boolean>;
   failAdvanceJob(input: FailAdvanceJobInput): Promise<WorldRecord>;
   commitChunk(input: CommitChunkInput): Promise<WorldRecord>;
+  commitRealtimeCheckpoint(input: CommitRealtimeCheckpointInput): Promise<WorldRecord>;
   recoverInterruptedRunningState(now?: Date): Promise<InterruptedRecoverySweepResult>;
   rollbackWorldToSnapshotVersion(input: RollbackWorldToSnapshotInput): Promise<WorldRecord>;
   upsertWorldSave(input: UpsertWorldSaveInput): Promise<PersistedWorldSaveRecord>;

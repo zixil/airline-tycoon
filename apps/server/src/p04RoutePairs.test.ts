@@ -114,6 +114,7 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
         homeAirportId: hubA.id,
         difficulty: 'normal',
         maxPartnersPerAirline: 3,
+        clockMode: 'weekly',
       },
     });
     expect(createRes.statusCode).toBe(201);
@@ -505,6 +506,7 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
         homeAirportId: hubA.id,
         difficulty: 'normal',
         maxPartnersPerAirline: 3,
+        clockMode: 'weekly',
       },
     });
     expect(createRes.statusCode).toBe(201);
@@ -718,6 +720,7 @@ describe('P0-4 Actor-Isolated Geographic Route Pairs & Airport Summary Endpoints
         homeAirportId: hubA.id,
         difficulty: 'normal',
         maxPartnersPerAirline: 3,
+        clockMode: 'weekly',
       },
     });
     expect(createRes.statusCode).toBe(201);

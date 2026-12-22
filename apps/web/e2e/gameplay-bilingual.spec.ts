@@ -202,6 +202,31 @@ async function attachOfflineGuard(page: Page): Promise<string[]> {
       await route.abort('internetdisconnected');
       return;
     }
+    // Transitional RT-3 -> RT-4 bridge (`ADR 0015 §5.2`):
+    // Pre-RT-4 UI screens still drive the legacy weekly `pending_plans` queue (`QueuedPlansModal`,
+    // `plannedFleet`, `Advance 1 Week`, `MapReplayScrubber`). Inject explicit `clockMode: 'weekly'`
+    // when creating legacy weekly-turn E2E test worlds unless `clockMode` is explicitly provided
+    // or the world name opts into `[REALTIME]` mode.
+    if (route.request().method() === 'POST' && parsed.pathname === '/api/v1/worlds') {
+      const rawBody = route.request().postData();
+      if (rawBody) {
+        try {
+          const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+          const worldName = typeof parsedBody.name === 'string' ? parsedBody.name : '';
+          if (parsedBody.clockMode === undefined && !worldName.includes('[REALTIME]')) {
+            await route.continue({
+              postData: JSON.stringify({
+                ...parsedBody,
+                clockMode: 'weekly',
+              }),
+            });
+            return;
+          }
+        } catch {
+          // Fall through to unmodified continue on non-JSON payloads
+        }
+      }
+    }
     await route.continue();
   });
   return blockedExternal;
@@ -1208,7 +1233,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
     page,
   }) => {
     const harness = await startFullStackHarness();
-    const blockedExternal: string[] = [];
+    const blockedExternal = await attachOfflineGuard(page);
     const pageErrors: string[] = [];
     const consoleErrors: string[] = [];
 
@@ -1219,21 +1244,6 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       if (msg.type() === 'error') {
         consoleErrors.push(msg.text());
       }
-    });
-
-    await page.route('**/*', async (route) => {
-      const url = route.request().url();
-      if (
-        url.startsWith(harness.baseUrl) ||
-        url.startsWith('data:') ||
-        url.startsWith('blob:') ||
-        url.startsWith('about:')
-      ) {
-        await route.continue();
-        return;
-      }
-      blockedExternal.push(url);
-      await route.abort('blockedbyclient');
     });
 
     try {
@@ -3039,10 +3049,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         'data-ghost-active',
         'true',
       );
-      // RT-1 (ADR 0015): Newly created worlds run Continuous Line Maintenance (`clockMode: 'realtime'`)
-      // -> 0 `ghost_maintenance` bars and clean non-420m Ghost Overlay subtitle
-      await expect(page.getByTestId('fl-main-gantt-ghost-ghost_maintenance')).toHaveCount(0);
-      await expect(page.getByTestId('fl-main-gantt-subtitle')).not.toContainText('420');
+      // Legacy `clockMode: 'weekly'` preserves 420m base maintenance window bars on Ghost Overlay
+      await expect(
+        page.getByTestId('fl-main-gantt-ghost-ghost_maintenance').first(),
+      ).toBeVisible();
       const firstMonGhostBar = day0RowTrack
         .locator('[data-testid^="fl-main-gantt-ghost-ghost_"]')
         .first();
@@ -3074,12 +3084,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await expect(page.getByTestId('schedule-assigned-fl-FL_01')).toBeVisible();
-      // RT-1 (ADR 0015): 0 `maintenance` bars and Continuous Line Maintenance copy in Tail Schedule Gantt
-      await expect(page.getByTestId('schedule-tail-gantt-bar-maintenance')).toHaveCount(0);
-      await expect(page.getByTestId('schedule-tail-gantt-subtitle')).toContainText(
-        'Continuous line maintenance',
-      );
-      await expect(page.getByTestId('tail-schedule-workspace')).not.toContainText('420m');
+      // Legacy `clockMode: 'weekly'` preserves 420m base maintenance window bars in Tail Schedule Gantt
+      await expect(
+        page.getByTestId('schedule-tail-gantt-bar-maintenance').first(),
+      ).toBeVisible();
       const scheduleFl02Card = page.getByTestId('schedule-available-fl-FL_02');
       await expect(scheduleFl02Card).toBeVisible();
       await scheduleFl02Card.scrollIntoViewIfNeeded();
@@ -3272,6 +3280,71 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       });
       expect(mercatorWraps).not.toBeNull();
       expect(mercatorWraps?.renderWorldCopies).toBe(true);
+
+      // RT-1 + RT-3 (ADR 0015): Verify live `clockMode: 'realtime'` world executes `POST /commands`
+      // immediately (`0` Advance Week delay) and renders Continuous Line Maintenance (`0` 420m bars)!
+      await switchInGameLocale(page, 'en');
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-airline-name').fill('Realtime Cascade');
+      await page.getByTestId('setup-world-name').fill('[REALTIME] Continuous Maint World');
+      await page.getByTestId('setup-seed').fill('rt3-e2e-realtime-maint-seed');
+      await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await waitForMapShell(page);
+
+      await page.getByTestId('nav-routes').click();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      // Inline `+ Buy 1x` delivers immediately into committed fleet on `clockMode: 'realtime'`!
+      await selectAirportFromPicker(page, 'fl-stop-picker-2', 'PAC', 'APT_PAC');
+      await page.getByTestId('fl-model-picker-toggle').click();
+      await expect(page.getByTestId('fl-model-picker-popover')).toBeVisible();
+      await page.getByTestId('fl-model-card-AC_TP_78').click();
+      await page.getByTestId('fl-inline-buy-aircraft-btn').click();
+      await expect(page.locator('[data-testid^="fl-candidate-tail-"]')).toHaveCount(1, {
+        timeout: 15_000,
+      });
+      await page.getByTestId('fl-leg-dep-0').fill('08:00');
+      await page.getByTestId('fl-leg-dep-0').press('Enter');
+      await page.getByTestId('fl-leg-fare-0').fill('195');
+      const rtAssignBtn = page.locator('[data-testid^="fl-assign-all-fit-"]').first();
+      await expect(rtAssignBtn).toBeVisible();
+      await rtAssignBtn.click();
+      await expect(page.getByTestId('fl-forecast-summary')).toBeVisible({ timeout: 20_000 });
+      await page.getByTestId('fl-save-btn').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0, { timeout: 15_000 });
+      await expect(page.getByTestId('routes-cycle-strip-SVC_FL01_WST_PAC')).toBeVisible({
+        timeout: 15_000,
+      });
+
+      // Create a second Flight Line on the realtime world and pin/hover the immediately-assigned tail
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await selectAirportFromPicker(page, 'fl-stop-picker-2', 'PAC', 'APT_PAC');
+      await page.getByTestId('fl-model-picker-toggle').click();
+      await expect(page.getByTestId('fl-model-picker-popover')).toBeVisible();
+      await page.getByTestId('fl-model-card-AC_TP_78').click();
+      await expect(page.getByTestId('fl-model-picker-popover')).toHaveCount(0);
+      const rtTailCard = page.locator('[data-testid^="fl-candidate-tail-"]').first();
+      await expect(rtTailCard).toBeVisible();
+      await rtTailCard.scrollIntoViewIfNeeded();
+      await page.locator('[data-testid^="fl-pin-ghost-"]').first().click();
+      await rtTailCard.hover();
+      await expect(page.getByTestId('fl-main-gantt-ghost-track-0')).toHaveAttribute(
+        'data-ghost-active',
+        'true',
+      );
+      await expect(page.getByTestId('fl-main-gantt-ghost-ghost_maintenance')).toHaveCount(0);
+      await expect(page.getByTestId('fl-main-gantt-subtitle')).not.toContainText('420');
+      await page.getByTestId('fl-close-btn').click();
+
+      await page.getByTestId('nav-schedule').click();
+      await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
+      await expect(page.getByTestId('schedule-tail-gantt-bar-maintenance')).toHaveCount(0);
+      await expect(page.getByTestId('schedule-tail-gantt-subtitle')).toContainText(
+        'Continuous line maintenance',
+      );
+      await expect(page.getByTestId('tail-schedule-workspace')).not.toContainText('420m');
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);

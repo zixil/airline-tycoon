@@ -56,6 +56,9 @@ export interface ServerAppOptions {
     world: Parameters<NonNullable<ConstructorParameters<typeof WorldService>[0]['marketIntelPolicy']>>[0],
     actorAirlineId: Parameters<NonNullable<ConstructorParameters<typeof WorldService>[0]['marketIntelPolicy']>>[1],
   ) => MarketIntelAccessPolicy;
+  readonly realtimeBatchIntervalMs?: number;
+  readonly realtimeCheckpointIntervalMs?: number;
+  readonly realtimeSseHeartbeatIntervalMs?: number;
 }
 
 const APP_WORLD_SERVICES = new WeakMap<FastifyInstance, WorldService>();
@@ -82,12 +85,25 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
     ...(options.marketIntelPolicy !== undefined
       ? { marketIntelPolicy: options.marketIntelPolicy }
       : {}),
+    ...(options.realtimeBatchIntervalMs !== undefined
+      ? { realtimeBatchIntervalMs: options.realtimeBatchIntervalMs }
+      : {}),
+    ...(options.realtimeCheckpointIntervalMs !== undefined
+      ? { realtimeCheckpointIntervalMs: options.realtimeCheckpointIntervalMs }
+      : {}),
+    ...(options.realtimeSseHeartbeatIntervalMs !== undefined
+      ? { realtimeSseHeartbeatIntervalMs: options.realtimeSseHeartbeatIntervalMs }
+      : {}),
   });
   APP_WORLD_SERVICES.set(app, worldService);
 
   app.addHook('onResponse', (request, reply, done) => {
     const elapsedMs = roundMs(reply.elapsedTime);
     const url = request.url;
+    if (url.includes('/stream')) {
+      done();
+      return;
+    }
     const isLifecycleRoute =
       (url.includes('/worlds') && !url.includes('/jobs/')) || url.includes('/advance');
     if (elapsedMs >= 100 || (isLifecycleRoute && isPerfLoggingEnabled())) {
@@ -352,6 +368,7 @@ export function buildServerApp(options: ServerAppOptions): FastifyInstance {
         details: { reason: 'ADVANCE_IN_PROGRESS' },
       });
     }
+    await worldService.pauseAndFlushAllRealtimeWorlds();
 
     const triggerExit = () => {
       if (options.onRequestExit) {

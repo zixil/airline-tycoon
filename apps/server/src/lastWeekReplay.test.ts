@@ -96,6 +96,7 @@ describe('GET /api/v1/worlds/:id/replay/last-week (P1-2)', () => {
           airlineName: 'Replay Test Air',
           homeAirportId: hub.id,
           difficulty: 'normal',
+          clockMode: 'weekly',
         },
       });
       expect(createRes.statusCode).toBe(201);

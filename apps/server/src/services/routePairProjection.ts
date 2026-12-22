@@ -13,6 +13,7 @@ import {
   divRoundHalfAwayFromZero,
   floorDiv,
   normalizeGeographicPair,
+  resolveWorldClockMode,
   simMinuteToLocalParts,
   type AircraftId,
   type AircraftTypeId,
@@ -49,6 +50,8 @@ import {
   buildAirportSlotCurve24h,
   buildOdDemandCurve24h,
   collectAirportRingMovements,
+  computeRolling7dCorridorMetrics,
+  computeRolling7dServiceTraffic,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   projectWorldStateForActor,
@@ -189,8 +192,29 @@ export function buildRoutePairsIndex(params: {
   const simMin = Number(projected.clock.simMinute);
   const weekEndMin = simMin + MINUTES_PER_WEEK;
   for (const occ of Object.values(projected.occurrences)) {
+    if (occ.isFerry === true) continue;
     if (occ.arrivalMinute < simMin || occ.departureMinute >= weekEndMin) continue;
     recordCommittedPairFlight(occ.operatingAirlineId, occ.originId, occ.destinationId);
+  }
+
+  // 2a. In `clockMode: 'realtime'` (`ADR 0015 §5.1`), reserve `hasOwnQueued` (dashed accent)
+  //     for routes whose assigned own tail has a staged `PendingTailTransition` (`set_schedule`)
+  //     awaiting touchdown activation.
+  if (resolveWorldClockMode(state.settings) === 'realtime') {
+    for (const ac of Object.values(state.fleet)) {
+      if (ac.ownerAirlineId !== actorAirlineId || ac.lifecycle === 'sold') continue;
+      if (ac.pendingTransition?.action.kind !== 'set_schedule') continue;
+      for (const rot of ac.pendingTransition.action.rotations) {
+        for (const leg of rot.legs) {
+          const svc = projected.services[leg.serviceId];
+          if (!svc || svc.lifecycle === 'discontinued') continue;
+          const entry = ensurePair(svc.originId, svc.destinationId);
+          if (entry) {
+            entry.hasOwnQueued = true;
+          }
+        }
+      }
+    }
   }
 
   // 2b. Include unordered leg pairs from committed actor Flight Lines (enables 0/wk unassigned map arcs).
@@ -374,6 +398,131 @@ export function parseLatestTrafficByService(params: {
   };
 }
 
+/**
+ * Rolling 7-day (`[simMinute - 10_080, simMinute)`) traffic, corridor OD market share, and
+ * actor-isolated own financials for `clockMode: 'realtime'` worlds (`ADR 0015 §2.3 Cadence C`).
+ * Strictly redacts non-own `legRevenueCents`, `legOperatingCostCents`, and `legContributionCents`,
+ * and gates non-own per-service historical traffic via `allowRivalTraffic` (`resolveMarketIntelAccess`).
+ */
+export function buildRolling7dTrafficByService(params: {
+  readonly state: WorldState;
+  readonly actorAirlineId: AirlineId;
+  readonly allowRivalTraffic: boolean;
+}): {
+  readonly latestWeekIndex: number | null;
+  readonly publicTrafficByServiceId: ReadonlyMap<ServiceId, PublicServiceWeeklyTraffic>;
+  readonly ownFinancialsByServiceId: ReadonlyMap<ServiceId, RoutePairOwnFinancials>;
+  readonly marketShareByOdAndAirline: ReadonlyMap<string, ReadonlyMap<AirlineId, number>>;
+} {
+  const { state, actorAirlineId, allowRivalTraffic } = params;
+  const simMinNum = Number(state.clock.simMinute);
+  const hasSettledWindow =
+    (state.rollingSettledLegs?.length ?? 0) > 0 || simMinNum >= MINUTES_PER_WEEK;
+
+  const publicTrafficByServiceId = new Map<ServiceId, PublicServiceWeeklyTraffic>();
+  const ownFinancialsByServiceId = new Map<ServiceId, RoutePairOwnFinancials>();
+  const marketShareByOdAndAirline = new Map<string, Map<AirlineId, number>>();
+
+  if (!hasSettledWindow) {
+    return {
+      latestWeekIndex: null,
+      publicTrafficByServiceId,
+      ownFinancialsByServiceId,
+      marketShareByOdAndAirline,
+    };
+  }
+
+  const latestWeekIndex = Math.floor(simMinNum / MINUTES_PER_WEEK);
+  const rollingReport = computeRolling7dServiceTraffic({
+    state,
+    actorAirlineId,
+  });
+
+  const activeOds = new Map<string, { readonly originId: AirportId; readonly destinationId: AirportId }>();
+
+  for (const [airlineId, items] of Object.entries(rollingReport.byAirline)) {
+    const isOwn = airlineId === actorAirlineId;
+    for (const item of items) {
+      if (item.departures <= 0) continue;
+      const odKey = `${item.originId}:${item.destinationId}`;
+      if (!activeOds.has(odKey)) {
+        activeOds.set(odKey, {
+          originId: item.originId,
+          destinationId: item.destinationId,
+        });
+      }
+
+      if (!isOwn && !allowRivalTraffic) {
+        continue;
+      }
+
+      const publicEntry: PublicServiceWeeklyTraffic = {
+        serviceId: item.serviceId,
+        airlineId: item.airlineId,
+        originId: item.originId,
+        destinationId: item.destinationId,
+        departures: item.departures,
+        offeredSeats: item.offeredSeats.toString(10),
+        boardedPassengers: item.boardedPassengers.toString(10),
+        loadFactorBps: item.loadFactorBps,
+      };
+      publicTrafficByServiceId.set(item.serviceId, publicEntry);
+
+      if (isOwn) {
+        ownFinancialsByServiceId.set(item.serviceId, {
+          legRevenueCents: item.legRevenueCents.toString(10),
+          legOperatingCostCents: item.legOperatingCostCents.toString(10),
+          legContributionCents: item.legContributionCents.toString(10),
+        });
+      }
+    }
+  }
+
+  for (const [odKey, pair] of activeOds.entries()) {
+    const corridorCarriers = computeRolling7dCorridorMetrics({
+      state,
+      originId: pair.originId,
+      destinationId: pair.destinationId,
+      bidirectional: false,
+      actorAirlineId,
+    });
+    let totalBoarded = 0n;
+    for (const carrier of corridorCarriers) {
+      totalBoarded += carrier.boardedPassengers;
+    }
+    if (totalBoarded <= 0n) {
+      continue;
+    }
+    const shareMap = new Map<AirlineId, number>();
+    for (const carrier of corridorCarriers) {
+      const isOwn = carrier.airlineId === actorAirlineId;
+      if (!isOwn && !allowRivalTraffic) {
+        continue;
+      }
+      const bps = Math.max(
+        0,
+        Math.min(
+          10_000,
+          Number(divRoundHalfAwayFromZero(carrier.boardedPassengers * 10_000n, totalBoarded)),
+        ),
+      );
+      if (bps > 0) {
+        shareMap.set(carrier.airlineId, bps);
+      }
+    }
+    if (shareMap.size > 0) {
+      marketShareByOdAndAirline.set(odKey, shareMap);
+    }
+  }
+
+  return {
+    latestWeekIndex,
+    publicTrafficByServiceId,
+    ownFinancialsByServiceId,
+    marketShareByOdAndAirline,
+  };
+}
+
 interface PatternAccumulator {
   readonly patternKey: string;
   readonly airlineId: AirlineId;
@@ -493,17 +642,25 @@ export function buildRoutePairDetail(params: {
     list.sort(compareCodepoint);
   }
 
-  // Parse latest completed week public traffic + own financials + OD market share.
+  // Parse rolling 7-day (`clockMode: 'realtime'`) or latest completed week (`clockMode: 'weekly'`)
+  // public traffic + own financials + OD market share.
+  const isRealtimeWorld = resolveWorldClockMode(state.settings) === 'realtime';
   const {
     latestWeekIndex,
     publicTrafficByServiceId,
     ownFinancialsByServiceId,
     marketShareByOdAndAirline,
-  } = parseLatestTrafficByService({
-    weeklyReports,
-    actorAirlineId,
-    allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
-  });
+  } = isRealtimeWorld
+    ? buildRolling7dTrafficByService({
+        state,
+        actorAirlineId,
+        allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+      })
+    : parseLatestTrafficByService({
+        weeklyReports,
+        actorAirlineId,
+        allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+      });
 
   const buildDirectionShare = (originId: AirportId, destId: AirportId): RoutePairDirectionShare[] => {
     const odKey = `${originId}:${destId}`;
@@ -543,6 +700,7 @@ export function buildRoutePairDetail(params: {
   const horizonEndMin = simMinute + MINUTES_PER_WEEK;
   const committedAircraftTouchingPair = new Set<string>();
   for (const occ of Object.values(projected.occurrences)) {
+    if (occ.isFerry === true) continue;
     if (occ.departureMinute >= simMinute && occ.departureMinute < horizonEndMin) {
       if (isPairEndpoints(occ.originId, occ.destinationId) !== null) {
         committedAircraftTouchingPair.add(occ.aircraftId);
@@ -759,6 +917,7 @@ export function buildRoutePairDetail(params: {
     });
 
     for (const leg of legs) {
+      if (leg.isFerry === true) continue;
       if (isPairEndpoints(leg.originId, leg.destinationId) === null) continue;
       const svc = projected.services[leg.serviceId];
       if (!svc) continue;

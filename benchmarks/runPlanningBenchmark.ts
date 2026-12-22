@@ -358,6 +358,7 @@ async function profileDepthForCatalog(
       maxPartnersPerAirline: 3,
       startingCashCents: '9000000000000', // $90B so N=100 aircraft purchases never hit cash limits
       autosaveEnabled: false,
+      clockMode: 'weekly',
     });
     const worldId = created.worldId;
     const stateVersion = created.stateVersion;

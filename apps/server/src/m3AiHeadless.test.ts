@@ -268,6 +268,7 @@ describe('M3-B Integration: Seeded Rivals, Hidden Queue Redaction, Priority-40 S
           seed: 'm3b-redaction-seed-1',
           homeAirportId: 'APT_WST',
           difficulty: 'normal',
+          clockMode: 'weekly',
         },
       });
       expect(createRes.statusCode).toBe(201);

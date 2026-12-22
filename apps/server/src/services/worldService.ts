@@ -46,6 +46,8 @@ import {
   type GetJobResponse,
   type GetLastWeekReplayResponse,
   type GetReportsResponse,
+  type GetWorldFinanceResponse,
+  type GetWorldOverviewResponse,
   type JobId,
   type ListAirportsQuery,
   type ListAirportsResponse,
@@ -68,6 +70,9 @@ import {
   type RouteServiceView,
   type RouteThroughServiceView,
   type SaveId,
+  type SetWorldClockRequest,
+  type SetWorldClockResponse,
+  type StagedTailTransitionReceipt,
   type SubmitCommandBatchRequest,
   type SubmitCommandBatchResponse,
   type UpdateWorldSettingsRequest,
@@ -100,6 +105,7 @@ import {
   getAirlineOperatingBaseIds,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
+  resolveTailOperationalState,
   serializeCanonicalWorldState,
   sha256Bytes,
   validateWorldStateInvariants,
@@ -128,10 +134,17 @@ import {
 } from './planQueueValidator.js';
 import {
   buildAirportSummaryProjection,
+  buildRolling7dTrafficByService,
   buildRoutePairDetail,
   buildRoutePairsIndex,
   parseLatestTrafficByService,
 } from './routePairProjection.js';
+import {
+  RealtimeClockController,
+  buildRolling7dReportViews,
+  formatRolling7dFinancialsView,
+  type SseStreamCallbacks,
+} from '../realtime/index.js';
 import {
   FencedWorldAdvanceCoordinator,
   WorldWorkerClient,
@@ -395,6 +408,9 @@ export interface WorldServiceOptions {
   readonly recoveryNotice?: RecoveryNotice | null;
   readonly logger?: FastifyBaseLogger;
   readonly marketIntelPolicy?: (world: WorldState, actorAirlineId: AirlineId) => MarketIntelAccessPolicy;
+  readonly realtimeBatchIntervalMs?: number;
+  readonly realtimeCheckpointIntervalMs?: number;
+  readonly realtimeSseHeartbeatIntervalMs?: number;
 }
 
 interface CatalogResolvePerf {
@@ -447,6 +463,7 @@ export class WorldService {
   private readonly latestCanonicalBuffers = new Map<WorldId, CachedCanonicalStateBuffer>();
   private readonly planProjectionCache = new PlanProjectionCache(32);
   private readonly worldMutationLocks = new Map<WorldId, Promise<unknown>>();
+  private readonly realtimeController: RealtimeClockController;
   private readonly marketIntelPolicy: (
     world: WorldState,
     actorAirlineId: AirlineId,
@@ -490,6 +507,42 @@ export class WorldService {
           : undefined);
       const prepared = await this.getOrCreateCatalogIndexWithPerf(bundle, sha256);
       return prepared.sharedMatrices;
+    });
+    this.realtimeController = new RealtimeClockController({
+      persistence: this.persistence,
+      shadowVault: this.shadowVault,
+      coordinator: this.coordinator,
+      marketIntelPolicy: this.marketIntelPolicy,
+      createHttpError: (shape) => new ApiHttpError(shape),
+      onLiveStateUpdated: ({
+        worldId,
+        liveVersion,
+        eventCursor,
+        state,
+        catalog,
+        canonicalCheckpoint,
+      }) => {
+        this.rememberVerifiedWorldState(worldId, liveVersion, eventCursor, state, catalog);
+        if (canonicalCheckpoint) {
+          this.rememberCanonicalBuffer(worldId, {
+            version: liveVersion,
+            eventCursor,
+            stateHash: canonicalCheckpoint.stateHash,
+            bytes: canonicalCheckpoint.bytes,
+          });
+        }
+      },
+      onWeekClosedCommitted: (ctx) => this.handleTurnCommitted(ctx),
+      ...(options.logger ? { logger: options.logger } : {}),
+      ...(options.realtimeBatchIntervalMs !== undefined
+        ? { batchIntervalMs: options.realtimeBatchIntervalMs }
+        : {}),
+      ...(options.realtimeCheckpointIntervalMs !== undefined
+        ? { checkpointIntervalMs: options.realtimeCheckpointIntervalMs }
+        : {}),
+      ...(options.realtimeSseHeartbeatIntervalMs !== undefined
+        ? { sseHeartbeatIntervalMs: options.realtimeSseHeartbeatIntervalMs }
+        : {}),
     });
   }
 
@@ -1114,6 +1167,17 @@ export class WorldService {
     const world = await this.assertOwnedWorldRecord(worldId);
     const worldRowMs = nowMs() - tWorld;
 
+    const resident = this.realtimeController.getResidentView(worldId);
+    if (resident) {
+      const playerAirline = this.findPlayerAirline(resident.state);
+      return {
+        world: resident.world,
+        state: resident.state,
+        catalog: resident.catalog,
+        playerAirline,
+      };
+    }
+
     const cached = this.verifiedReadCache.get(worldId);
     if (
       cached &&
@@ -1315,6 +1379,19 @@ export class WorldService {
       state.settings.baseEstablishmentCostCents ?? DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
     const extraBaseWeeklyOverheadCents =
       state.settings.extraBaseWeeklyOverheadCents ?? DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS;
+    const clockMode = resolveWorldClockMode(state.settings);
+    let pendingTransitionCount = 0;
+    if (clockMode === 'realtime') {
+      for (const ac of Object.values(state.fleet)) {
+        if (
+          ac.ownerAirlineId === playerAirline.id &&
+          ac.lifecycle !== 'sold' &&
+          ac.pendingTransition !== undefined
+        ) {
+          pendingTransitionCount += 1;
+        }
+      }
+    }
 
     return {
       worldId: state.worldId,
@@ -1347,7 +1424,7 @@ export class WorldService {
         ...(state.settings.allowAiBaseExpansion !== undefined
           ? { allowAiBaseExpansion: state.settings.allowAiBaseExpansion }
           : {}),
-        clockMode: resolveWorldClockMode(state.settings),
+        clockMode,
       },
       playerAirlineId: playerAirline.id,
       player: {
@@ -1363,6 +1440,17 @@ export class WorldService {
         activeThroughServiceCount: activeThroughCountByAirline.get(playerAirline.id) ?? 0,
         activePartnerCount: countActivePartnershipsForAirline(state, playerAirline.id, simMin),
       },
+      ...(clockMode === 'realtime'
+        ? {
+            clock: this.realtimeController.getClockState(
+              worldId,
+              worldRecord.simMinute,
+              worldRecord.currentVersion,
+            ),
+            rolling7d: formatRolling7dFinancialsView(state, playerAirline.id),
+            pendingTransitionCount,
+          }
+        : {}),
       rivals,
       partnerships,
       ownPartnershipOffers,
@@ -1513,6 +1601,7 @@ export class WorldService {
       stateHash: created.stateHash,
       bytes: created.canonicalStateBytes,
     });
+    await this.realtimeController.pauseAndFlushOtherWorlds(worldId);
 
     const summary = await this.buildWorldSummaryResponse(worldId, created.state, created.world);
 
@@ -1555,8 +1644,12 @@ export class WorldService {
 
     const worlds = await Promise.all(
       records.map(async (w) => {
+        const resident = this.realtimeController.getResidentView(w.id);
+        const effectiveWorld = resident ? resident.world : w;
         const latestSave = latestSaveByWorld.get(w.id) ?? null;
-        const pendingPlans = await this.persistence.worlds.listPendingPlans(w.id, w.currentVersion);
+        const pendingPlans = resident
+          ? []
+          : await this.persistence.worlds.listPendingPlans(w.id, w.currentVersion);
 
         let preview: {
           readonly airlineName: string;
@@ -1566,8 +1659,18 @@ export class WorldService {
           readonly routeCount: number;
         } | null = null;
 
-        const cached = this.verifiedReadCache.get(w.id);
-        if (cached && cached.version === w.currentVersion && cached.eventCursor === w.eventCursor) {
+        const cached = resident
+          ? {
+              version: resident.world.currentVersion,
+              eventCursor: resident.world.eventCursor,
+              state: resident.state,
+            }
+          : this.verifiedReadCache.get(w.id);
+        if (
+          cached &&
+          cached.version === effectiveWorld.currentVersion &&
+          cached.eventCursor === effectiveWorld.eventCursor
+        ) {
           const player = Object.values(cached.state.airlines).find((a) => a.isHuman);
           if (player) {
             let fleetCount = 0;
@@ -1596,17 +1699,17 @@ export class WorldService {
         }
 
         return {
-          worldId: w.id,
-          name: w.name,
-          seed: w.seed,
-          catalogId: w.catalogId,
-          catalogVersion: w.catalogVersion,
-          rulesVersion: w.rulesVersion,
-          stateVersion: w.currentVersion,
-          planQueueRevision: w.planQueueRevision,
-          simMinute: Number(w.simMinute),
-          eventCursor: w.eventCursor,
-          status: w.status,
+          worldId: effectiveWorld.id,
+          name: effectiveWorld.name,
+          seed: effectiveWorld.seed,
+          catalogId: effectiveWorld.catalogId,
+          catalogVersion: effectiveWorld.catalogVersion,
+          rulesVersion: effectiveWorld.rulesVersion,
+          stateVersion: effectiveWorld.currentVersion,
+          planQueueRevision: effectiveWorld.planQueueRevision,
+          simMinute: Number(effectiveWorld.simMinute),
+          eventCursor: effectiveWorld.eventCursor,
+          status: effectiveWorld.status,
           ...(preview
             ? {
                 airlineName: preview.airlineName,
@@ -1636,7 +1739,10 @@ export class WorldService {
     query: ListAirportsQuery,
   ): Promise<ListAirportsResponse> {
     const world = await this.assertOwnedWorldRecord(worldId);
-    const catalog = await this.resolveCatalogForWorldRecord(world.catalogId);
+    const resident = this.realtimeController.getResidentView(worldId);
+    const catalog = resident
+      ? resident.catalog
+      : await this.resolveCatalogForWorldRecord(world.catalogId);
     let filtered = [...catalog.sortedAirports];
 
     if (query.region) {
@@ -1661,7 +1767,7 @@ export class WorldService {
     const paged = filtered.slice(start, start + query.pageSize);
 
     return {
-      stateVersion: world.currentVersion,
+      stateVersion: resident ? resident.world.currentVersion : world.currentVersion,
       catalogId: catalog.catalogId,
       catalogVersion: catalog.version,
       total,
@@ -1709,14 +1815,20 @@ export class WorldService {
       else if (p.airlineBId === playerAirline.id) activePartnerIds.add(p.airlineAId);
     }
 
-    const weeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    const isRealtimeWorld = resolveWorldClockMode(state.settings) === 'realtime';
     const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
     const { publicTrafficByServiceId, ownFinancialsByServiceId, marketShareByOdAndAirline } =
-      parseLatestTrafficByService({
-        weeklyReports,
-        actorAirlineId: playerAirline.id,
-        allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
-      });
+      isRealtimeWorld
+        ? buildRolling7dTrafficByService({
+            state,
+            actorAirlineId: playerAirline.id,
+            allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+          })
+        : parseLatestTrafficByService({
+            weeklyReports: await this.persistence.worlds.listWeeklyReports(worldId),
+            actorAirlineId: playerAirline.id,
+            allowRivalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+          });
 
     const throughServicesView: RouteThroughServiceView[] = Object.values(state.throughServices)
       .filter((ts) => {
@@ -1869,12 +1981,15 @@ export class WorldService {
       });
 
       for (const leg of legs) {
+        if (!isOwn && leg.isFerry === true) continue;
         if (!pagedServiceIds.has(leg.serviceId)) continue;
-        freqByServiceId.set(leg.serviceId, (freqByServiceId.get(leg.serviceId) ?? 0) + 1);
-        seatsByServiceId.set(
-          leg.serviceId,
-          (seatsByServiceId.get(leg.serviceId) ?? 0) + leg.capacity,
-        );
+        if (leg.isFerry !== true) {
+          freqByServiceId.set(leg.serviceId, (freqByServiceId.get(leg.serviceId) ?? 0) + 1);
+          seatsByServiceId.set(
+            leg.serviceId,
+            (seatsByServiceId.get(leg.serviceId) ?? 0) + leg.capacity,
+          );
+        }
         occurrencesView.push({
           id: leg.id,
           rotationId: leg.rotationId,
@@ -1890,6 +2005,7 @@ export class WorldService {
             ? {
                 reservedSeats: leg.reservedSeats,
                 aircraftId: leg.aircraftId,
+                ...(leg.isFerry === true ? { isFerry: true } : {}),
                 frozen: leg.frozen,
               }
             : {}),
@@ -2065,13 +2181,16 @@ export class WorldService {
     }
 
     const planProjection = await this.getPlanProjection(worldId);
+    const isRealtimeWorld = resolveWorldClockMode(state.settings) === 'realtime';
     const ownPendingPlans =
-      planProjection.pendingPlans.length > 0
+      !isRealtimeWorld && planProjection.pendingPlans.length > 0
         ? (
             await this.persistence.worlds.listPendingPlans(worldId, world.currentVersion)
           ).filter((p) => p.airlineId === playerAirline.id)
         : [];
-    const weeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    const weeklyReports = isRealtimeWorld
+      ? []
+      : await this.persistence.worlds.listWeeklyReports(worldId);
     const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
 
     return buildRoutePairDetail({
@@ -2114,7 +2233,9 @@ export class WorldService {
 
   public async getLastWeekReplay(worldId: WorldId): Promise<GetLastWeekReplayResponse> {
     const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
-    const snapshot = await this.readVerifiedLastWeekReplay(worldId);
+    const resident = this.realtimeController.getResidentView(worldId);
+    const snapshot =
+      resident?.latestInMemoryWeekReplay ?? (await this.readVerifiedLastWeekReplay(worldId));
     if (!snapshot || Number(state.clock.simMinute) < MINUTES_PER_WEEK) {
       return {
         stateVersion: world.currentVersion,
@@ -2195,14 +2316,14 @@ export class WorldService {
       });
     }
 
-    const nextBoundaryMinute = asSimMinute(
-      Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
-    );
+    const isRealtimeWorld = resolveWorldClockMode(state.settings) === 'realtime';
+    const nextBoundaryMinute = isRealtimeWorld
+      ? state.clock.simMinute
+      : asSimMinute(Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK);
 
-    const pendingBatches = await this.persistence.worlds.listPendingCommandBatches(
-      worldId,
-      world.currentVersion,
-    );
+    const pendingBatches = isRealtimeWorld
+      ? []
+      : await this.persistence.worlds.listPendingCommandBatches(worldId, world.currentVersion);
     const pendingRebaseByAircraftId = new Map<
       string,
       { readonly newBaseId: AirportId; readonly batchId: BatchId }
@@ -2266,6 +2387,7 @@ export class WorldService {
               aircraftTypeId: ac.typeId,
               reservedSeats: leg.reservedSeats,
               aircraftId: leg.aircraftId,
+              ...(leg.isFerry === true ? { isFerry: true } : {}),
               frozen: leg.frozen,
               dwellAfterArrivalMinutes: Math.max(minTurn, leg.reservedDwellAfterArrivalMinutes),
             }));
@@ -2296,6 +2418,7 @@ export class WorldService {
               aircraftTypeId: ac.typeId,
               reservedSeats: airborneRaw.reservedSeats,
               aircraftId: airborneRaw.aircraftId,
+              ...(airborneRaw.isFerry === true ? { isFerry: true } : {}),
               frozen: true,
               dwellAfterArrivalMinutes: Math.max(
                 minTurn,
@@ -2320,6 +2443,10 @@ export class WorldService {
         ageWeeks: ac.ageWeeks ?? 0,
         inFlightOccurrenceId: ac.inFlightOccurrenceId ?? null,
         inFlightOccurrence,
+        ...(ac.lifecycle !== 'sold'
+          ? { operationalState: resolveTailOperationalState(ac, state.clock.simMinute) }
+          : {}),
+        pendingTransition: ac.pendingTransition ?? null,
         ...(ac.cabinConfig !== undefined ? { cabinConfig: ac.cabinConfig } : {}),
         ...(acType !== undefined
           ? { configuredSeats: getAircraftConfiguredSeats(acType, ac.cabinConfig) }
@@ -2438,6 +2565,19 @@ export class WorldService {
 
   public async getPlanProjection(worldId: WorldId): Promise<PlanProjectionResponse> {
     const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
+    if (resolveWorldClockMode(state.settings) === 'realtime') {
+      const { projection } = PlanQueueValidator.validateAndProjectQueue({
+        committedState: state,
+        catalog,
+        actorAirlineId: playerAirline.id,
+        planQueueRevision: 0,
+        pendingPlans: [],
+      });
+      return {
+        ...projection,
+        nextBoundaryMinute: Number(state.clock.simMinute),
+      };
+    }
     const cached = this.planProjectionCache.get(
       worldId,
       world.currentVersion,
@@ -2542,6 +2682,42 @@ export class WorldService {
       });
     }
 
+    const isRealtimeWorld = resolveWorldClockMode(state.settings) === 'realtime';
+    if (isRealtimeWorld) {
+      if (seenTargetBatchIds.size > 0) {
+        const firstTargetId = [...seenTargetBatchIds][0] ?? '';
+        throw new ApiHttpError({
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          message: `Pending plan "${firstTargetId}" not found on realtime world "${worldId}"`,
+          details: { worldId, batchId: firstTargetId },
+        });
+      }
+      const normalizedRealtimeBatch =
+        batch !== undefined
+          ? {
+              ...batch,
+              commands: batch.commands.map((env) =>
+                env.expectedVersion >= 0 && env.expectedVersion <= state.currentVersion
+                  ? { ...env, expectedVersion: state.currentVersion }
+                  : env,
+              ),
+            }
+          : undefined;
+      const result = forecastCommandBatch({
+        state,
+        catalog,
+        airlineId: playerAirline.id,
+        ...(normalizedRealtimeBatch !== undefined ? { batch: normalizedRealtimeBatch } : {}),
+        nextBoundaryMinute: state.clock.simMinute,
+        ownPendingBatches: [],
+      });
+      return {
+        ...result,
+        planQueueRevision: 0,
+      };
+    }
+
     const nextBoundaryMinute = asSimMinute(
       Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
     );
@@ -2620,6 +2796,19 @@ export class WorldService {
           };
 
     const { batch, expectedQueueRevision, idempotencyKey, label } = normalized;
+
+    const initialLoaded = await this.loadOwnedWorld(worldId);
+    if (resolveWorldClockMode(initialLoaded.state.settings) === 'realtime') {
+      this.assertBatchBelongsToActor(batch, worldId, initialLoaded.playerAirline.id);
+      return this.realtimeController.submitCommandBatch({
+        worldId,
+        catalog: initialLoaded.catalog,
+        seedState: initialLoaded.state,
+        batch,
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(label !== undefined ? { label } : {}),
+      });
+    }
 
     return this.withWorldMutationLock(worldId, async () => {
       const { world, state, catalog, playerAirline } = await this.loadOwnedWorld(worldId);
@@ -2895,6 +3084,15 @@ export class WorldService {
     return this.withWorldMutationLock(worldId, async () => {
       const { world, state } = await this.loadOwnedWorld(worldId);
 
+      if (resolveWorldClockMode(state.settings) === 'realtime') {
+        throw new ApiHttpError({
+          statusCode: 422,
+          code: 'INVALID_INPUT',
+          message: `World "${worldId}" uses realtime clock mode; control playback via POST /api/v1/worlds/${worldId}/clock`,
+          details: { reason: 'ADVANCE_REQUIRES_WEEKLY_WORLD', worldId },
+        });
+      }
+
     if (state.pausedForBankruptcy) {
       throw new ApiHttpError({
         statusCode: 422,
@@ -3021,17 +3219,103 @@ export class WorldService {
     };
   }
 
+  public async setWorldClock(
+    worldId: WorldId,
+    request: SetWorldClockRequest,
+  ): Promise<SetWorldClockResponse> {
+    const { state, catalog } = await this.loadOwnedWorld(worldId);
+    if (resolveWorldClockMode(state.settings) !== 'realtime') {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Clock controls require a realtime world ("${worldId}" is weekly)`,
+        details: { worldId, reason: 'CLOCK_CONTROL_REQUIRES_REALTIME_WORLD' },
+      });
+    }
+    if (request.paused === false) {
+      await this.realtimeController.pauseAndFlushOtherWorlds(worldId);
+    }
+    return this.realtimeController.setClock({
+      worldId,
+      catalog,
+      seedState: state,
+      ...(request.paused !== undefined ? { paused: request.paused } : {}),
+      ...(request.speed !== undefined ? { speed: request.speed } : {}),
+    });
+  }
+
+  public async assertRealtimeStreamAccessible(worldId: WorldId): Promise<void> {
+    const { state } = await this.loadOwnedWorld(worldId);
+    if (resolveWorldClockMode(state.settings) !== 'realtime') {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Realtime SSE stream requires a realtime world ("${worldId}" is weekly)`,
+        details: { worldId, reason: 'STREAM_REQUIRES_REALTIME_WORLD' },
+      });
+    }
+  }
+
+  public async subscribeWorldStream(
+    worldId: WorldId,
+    callbacks: SseStreamCallbacks,
+  ): Promise<{ readonly unsubscribe: () => void }> {
+    const { state, catalog } = await this.loadOwnedWorld(worldId);
+    if (resolveWorldClockMode(state.settings) !== 'realtime') {
+      throw new ApiHttpError({
+        statusCode: 422,
+        code: 'INVALID_INPUT',
+        message: `Realtime SSE stream requires a realtime world ("${worldId}" is weekly)`,
+        details: { worldId, reason: 'STREAM_REQUIRES_REALTIME_WORLD' },
+      });
+    }
+    return this.realtimeController.subscribeStream({
+      worldId,
+      catalog,
+      seedState: state,
+      callbacks,
+    });
+  }
+
+  public getActiveStreamSubscriberCount(worldId: WorldId): number {
+    return this.realtimeController.getSubscriberCount(worldId);
+  }
+
+  public async pauseAndFlushAllRealtimeWorlds(): Promise<void> {
+    await this.realtimeController.pauseAndFlushAllWorlds();
+  }
+
   public async getReports(
     worldId: WorldId,
     query: ReportsQuery,
   ): Promise<GetReportsResponse> {
     const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
+    const resident = this.realtimeController.getResidentView(worldId);
 
-    const ownLedgerEntries = await this.persistence.worlds.listLedgerEntries(
+    const persistedLedgerEntries = await this.persistence.worlds.listLedgerEntries(
       worldId,
       playerAirline.id,
     );
-    const allWeeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    const seenLedgerIds = new Set<string>(persistedLedgerEntries.map((e) => e.entryId));
+    const ownLedgerEntries = [...persistedLedgerEntries];
+    for (const extra of resident?.unflushedLedgerEntries ?? []) {
+      if (extra.airlineId === playerAirline.id && !seenLedgerIds.has(extra.entryId)) {
+        seenLedgerIds.add(extra.entryId);
+        ownLedgerEntries.push(extra);
+      }
+    }
+
+    const persistedWeeklyReports = await this.persistence.worlds.listWeeklyReports(worldId);
+    const weeklyReportMap = new Map<string, (typeof persistedWeeklyReports)[number]>();
+    for (const r of persistedWeeklyReports) {
+      weeklyReportMap.set(`${String(r.week)}:${r.airlineId}`, r);
+    }
+    for (const extraReport of resident?.unflushedWeeklyReports ?? []) {
+      weeklyReportMap.set(`${String(extraReport.week)}:${extraReport.airlineId}`, extraReport);
+    }
+    const allWeeklyReports = [...weeklyReportMap.values()].sort((a, b) =>
+      a.week !== b.week ? a.week - b.week : compareCodepoint(a.airlineId, b.airlineId),
+    );
 
     const inWeekRange = (week: number) =>
       (query.fromWeek === undefined || week >= query.fromWeek) &&
@@ -3110,6 +3394,15 @@ export class WorldService {
       });
     }
 
+    const isRealtimeWorld = resolveWorldClockMode(state.settings) === 'realtime';
+    const rollingViews = isRealtimeWorld
+      ? buildRolling7dReportViews({
+          state,
+          playerAirlineId: playerAirline.id,
+          allowRivalHistoricalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+        })
+      : undefined;
+
     const l = playerAirline.ledger;
     return {
       stateVersion: world.currentVersion,
@@ -3134,12 +3427,90 @@ export class WorldService {
         transactionId: e.transactionId,
         settlementId: e.settlementId,
       })),
+      ...(rollingViews
+        ? {
+            rolling7d: rollingViews.rolling7d,
+            rolling7dServiceTraffic: rollingViews.rolling7dServiceTraffic,
+            rivalRolling7d: rollingViews.rivalRolling7d,
+          }
+        : {}),
       weeklyReports: ownReports,
       rivalPublicReports,
     };
   }
 
+  public async getWorldOverview(worldId: WorldId): Promise<GetWorldOverviewResponse> {
+    const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
+    const summary = await this.buildWorldSummaryResponse(worldId, state, world);
+    const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
+    const rollingViews = buildRolling7dReportViews({
+      state,
+      playerAirlineId: playerAirline.id,
+      allowRivalHistoricalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+    });
+    const pendingTransitions: StagedTailTransitionReceipt[] = [];
+    for (const ac of Object.values(state.fleet)
+      .filter((a) => a.ownerAirlineId === playerAirline.id && a.lifecycle !== 'sold')
+      .sort((a, b) => compareCodepoint(a.id, b.id))) {
+      if (ac.pendingTransition !== undefined) {
+        pendingTransitions.push({
+          aircraftId: ac.id,
+          operationalState: resolveTailOperationalState(ac, state.clock.simMinute),
+          transition: ac.pendingTransition,
+        });
+      }
+    }
+
+    return {
+      worldId,
+      stateVersion: world.currentVersion,
+      simMinute: Number(world.simMinute),
+      clockMode: resolveWorldClockMode(state.settings),
+      ...(summary.clock ? { clock: summary.clock } : {}),
+      player: summary.player,
+      rolling7d: rollingViews.rolling7d,
+      rolling7dServiceTraffic: rollingViews.rolling7dServiceTraffic,
+      rivals: summary.rivals,
+      rivalRolling7d: rollingViews.rivalRolling7d,
+      pendingTransitions,
+    };
+  }
+
+  public async getWorldFinance(
+    worldId: WorldId,
+    query: ReportsQuery,
+  ): Promise<GetWorldFinanceResponse> {
+    const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
+    const reports = await this.getReports(worldId, query);
+    const clockMode = resolveWorldClockMode(state.settings);
+    const marketIntel = this.marketIntelPolicy(state, playerAirline.id);
+    const rollingViews =
+      reports.rolling7d !== undefined &&
+      reports.rolling7dServiceTraffic !== undefined &&
+      reports.rivalRolling7d !== undefined
+        ? {
+            rolling7d: reports.rolling7d,
+            rolling7dServiceTraffic: reports.rolling7dServiceTraffic,
+            rivalRolling7d: reports.rivalRolling7d,
+          }
+        : buildRolling7dReportViews({
+            state,
+            playerAirlineId: playerAirline.id,
+            allowRivalHistoricalTraffic: marketIntel.rivalHistoricalRouteTraffic,
+          });
+    return {
+      ...reports,
+      simMinute: Number(world.simMinute),
+      clockMode,
+      rolling7d: rollingViews.rolling7d,
+      rolling7dServiceTraffic: rollingViews.rolling7dServiceTraffic,
+      rivalRolling7d: rollingViews.rivalRolling7d,
+    };
+  }
+
   public async exportSaveBundle(worldId: WorldId): Promise<WorldSaveBundle> {
+    await this.assertOwnedWorldRecord(worldId);
+    await this.realtimeController.flushWorldIfDirty(worldId);
     await this.loadOwnedWorld(worldId);
     const exported = await exportWorld({
       repo: this.persistence.worlds,
@@ -3200,6 +3571,7 @@ export class WorldService {
         stateHash: imported.stateHash,
         bytes: imported.canonicalStateBytes,
       });
+      await this.realtimeController.pauseAndFlushOtherWorlds(imported.world.id);
       return await this.buildWorldSummaryResponse(imported.world.id, imported.state, imported.world);
     } catch (err) {
       if (err instanceof SaveImportValidationError) {
@@ -3242,6 +3614,8 @@ export class WorldService {
     worldId: WorldId,
     request: CreateWorldSaveRequest,
   ): Promise<CreateWorldSaveResponse> {
+    await this.assertOwnedWorldRecord(worldId);
+    await this.realtimeController.flushWorldIfDirty(worldId);
     return this.withWorldMutationLock(worldId, async () => {
       const { world, state, playerAirline } = await this.loadOwnedWorld(worldId);
 
@@ -3403,6 +3777,7 @@ export class WorldService {
     }
 
     return this.withWorldMutationLock(meta.worldId, async () => {
+      await this.realtimeController.pauseAndFlushOtherWorlds(meta.worldId);
       const existingWorld = await this.persistence.worlds.getWorld(meta.worldId);
     if (existingWorld && existingWorld.ownerId !== this.localActorId) {
       throw new ApiHttpError({
@@ -3527,13 +3902,22 @@ export class WorldService {
       this.latestCanonicalBuffers.delete(envelope.worldId);
       this.planProjectionCache.invalidateWorld(envelope.worldId);
       const tHydrate = nowMs();
-      await this.coordinator.rehydrateWorldAfterRestore({
-        worldId: envelope.worldId,
-        catalogBundle,
-        stateJson: envelope.stateJson,
-        stateHash: envelope.stateHash,
-        version: envelope.state.currentVersion,
-      });
+      if (resolveWorldClockMode(envelope.state.settings) === 'realtime') {
+        await this.realtimeController.resetWorldAfterRestore({
+          worldId: envelope.worldId,
+          restoredWorld,
+          restoredState: envelope.state,
+          catalog: catalogIndex,
+        });
+      } else {
+        await this.coordinator.rehydrateWorldAfterRestore({
+          worldId: envelope.worldId,
+          catalogBundle,
+          stateJson: envelope.stateJson,
+          stateHash: envelope.stateHash,
+          version: envelope.state.currentVersion,
+        });
+      }
       const workerHydrateMs = nowMs() - tHydrate;
 
       emitPerfLog({
@@ -3617,6 +4001,7 @@ export class WorldService {
       worldId,
       request.autosaveEnabled,
     );
+    this.realtimeController.updateResidentAutosaveEnabled(worldId, updated.autosaveEnabled);
     return {
       worldId: updated.id,
       autosaveEnabled: updated.autosaveEnabled,
@@ -3656,6 +4041,7 @@ export class WorldService {
       if (this.inFlightJobs.size > 0) {
         await Promise.allSettled([...this.inFlightJobs]);
       }
+      await this.realtimeController.close();
       await this.coordinator.close();
       this.planProjectionCache.clear();
       await this.shadowVault.flush();

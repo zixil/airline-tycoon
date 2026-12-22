@@ -21,6 +21,8 @@ import {
   GetJobResponseSchema,
   GetLastWeekReplayResponseSchema,
   GetReportsResponseSchema,
+  GetWorldFinanceResponseSchema,
+  GetWorldOverviewResponseSchema,
   JobIdSchema,
   ListAirportsQuerySchema,
   ListAirportsResponseSchema,
@@ -33,6 +35,8 @@ import {
   ReportsQuerySchema,
   RoutePairDetailResponseSchema,
   SaveIdSchema,
+  SetWorldClockRequestSchema,
+  SetWorldClockResponseSchema,
   SubmitCommandBatchRequestSchema,
   SubmitCommandBatchResponseSchema,
   UpdateWorldSettingsRequestSchema,
@@ -79,6 +83,82 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     const worldId = WorldIdSchema.parse(id);
     const summary = await worldService.getWorldSummary(worldId);
     return reply.status(200).send(WorldSummaryResponseSchema.parse(summary));
+  });
+
+  // POST /api/v1/worlds/:id/clock
+  app.post('/api/v1/worlds/:id/clock', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const body = SetWorldClockRequestSchema.parse(request.body);
+    const updated = await worldService.setWorldClock(worldId, body);
+    return reply.status(200).send(SetWorldClockResponseSchema.parse(updated));
+  });
+
+  // GET /api/v1/worlds/:id/stream
+  app.get('/api/v1/worlds/:id/stream', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    await worldService.assertRealtimeStreamAccessible(worldId);
+
+    reply.hijack();
+    const rawRes = reply.raw;
+    rawRes.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    rawRes.flushHeaders();
+
+    const streamState: {
+      cleanedUp: boolean;
+      subscription: { readonly unsubscribe: () => void } | null;
+    } = {
+      cleanedUp: false,
+      subscription: null,
+    };
+    const handleClose = () => {
+      if (streamState.cleanedUp) {
+        return;
+      }
+      streamState.cleanedUp = true;
+      request.raw.off('close', handleClose);
+      rawRes.off('close', handleClose);
+      streamState.subscription?.unsubscribe();
+    };
+
+    request.raw.on('close', handleClose);
+    rawRes.on('close', handleClose);
+
+    try {
+      const sub = await worldService.subscribeWorldStream(worldId, {
+        writeFrame: (eventName, dataJson) => {
+          if (!streamState.cleanedUp && !rawRes.writableEnded && !rawRes.destroyed) {
+            rawRes.write(`event: ${eventName}\ndata: ${dataJson}\n\n`);
+          }
+        },
+        writeComment: (comment) => {
+          if (!streamState.cleanedUp && !rawRes.writableEnded && !rawRes.destroyed) {
+            rawRes.write(`: ${comment}\n\n`);
+          }
+        },
+        closeStream: () => {
+          handleClose();
+          if (!rawRes.writableEnded && !rawRes.destroyed) {
+            rawRes.end();
+          }
+        },
+      });
+      streamState.subscription = sub;
+      if (streamState.cleanedUp) {
+        sub.unsubscribe();
+      }
+    } catch {
+      handleClose();
+      if (!rawRes.writableEnded && !rawRes.destroyed) {
+        rawRes.end();
+      }
+    }
   });
 
   // GET /api/v1/worlds/:id/airports
@@ -216,6 +296,23 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
     const query = ReportsQuerySchema.parse(request.query);
     const reports = await worldService.getReports(worldId, query);
     return reply.status(200).send(GetReportsResponseSchema.parse(reports));
+  });
+
+  // GET /api/v1/worlds/:id/overview
+  app.get('/api/v1/worlds/:id/overview', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const overview = await worldService.getWorldOverview(worldId);
+    return reply.status(200).send(GetWorldOverviewResponseSchema.parse(overview));
+  });
+
+  // GET /api/v1/worlds/:id/finance
+  app.get('/api/v1/worlds/:id/finance', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const worldId = WorldIdSchema.parse(id);
+    const query = ReportsQuerySchema.parse(request.query);
+    const finance = await worldService.getWorldFinance(worldId, query);
+    return reply.status(200).send(GetWorldFinanceResponseSchema.parse(finance));
   });
 
   // GET /api/v1/worlds/:id/replay/last-week

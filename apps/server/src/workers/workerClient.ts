@@ -66,7 +66,12 @@ export class WorldWorkerClient {
     if (explicitTimeoutMs !== undefined) {
       return explicitTimeoutMs;
     }
-    if (kind === 'ComputeChunk') {
+    if (
+      kind === 'ComputeChunk' ||
+      kind === 'AdvanceRealtimeTicks' ||
+      kind === 'ApplyRealtimeCommands' ||
+      kind === 'FlushRealtimeCheckpoint'
+    ) {
       return this.computeTimeoutMs;
     }
     if (kind === 'HydrateWorld') {
@@ -111,7 +116,10 @@ export class WorldWorkerClient {
             ipcFromWorkerMs,
           },
         };
-      } else if (msg.kind === 'ChunkComputed' && msg.chunkPerf) {
+      } else if (
+        (msg.kind === 'ChunkComputed' || msg.kind === 'RealtimeTicksAdvanced') &&
+        msg.chunkPerf
+      ) {
         enrichedMsg = {
           ...msg,
           chunkPerf: {

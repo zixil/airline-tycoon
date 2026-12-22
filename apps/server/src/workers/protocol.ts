@@ -1,4 +1,5 @@
 import type {
+  AircraftId,
   AirportId,
   BatchId,
   BatchStatus,
@@ -7,7 +8,9 @@ import type {
   CommandId,
   CommandStatus,
   CompletedWeekReplaySnapshot,
+  ErrorCode,
   SimMinute,
+  StagedTailTransitionReceipt,
   WorldId,
 } from '@airline-tycoon/shared';
 import type { EventPriorityCode, SimulationProfileStage } from '@airline-tycoon/simulation';
@@ -83,6 +86,34 @@ export interface PlayerSaveSummary {
   readonly routeCount: number;
 }
 
+export interface WorkerRealtimeAppliedBatchDelta {
+  readonly batch: CommandBatch;
+  readonly expectedVersion: number;
+  readonly appliedVersion: number;
+  readonly idempotencyKey: string | null;
+  readonly label: string | null;
+  readonly outcomeJson: Record<string, unknown>;
+}
+
+export interface WorkerRealtimeCheckpointPayload {
+  readonly checkpointId: string;
+  readonly expectedDurableVersion: number;
+  readonly newVersion: number;
+  readonly simMinute: SimMinute;
+  readonly eventCursor: string;
+  readonly schemaVersion: number;
+  readonly stateJson: Record<string, unknown>;
+  readonly stateHash: string;
+  readonly canonicalStateBytes: Uint8Array;
+  readonly playerSaveSummary?: PlayerSaveSummary;
+  readonly crossedWeekClose: boolean;
+  readonly events: readonly (ComputedEventDelta & { readonly version: number })[];
+  readonly ledgerEntries: readonly (SerializedLedgerEntry & { readonly version: number })[];
+  readonly weeklyReports: readonly ComputedWeeklyReportDelta[];
+  readonly appliedBatches: readonly WorkerRealtimeAppliedBatchDelta[];
+  readonly lastCompletedWeekReplay: CompletedWeekReplaySnapshot | null;
+}
+
 export interface CommittedWorldProjection {
   readonly worldId: WorldId;
   readonly committedVersion: number;
@@ -156,6 +187,53 @@ export type HostToWorkerMessage =
       readonly sentAtAbsMs?: number;
       readonly worldId: WorldId;
       readonly chunkId: string;
+      readonly fencingToken: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: 'AdvanceRealtimeTicks';
+      readonly requestId: string;
+      readonly sentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly fencingToken: string;
+      readonly expectedLiveVersion: number;
+      readonly tickCount: number;
+      readonly emitCheckpoint: boolean;
+    }
+  | {
+      readonly kind: 'ApplyRealtimeCommands';
+      readonly requestId: string;
+      readonly sentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly fencingToken: string;
+      readonly expectedLiveVersion: number;
+      readonly batch: CommandBatch;
+      readonly idempotencyKey?: string | null;
+      readonly label?: string | null;
+    }
+  | {
+      readonly kind: 'FlushRealtimeCheckpoint';
+      readonly requestId: string;
+      readonly sentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly fencingToken: string;
+      readonly expectedLiveVersion: number;
+    }
+  | {
+      readonly kind: 'AckRealtimeCheckpoint';
+      readonly requestId: string;
+      readonly sentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly checkpointId: string;
+      readonly committedVersion: number;
+      readonly fencingToken: string;
+    }
+  | {
+      readonly kind: 'RejectRealtimeCheckpoint';
+      readonly requestId: string;
+      readonly sentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly checkpointId: string;
       readonly fencingToken: string;
       readonly reason: string;
     }
@@ -242,12 +320,84 @@ export type WorkerToHostMessage =
       readonly chunkId?: string;
     }
   | {
+      readonly kind: 'RealtimeTicksAdvanced';
+      readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly liveVersion: number;
+      readonly durableVersion: number;
+      readonly simMinute: SimMinute;
+      readonly eventCursor: string;
+      readonly ticksAdvanced: number;
+      readonly eventsProcessed: number;
+      readonly stoppedByBankruptcy: boolean;
+      readonly crossedWeekClose: boolean;
+      readonly liveStateJson: Record<string, unknown>;
+      readonly batchEvents: readonly ComputedEventDelta[];
+      readonly batchLedgerEntries: readonly (SerializedLedgerEntry & { readonly version: number })[];
+      readonly batchWeeklyReports: readonly ComputedWeeklyReportDelta[];
+      readonly lastCompletedWeekReplay?: CompletedWeekReplaySnapshot | null;
+      readonly checkpoint?: WorkerRealtimeCheckpointPayload;
+      readonly chunkPerf?: WorkerChunkPerf;
+    }
+  | {
+      readonly kind: 'RealtimeCommandsApplied';
+      readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly ok: true;
+      readonly liveVersion: number;
+      readonly simMinute: SimMinute;
+      readonly eventCursor: string;
+      readonly liveStateJson: Record<string, unknown>;
+      readonly resolvedAircraftRefs: Readonly<Record<string, AircraftId>>;
+      readonly immediatelyAppliedCommandIds: readonly CommandId[];
+      readonly stagedTransitionCommandIds: readonly CommandId[];
+      readonly stagedTransitions: readonly StagedTailTransitionReceipt[];
+      readonly batchLedgerEntries: readonly (SerializedLedgerEntry & { readonly version: number })[];
+      readonly checkpoint: WorkerRealtimeCheckpointPayload;
+    }
+  | {
+      readonly kind: 'RealtimeCommandsRejected';
+      readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly ok: false;
+      readonly liveVersion: number;
+      readonly failedCommandId?: CommandId;
+      readonly error: {
+        readonly code: ErrorCode;
+        readonly message: string;
+        readonly details?: Record<string, unknown>;
+        readonly params?: Record<string, string | number | boolean>;
+      };
+    }
+  | {
+      readonly kind: 'RealtimeCheckpointFlushed';
+      readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly liveVersion: number;
+      readonly durableVersion: number;
+      readonly checkpoint: WorkerRealtimeCheckpointPayload | null;
+    }
+  | {
+      readonly kind: 'RealtimeCheckpointAcked';
+      readonly requestId: string;
+      readonly workerSentAtAbsMs?: number;
+      readonly worldId: WorldId;
+      readonly checkpointId: string;
+      readonly durableVersion: number;
+      readonly projection: CommittedWorldProjection;
+    }
+  | {
       readonly kind: 'SlotInspected';
       readonly requestId: string;
       readonly workerSentAtAbsMs?: number;
       readonly worldId: WorldId;
-      readonly mode: 'absent' | 'committed' | 'unacknowledged_candidate';
+      readonly mode: 'absent' | 'committed' | 'unacknowledged_candidate' | 'realtime_resident';
       readonly version: number | null;
+      readonly durableVersion?: number | null;
       readonly fencingToken: string | null;
     }
   | {

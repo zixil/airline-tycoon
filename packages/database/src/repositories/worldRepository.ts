@@ -39,6 +39,7 @@ import {
   type CheckpointRecord,
   type ClaimWorldInput,
   type CommitChunkInput,
+  type CommitRealtimeCheckpointInput,
   type CreateAdvanceJobInput,
   type CreateWorldInput,
   type EnqueueCommandBatchOptions,
@@ -1663,6 +1664,24 @@ export class DrizzleWorldRepository implements WorldRepository {
     });
   }
 
+  public async findCommandBatchByIdempotencyKey(
+    worldId: WorldId,
+    idempotencyKey: string,
+  ): Promise<PersistedBatchRecord | null> {
+    return this.serialize(async () => {
+      const [row] = await this.db
+        .select()
+        .from(schema.commandBatches)
+        .where(
+          and(
+            eq(schema.commandBatches.worldId, worldId),
+            eq(schema.commandBatches.idempotencyKey, idempotencyKey),
+          ),
+        );
+      return row ? mapBatchRow(row) : null;
+    });
+  }
+
   public async listCommandBatches(worldId: WorldId, limit = 50): Promise<PersistedBatchRecord[]> {
     return this.serialize(async () => {
       const rows = await this.db
@@ -2316,6 +2335,259 @@ export class DrizzleWorldRepository implements WorldRepository {
         await this.onDurableCommit?.();
       }
       return committed;
+    });
+  }
+
+  public async commitRealtimeCheckpoint(input: CommitRealtimeCheckpointInput): Promise<WorldRecord> {
+    if (input.newVersion < input.expectedDurableVersion) {
+      throw new PersistenceConflictError(
+        'INVARIANT_VIOLATION',
+        `commitRealtimeCheckpoint newVersion ${String(input.newVersion)} < expectedDurableVersion ${String(input.expectedDurableVersion)} on world "${input.worldId}"`,
+      );
+    }
+    if (input.ledgerEntries && input.ledgerEntries.length > 0) {
+      validateBalancedLedgerInputs(input.ledgerEntries);
+    }
+
+    return this.serialize(async () => {
+      try {
+        const committed = await this.db.transaction(async (tx) => {
+          const [lockedWorld] = await tx
+            .select()
+            .from(schema.worlds)
+            .where(eq(schema.worlds.id, input.worldId))
+            .for('update');
+
+          if (!lockedWorld) {
+            throw new PersistenceNotFoundError(`World "${input.worldId}" not found`);
+          }
+          if (lockedWorld.status !== 'READY') {
+            throw new PersistenceConflictError(
+              'WORLD_BUSY',
+              `World "${input.worldId}" is in status ${lockedWorld.status} during commitRealtimeCheckpoint`,
+            );
+          }
+          if (lockedWorld.currentVersion !== input.expectedDurableVersion) {
+            throw new PersistenceConflictError(
+              'STALE_VERSION',
+              `Realtime checkpoint rejected for world "${input.worldId}": expected durable version ${String(input.expectedDurableVersion)}, actual ${String(lockedWorld.currentVersion)}`,
+            );
+          }
+
+          const now = new Date();
+          const [updatedWorld] = await tx
+            .update(schema.worlds)
+            .set({
+              currentVersion: input.newVersion,
+              simMinute: input.simMinute,
+              eventCursor: input.eventCursor,
+              updatedAt: now,
+            })
+            .where(eq(schema.worlds.id, input.worldId))
+            .returning();
+
+          if (!updatedWorld) {
+            throw new Error(`Failed to update world "${input.worldId}" during realtime checkpoint`);
+          }
+
+          await tx
+            .insert(schema.snapshots)
+            .values({
+              worldId: input.worldId,
+              version: input.newVersion,
+              schemaVersion: input.snapshot.schemaVersion,
+              stateJson: input.snapshot.stateJson,
+              stateHash: input.snapshot.stateHash,
+            })
+            .onConflictDoUpdate({
+              target: [schema.snapshots.worldId, schema.snapshots.version],
+              set: {
+                schemaVersion: input.snapshot.schemaVersion,
+                stateJson: input.snapshot.stateJson,
+                stateHash: input.snapshot.stateHash,
+              },
+            });
+
+          if (input.events && input.events.length > 0) {
+            const seenEventIds = new Set<string>();
+            const maxSeqByVersion = new Map<number, number>();
+            const normalizedEvents: {
+              readonly worldId: WorldId;
+              readonly version: number;
+              readonly sequence: number;
+              readonly eventId: string;
+              readonly simMinute: number;
+              readonly type: string;
+              readonly payload: unknown;
+            }[] = [];
+
+            for (const ev of input.events) {
+              if (seenEventIds.has(ev.eventId)) {
+                continue;
+              }
+              seenEventIds.add(ev.eventId);
+              const ver = ev.version ?? input.newVersion;
+              const prevMax = maxSeqByVersion.get(ver);
+              const seq = prevMax !== undefined && ev.sequence <= prevMax ? prevMax + 1 : ev.sequence;
+              maxSeqByVersion.set(ver, seq);
+              normalizedEvents.push({
+                worldId: input.worldId,
+                version: ver,
+                sequence: seq,
+                eventId: ev.eventId,
+                simMinute: ev.simMinute,
+                type: ev.type,
+                payload: ev.payload,
+              });
+            }
+
+            for (
+              let offset = 0;
+              offset < normalizedEvents.length;
+              offset += MAX_BULK_INSERT_ROWS
+            ) {
+              const slice = normalizedEvents.slice(offset, offset + MAX_BULK_INSERT_ROWS);
+              await tx.insert(schema.events).values(slice).onConflictDoNothing();
+            }
+          }
+
+          if (input.ledgerEntries && input.ledgerEntries.length > 0) {
+            for (
+              let offset = 0;
+              offset < input.ledgerEntries.length;
+              offset += MAX_BULK_INSERT_ROWS
+            ) {
+              const slice = input.ledgerEntries.slice(offset, offset + MAX_BULK_INSERT_ROWS);
+              await tx.insert(schema.ledgerEntries).values(
+                slice.map((entry) => ({
+                  worldId: input.worldId,
+                  entryId: entry.entryId,
+                  version: entry.version ?? input.newVersion,
+                  airlineId: entry.airlineId,
+                  account: entry.account,
+                  debitCents: entry.debitCents,
+                  creditCents: entry.creditCents,
+                  transactionId: entry.transactionId,
+                  settlementId: entry.settlementId,
+                })),
+              );
+            }
+          }
+
+          if (input.weeklyReports && input.weeklyReports.length > 0) {
+            for (const report of input.weeklyReports) {
+              await tx
+                .insert(schema.weeklyReports)
+                .values({
+                  worldId: input.worldId,
+                  week: report.week,
+                  airlineId: report.airlineId,
+                  metricsJson: report.metricsJson,
+                })
+                .onConflictDoUpdate({
+                  target: [
+                    schema.weeklyReports.worldId,
+                    schema.weeklyReports.week,
+                    schema.weeklyReports.airlineId,
+                  ],
+                  set: { metricsJson: report.metricsJson },
+                });
+            }
+          }
+
+          if (input.appliedBatches && input.appliedBatches.length > 0) {
+            const [maxSeqRow] = await tx
+              .select({
+                maxSeq: sql<number>`COALESCE(MAX(${schema.commands.sequence}), 0)::int`,
+              })
+              .from(schema.commands)
+              .where(eq(schema.commands.worldId, input.worldId));
+            const [maxOrderRow] = await tx
+              .select({
+                maxOrder: sql<number>`COALESCE(MAX(${schema.commandBatches.queueOrder}), -1)::int`,
+              })
+              .from(schema.commandBatches)
+              .where(eq(schema.commandBatches.worldId, input.worldId));
+
+            let nextSequence = (maxSeqRow?.maxSeq ?? 0) + 1;
+            let nextQueueOrder = (maxOrderRow?.maxOrder ?? -1) + 1;
+
+            for (const ab of input.appliedBatches) {
+              const firstEnv = ab.batch.commands[0];
+              if (!firstEnv) {
+                continue;
+              }
+              await tx.insert(schema.commandBatches).values({
+                worldId: input.worldId,
+                batchId: ab.batch.id,
+                airlineId: firstEnv.airlineId,
+                expectedVersion: ab.expectedVersion,
+                queueOrder: nextQueueOrder,
+                planRevision: 1,
+                idempotencyKey: ab.idempotencyKey ?? null,
+                label: ab.label ?? null,
+                status: 'APPLIED',
+                appliedVersion: ab.appliedVersion,
+                outcomeJson: ab.outcomeJson,
+                createdAt: now,
+                updatedAt: now,
+              });
+              nextQueueOrder += 1;
+
+              for (const cmd of ab.batch.commands) {
+                await tx.insert(schema.commands).values({
+                  worldId: input.worldId,
+                  commandId: cmd.id,
+                  sequence: nextSequence,
+                  airlineId: cmd.airlineId,
+                  expectedVersion: cmd.expectedVersion,
+                  batchId: ab.batch.id,
+                  payload: cmd.command,
+                  status: 'APPLIED',
+                  appliedVersion: ab.appliedVersion,
+                  errorJson: null,
+                  createdAt: now,
+                });
+                nextSequence += 1;
+              }
+            }
+          }
+
+          if (input.lastWeekReplay) {
+            await tx
+              .insert(schema.worldLastWeekReplays)
+              .values({
+                worldId: input.worldId,
+                weekIndex: input.lastWeekReplay.weekIndex,
+                stateVersion: input.newVersion,
+                payloadJson: input.lastWeekReplay.payloadJson,
+                updatedAt: now,
+              })
+              .onConflictDoUpdate({
+                target: schema.worldLastWeekReplays.worldId,
+                set: {
+                  weekIndex: input.lastWeekReplay.weekIndex,
+                  stateVersion: input.newVersion,
+                  payloadJson: input.lastWeekReplay.payloadJson,
+                  updatedAt: now,
+                },
+              });
+          }
+
+          return mapWorldRow(updatedWorld);
+        });
+
+        await this.onDurableCommit?.();
+        return committed;
+      } catch (error) {
+        if (getPgErrorCode(error) === '23505') {
+          throw new PersistenceConflictError(
+            'DUPLICATE_ID',
+            `Duplicate batch, command, or ledger identifier during realtime checkpoint on world "${input.worldId}"`,
+          );
+        }
+        throw error;
+      }
     });
   }
 

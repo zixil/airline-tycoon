@@ -107,6 +107,7 @@ describe('server performance telemetry', () => {
         name: 'Telemetry World',
         seed: 'telemetry-seed-1',
         homeAirportId,
+        clockMode: 'weekly',
       },
     });
     expect(createRes.statusCode).toBe(201);

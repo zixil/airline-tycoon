@@ -221,6 +221,7 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
             difficulty: 'easy',
             startingCashCents: '500000000000',
             autosaveEnabled: false,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode, createRes.body).toBe(201);
@@ -515,6 +516,7 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
             homeAirportId: homeA.id,
             startingCashCents: '500000000000',
             autosaveEnabled: false,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode, createRes.body).toBe(201);
@@ -916,6 +918,7 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
             homeAirportId: homeA.id,
             startingCashCents: '400000000000',
             autosaveEnabled: false,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode, createRes.body).toBe(201);
@@ -1198,6 +1201,7 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
             difficulty: 'easy',
             startingCashCents: '500000000000',
             autosaveEnabled: false,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode, createRes.body).toBe(201);
@@ -1537,6 +1541,7 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
             difficulty: 'easy',
             startingCashCents: '50000000000',
             autosaveEnabled: false,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);
@@ -1950,6 +1955,7 @@ describe('ADR 0012: Same-Turn Dependent Planning, Queue Amendment, Cache & Read 
             homeAirportId: homeA.id,
             difficulty: 'easy',
             autosaveEnabled: false,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);

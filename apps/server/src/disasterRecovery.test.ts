@@ -236,6 +236,7 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
             name: 'Resilient Carrier',
             homeAirportId: homeId,
             difficulty: 'normal',
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);
@@ -492,6 +493,7 @@ describe('Post-M5 Pass 1: Zero-Copy Shadow Vault & Power-Outage Self-Healing Boo
             name: 'Interrupted Turn World',
             homeAirportId: homeId,
             difficulty: 'normal',
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);

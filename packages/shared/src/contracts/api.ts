@@ -24,6 +24,7 @@ import {
   CommandBatchSchema,
   FlightLineTemplateObjectSchema,
   FlightLineThroughDraftFareSchema,
+  PendingTailTransitionSchema,
   ScheduleRevisionSchema,
 } from '../commands/index.js';
 import {
@@ -34,6 +35,8 @@ import {
   CabinFaresCentsStringSchema,
   ErrorCodeSchema,
   JobStatusSchema,
+  RealtimeSpeedMultiplierSchema,
+  TailOperationalStateSchema,
   WorldClockModeSchema,
   WorldStatusSchema,
 } from './core.js';
@@ -140,6 +143,51 @@ export type OwnPartnershipOfferView = z.infer<typeof OwnPartnershipOfferViewSche
 export const SaveSlotKindSchema = z.enum(['manual', 'autosave']);
 export type SaveSlotKind = z.infer<typeof SaveSlotKindSchema>;
 
+export const ClockStateSchema = z.object({
+  paused: z.boolean(),
+  speed: RealtimeSpeedMultiplierSchema,
+  simMinute: z.number().int().min(0),
+  stateVersion: z.number().int().min(0),
+});
+export type ClockState = z.infer<typeof ClockStateSchema>;
+
+export const SetWorldClockRequestSchema = z
+  .object({
+    paused: z.boolean().optional(),
+    speed: RealtimeSpeedMultiplierSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.paused === undefined && val.speed === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'SetWorldClockRequest requires at least one of paused or speed',
+      });
+    }
+  });
+export type SetWorldClockRequest = z.infer<typeof SetWorldClockRequestSchema>;
+
+export const SetWorldClockResponseSchema = ClockStateSchema.extend({
+  worldId: WorldIdSchema,
+  checkpointFlushed: z.boolean(),
+});
+export type SetWorldClockResponse = z.infer<typeof SetWorldClockResponseSchema>;
+
+export const Rolling7dAirlineFinancialsViewSchema = z.object({
+  windowStartMinute: z.number().int().min(0),
+  windowEndMinute: z.number().int().min(0),
+  commercialDepartures: z.number().int().min(0),
+  ferryDepartures: z.number().int().min(0),
+  offeredSeats: DecimalBigIntStringSchema,
+  boardedPassengers: DecimalBigIntStringSchema,
+  loadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+  legRevenueCents: DecimalBigIntStringSchema,
+  legOperatingCostCents: DecimalBigIntStringSchema,
+  ferryOperatingCostCents: DecimalBigIntStringSchema,
+  totalOperatingCostCents: DecimalBigIntStringSchema,
+  flightContributionCents: DecimalBigIntStringSchema,
+});
+export type Rolling7dAirlineFinancialsView = z.infer<typeof Rolling7dAirlineFinancialsViewSchema>;
+
 export const WorldSaveSlotSchema = z.object({
   saveId: SaveIdSchema,
   worldId: WorldIdSchema,
@@ -190,6 +238,9 @@ export const WorldSummaryResponseSchema = z.object({
   }),
   playerAirlineId: AirlineIdSchema,
   player: PlayerAirlineSummarySchema,
+  clock: ClockStateSchema.optional(),
+  rolling7d: Rolling7dAirlineFinancialsViewSchema.optional(),
+  pendingTransitionCount: z.number().int().min(0).optional(),
   rivals: z.array(PublicRivalSummarySchema),
   partnerships: z.array(PublicPartnershipViewSchema),
   ownPartnershipOffers: z.array(OwnPartnershipOfferViewSchema),
@@ -315,11 +366,13 @@ export const PublicScheduledLegViewSchema = z.object({
   destinationId: AirportIdSchema,
   departureMinute: z.number().int().min(0),
   arrivalMinute: z.number().int().min(0),
-  capacity: z.number().int().min(1),
+  capacity: z.number().int().min(0),
   aircraftTypeId: AircraftTypeIdSchema.optional(),
   /** Only populated for the player's own airline; omitted for rival airlines on unflown occurrences. */
   reservedSeats: z.number().int().min(0).optional(),
   aircraftId: AircraftIdSchema.optional(),
+  /** Only populated for the player's own airline; non-own positioning ferry legs are redacted. */
+  isFerry: z.boolean().optional(),
   frozen: z.boolean().optional(),
   /** Only populated for the player's own fleet read projection; omitted for rival/partner public routes. */
   dwellAfterArrivalMinutes: z.number().int().min(0).optional(),
@@ -413,6 +466,8 @@ export const OwnAircraftViewSchema = z.object({
   inFlightOccurrenceId: OccurrenceIdSchema.nullable(),
   /** Active airborne leg crossing current simMinute (`departureMinute < simMinute < arrivalMinute`), if any. */
   inFlightOccurrence: PublicScheduledLegViewSchema.nullable().optional(),
+  operationalState: TailOperationalStateSchema.optional(),
+  pendingTransition: PendingTailTransitionSchema.nullable().optional(),
   cabinConfig: AircraftCabinConfigSchema.optional(),
   configuredSeats: z.number().int().min(1).optional(),
   activeRevision: ScheduleRevisionSchema.nullable(),
@@ -611,6 +666,13 @@ export const SubmitCommandBatchRequestSchema = z.union([
 ]);
 export type SubmitCommandBatchRequest = z.infer<typeof SubmitCommandBatchRequestSchema>;
 
+export const StagedTailTransitionReceiptSchema = z.object({
+  aircraftId: AircraftIdSchema,
+  operationalState: TailOperationalStateSchema,
+  transition: PendingTailTransitionSchema,
+});
+export type StagedTailTransitionReceipt = z.infer<typeof StagedTailTransitionReceiptSchema>;
+
 export const SubmitCommandBatchResponseSchema = z.object({
   stateVersion: z.number().int().min(0),
   planQueueRevision: z.number().int().min(0).optional(),
@@ -620,6 +682,12 @@ export const SubmitCommandBatchResponseSchema = z.object({
   status: BatchStatusSchema,
   expectedVersion: z.number().int().min(0),
   deduplicated: z.boolean(),
+  simMinute: z.number().int().min(0).optional(),
+  appliedImmediately: z.boolean().optional(),
+  immediatelyAppliedCommandIds: z.array(CommandIdSchema).optional(),
+  stagedTransitionCommandIds: z.array(CommandIdSchema).optional(),
+  resolvedAircraftRefs: z.record(z.string(), AircraftIdSchema).optional(),
+  stagedTransitions: z.array(StagedTailTransitionReceiptSchema).optional(),
 });
 export type SubmitCommandBatchResponse = z.infer<typeof SubmitCommandBatchResponseSchema>;
 
@@ -800,7 +868,7 @@ export const CompletedWeekReplayFlightSchema = z.object({
   aircraftTypeId: AircraftTypeIdSchema,
   /** Redacted for non-own airlines on read projection. */
   aircraftId: AircraftIdSchema.optional(),
-  capacity: z.number().int().min(1),
+  capacity: z.number().int().min(0),
   /** Public completed-flight DOT T-100 traffic when market-intel policy permits. */
   boardedPassengers: z.number().int().min(0).optional(),
   loadFactorBps: z.number().int().min(0).max(10_000).nullable().optional(),
@@ -848,11 +916,27 @@ export const PublicRivalWeeklySummarySchema = z.object({
 });
 export type PublicRivalWeeklySummary = z.infer<typeof PublicRivalWeeklySummarySchema>;
 
+export const PublicRivalRolling7dSummarySchema = z.object({
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  status: AirlineStatusSchema,
+  departures: z.number().int().min(0),
+  offeredSeats: DecimalBigIntStringSchema.nullable(),
+  boardedPassengers: DecimalBigIntStringSchema.nullable(),
+  loadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+  marketShareBps: z.number().int().min(0).max(10_000).nullable(),
+  serviceTraffic: z.array(PublicServiceWeeklyTrafficSchema).optional(),
+});
+export type PublicRivalRolling7dSummary = z.infer<typeof PublicRivalRolling7dSummarySchema>;
+
 export const GetReportsResponseSchema = z.object({
   stateVersion: z.number().int().min(0),
   airlineId: AirlineIdSchema,
   currentLedger: OwnLedgerBalancesViewSchema,
   ledgerEntries: z.array(OwnLedgerEntryViewSchema),
+  rolling7d: Rolling7dAirlineFinancialsViewSchema.optional(),
+  rolling7dServiceTraffic: z.array(OwnServiceWeeklyTrafficSchema).optional(),
+  rivalRolling7d: z.array(PublicRivalRolling7dSummarySchema).optional(),
   weeklyReports: z.array(
     z.object({
       week: z.number().int().min(0),
@@ -870,6 +954,27 @@ export const GetReportsResponseSchema = z.object({
   rivalPublicReports: z.array(PublicRivalWeeklySummarySchema),
 });
 export type GetReportsResponse = z.infer<typeof GetReportsResponseSchema>;
+
+export const GetWorldOverviewResponseSchema = z.object({
+  worldId: WorldIdSchema,
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  clockMode: WorldClockModeSchema,
+  clock: ClockStateSchema.optional(),
+  player: PlayerAirlineSummarySchema,
+  rolling7d: Rolling7dAirlineFinancialsViewSchema,
+  rolling7dServiceTraffic: z.array(OwnServiceWeeklyTrafficSchema),
+  rivals: z.array(PublicRivalSummarySchema),
+  rivalRolling7d: z.array(PublicRivalRolling7dSummarySchema),
+  pendingTransitions: z.array(StagedTailTransitionReceiptSchema),
+});
+export type GetWorldOverviewResponse = z.infer<typeof GetWorldOverviewResponseSchema>;
+
+export const GetWorldFinanceResponseSchema = GetReportsResponseSchema.extend({
+  simMinute: z.number().int().min(0),
+  clockMode: WorldClockModeSchema,
+});
+export type GetWorldFinanceResponse = z.infer<typeof GetWorldFinanceResponseSchema>;
 
 // ---------------------------------------------------------------------------
 // POST /api/v1/worlds/import
@@ -1085,7 +1190,7 @@ export const RoutePairOccurrenceItemSchema = z.object({
   id: OccurrenceIdSchema,
   departureMinute: z.number().int().min(0),
   arrivalMinute: z.number().int().min(0),
-  capacity: z.number().int().min(1),
+  capacity: z.number().int().min(0),
   aircraftTypeId: AircraftTypeIdSchema,
   source: z.enum(['committed', 'queued']),
   /** Strictly own-only; omitted for partners and rivals. */
@@ -1209,3 +1314,153 @@ export const AirportSummaryResponseSchema = z.object({
   totalWeeklyMovements: z.number().int().min(0),
 });
 export type AirportSummaryResponse = z.infer<typeof AirportSummaryResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/worlds/:id/stream — Real-Time Actor-Isolated SSE (ADR 0015 §2.2)
+// ---------------------------------------------------------------------------
+
+export const RealtimePlayerHudMetricsSchema = z.object({
+  cashCents: DecimalBigIntStringSchema,
+  equityCents: DecimalBigIntStringSchema,
+  rolling7dProfitCents: DecimalBigIntStringSchema,
+  fleetCount: z.number().int().min(0),
+  activeServiceCount: z.number().int().min(0),
+  operatingBaseIds: z.array(AirportIdSchema),
+  pendingTransitionCount: z.number().int().min(0),
+  pausedForBankruptcy: z.boolean(),
+});
+export type RealtimePlayerHudMetrics = z.infer<typeof RealtimePlayerHudMetricsSchema>;
+
+export const RealtimeTailStateViewSchema = z.object({
+  aircraftId: AircraftIdSchema,
+  typeId: AircraftTypeIdSchema,
+  operationalState: TailOperationalStateSchema,
+  currentAirportId: AirportIdSchema,
+  maintenanceBaseId: AirportIdSchema,
+  groundOccupancyUntilMinute: z.number().int().min(0),
+  inFlightOccurrenceId: OccurrenceIdSchema.nullable(),
+  pendingTransition: PendingTailTransitionSchema.nullable(),
+});
+export type RealtimeTailStateView = z.infer<typeof RealtimeTailStateViewSchema>;
+
+export const RealtimeFlightStatusSchema = z.enum(['airborne', 'ground_turnaround', 'landed']);
+export type RealtimeFlightStatus = z.infer<typeof RealtimeFlightStatusSchema>;
+
+export const RealtimeFlightOccurrenceViewSchema = z.object({
+  occurrenceId: OccurrenceIdSchema,
+  airlineId: AirlineIdSchema,
+  airlineName: z.string().min(1),
+  relationship: RoutePairRelationshipSchema,
+  serviceId: ServiceIdSchema,
+  flightNumber: z.string().min(1).optional(),
+  originId: AirportIdSchema,
+  destinationId: AirportIdSchema,
+  aircraftTypeId: AircraftTypeIdSchema,
+  departureMinute: z.number().int().min(0),
+  arrivalMinute: z.number().int().min(0),
+  capacity: z.number().int().min(0),
+  status: RealtimeFlightStatusSchema.optional(),
+  /** Strictly own-only; always omitted for partner and rival flights. */
+  aircraftId: AircraftIdSchema.optional(),
+  /** Strictly own-only; non-own positioning ferry flights are redacted completely. */
+  isFerry: z.boolean().optional(),
+  /**
+   * Own flights expose boardedPassengers/loadFactorBps immediately;
+   * non-own airborne/unsettled flights strictly omit forward loads (DOT T-100 rule),
+   * and non-own completed flights gate boardedPassengers/loadFactorBps via resolveMarketIntelAccess.
+   */
+  boardedPassengers: z.number().int().min(0).optional(),
+  loadFactorBps: z.number().int().min(0).max(10_000).nullable().optional(),
+});
+export type RealtimeFlightOccurrenceView = z.infer<typeof RealtimeFlightOccurrenceViewSchema>;
+
+export const RealtimeInvalidatedScopeSchema = z.enum([
+  'world',
+  'fleet',
+  'routes',
+  'routePairs',
+  'finance',
+  'rivals',
+]);
+export type RealtimeInvalidatedScope = z.infer<typeof RealtimeInvalidatedScopeSchema>;
+
+export const RealtimeStreamAlertSchema = z.object({
+  kind: z.enum([
+    'bankruptcy_paused',
+    'week_closed',
+    'transition_applied',
+    'transition_skipped',
+  ]),
+  simMinute: z.number().int().min(0),
+  message: z.string().min(1),
+  aircraftId: AircraftIdSchema.optional(),
+});
+export type RealtimeStreamAlert = z.infer<typeof RealtimeStreamAlertSchema>;
+
+export const RealtimeStreamSnapshotEventSchema = z.object({
+  kind: z.literal('snapshot'),
+  worldId: WorldIdSchema,
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  paused: z.boolean(),
+  speed: RealtimeSpeedMultiplierSchema,
+  playerHud: RealtimePlayerHudMetricsSchema,
+  tailStates: z.array(RealtimeTailStateViewSchema),
+  activeFlights: z.array(RealtimeFlightOccurrenceViewSchema),
+});
+export type RealtimeStreamSnapshotEvent = z.infer<typeof RealtimeStreamSnapshotEventSchema>;
+
+export const RealtimeStreamTickEventSchema = z.object({
+  kind: z.literal('tick'),
+  worldId: WorldIdSchema,
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  paused: z.boolean(),
+  speed: RealtimeSpeedMultiplierSchema,
+  ticksAdvanced: z.number().int().min(1),
+  playerHud: RealtimePlayerHudMetricsSchema,
+  tailStates: z.array(RealtimeTailStateViewSchema),
+  tailStatesChanged: z.array(RealtimeTailStateViewSchema),
+  activeFlights: z.array(RealtimeFlightOccurrenceViewSchema),
+  departedFlights: z.array(RealtimeFlightOccurrenceViewSchema),
+  landedOccurrenceIds: z.array(OccurrenceIdSchema),
+  landedFlights: z.array(RealtimeFlightOccurrenceViewSchema),
+  invalidatedScopes: z.array(RealtimeInvalidatedScopeSchema),
+  alerts: z.array(RealtimeStreamAlertSchema),
+});
+export type RealtimeStreamTickEvent = z.infer<typeof RealtimeStreamTickEventSchema>;
+
+export const RealtimeStreamClockEventSchema = z.object({
+  kind: z.literal('clock'),
+  worldId: WorldIdSchema,
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  paused: z.boolean(),
+  speed: RealtimeSpeedMultiplierSchema,
+  playerHud: RealtimePlayerHudMetricsSchema,
+});
+export type RealtimeStreamClockEvent = z.infer<typeof RealtimeStreamClockEventSchema>;
+
+export const RealtimeStreamMutationEventSchema = z.object({
+  kind: z.literal('mutation'),
+  worldId: WorldIdSchema,
+  stateVersion: z.number().int().min(0),
+  simMinute: z.number().int().min(0),
+  paused: z.boolean(),
+  speed: RealtimeSpeedMultiplierSchema,
+  batchId: BatchIdSchema,
+  playerHud: RealtimePlayerHudMetricsSchema,
+  tailStates: z.array(RealtimeTailStateViewSchema),
+  activeFlights: z.array(RealtimeFlightOccurrenceViewSchema),
+  stagedTransitions: z.array(StagedTailTransitionReceiptSchema),
+  invalidatedScopes: z.array(RealtimeInvalidatedScopeSchema),
+});
+export type RealtimeStreamMutationEvent = z.infer<typeof RealtimeStreamMutationEventSchema>;
+
+export const RealtimeStreamEventSchema = z.discriminatedUnion('kind', [
+  RealtimeStreamSnapshotEventSchema,
+  RealtimeStreamTickEventSchema,
+  RealtimeStreamClockEventSchema,
+  RealtimeStreamMutationEventSchema,
+]);
+export type RealtimeStreamEvent = z.infer<typeof RealtimeStreamEventSchema>;

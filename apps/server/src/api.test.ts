@@ -205,6 +205,7 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
             homeAirportId: 'APT_WST',
             difficulty: 'normal',
             maxPartnersPerAirline: 3,
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);
@@ -952,6 +953,7 @@ function runApiSuite(suiteLabel: string, openPersistence: () => Promise<Persiste
             homeAirportId: 'APT_WST',
             difficulty: 'normal',
             startingCashCents: '30000000000',
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);

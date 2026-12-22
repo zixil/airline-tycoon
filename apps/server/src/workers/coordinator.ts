@@ -236,6 +236,21 @@ export class FencedWorldAdvanceCoordinator {
     return this.workerClient;
   }
 
+  public async hydrateRealtimeWorld(
+    worldId: WorldId,
+    fencingToken: string,
+  ): Promise<{
+    readonly world: WorldRecord;
+    readonly catalogBundle: CatalogBundle;
+    readonly workerHydrateMs: number;
+  }> {
+    return this.reconcileAndHydrateWorker(worldId, fencingToken);
+  }
+
+  public async evictWorkerWorld(worldId: WorldId): Promise<void> {
+    await this.safeEvictWorkerWorld(worldId);
+  }
+
   public getLatestPublishedProjection(worldId: WorldId): CommittedWorldProjection | null {
     return this.publishedProjections.get(worldId) ?? null;
   }

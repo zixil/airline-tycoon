@@ -190,6 +190,13 @@ describe('Post-M5 Pass 2: Compact Defaults, Save/Load Slots, Rolling Autosaves &
       const defaultSummary = WorldSummaryResponseSchema.parse(resDefault.json());
       expect(defaultSummary.settings.pruneCompletedBookings).toBe(true);
       expect(defaultSummary.settings.coalesceEpochManifests).toBe(true);
+      expect(defaultSummary.settings.clockMode).toBe('realtime');
+      expect(defaultSummary.clock).toEqual({
+        paused: true,
+        speed: 1,
+        simMinute: 0,
+        stateVersion: 0,
+      });
       expect(defaultSummary.autosaveEnabled).toBe(true);
       expect(defaultSummary.lastManualSaveVersion).toBeNull();
 
@@ -264,6 +271,7 @@ describe('Post-M5 Pass 2: Compact Defaults, Save/Load Slots, Rolling Autosaves &
             name: 'Skyline Holdings',
             homeAirportId: homeId,
             difficulty: 'normal',
+            clockMode: 'weekly',
           },
         });
         expect(createRes.statusCode).toBe(201);
