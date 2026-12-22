@@ -1,6 +1,7 @@
 import {
   asBatchId,
   asCommandId,
+  resolveWorldClockMode,
   type AirlineId,
   type Command,
   type OfferId,
@@ -13,6 +14,7 @@ import {
   useAirportsQuery,
   useReportsQuery,
   useSubmitCommandBatchMutation,
+  useWorldFinanceQuery,
 } from '../api/index.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -22,6 +24,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { resolveLiveExpectedVersion } from './realtimeTailHelpers.js';
 
 export interface RivalsScreenProps {
   readonly world: WorldSummaryResponse;
@@ -31,7 +34,10 @@ export interface RivalsScreenProps {
 export function RivalsScreen({ world, locale }: RivalsScreenProps) {
   const { t } = useTranslation('common');
   const setLastError = useAppStore((s) => s.setLastError);
-  const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const financeQuery = useWorldFinanceQuery(isRealtime ? world.worldId : null);
+  const reportsQuery = useReportsQuery(isRealtime ? null : world.worldId, world.stateVersion);
+  const reportsData = isRealtime ? financeQuery.data : reportsQuery.data;
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const submitMutation = useSubmitCommandBatchMutation(world.worldId);
 
@@ -75,7 +81,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
         }[];
       }
     >();
-    const list = reportsQuery.data?.rivalPublicReports ?? [];
+    const list = reportsData?.rivalPublicReports ?? [];
     for (const r of list) {
       const prev = map.get(r.airlineId);
       if (prev && prev.weekIndex > r.weekIndex) continue;
@@ -88,8 +94,20 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
         serviceTraffic: r.serviceTraffic ?? [],
       });
     }
+    if (isRealtime) {
+      for (const r7 of reportsData?.rivalRolling7d ?? []) {
+        map.set(r7.airlineId, {
+          weekIndex: 0,
+          completedOdTrips: r7.boardedPassengers ?? '0',
+          marketShareBps: r7.marketShareBps,
+          marketShareByOdBps: map.get(r7.airlineId)?.marketShareByOdBps ?? {},
+          flightsCompleted: r7.departures,
+          serviceTraffic: r7.serviceTraffic ?? [],
+        });
+      }
+    }
     return map;
-  }, [reportsQuery.data?.rivalPublicReports]);
+  }, [isRealtime, reportsData?.rivalPublicReports, reportsData?.rivalRolling7d]);
 
   const ownPartnerships = useMemo(
     () =>
@@ -147,7 +165,10 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
     setLastError(null);
     setNotice(null);
     batchSeqRef.current += 1;
-    const suffix = `${String(world.stateVersion)}-${String(batchSeqRef.current)}`;
+    const expectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
+    const suffix = `${String(expectedVersion)}-${String(batchSeqRef.current)}`;
     try {
       const receipt = await submitMutation.mutateAsync({
         id: asBatchId(`batch-partner-${tag}-${suffix}`),
@@ -156,16 +177,18 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
             id: asCommandId(`cmd-partner-${tag}-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command,
           },
         ],
       });
       setNotice(
-        t('rivals.offerQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`batchStatus.${receipt.status}`),
-        }),
+        isRealtime
+          ? t('realtime.rivals.partnershipAppliedImmediateNotice')
+          : t('rivals.offerQueuedNotice', {
+              batchId: receipt.batchId,
+              status: t(`batchStatus.${receipt.status}`),
+            }),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {

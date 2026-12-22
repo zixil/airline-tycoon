@@ -9,6 +9,8 @@ export type PerfOp =
   | 'world.create'
   | 'world.load'
   | 'world.advance'
+  | 'world.realtimeTickBatch'
+  | 'world.realtimeCheckpoint'
   | 'http.slow';
 
 export interface MemorySnapshotMb {

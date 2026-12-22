@@ -5,8 +5,10 @@ import {
   asCommandId,
   asRevisionId,
   computeConfiguredCabinStats,
+  asRotationId,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveWorldClockMode,
   type AircraftCabinConfig,
   type AircraftTypeFixture,
   type AirportId,
@@ -14,6 +16,7 @@ import {
   type OwnAircraftView,
   type PlannedAircraftView,
   type PublicAirportView,
+  type SubmitCommandBatchResponse,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { useQueryClient } from '@tanstack/react-query';
@@ -50,11 +53,24 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import { checkBaseAirportAircraftCompatibility } from './aircraftPhysicsUi.js';
 import {
   compilePendingAircraftBatchAmendment,
   computeEligibleBaseIdsForPlan,
 } from './pendingPlanCompiler.js';
+import {
+  buildCancelPendingTransitionBatch,
+  buildRecallAircraftToBaseBatch,
+  describePendingTailTransition,
+  describePostLandingStagingNotice,
+  describeTailOperationalState,
+  estimatePendingTransitionActivationMinute,
+  formatSimMinuteWeekdayTime,
+  isMandatoryOutstationFerryTransition,
+  resolveLiveExpectedVersion,
+  type TailLiveStateLike,
+} from './realtimeTailHelpers.js';
 import {
   computeAircraftScheduledUtilization,
   estimateBlockMinutes,
@@ -92,6 +108,10 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
   const startMapPick = useAppStore((s) => s.startMapPick);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const liveCashCents = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId && s.playerHud ? s.playerHud.cashCents : null,
+  );
 
   const ownedBaseIds = useMemo(
     () =>
@@ -110,7 +130,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const planProjectionQuery = usePlanProjectionQuery(
-    world.worldId,
+    isRealtime ? null : world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
@@ -146,6 +166,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
     worldId: world.worldId,
     playerAirlineId: world.playerAirlineId,
     stateVersion: world.stateVersion,
+    isRealtime,
     mutateAsync: submitMutation.mutateAsync,
     t,
   });
@@ -155,11 +176,13 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
       worldId: world.worldId,
       playerAirlineId: world.playerAirlineId,
       stateVersion: world.stateVersion,
+      isRealtime,
       mutateAsync: submitMutation.mutateAsync,
       t,
     };
   }, [
     effectiveDeliveryBaseId,
+    isRealtime,
     submitMutation.mutateAsync,
     t,
     world.playerAirlineId,
@@ -172,7 +195,10 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
       const ctx = buyContextRef.current;
       setLastError(null);
       setNotice(null);
-      const suffix = createFleetSuffix(ctx.stateVersion);
+      const expectedVersion = ctx.isRealtime
+        ? resolveLiveExpectedVersion(ctx.worldId, ctx.stateVersion)
+        : ctx.stateVersion;
+      const suffix = createFleetSuffix(expectedVersion);
       void (async () => {
         try {
           const receipt = await ctx.mutateAsync({
@@ -182,7 +208,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
                 id: asCommandId(`cmd-buy-${suffix}`),
                 worldId: ctx.worldId,
                 airlineId: ctx.playerAirlineId,
-                expectedVersion: ctx.stateVersion,
+                expectedVersion,
                 command: {
                   kind: 'BuyAircraft',
                   ref: `buy-${suffix}`,
@@ -193,10 +219,14 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
             ],
           });
           setNotice(
-            ctx.t('common:fleet.batchQueuedNotice', {
-              batchId: receipt.batchId,
-              status: ctx.t(`common:batchStatus.${receipt.status}`),
-            }),
+            ctx.isRealtime
+              ? ctx.t('common:realtime.fleet.boughtImmediateNotice', {
+                  model: acType.name,
+                })
+              : ctx.t('common:fleet.batchQueuedNotice', {
+                  batchId: receipt.batchId,
+                  status: ctx.t(`common:batchStatus.${receipt.status}`),
+                }),
           );
         } catch (err) {
           if (err instanceof ApiClientError) {
@@ -234,7 +264,9 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   }, []);
 
   const availableCashCents = parseDecimalBigInt(
-    planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents,
+    isRealtime
+      ? (liveCashCents ?? world.player.cashCents)
+      : (planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents),
   );
 
   const deliveryEligibilityResults = useMemo<{
@@ -733,6 +765,7 @@ interface OwnedFleetWorkspaceProps {
 
 function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWorkspaceProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const { t: tCommon } = useTranslation('common');
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
   const setLastError = useAppStore((s) => s.setLastError);
@@ -740,6 +773,18 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
   const startMapPick = useAppStore((s) => s.startMapPick);
   const suspendedForMapPick = useAppStore((s) => s.suspendedForMapPick);
+  const timeFormat = useAppStore((s) => s.timeFormat);
+  const tzMode = useAppStore((s) => s.timetableTimezoneMode);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const liveTailStateById = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
+  );
+  const liveOwnInFlightByTailId = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.ownInFlightByTailId : null,
+  );
+  const liveCashCents = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId && s.playerHud ? s.playerHud.cashCents : null,
+  );
 
   const ownedBaseIds = useMemo(
     () =>
@@ -770,7 +815,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
-    world.worldId,
+    isRealtime ? null : world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
@@ -845,12 +890,51 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const effectiveBaseFilter =
     baseFilter === 'ALL' || deliveryEligibleSet.has(baseFilter) ? baseFilter : 'ALL';
 
-  const nextIdSuffix = () => createFleetSuffix(world.stateVersion);
+  const resolveExpectedVersion = () =>
+    isRealtime ? resolveLiveExpectedVersion(world.worldId, world.stateVersion) : world.stateVersion;
+  const nextIdSuffix = () => createFleetSuffix(resolveExpectedVersion());
+
+  const formatReceiptNotice = (
+    receipt: SubmitCommandBatchResponse,
+    ac: OwnAircraftView,
+    immediateText: string,
+    iataLookup: ReadonlyMap<string, string>,
+  ): string => {
+    if (!isRealtime) {
+      return t('common:fleet.batchQueuedNotice', {
+        batchId: receipt.batchId,
+        status: t(`common:batchStatus.${receipt.status}`),
+      });
+    }
+    const staged = receipt.stagedTransitions?.[0];
+    if (staged) {
+      const desc = describePendingTailTransition(
+        tCommon,
+        staged.transition,
+        {
+          aircraftId: ac.id,
+          maintenanceBaseId: ac.maintenanceBaseId,
+          currentAirportId: ac.currentAirportId,
+          groundOccupancyUntilMinute: ac.groundOccupancyUntilMinute,
+          operationalState: ac.operationalState,
+          pendingTransition: staged.transition,
+          inFlightOccurrence: ac.inFlightOccurrence,
+        },
+        iataLookup,
+      );
+      return t('common:realtime.fleet.transitionStagedNotice', {
+        aircraftId: ac.id,
+        summary: desc.badgeLabel,
+      });
+    }
+    return immediateText;
+  };
 
   const handleSellAircraft = async (ac: OwnAircraftView) => {
     setLastError(null);
     setNotice(null);
-    const suffix = nextIdSuffix();
+    const expectedVersion = resolveExpectedVersion();
+    const suffix = createFleetSuffix(expectedVersion);
     try {
       const receipt = await submitMutation.mutateAsync({
         id: asBatchId(`batch-sell-${suffix}`),
@@ -859,7 +943,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
             id: asCommandId(`cmd-sell-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command: {
               kind: 'SellAircraft',
               aircraftId: asAircraftId(ac.id),
@@ -868,10 +952,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
         ],
       });
       setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
+        formatReceiptNotice(
+          receipt,
+          ac,
+          t('common:realtime.fleet.soldImmediateNotice', { aircraftId: ac.id }),
+          iataByAirportId,
+        ),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -885,7 +971,8 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const handleRetireAircraft = async (ac: OwnAircraftView) => {
     setLastError(null);
     setNotice(null);
-    const suffix = nextIdSuffix();
+    const expectedVersion = resolveExpectedVersion();
+    const suffix = createFleetSuffix(expectedVersion);
     const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
     const effectiveMinute = Math.max(
       nextBoundary,
@@ -899,7 +986,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
             id: asCommandId(`cmd-retire-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command: {
               kind: 'RetireAircraft',
               aircraftId: asAircraftId(ac.id),
@@ -927,7 +1014,8 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     setLastError(null);
     setNotice(null);
     setCabinServerError(null);
-    const suffix = nextIdSuffix();
+    const expectedVersion = resolveExpectedVersion();
+    const suffix = createFleetSuffix(expectedVersion);
     try {
       const receipt = await submitMutation.mutateAsync({
         id: asBatchId(`batch-cabin-${suffix}`),
@@ -936,7 +1024,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
             id: asCommandId(`cmd-cabin-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command: {
               kind: 'ReconfigureAircraftCabin',
               aircraft: { aircraftId: asAircraftId(ac.id) },
@@ -947,10 +1035,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
       });
       setConfiguringAircraftId(null);
       setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
+        formatReceiptNotice(
+          receipt,
+          ac,
+          t('common:realtime.fleet.cabinAppliedImmediateNotice', { aircraftId: ac.id }),
+          iataByAirportId,
+        ),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -1104,12 +1194,14 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const handleUnassignSchedule = async (ac: OwnAircraftView) => {
     setLastError(null);
     setNotice(null);
-    const suffix = nextIdSuffix();
-    const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
-    const effectiveMinute = Math.max(
-      nextBoundary,
-      ac.earliestUnfrozenTransitionMinute ?? nextBoundary,
-    );
+    const expectedVersion = resolveExpectedVersion();
+    const suffix = createFleetSuffix(expectedVersion);
+    const nextBoundary = isRealtime
+      ? world.simMinute
+      : (fleetQuery.data?.nextBoundaryMinute ?? world.simMinute);
+    const effectiveMinute = isRealtime
+      ? world.simMinute
+      : Math.max(nextBoundary, ac.earliestUnfrozenTransitionMinute ?? nextBoundary);
     try {
       const receipt = await submitMutation.mutateAsync({
         id: asBatchId(`batch-unassign-${suffix}`),
@@ -1118,7 +1210,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
             id: asCommandId(`cmd-unassign-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command: {
               kind: 'SetAircraftSchedule',
               aircraft: { aircraftId: asAircraftId(ac.id) },
@@ -1132,10 +1224,12 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
         ],
       });
       setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
-        }),
+        formatReceiptNotice(
+          receipt,
+          ac,
+          t('common:realtime.fleet.unassignedImmediateNotice', { aircraftId: ac.id }),
+          iataByAirportId,
+        ),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -1153,15 +1247,18 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   ) => {
     setLastError(null);
     setNotice(null);
-    const suffix = nextIdSuffix();
-    const nextBoundary = fleetQuery.data?.nextBoundaryMinute ?? world.simMinute;
+    const expectedVersion = resolveExpectedVersion();
+    const suffix = createFleetSuffix(expectedVersion);
+    const nextBoundary = isRealtime
+      ? world.simMinute
+      : (fleetQuery.data?.nextBoundaryMinute ?? world.simMinute);
     const commands: CommandEnvelope[] = [];
     if (clearScheduleFirst) {
       commands.push({
         id: asCommandId(`cmd-clear-${suffix}`),
         worldId: world.worldId,
         airlineId: world.playerAirlineId,
-        expectedVersion: world.stateVersion,
+        expectedVersion,
         command: {
           kind: 'SetAircraftSchedule',
           aircraft: { aircraftId: asAircraftId(ac.id) },
@@ -1177,7 +1274,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
       id: asCommandId(`cmd-rebase-${suffix}`),
       worldId: world.worldId,
       airlineId: world.playerAirlineId,
-      expectedVersion: world.stateVersion,
+      expectedVersion,
       command: {
         kind: 'RebaseAircraft',
         aircraftId: asAircraftId(ac.id),
@@ -1189,10 +1286,75 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
         id: asBatchId(`batch-rebase-${suffix}`),
         commands,
       });
+      const targetCode = iataByAirportId.get(targetBaseId) ?? targetBaseId;
       setNotice(
-        t('common:fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`common:batchStatus.${receipt.status}`),
+        formatReceiptNotice(
+          receipt,
+          ac,
+          t('common:realtime.fleet.rebasedImmediateNotice', {
+            aircraftId: ac.id,
+            base: targetCode,
+          }),
+          iataByAirportId,
+        ),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const handleRecallToBase = async (ac: OwnAircraftView) => {
+    setLastError(null);
+    setNotice(null);
+    const expectedVersion = resolveExpectedVersion();
+    try {
+      const batch = buildRecallAircraftToBaseBatch({
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion,
+        aircraftId: asAircraftId(ac.id),
+      });
+      const receipt = await submitMutation.mutateAsync(batch);
+      const baseCode = iataByAirportId.get(ac.maintenanceBaseId) ?? ac.maintenanceBaseId;
+      setNotice(
+        formatReceiptNotice(
+          receipt,
+          ac,
+          t('common:realtime.fleet.recalledNotice', {
+            aircraftId: ac.id,
+            base: baseCode,
+          }),
+          iataByAirportId,
+        ),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setLastError(err.toEnvelopeError());
+      } else {
+        setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+      }
+    }
+  };
+
+  const handleCancelPendingTransition = async (ac: OwnAircraftView) => {
+    setLastError(null);
+    setNotice(null);
+    const expectedVersion = resolveExpectedVersion();
+    try {
+      const batch = buildCancelPendingTransitionBatch({
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion,
+        aircraftId: asAircraftId(ac.id),
+      });
+      await submitMutation.mutateAsync(batch);
+      setNotice(
+        t('common:realtime.fleet.transitionCanceledNotice', {
+          aircraftId: ac.id,
         }),
       );
     } catch (err) {
@@ -1215,7 +1377,47 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     }
     return map;
   }, [aircraftTypes]);
-  const ownedFleet = useMemo(() => fleetQuery.data?.fleet ?? [], [fleetQuery.data?.fleet]);
+  const ownedFleet = useMemo(() => {
+    const raw = fleetQuery.data?.fleet ?? [];
+    if (!isRealtime || !liveTailStateById || liveTailStateById.size === 0) {
+      return raw;
+    }
+    return raw.map((ac) => {
+      const live = liveTailStateById.get(ac.id);
+      if (!live) return ac;
+      const liveFl = liveOwnInFlightByTailId?.get(ac.id);
+      const mergedInFlight =
+        live.inFlightOccurrenceId === null
+          ? null
+          : liveFl
+            ? {
+                id: liveFl.occurrenceId,
+                rotationId: asRotationId('ROT_LIVE'),
+                serviceId: liveFl.serviceId,
+                operatingAirlineId: ac.ownerAirlineId,
+                originId: liveFl.originId,
+                destinationId: liveFl.destinationId,
+                departureMinute: liveFl.departureMinute,
+                arrivalMinute: liveFl.arrivalMinute,
+                capacity: liveFl.capacity,
+                ...(liveFl.boardedPassengers !== undefined
+                  ? { reservedSeats: liveFl.boardedPassengers }
+                  : {}),
+                ...(liveFl.isFerry !== undefined ? { isFerry: liveFl.isFerry } : {}),
+              }
+            : (ac.inFlightOccurrence ?? null);
+      return {
+        ...ac,
+        maintenanceBaseId: live.maintenanceBaseId,
+        currentAirportId: live.currentAirportId,
+        groundOccupancyUntilMinute: live.groundOccupancyUntilMinute,
+        operationalState: live.operationalState,
+        pendingTransition: live.pendingTransition,
+        inFlightOccurrence: mergedInFlight,
+        inFlightOccurrenceId: live.inFlightOccurrenceId,
+      };
+    });
+  }, [fleetQuery.data?.fleet, isRealtime, liveOwnInFlightByTailId, liveTailStateById]);
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
 
   const airportById = useMemo(() => {
@@ -1225,6 +1427,22 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     }
     return map;
   }, [airports]);
+
+  const iataByAirportId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ap of airports) {
+      map.set(ap.id, ap.iataCode);
+    }
+    return map;
+  }, [airports]);
+
+  const homeBaseAirport = airportById.get(world.player.homeAirportId);
+  const displayUtcOffset =
+    tzMode === 'base_local' ? (homeBaseAirport?.utcOffsetMinutes ?? 0) : 0;
+  const displayTzLabel =
+    tzMode === 'base_local'
+      ? (homeBaseAirport?.iataCode ?? world.player.homeAirportId)
+      : 'UTC';
 
   const ownServiceById = useMemo(() => {
     const map = new Map<string, { readonly originId: string; readonly destinationId: string }>();
@@ -1798,7 +2016,11 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                   <th className="py-2 pr-3">{t('common:fleet.colUtilization')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colAge')}</th>
                   <th className="py-2 pr-3">{t('common:fleet.colLifecycle')}</th>
-                  <th className="py-2 pr-3">{t('common:fleet.colSafeTransition')}</th>
+                  <th className="py-2 pr-3">
+                    {isRealtime
+                      ? t('common:realtime.fleet.colLiveStatusAndTransitions')
+                      : t('common:fleet.colSafeTransition')}
+                  </th>
                   <th className="py-2">{t('common:fleet.colOwnedActions')}</th>
                 </tr>
               </thead>
@@ -1828,9 +2050,53 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                     hasFrozenOrBookedOcc,
                     canClearAtBoundary,
                   } = opEligibility;
+                  const tailLiveLike: TailLiveStateLike = {
+                    aircraftId: ac.id,
+                    maintenanceBaseId: ac.maintenanceBaseId,
+                    currentAirportId: ac.currentAirportId,
+                    groundOccupancyUntilMinute: ac.groundOccupancyUntilMinute,
+                    operationalState: ac.operationalState,
+                    pendingTransition: ac.pendingTransition,
+                    inFlightOccurrence: ac.inFlightOccurrence,
+                  };
+                  const opDesc = describeTailOperationalState(
+                    tCommon,
+                    tailLiveLike,
+                    iataByAirportId,
+                    world.simMinute,
+                  );
+                  const ptDesc = ac.pendingTransition
+                    ? describePendingTailTransition(
+                        tCommon,
+                        ac.pendingTransition,
+                        tailLiveLike,
+                        iataByAirportId,
+                      )
+                    : null;
+                  const ptEta = ac.pendingTransition
+                    ? estimatePendingTransitionActivationMinute(
+                        tailLiveLike,
+                        acType?.turnaroundMinutes ?? 45,
+                      )
+                    : null;
+                  const hasActiveCommercialRotations = Boolean(
+                    ac.activeRevision && ac.activeRevision.rotations.length > 0,
+                  );
+                  const mandatoryFerry = isMandatoryOutstationFerryTransition(
+                    tailLiveLike,
+                    hasActiveCommercialRotations,
+                  );
+                  const hasStagedNonEmptySchedule =
+                    ac.pendingTransition?.action.kind === 'set_schedule' &&
+                    ac.pendingTransition.action.rotations.length > 0;
+                  const canShowUnassign = hasAssignedRotations || (isRealtime && hasStagedNonEmptySchedule);
                   const blockMap = computeBlockMapForType(acType);
+                  const effectiveRotationsForUtil =
+                    isRealtime && ac.pendingTransition?.action.kind === 'set_schedule'
+                      ? ac.pendingTransition.action.rotations
+                      : (ac.activeRevision?.rotations ?? []);
                   const scheduledUtil = computeAircraftScheduledUtilization({
-                    rotations: ac.activeRevision?.rotations ?? [],
+                    rotations: effectiveRotationsForUtil,
                     blockMinutesByServiceId: blockMap,
                     fallbackBlockMinutes: 90,
                     minTurnaroundMinutes: acType?.turnaroundMinutes ?? 45,
@@ -1904,20 +2170,24 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                     rebaseDisabledReason = t('common:fleet.rebaseDisabledPending');
                   } else if (ac.lifecycle !== 'active') {
                     rebaseDisabledReason = t('common:fleet.rebaseDisabledRetiring');
-                  } else if (hasAirborne) {
-                    rebaseDisabledReason = t('common:fleet.rebaseDisabledAirborne');
                   } else if (compatibleRebaseAirports.length === 0) {
                     rebaseDisabledReason = t('common:fleet.rebaseDisabledNoCompatibleBase');
-                  } else if (hasAssignedRotations && !canClearAtBoundary) {
-                    rebaseDisabledReason = t('common:fleet.rebaseDisabledCommitments');
-                  } else if (!hasAssignedRotations && (hasGroundBlock || hasFrozenOrBookedOcc)) {
-                    rebaseDisabledReason = t('common:fleet.rebaseDisabledCommitments');
+                  } else if (!isRealtime) {
+                    if (hasAirborne) {
+                      rebaseDisabledReason = t('common:fleet.rebaseDisabledAirborne');
+                    } else if (hasAssignedRotations && !canClearAtBoundary) {
+                      rebaseDisabledReason = t('common:fleet.rebaseDisabledCommitments');
+                    } else if (!hasAssignedRotations && (hasGroundBlock || hasFrozenOrBookedOcc)) {
+                      rebaseDisabledReason = t('common:fleet.rebaseDisabledCommitments');
+                    }
                   }
                   const canSubmitRebase =
                     rebaseDisabledReason === null &&
                     effectiveRebaseTargetId.length > 0 &&
                     !submitMutation.isPending;
-                  const needsClearBeforeRebase = hasAssignedRotations && canClearAtBoundary;
+                  const needsClearBeforeRebase = isRealtime
+                    ? opDesc.opState === 'idle_at_base' && hasAssignedRotations
+                    : hasAssignedRotations && canClearAtBoundary;
 
                   return (
                     <tr key={ac.id} data-testid={`owned-aircraft-row-${ac.id}`}>
@@ -2076,9 +2346,51 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                         )}
                       </td>
                       <td className="py-2 pr-3 font-mono text-[var(--text-secondary)] tabular-nums">
-                        {ac.earliestUnfrozenTransitionMinute !== null
-                          ? String(ac.earliestUnfrozenTransitionMinute)
-                          : '—'}
+                        {isRealtime ? (
+                          <div className="space-y-1 font-sans">
+                            <div data-testid={`tail-op-state-${ac.id}`}>
+                              <StatusBadge tone={opDesc.tone} label={opDesc.label} />
+                            </div>
+                            {ptDesc && (
+                              <div
+                                data-testid={`tail-pending-transition-${ac.id}`}
+                                className="rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/14 px-2 py-1 text-[11px] text-[#FDE68A]"
+                              >
+                                <div className="font-semibold">{ptDesc.actionSummary}</div>
+                                <div className="text-[10px] text-[#EDD49F]">
+                                  {ptDesc.triggerLabel}
+                                  {ptEta
+                                    ? ` · ${
+                                        ptEta.exact
+                                          ? tCommon('realtime.transitions.etaExact', {
+                                              time: formatSimMinuteWeekdayTime(
+                                                tCommon,
+                                                ptEta.minute,
+                                                displayUtcOffset,
+                                                timeFormat,
+                                                displayTzLabel,
+                                              ),
+                                            })
+                                          : tCommon('realtime.transitions.etaAfterLanding', {
+                                              time: formatSimMinuteWeekdayTime(
+                                                tCommon,
+                                                ptEta.minute,
+                                                displayUtcOffset,
+                                                timeFormat,
+                                                displayTzLabel,
+                                              ),
+                                            })
+                                      }`
+                                    : ''}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ) : ac.earliestUnfrozenTransitionMinute !== null ? (
+                          String(ac.earliestUnfrozenTransitionMinute)
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="py-2">
                         <div className="flex flex-wrap gap-1.5">
@@ -2107,7 +2419,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                           </button>
                           {ac.lifecycle === 'active' && (
                             <>
-                              {hasAssignedRotations && (
+                              {canShowUnassign && (
                                 <button
                                   type="button"
                                   data-testid={`unassign-schedule-${ac.id}`}
@@ -2120,31 +2432,80 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                                   {t('common:fleet.unassignScheduleAction')}
                                 </button>
                               )}
+                              {isRealtime && opDesc.opState !== 'idle_at_base' && (
+                                <button
+                                  type="button"
+                                  data-testid={`recall-to-base-btn-${ac.id}`}
+                                  disabled={submitMutation.isPending}
+                                  onClick={() => {
+                                    void handleRecallToBase(ac);
+                                  }}
+                                  className="rounded-[4px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 text-xs font-medium text-[var(--accent)] hover:brightness-110 disabled:opacity-50"
+                                >
+                                  {t('common:realtime.transitions.recallToBaseAction')}
+                                </button>
+                              )}
+                              {isRealtime && ac.pendingTransition != null && (
+                                <button
+                                  type="button"
+                                  data-testid={`cancel-transition-btn-${ac.id}`}
+                                  disabled={submitMutation.isPending || mandatoryFerry}
+                                  title={
+                                    mandatoryFerry
+                                      ? t('common:realtime.transitions.mandatoryFerryCannotCancelHint')
+                                      : undefined
+                                  }
+                                  onClick={() => {
+                                    void handleCancelPendingTransition(ac);
+                                  }}
+                                  className="rounded-[4px] border border-[#DF7474]/55 bg-[#DF7474]/14 px-2 py-1 text-xs font-medium text-[#F4B6B6] hover:bg-[#DF7474]/24 disabled:cursor-not-allowed disabled:opacity-45"
+                                >
+                                  {t('common:realtime.transitions.cancelTransitionAction')}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 data-testid={`sell-aircraft-${ac.id}`}
+                                disabled={submitMutation.isPending}
                                 onClick={() => {
                                   void handleSellAircraft(ac);
                                 }}
-                                className="rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/12 px-2 py-1 text-xs text-[#EDD49F] hover:bg-[var(--status-warning)]/20"
+                                className="rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/12 px-2 py-1 text-xs text-[#EDD49F] hover:bg-[var(--status-warning)]/20 disabled:opacity-50"
                               >
                                 {t('common:fleet.sellAction')}
                               </button>
-                              <button
-                                type="button"
-                                data-testid={`retire-aircraft-${ac.id}`}
-                                onClick={() => {
-                                  void handleRetireAircraft(ac);
-                                }}
-                                className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-2 py-1 text-xs text-[#F4B6B6] hover:bg-[var(--status-negative)]/22"
-                              >
-                                {t('common:fleet.retireAction')}
-                              </button>
+                              {!isRealtime && (
+                                <button
+                                  type="button"
+                                  data-testid={`retire-aircraft-${ac.id}`}
+                                  onClick={() => {
+                                    void handleRetireAircraft(ac);
+                                  }}
+                                  className="rounded-[4px] border border-[var(--status-negative)]/55 bg-[var(--status-negative)]/12 px-2 py-1 text-xs text-[#F4B6B6] hover:bg-[var(--status-negative)]/22"
+                                >
+                                  {t('common:fleet.retireAction')}
+                                </button>
+                              )}
                             </>
                           )}
                         </div>
-                        {(opEligibility.sellBlocker !== null ||
-                          (realType && opEligibility.reconfigureBlocker !== null)) && (
+                        {isRealtime && ac.lifecycle === 'active' && opDesc.opState !== 'idle_at_base' && (
+                          <div
+                            data-testid={`fleet-realtime-staging-hint-${ac.id}`}
+                            className="mt-1 text-[11px] text-[#FDE68A]"
+                          >
+                            ▲{' '}
+                            {describePostLandingStagingNotice(
+                              tCommon,
+                              tailLiveLike,
+                              iataByAirportId,
+                              'base_return',
+                            )}
+                          </div>
+                        )}
+                        {!isRealtime &&
+                          (opEligibility.sellBlocker !== null ||
+                            (realType && opEligibility.reconfigureBlocker !== null)) && (
                           <div
                             data-testid={`fleet-eligibility-hints-${ac.id}`}
                             className="mt-1 space-y-0.5 text-[11px] text-[#EDD49F]"
@@ -2286,11 +2647,48 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
           aircraft={configuringAircraft}
           aircraftType={configuringAircraftType}
           availableCashCents={
-            planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents
+            isRealtime
+              ? (liveCashCents ?? world.player.cashCents)
+              : (planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents)
           }
-          nextBoundaryMinute={fleetQuery.data?.nextBoundaryMinute ?? world.simMinute}
+          nextBoundaryMinute={
+            isRealtime
+              ? world.simMinute
+              : (fleetQuery.data?.nextBoundaryMinute ?? world.simMinute)
+          }
           locale={locale}
           isSubmitting={submitMutation.isPending}
+          clockMode={isRealtime ? 'realtime' : 'weekly'}
+          tailOperationalState={
+            describeTailOperationalState(
+              tCommon,
+              {
+                aircraftId: configuringAircraft.id,
+                maintenanceBaseId: configuringAircraft.maintenanceBaseId,
+                currentAirportId: configuringAircraft.currentAirportId,
+                groundOccupancyUntilMinute: configuringAircraft.groundOccupancyUntilMinute,
+                operationalState: configuringAircraft.operationalState,
+                pendingTransition: configuringAircraft.pendingTransition,
+                inFlightOccurrence: configuringAircraft.inFlightOccurrence,
+              },
+              iataByAirportId,
+              world.simMinute,
+            ).opState
+          }
+          stagingNotice={describePostLandingStagingNotice(
+            tCommon,
+            {
+              aircraftId: configuringAircraft.id,
+              maintenanceBaseId: configuringAircraft.maintenanceBaseId,
+              currentAirportId: configuringAircraft.currentAirportId,
+              groundOccupancyUntilMinute: configuringAircraft.groundOccupancyUntilMinute,
+              operationalState: configuringAircraft.operationalState,
+              pendingTransition: configuringAircraft.pendingTransition,
+              inFlightOccurrence: configuringAircraft.inFlightOccurrence,
+            },
+            iataByAirportId,
+            'base_return',
+          )}
           serverError={cabinServerError}
           suspendedForMapPick={suspendedForMapPick}
           onClose={() => {

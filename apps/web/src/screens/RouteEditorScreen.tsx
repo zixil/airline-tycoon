@@ -6,6 +6,7 @@ import {
   asServiceId,
   asThroughServiceId,
   compareCodepoint,
+  floorMod,
   requiresWeeklyBaseMaintenanceWindow,
   resolveWorldClockMode,
   type AircraftTypeFixture,
@@ -44,6 +45,17 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
+import {
+  buildCancelPendingTransitionBatch,
+  buildRecallAircraftToBaseBatch,
+  describePendingTailTransition,
+  describePostLandingStagingNotice,
+  describeTailOperationalState,
+  isMandatoryOutstationFerryTransition,
+  resolveLiveExpectedVersion,
+  type TailLiveStateLike,
+} from './realtimeTailHelpers.js';
 import {
   buildEffectiveTailSnapshots,
   buildFlightLineCycleRotationId,
@@ -142,6 +154,7 @@ export function RouteEditorScreen({
   onOpenQueuedPlans,
 }: RouteEditorScreenProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const { t: tCommon } = useTranslation('common');
   const selectedScheduleTailKey = useAppStore((s) => s.selectedScheduleTailKey);
   const setSelectedScheduleTailKey = useAppStore((s) => s.setSelectedScheduleTailKey);
   const timetableTimezoneMode = useAppStore((s) => s.timetableTimezoneMode);
@@ -152,13 +165,28 @@ export function RouteEditorScreen({
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const markRouteEditorSubmitted = useAppStore((s) => s.markRouteEditorSubmitted);
   const setLastError = useAppStore((s) => s.setLastError);
+  const worldClockMode = resolveWorldClockMode(world.settings);
+  const isRealtime = worldClockMode === 'realtime';
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
+
+  const liveTailStateById = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
+  );
+  const liveOwnInFlightByTailId = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.ownInFlightByTailId : null,
+  );
+  const ganttBucketMinute = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId
+      ? Math.floor(s.anchorSimMinute / 5) * 5
+      : world.simMinute,
+  );
 
   const queryClient = useQueryClient();
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
-    world.worldId,
+    isRealtime ? null : world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
@@ -207,6 +235,12 @@ export function RouteEditorScreen({
     return map;
   }, [airportsQuery.data?.airports]);
 
+  const iataByAirportId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ap of airportsQuery.data?.airports ?? []) map.set(ap.id, ap.iataCode);
+    return map;
+  }, [airportsQuery.data?.airports]);
+
   const aircraftTypeById = useMemo(() => {
     const map = new Map<string, AircraftTypeFixture>();
     for (const at of fleetQuery.data?.aircraftTypes ?? []) map.set(at.id, at);
@@ -221,12 +255,11 @@ export function RouteEditorScreen({
     () => planProjectionQuery.data?.plannedFleet ?? [],
     [planProjectionQuery.data?.plannedFleet],
   );
-  const nextBoundaryMinute =
-    planProjectionQuery.data?.nextBoundaryMinute ??
-    fleetQuery.data?.nextBoundaryMinute ??
-    Math.ceil(world.simMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK;
-  const worldClockMode = resolveWorldClockMode(world.settings);
-  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
+  const nextBoundaryMinute = isRealtime
+    ? world.simMinute
+    : (planProjectionQuery.data?.nextBoundaryMinute ??
+      fleetQuery.data?.nextBoundaryMinute ??
+      Math.ceil(world.simMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK);
 
   const effectiveServicesBundle = useMemo(
     () =>
@@ -258,8 +291,17 @@ export function RouteEditorScreen({
         aircraftTypesById: aircraftTypeById,
         pendingRotationsByAircraftId: extractPendingRotationsByAircraftId(pendingPlans),
         pendingBaseByAircraftId: extractPendingBaseByAircraftId(pendingPlans),
+        ...(liveTailStateById ? { liveTailStateById } : {}),
+        ...(liveOwnInFlightByTailId ? { liveOwnInFlightByTailId } : {}),
       }),
-    [aircraftTypeById, fleetQuery.data?.fleet, pendingPlans, plannedFleet],
+    [
+      aircraftTypeById,
+      fleetQuery.data?.fleet,
+      liveOwnInFlightByTailId,
+      liveTailStateById,
+      pendingPlans,
+      plannedFleet,
+    ],
   );
 
   // Overlay any local unsaved tail rotation edits onto `baseTails`
@@ -287,8 +329,11 @@ export function RouteEditorScreen({
     useAppStore.setState({ routeEditorDirty: hasAnyDraftChanges });
   }, [hasAnyDraftChanges]);
 
-  // Clear local drafts whenever world version or queue revision changes after commit (render-phase sync)
-  const worldSyncKey = `${world.worldId}:${String(world.stateVersion)}:${String(world.planQueueRevision ?? 0)}`;
+  // Clear local drafts whenever world version or queue revision changes after commit in weekly mode;
+  // in realtime mode, preserve unsaved local drafts across background tick refetches (`handleApplyChanges` clears on save).
+  const worldSyncKey = isRealtime
+    ? world.worldId
+    : `${world.worldId}:${String(world.stateVersion)}:${String(world.planQueueRevision ?? 0)}`;
   const [prevWorldSyncKey, setPrevWorldSyncKey] = useState(worldSyncKey);
   if (prevWorldSyncKey !== worldSyncKey) {
     setPrevWorldSyncKey(worldSyncKey);
@@ -681,13 +726,14 @@ export function RouteEditorScreen({
 
   // Build atomic submission payload for the selected tail's schedule changes
   const buildSelectedTailPlan = useCallback(
-    (batchTag: string) => {
+    (batchTag: string, explicitExpectedVersion?: number) => {
       if (!selectedTail) return null;
       const baseTail = baseTails.find((tItem) => tItem.tailKey === selectedTail.tailKey);
       if (!baseTail || areRotationsEqual(baseTail.rotations, selectedTail.rotations)) return null;
 
+      const targetExpectedVersion = explicitExpectedVersion ?? world.stateVersion;
       const effectiveFromMinute =
-        selectedTail.kind === 'committed'
+        !isRealtime && selectedTail.kind === 'committed'
           ? Math.max(
               nextBoundaryMinute,
               selectedTail.earliestUnfrozenTransitionMinute ?? nextBoundaryMinute,
@@ -699,6 +745,14 @@ export function RouteEditorScreen({
     const externalRotations: RotationTemplate[] = [];
     for (const tail of workingTails) {
       allResultingRotations.push(...tail.rotations);
+      if (
+        isRealtime &&
+        tail.operationalState !== undefined &&
+        tail.operationalState !== 'idle_at_base' &&
+        tail.activeCommittedRotations
+      ) {
+        allResultingRotations.push(...tail.activeCommittedRotations);
+      }
       if (tail.tailKey !== selectedTail.tailKey) {
         externalRotations.push(...tail.rotations);
       }
@@ -750,7 +804,7 @@ export function RouteEditorScreen({
               id: asCommandId(`cmd-${batchTag}-thru-${String(tSeq)}`),
               worldId: world.worldId,
               airlineId: world.playerAirlineId,
-              expectedVersion: world.stateVersion,
+              expectedVersion: targetExpectedVersion,
               command: {
                 kind: 'UpsertThroughService',
                 throughServiceId: offer.throughServiceId,
@@ -783,7 +837,7 @@ export function RouteEditorScreen({
         id: asCommandId(`cmd-${batchTag}-cthru-${String(ctSeq)}`),
         worldId: world.worldId,
         airlineId: world.playerAirlineId,
-        expectedVersion: world.stateVersion,
+        expectedVersion: targetExpectedVersion,
         command: {
           kind: 'CancelThroughService',
           throughServiceId: asThroughServiceId(ts.id),
@@ -794,8 +848,9 @@ export function RouteEditorScreen({
     }
 
     // Check if this tail belongs to an existing pending plan (plannedFleet or pending committed schedule)
-    const parentPlan =
-      selectedTail.kind === 'planned' && selectedTail.plannedAircraft
+    const parentPlan = isRealtime
+      ? null
+      : selectedTail.kind === 'planned' && selectedTail.plannedAircraft
         ? pendingPlans.find((p) => p.batchId === selectedTail.plannedAircraft?.planId) ?? null
         : selectedTail.aircraftId
           ? (findPendingSchedulePlanForCommittedTail(selectedTail.aircraftId, pendingPlans)?.plan ??
@@ -878,7 +933,7 @@ export function RouteEditorScreen({
         id: asCommandId(`cmd-${batchTag}-sched`),
         worldId: world.worldId,
         airlineId: world.playerAirlineId,
-        expectedVersion: world.stateVersion,
+        expectedVersion: targetExpectedVersion,
         command: {
           kind: 'SetAircraftSchedule',
           aircraft: selectedTail.aircraftRef,
@@ -911,6 +966,7 @@ export function RouteEditorScreen({
     baseTails,
     effectiveServicesBundle.services,
     effectiveServicesBundle.throughServices,
+    isRealtime,
     nextBoundaryMinute,
     pendingPlans,
     selectedTail,
@@ -935,9 +991,10 @@ export function RouteEditorScreen({
   const visibleForecastData = compiledSelectedTailPlan ? forecastData : null;
   const projectionRevision = planProjectionQuery.data?.planQueueRevision;
   const isProjectionSynced =
-    !planProjectionQuery.isPending &&
-    !planProjectionQuery.isFetching &&
-    (projectionRevision === undefined || projectionRevision >= effectiveQueueRevision);
+    isRealtime ||
+    (!planProjectionQuery.isPending &&
+      !planProjectionQuery.isFetching &&
+      (projectionRevision === undefined || projectionRevision >= effectiveQueueRevision));
   const isForecastBlocked =
     isSubmitting ||
     hasInFlightCommandMutation ||
@@ -955,18 +1012,20 @@ export function RouteEditorScreen({
       if (controller.signal.aborted) {
         return;
       }
-      const expectedQueueRevision = getTrackedPlanQueueRevision(
-        queryClient,
-        world.worldId,
-        world.stateVersion,
-        effectiveQueueRevision,
-      );
+      const expectedQueueRevision = isRealtime
+        ? undefined
+        : getTrackedPlanQueueRevision(
+            queryClient,
+            world.worldId,
+            world.stateVersion,
+            effectiveQueueRevision,
+          );
       forecastMutation.mutate(
         {
           ...(compiledSelectedTailPlan.trailingBatch
             ? { batch: compiledSelectedTailPlan.trailingBatch }
             : {}),
-          ...(compiledSelectedTailPlan.amendPlan
+          ...(!isRealtime && compiledSelectedTailPlan.amendPlan
             ? {
                 amendBatches: [
                   {
@@ -976,7 +1035,7 @@ export function RouteEditorScreen({
                 ],
               }
             : {}),
-          expectedQueueRevision,
+          ...(expectedQueueRevision !== undefined ? { expectedQueueRevision } : {}),
           signal: controller.signal,
         },
         {
@@ -1005,20 +1064,24 @@ export function RouteEditorScreen({
   const handleApplyChanges = async () => {
     if (!compiledSelectedTailPlan || !selectedTail) return;
     abortLiveForecast();
+    const liveExpectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
     let currentQueueRevision = getTrackedPlanQueueRevision(
       queryClient,
       world.worldId,
       world.stateVersion,
       effectiveQueueRevision,
     );
-    const submitTag = `tail-${selectedTail.tailKey.replace(/[^A-Za-z0-9]/g, '').slice(-10)}-v${String(world.stateVersion)}-q${String(currentQueueRevision)}-${nextTailScheduleBatchNonce()}`;
-    const submitPlan = buildSelectedTailPlan(submitTag);
+    const submitTag = `tail-${selectedTail.tailKey.replace(/[^A-Za-z0-9]/g, '').slice(-10)}-v${String(liveExpectedVersion)}-q${String(currentQueueRevision)}-${nextTailScheduleBatchNonce()}`;
+    const submitPlan = buildSelectedTailPlan(submitTag, liveExpectedVersion);
     if (!submitPlan) return;
     setIsSubmitting(true);
     setSubmitError(null);
     let mutatedAny = false;
+    let stagedSummaryText: string | null = null;
     try {
-      if (submitPlan.amendPlan) {
+      if (!isRealtime && submitPlan.amendPlan) {
         const res = await amendBatch.mutateAsync({
           batchId: submitPlan.amendPlan.batchId,
           payload: {
@@ -1038,12 +1101,33 @@ export function RouteEditorScreen({
       if (submitPlan.trailingBatch) {
         const res = await submitBatch.mutateAsync({
           batch: submitPlan.trailingBatch,
-          expectedQueueRevision: currentQueueRevision,
+          ...(!isRealtime ? { expectedQueueRevision: currentQueueRevision } : {}),
           label: `${selectedTail.label} Schedule`,
           invalidateOnSuccess: false,
         });
         if (res.planQueueRevision !== undefined) {
           currentQueueRevision = res.planQueueRevision;
+        }
+        const staged = res.stagedTransitions?.[0];
+        if (isRealtime && staged && selectedTail.aircraftId) {
+          const desc = describePendingTailTransition(
+            tCommon,
+            staged.transition,
+            {
+              aircraftId: selectedTail.aircraftId,
+              maintenanceBaseId: selectedTail.baseId,
+              currentAirportId: selectedTail.currentAirportId ?? selectedTail.baseId,
+              groundOccupancyUntilMinute: selectedTail.groundOccupancyUntilMinute,
+              operationalState: selectedTail.operationalState,
+              pendingTransition: staged.transition,
+              inFlightOccurrence: selectedTail.inFlightOccurrence,
+            },
+            iataByAirportId,
+          );
+          stagedSummaryText = t('common:realtime.fleet.transitionStagedNotice', {
+            aircraftId: selectedTail.label,
+            summary: desc.badgeLabel,
+          });
         }
         mutatedAny = true;
       }
@@ -1052,11 +1136,82 @@ export function RouteEditorScreen({
       }
       setDraftRotationsByTailKey({});
       markRouteEditorSubmitted();
-      setNotice(t('common:flightLine.tailScheduleSavedNotice', { tail: selectedTail.label }));
+      setNotice(
+        stagedSummaryText ??
+          t('common:flightLine.tailScheduleSavedNotice', { tail: selectedTail.label }),
+      );
     } catch (err) {
       if (mutatedAny) {
         await invalidateWorldQueries(queryClient, world.worldId);
       }
+      if (err instanceof ApiClientError) {
+        const envErr = err.toEnvelopeError();
+        setLastError(envErr);
+        setSubmitError(translateApiError(t, envErr, locale));
+      } else {
+        setSubmitError(err instanceof Error ? err.message : t('errors:INTERNAL_ERROR'));
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRecallSelectedTail = async () => {
+    if (!selectedTail?.aircraftId) return;
+    setSubmitError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const expectedVersion = resolveLiveExpectedVersion(world.worldId, world.stateVersion);
+      const batch = buildRecallAircraftToBaseBatch({
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion,
+        aircraftId: selectedTail.aircraftId,
+      });
+      await submitBatch.mutateAsync({ batch });
+      setDraftRotationsByTailKey({});
+      const baseCode = iataByAirportId.get(selectedTail.baseId) ?? selectedTail.baseId;
+      setNotice(
+        t('common:realtime.fleet.recalledNotice', {
+          aircraftId: selectedTail.label,
+          base: baseCode,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        const envErr = err.toEnvelopeError();
+        setLastError(envErr);
+        setSubmitError(translateApiError(t, envErr, locale));
+      } else {
+        setSubmitError(err instanceof Error ? err.message : t('errors:INTERNAL_ERROR'));
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleCancelSelectedTailTransition = async () => {
+    if (!selectedTail?.aircraftId) return;
+    setSubmitError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const expectedVersion = resolveLiveExpectedVersion(world.worldId, world.stateVersion);
+      const batch = buildCancelPendingTransitionBatch({
+        worldId: world.worldId,
+        airlineId: world.playerAirlineId,
+        expectedVersion,
+        aircraftId: selectedTail.aircraftId,
+      });
+      await submitBatch.mutateAsync({ batch });
+      setDraftRotationsByTailKey({});
+      setNotice(
+        t('common:realtime.fleet.transitionCanceledNotice', {
+          aircraftId: selectedTail.label,
+        }),
+      );
+    } catch (err) {
       if (err instanceof ApiClientError) {
         const envErr = err.toEnvelopeError();
         setLastError(envErr);
@@ -1179,14 +1334,44 @@ export function RouteEditorScreen({
                     : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface-hover)]'
                 }`}
               >
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-mono font-bold text-[var(--text-primary)]">
                     {tail.label}
                   </span>
-                  {tail.kind === 'planned' && (
-                    <span className="rounded bg-[#0EA5E9]/20 px-1 py-0.5 text-[9px] font-semibold text-[#7DD3FC]">
-                      {t('common:flightLine.plannedTailBadge')}
-                    </span>
+                  {isRealtime && tail.kind === 'committed' && tail.aircraftId ? (
+                    (() => {
+                      const tabOp = describeTailOperationalState(
+                        tCommon,
+                        {
+                          aircraftId: tail.aircraftId,
+                          maintenanceBaseId: tail.baseId,
+                          currentAirportId: tail.currentAirportId ?? tail.baseId,
+                          groundOccupancyUntilMinute: tail.groundOccupancyUntilMinute,
+                          operationalState: tail.operationalState,
+                          pendingTransition: tail.pendingTransition,
+                          inFlightOccurrence: tail.inFlightOccurrence,
+                        },
+                        iataByAirportId,
+                        ganttBucketMinute,
+                      );
+                      return (
+                        <>
+                          <StatusBadge tone={tabOp.tone} label={tabOp.label} />
+                          {tail.pendingTransition && (
+                            <StatusBadge
+                              tone="warning"
+                              label={tCommon('realtime.transitions.hudPillLabel')}
+                            />
+                          )}
+                        </>
+                      );
+                    })()
+                  ) : (
+                    tail.kind === 'planned' && (
+                      <span className="rounded bg-[#0EA5E9]/20 px-1 py-0.5 text-[9px] font-semibold text-[#7DD3FC]">
+                        {t('common:flightLine.plannedTailBadge')}
+                      </span>
+                    )
                   )}
                 </div>
                 <div className="mt-0.5 text-[10px] text-[var(--text-secondary)]">
@@ -1201,37 +1386,135 @@ export function RouteEditorScreen({
 
       {selectedTail && tailGanttLayout && (
         <>
-          {/* P1-1.5b Cross-Boundary Airborne & Near-Term Freeze Horizon Banners */}
-          {selectedFleetAircraft?.inFlightOccurrence && (
-            <div
-              data-testid="schedule-airborne-banner"
-              className="rounded-xl border border-[#8B5CF6]/50 bg-[#8B5CF6]/12 px-3.5 py-2 text-xs text-[#DDD6FE]"
-            >
-              ✈{' '}
-              {t('common:flightLine.airborneBanner', {
-                tail: selectedTail.label,
-                origin:
-                  airportById.get(selectedFleetAircraft.inFlightOccurrence.originId)?.iataCode ??
-                  selectedFleetAircraft.inFlightOccurrence.originId,
-                dest:
-                  airportById.get(selectedFleetAircraft.inFlightOccurrence.destinationId)
-                    ?.iataCode ?? selectedFleetAircraft.inFlightOccurrence.destinationId,
-              })}
-            </div>
-          )}
+          {/* Live Real-Time Operational Status & Post-Landing Transition Banner vs. Legacy Weekly Freeze Banners */}
+          {isRealtime && selectedTail.kind === 'committed' && selectedTail.aircraftId ? (
+            (() => {
+              const selectedLiveLike: TailLiveStateLike = {
+                aircraftId: selectedTail.aircraftId,
+                maintenanceBaseId: selectedTail.baseId,
+                currentAirportId: selectedTail.currentAirportId ?? selectedTail.baseId,
+                groundOccupancyUntilMinute: selectedTail.groundOccupancyUntilMinute,
+                operationalState: selectedTail.operationalState,
+                pendingTransition: selectedTail.pendingTransition,
+                inFlightOccurrence: selectedTail.inFlightOccurrence,
+              };
+              const selOpDesc = describeTailOperationalState(
+                tCommon,
+                selectedLiveLike,
+                iataByAirportId,
+                ganttBucketMinute,
+              );
+              const selPtDesc = selectedTail.pendingTransition
+                ? describePendingTailTransition(
+                    tCommon,
+                    selectedTail.pendingTransition,
+                    selectedLiveLike,
+                    iataByAirportId,
+                  )
+                : null;
+              const mandatoryFerry = isMandatoryOutstationFerryTransition(
+                selectedLiveLike,
+                (selectedTail.activeCommittedRotations?.length ?? 0) > 0,
+              );
+              return (
+                <div
+                  data-testid="schedule-realtime-status-bar"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-3.5 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span data-testid="schedule-tail-op-state">
+                      <StatusBadge tone={selOpDesc.tone} label={selOpDesc.label} />
+                    </span>
+                    {selOpDesc.opState !== 'idle_at_base' && (
+                      <span className="text-[#FDE68A]">
+                        ▲{' '}
+                        {describePostLandingStagingNotice(
+                          tCommon,
+                          selectedLiveLike,
+                          iataByAirportId,
+                          'schedule',
+                        )}
+                      </span>
+                    )}
+                    {selPtDesc && (
+                      <span
+                        data-testid="schedule-pending-transition-banner"
+                        className="rounded-[4px] border border-[var(--status-warning)]/55 bg-[var(--status-warning)]/14 px-2 py-0.5 font-medium text-[#FDE68A]"
+                      >
+                        {selPtDesc.badgeLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selOpDesc.opState !== 'idle_at_base' && (
+                      <button
+                        type="button"
+                        data-testid="schedule-recall-btn"
+                        disabled={isSubmitting || submitBatch.isPending}
+                        onClick={() => {
+                          void handleRecallSelectedTail();
+                        }}
+                        className="rounded-[4px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:brightness-110 disabled:opacity-50"
+                      >
+                        {t('common:realtime.transitions.recallToBaseAction')}
+                      </button>
+                    )}
+                    {selectedTail.pendingTransition != null && (
+                      <button
+                        type="button"
+                        data-testid="schedule-cancel-transition-btn"
+                        disabled={isSubmitting || submitBatch.isPending || mandatoryFerry}
+                        title={
+                          mandatoryFerry
+                            ? t('common:realtime.transitions.mandatoryFerryCannotCancelHint')
+                            : undefined
+                        }
+                        onClick={() => {
+                          void handleCancelSelectedTailTransition();
+                        }}
+                        className="rounded-[4px] border border-[#DF7474]/55 bg-[#DF7474]/14 px-2.5 py-1 text-xs font-semibold text-[#F4B6B6] hover:bg-[#DF7474]/24 disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        {t('common:realtime.transitions.cancelTransitionAction')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()
+          ) : (
+            <>
+              {selectedFleetAircraft?.inFlightOccurrence && (
+                <div
+                  data-testid="schedule-airborne-banner"
+                  className="rounded-xl border border-[#8B5CF6]/50 bg-[#8B5CF6]/12 px-3.5 py-2 text-xs text-[#DDD6FE]"
+                >
+                  ✈{' '}
+                  {t('common:flightLine.airborneBanner', {
+                    tail: selectedTail.label,
+                    origin:
+                      airportById.get(selectedFleetAircraft.inFlightOccurrence.originId)
+                        ?.iataCode ?? selectedFleetAircraft.inFlightOccurrence.originId,
+                    dest:
+                      airportById.get(selectedFleetAircraft.inFlightOccurrence.destinationId)
+                        ?.iataCode ?? selectedFleetAircraft.inFlightOccurrence.destinationId,
+                  })}
+                </div>
+              )}
 
-          {selectedTail.earliestUnfrozenTransitionMinute !== null &&
-            selectedTail.earliestUnfrozenTransitionMinute > nextBoundaryMinute && (
-              <div
-                data-testid="schedule-freeze-horizon-banner"
-                className="rounded-xl border border-[#F59E0B]/50 bg-[#F59E0B]/10 px-3.5 py-2 text-xs text-[#FDE68A]"
-              >
-                🔒{' '}
-                {t('common:flightLine.freezeHorizonBanner', {
-                  minute: selectedTail.earliestUnfrozenTransitionMinute,
-                })}
-              </div>
-            )}
+              {selectedTail.earliestUnfrozenTransitionMinute !== null &&
+                selectedTail.earliestUnfrozenTransitionMinute > nextBoundaryMinute && (
+                  <div
+                    data-testid="schedule-freeze-horizon-banner"
+                    className="rounded-xl border border-[#F59E0B]/50 bg-[#F59E0B]/10 px-3.5 py-2 text-xs text-[#FDE68A]"
+                  >
+                    🔒{' '}
+                    {t('common:flightLine.freezeHorizonBanner', {
+                      minute: selectedTail.earliestUnfrozenTransitionMinute,
+                    })}
+                  </div>
+                )}
+            </>
+          )}
 
           {notice && (
             <div
@@ -1277,6 +1560,11 @@ export function RouteEditorScreen({
             reserveGhostSpace
             timeFormat={timeFormat}
             clockMode={worldClockMode}
+            currentMinuteOfWeek={
+              isRealtime
+                ? floorMod(ganttBucketMinute + displayOffsetMinutes, MINUTES_PER_WEEK)
+                : null
+            }
             headerRight={
               <div className="flex shrink-0 items-center gap-2">
                 {requireBaseMaintenance && (

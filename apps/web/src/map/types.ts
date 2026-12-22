@@ -92,6 +92,8 @@ export interface MapCameraController {
   readonly setCamera: (camera: MapCameraView) => void;
   readonly zoomBy: (delta: number) => void;
   readonly focusPoint: (lon: number, lat: number, zoom?: number) => void;
+  readonly setRealtimeFlights?: (flights: readonly MapFlightView[], simMinute: number) => void;
+  readonly clearRealtimeFlights?: () => void;
 }
 
 export type MapRoutePairTier =
@@ -321,6 +323,7 @@ export interface MapRendererAdapter {
   projectGeoPoint?(lon: number, lat: number): { readonly x: number; readonly y: number; readonly visibleHemisphere: boolean } | null;
   getRouteLayerSnapshot?(): MapRouteLayerDebugSnapshot | null;
   pickRoutePairsAtPoint?(x: number, y: number): readonly PickedRoutePairCandidate[];
+  setRealtimeFlights?(flights: readonly MapFlightView[], simMinute: number): void;
   resetFrameStats(): void;
   measureCardinalProbes(): readonly CardinalProbeScreenMeasurement[];
   getTelemetry(): MapRuntimeTelemetry;

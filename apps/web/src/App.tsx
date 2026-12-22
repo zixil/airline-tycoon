@@ -1,9 +1,12 @@
+import { resolveWorldClockMode, type WorldSummaryResponse } from '@airline-tycoon/shared';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ApiClientError,
+  queryKeys,
   requestSystemExit,
+  setWorldClock,
   useAirportsQuery,
   useDefaultCatalogQuery,
   usePlanProjectionQuery,
@@ -27,6 +30,7 @@ import { SaveLoadModal } from './components/SaveLoadModal.js';
 import { SinglePairModal } from './components/SinglePairModal.js';
 import { useAdvanceWeekController } from './hooks/useAdvanceWeekController.js';
 import { useGlobalGameShortcuts } from './hooks/useKeyboardShortcuts.js';
+import { useRealtimeWorldStream } from './hooks/useRealtimeWorldStream.js';
 import { formatWeekNumber, translateApiError } from './i18n/format.js';
 import type { SupportedLocale } from './i18n/index.js';
 import { AirportMarketScreen } from './screens/AirportMarketScreen.js';
@@ -41,6 +45,7 @@ import { RoutesPortfolioScreen } from './screens/RoutesPortfolioScreen.js';
 import { SettingsScreen } from './screens/SettingsScreen.js';
 import { WorldMapScreen } from './screens/WorldMapScreen.js';
 import { useAppStore, type AppScreenId } from './state/useAppStore.js';
+import { useRealtimeStore } from './state/useRealtimeStore.js';
 import { applyAppearanceTokensToDocument } from './theme/tokens.js';
 
 interface ExitedState {
@@ -154,9 +159,15 @@ function AppShell({ onEnteredExited }: AppShellProps) {
 
   const worldQuery = useWorldSummaryQuery(isExiting ? null : activeWorldId);
   const world = worldQuery.data ?? null;
+  const isRealtimeWorld = Boolean(world && resolveWorldClockMode(world.settings) === 'realtime');
+
+  useRealtimeWorldStream({
+    world,
+    enabled: activeWorldId !== null && !isExiting,
+  });
 
   const planProjectionQuery = usePlanProjectionQuery(
-    isExiting ? null : activeWorldId,
+    isExiting || isRealtimeWorld ? null : activeWorldId,
     world?.stateVersion,
     world?.planQueueRevision ?? 0,
   );
@@ -235,16 +246,93 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   }, [hasPendingBatches, hasUnsavedDrafts, t, world]);
 
   const isWorkspaceOpen = activeScreen !== 'map';
+  const hasSystemModalOpen =
+    inGameMenuOpen ||
+    saveLoadOpen ||
+    leaveDialogMode !== null ||
+    Boolean(world?.pausedForBankruptcy);
   const hasOpenModal =
     !isMapPickActive &&
-    (inGameMenuOpen ||
-      saveLoadOpen ||
+    (hasSystemModalOpen ||
       queuedPlansOpen ||
       airportModalAirportId !== null ||
       routePairModalTarget !== null ||
-      flightLineEditorTarget !== null ||
-      leaveDialogMode !== null ||
-      Boolean(world?.pausedForBankruptcy));
+      flightLineEditorTarget !== null);
+
+  // Auto-pause active `'realtime'` worlds whenever opening a system/destructive dialog (`ADR 0015 §2.1`).
+  useEffect(() => {
+    if (!hasSystemModalOpen || !world || !isRealtimeWorld || isExiting) {
+      return;
+    }
+    const rt = useRealtimeStore.getState();
+    const currentlyUnpaused =
+      (rt.worldId === world.worldId && !rt.paused) ||
+      (rt.worldId !== world.worldId && world.clock?.paused === false);
+    if (!currentlyUnpaused) {
+      return;
+    }
+    void setWorldClock(world.worldId, { paused: true })
+      .then((res) => {
+        useRealtimeStore.getState().applyClockResponse(res);
+        qc.setQueryData<WorldSummaryResponse>(queryKeys.worldSummary(world.worldId), (prev) =>
+          prev
+            ? {
+                ...prev,
+                simMinute: res.simMinute,
+                stateVersion: Math.max(prev.stateVersion, res.stateVersion),
+                clock: {
+                  paused: res.paused,
+                  speed: res.speed,
+                  simMinute: res.simMinute,
+                  stateVersion: Math.max(prev.stateVersion, res.stateVersion),
+                },
+              }
+            : prev,
+        );
+      })
+      .catch(() => {
+        // Ignore transient network errors; server shutdown/save routes also pause safely.
+      });
+  }, [hasSystemModalOpen, isExiting, isRealtimeWorld, qc, world]);
+
+  const handleToggleRealtimePause = useCallback(() => {
+    if (!world || !isRealtimeWorld || world.pausedForBankruptcy || isExiting || isSwitchingWorld) {
+      return;
+    }
+    const rt = useRealtimeStore.getState();
+    const isPaused = rt.worldId === world.worldId ? rt.paused : (world.clock?.paused ?? true);
+    const resumeSpeed =
+      rt.worldId === world.worldId ? rt.lastActiveSpeed : (world.clock?.speed ?? 1);
+    const payload = isPaused ? { paused: false, speed: resumeSpeed } : { paused: true };
+    void setWorldClock(world.worldId, payload)
+      .then((res) => {
+        useRealtimeStore.getState().applyClockResponse(res);
+        if (res.paused) {
+          qc.setQueryData<WorldSummaryResponse>(queryKeys.worldSummary(world.worldId), (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  simMinute: res.simMinute,
+                  stateVersion: Math.max(prev.stateVersion, res.stateVersion),
+                  clock: {
+                    paused: res.paused,
+                    speed: res.speed,
+                    simMinute: res.simMinute,
+                    stateVersion: Math.max(prev.stateVersion, res.stateVersion),
+                  },
+                }
+              : prev,
+          );
+        }
+      })
+      .catch((err: unknown) => {
+        if (err instanceof ApiClientError) {
+          setLastError(err.toEnvelopeError());
+        } else {
+          setLastError({ code: 'INTERNAL_ERROR', message: String(err) });
+        }
+      });
+  }, [isExiting, isRealtimeWorld, isSwitchingWorld, qc, setLastError, world]);
 
   const handleBackToMap = useCallback(() => {
     setActiveScreen('map');
@@ -253,8 +341,11 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   useGlobalGameShortcuts({
     enabled: activeWorldId !== null && !isExiting && !isSwitchingWorld && !isMapPickActive,
     hasOpenModal,
+    hasSystemModalOpen,
+    isRealtimeWorld,
     activeScreen,
     onBackToMap: handleBackToMap,
+    onToggleRealtimePause: handleToggleRealtimePause,
   });
 
   const handleLanguageChange = (nextLocale: SupportedLocale) => {
@@ -269,10 +360,14 @@ function AppShell({ onEnteredExited }: AppShellProps) {
   const handleConfirmLeaveOrExit = async (didJustSave: boolean) => {
     if (isExiting) return;
     if (leaveDialogMode === 'leave_to_menu') {
+      if (world && isRealtimeWorld) {
+        await setWorldClock(world.worldId, { paused: true }).catch(() => {});
+      }
       setLeaveDialogMode(null);
       setInGameMenuOpen(false);
       setSaveLoadOpen(false);
       setQueuedPlansOpen(false);
+      useRealtimeStore.getState().clearWorld();
       leaveWorldToMainMenu();
       void qc.invalidateQueries({ queryKey: ['worlds'] });
       void qc.invalidateQueries({ queryKey: ['saves', 'all'] });
@@ -660,6 +755,10 @@ function AppShell({ onEnteredExited }: AppShellProps) {
           onExitToMainMenu={() => {
             setInGameMenuOpen(false);
             if (!hasUnsavedDrafts && !hasUnsavedTurns && !hasPendingBatches) {
+              if (isRealtimeWorld) {
+                void setWorldClock(world.worldId, { paused: true }).catch(() => {});
+              }
+              useRealtimeStore.getState().clearWorld();
               leaveWorldToMainMenu();
             } else {
               setLeaveDialogMode('leave_to_menu');

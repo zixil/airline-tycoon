@@ -1,19 +1,30 @@
-import type { PlanProjectionResponse, WorldSummaryResponse } from '@airline-tycoon/shared';
+import {
+  resolveWorldClockMode,
+  type PlanProjectionResponse,
+  type WorldSummaryResponse,
+} from '@airline-tycoon/shared';
 import type { EChartsCoreOption } from 'echarts';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useFleetQuery, useReportsQuery } from '../api/index.js';
+import {
+  useAirportsQuery,
+  useFleetQuery,
+  useReportsQuery,
+  useWorldOverviewQuery,
+} from '../api/index.js';
 import { EChartPanel } from '../components/EChartPanel.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
   formatDecimalCentsString,
+  formatIntegerCount,
   formatUnitRateFixed,
   formatWeekNumber,
   parseDecimalBigInt,
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore, type AppScreenId } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import {
   computeProfitWeekOverWeekDelta,
   extractWeeklyReportMetrics,
@@ -84,7 +95,12 @@ export function OverviewScreen({
   const setActiveScreen = useAppStore((s) => s.setActiveScreen);
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
   const [trendView, setTrendView] = useState<'chart' | 'table'>('chart');
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const livePlayerHud = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.playerHud : null,
+  );
 
+  const overviewQuery = useWorldOverviewQuery(isRealtime ? world.worldId : null);
   const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
@@ -115,25 +131,52 @@ export function OverviewScreen({
   const wowDelta = useMemo(() => computeProfitWeekOverWeekDelta(weeklyReports), [weeklyReports]);
   const latestTraffic = useMemo(() => getLatestOwnServiceTraffic(weeklyReports), [weeklyReports]);
 
+  const rolling7d = overviewQuery.data?.rolling7d ?? world.rolling7d ?? null;
+  const rolling7dServiceTraffic = useMemo(
+    () => overviewQuery.data?.rolling7dServiceTraffic ?? [],
+    [overviewQuery.data?.rolling7dServiceTraffic],
+  );
+  const liveCashCents =
+    livePlayerHud?.cashCents ?? overviewQuery.data?.player.cashCents ?? world.player.cashCents;
+  const liveEquityCents =
+    livePlayerHud?.equityCents ??
+    overviewQuery.data?.player.equityCents ??
+    world.player.equityCents;
+  const liveFleetCount =
+    livePlayerHud?.fleetCount ?? overviewQuery.data?.player.fleetCount ?? world.player.fleetCount;
+  const liveActiveServiceCount =
+    livePlayerHud?.activeServiceCount ??
+    overviewQuery.data?.player.activeServiceCount ??
+    world.player.activeServiceCount;
+  const livePendingTransitionCount =
+    livePlayerHud?.pendingTransitionCount ??
+    overviewQuery.data?.pendingTransitions.length ??
+    world.pendingTransitionCount ??
+    0;
+
   const idleAircraftCount = useMemo(() => {
     let count = 0;
     for (const ac of fleetQuery.data?.fleet ?? []) {
       if (ac.lifecycle !== 'active') continue;
       const hasActiveRots = (ac.activeRevision?.rotations.length ?? 0) > 0;
       const hasPendingRots = ac.pendingRevisions.some((r) => r.rotations.length > 0);
-      if (!hasActiveRots && !hasPendingRots) {
+      const hasStagedRots =
+        ac.pendingTransition?.action.kind === 'set_schedule' &&
+        ac.pendingTransition.action.rotations.length > 0;
+      if (!hasActiveRots && !hasPendingRots && !hasStagedRots) {
         count += 1;
       }
     }
     return count;
   }, [fleetQuery.data?.fleet]);
 
-  const lossMakingRouteCount = useMemo(
-    () =>
-      latestTraffic.items.filter((item) => parseDecimalBigInt(item.legContributionCents) < 0n)
-        .length,
-    [latestTraffic.items],
-  );
+  const lossMakingRouteCount = useMemo(() => {
+    const sourceItems =
+      isRealtime && rolling7dServiceTraffic.length > 0
+        ? rolling7dServiceTraffic
+        : latestTraffic.items;
+    return sourceItems.filter((item) => parseDecimalBigInt(item.legContributionCents) < 0n).length;
+  }, [isRealtime, latestTraffic.items, rolling7dServiceTraffic]);
 
   const incomingOfferCount = useMemo(
     () => world.ownPartnershipOffers.filter((o) => o.direction === 'incoming').length,
@@ -159,7 +202,7 @@ export function OverviewScreen({
         onAction: jump('reports'),
       });
     }
-    if (world.player.fleetCount === 0 && plannedFleetCount === 0) {
+    if (liveFleetCount === 0 && plannedFleetCount === 0) {
       list.push({
         id: 'no-fleet',
         severity: 'warning',
@@ -168,7 +211,7 @@ export function OverviewScreen({
         onAction: jump('aircraft'),
       });
     }
-    if (world.player.activeServiceCount === 0 && plannedServicesCount === 0) {
+    if (liveActiveServiceCount === 0 && plannedServicesCount === 0) {
       list.push({
         id: 'no-routes',
         severity: 'warning',
@@ -195,6 +238,17 @@ export function OverviewScreen({
         onAction: jump('fleet'),
       });
     }
+    if (isRealtime && livePendingTransitionCount > 0) {
+      list.push({
+        id: 'pending-transitions',
+        severity: 'info',
+        message: t('realtime.analytics.alertPendingTransitions', {
+          count: livePendingTransitionCount,
+        }),
+        actionLabel: t('overview.actionInspectFleet'),
+        onAction: jump('fleet'),
+      });
+    }
     if (incomingOfferCount > 0) {
       list.push({
         id: 'incoming-offers',
@@ -204,7 +258,7 @@ export function OverviewScreen({
         onAction: jump('rivals'),
       });
     }
-    if (pendingPlanCount > 0 && onOpenQueuedPlans) {
+    if (!isRealtime && pendingPlanCount > 0 && onOpenQueuedPlans) {
       list.push({
         id: 'queued-plans',
         severity: 'info',
@@ -217,6 +271,10 @@ export function OverviewScreen({
   }, [
     idleAircraftCount,
     incomingOfferCount,
+    isRealtime,
+    liveActiveServiceCount,
+    liveFleetCount,
+    livePendingTransitionCount,
     lossMakingRouteCount,
     onOpenQueuedPlans,
     pendingPlanCount,
@@ -224,8 +282,6 @@ export function OverviewScreen({
     plannedServicesCount,
     setActiveScreen,
     t,
-    world.player.activeServiceCount,
-    world.player.fleetCount,
     world.player.status,
   ]);
 
@@ -281,10 +337,24 @@ export function OverviewScreen({
     [world.playerAirlineId, world.recentBatches],
   );
 
-  const lastNetProfitDisplay = latestSummary
-    ? formatDecimalCentsString(latestSummary.netProfitCents, locale)
-    : '—';
-  const lastLfDisplay = latestSummary ? formatBpsPercent(latestSummary.loadFactorBps, locale) : '—';
+  const rollingProfitCentsStr =
+    livePlayerHud?.rolling7dProfitCents ?? rolling7d?.flightContributionCents ?? '0';
+  const rollingProfitBig = parseDecimalBigInt(rollingProfitCentsStr);
+
+  const lastNetProfitDisplay = isRealtime
+    ? formatDecimalCentsString(rollingProfitCentsStr, locale)
+    : latestSummary
+      ? formatDecimalCentsString(latestSummary.netProfitCents, locale)
+      : '—';
+  const lastLfDisplay = isRealtime
+    ? rolling7d && rolling7d.loadFactorBps !== null
+      ? formatBpsPercent(rolling7d.loadFactorBps, locale)
+      : latestSummary
+        ? formatBpsPercent(latestSummary.loadFactorBps, locale)
+        : '—'
+    : latestSummary
+      ? formatBpsPercent(latestSummary.loadFactorBps, locale)
+      : '—';
   const lastRaskDisplay = latestSummary ? formatUnitRateFixed(latestSummary.raskFixed, locale) : '—';
   const lastCaskDisplay = latestSummary ? formatUnitRateFixed(latestSummary.caskFixed, locale) : '—';
 
@@ -316,14 +386,16 @@ export function OverviewScreen({
               label={t(`airlineStatus.${world.player.status}`)}
             />
             <StatusBadge
-              tone="neutral"
+              tone={isRealtime ? 'info' : 'neutral'}
               label={
-                latestSummary
-                  ? t('overview.headlinePeriod', { week: latestSummary.weekIndex + 1 })
-                  : t('overview.headlineNoCompletedWeek')
+                isRealtime
+                  ? t('realtime.analytics.rolling7dPeriodBadge')
+                  : latestSummary
+                    ? t('overview.headlinePeriod', { week: latestSummary.weekIndex + 1 })
+                    : t('overview.headlineNoCompletedWeek')
               }
             />
-            {pendingPlanCount > 0 && onOpenQueuedPlans && (
+            {!isRealtime && pendingPlanCount > 0 && onOpenQueuedPlans && (
               <button
                 type="button"
                 data-testid="overview-open-queued-plans-btn"
@@ -344,10 +416,10 @@ export function OverviewScreen({
                 {t('overview.kpiCash')}
               </div>
               <div className="mt-0.5 font-mono text-2xl font-bold text-[var(--text-primary)] tabular-nums">
-                {formatDecimalCentsString(world.player.cashCents, locale)}
+                {formatDecimalCentsString(liveCashCents, locale)}
               </div>
               <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
-                {pendingPlanCount > 0 && planProjection
+                {!isRealtime && pendingPlanCount > 0 && planProjection
                   ? t('hud.projectedCashCue', {
                       amount: formatDecimalCentsString(
                         planProjection.projectedRemainingCashCents,
@@ -360,32 +432,52 @@ export function OverviewScreen({
 
             <div data-testid="overview-kpi-profit">
               <div className="text-[11px] font-medium text-[var(--text-secondary)]">
-                {t('overview.kpiNetProfit')}
+                {isRealtime
+                  ? t('realtime.analytics.rolling7dFlightContribution')
+                  : t('overview.kpiNetProfit')}
               </div>
               <div
                 className={`mt-0.5 font-mono text-xl font-bold tabular-nums ${
-                  !latestSummary
-                    ? 'text-[var(--text-secondary)]'
-                    : latestSummary.netProfitCents > 0n
+                  isRealtime
+                    ? rollingProfitBig > 0n
                       ? 'text-[var(--status-positive)]'
-                      : latestSummary.netProfitCents < 0n
+                      : rollingProfitBig < 0n
                         ? 'text-[var(--status-negative)]'
                         : 'text-[var(--text-primary)]'
+                    : !latestSummary
+                      ? 'text-[var(--text-secondary)]'
+                      : latestSummary.netProfitCents > 0n
+                        ? 'text-[var(--status-positive)]'
+                        : latestSummary.netProfitCents < 0n
+                          ? 'text-[var(--status-negative)]'
+                          : 'text-[var(--text-primary)]'
                 }`}
               >
                 {lastNetProfitDisplay}
               </div>
-              {wowDeltaText && (
+              {isRealtime && rolling7d ? (
                 <div
-                  data-testid="overview-profit-wow-delta"
-                  className={`mt-0.5 font-mono text-[11px] tabular-nums ${
-                    wowDelta && wowDelta.deltaCents >= 0n
-                      ? 'text-[var(--status-positive)]'
-                      : 'text-[var(--status-negative)]'
-                  }`}
+                  data-testid="overview-rolling-7d-meta"
+                  className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)] tabular-nums"
                 >
-                  {wowDeltaText}
+                  {t('realtime.analytics.rolling7dDeparturesAndPax', {
+                    departures: formatIntegerCount(rolling7d.commercialDepartures, locale),
+                    pax: formatIntegerCount(rolling7d.boardedPassengers, locale),
+                  })}
                 </div>
+              ) : (
+                wowDeltaText && (
+                  <div
+                    data-testid="overview-profit-wow-delta"
+                    className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+                      wowDelta && wowDelta.deltaCents >= 0n
+                        ? 'text-[var(--status-positive)]'
+                        : 'text-[var(--status-negative)]'
+                    }`}
+                  >
+                    {wowDeltaText}
+                  </div>
+                )
               )}
             </div>
 
@@ -394,7 +486,7 @@ export function OverviewScreen({
                 {t('overview.kpiEquity')}
               </div>
               <div className="mt-0.5 font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
-                {formatDecimalCentsString(world.player.equityCents, locale)}
+                {formatDecimalCentsString(liveEquityCents, locale)}
               </div>
             </div>
           </div>
@@ -406,12 +498,14 @@ export function OverviewScreen({
                 {t('overview.kpiFleetRoutes')}
               </div>
               <div className="mt-1 font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
-                {String(world.player.fleetCount)} / {String(world.player.activeServiceCount)}
+                {String(liveFleetCount)} / {String(liveActiveServiceCount)}
               </div>
             </div>
             <div data-testid="overview-kpi-lf">
               <div className="text-[11px] text-[var(--text-secondary)]">
-                {t('overview.kpiLoadFactor')}
+                {isRealtime
+                  ? t('realtime.analytics.rolling7dLoadFactor')
+                  : t('overview.kpiLoadFactor')}
               </div>
               <div className="mt-1 font-mono text-base font-semibold text-[var(--text-primary)] tabular-nums">
                 {lastLfDisplay}
@@ -615,7 +709,7 @@ export function OverviewScreen({
         <PanelCard
           title={t('overview.recentActivityTitle')}
           actions={
-            onOpenQueuedPlans ? (
+            !isRealtime && onOpenQueuedPlans ? (
               <button
                 type="button"
                 onClick={onOpenQueuedPlans}

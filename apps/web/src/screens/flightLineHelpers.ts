@@ -34,11 +34,16 @@ import {
   type FlightLineTimeReference,
   type FlightLineView,
   type OwnAircraftView,
+  type PendingTailTransition,
   type PlannedAircraftView,
   type PublicAirportView,
+  type PublicScheduledLegView,
+  type RealtimeFlightOccurrenceView,
+  type RealtimeTailStateView,
   type RotationTemplate,
   type RouteServiceView,
   type RouteThroughServiceView,
+  type TailOperationalState,
   type WorldClockMode,
 } from '@airline-tycoon/shared';
 import type { TFunction } from 'i18next';
@@ -1265,12 +1270,24 @@ export interface EffectiveTailSnapshot {
   readonly aircraftRef: AircraftRef;
   readonly label: string;
   readonly baseId: AirportId;
+  readonly currentAirportId?: AirportId | undefined;
   readonly typeId: string;
   readonly cabinConfig: AircraftCabinConfig | undefined;
   readonly configuredSeats: number;
   readonly rotations: readonly RotationTemplate[];
+  /** Authoritative `activeRevision.rotations` still flying until any staged `pendingTransition` activates. */
+  readonly activeCommittedRotations?: readonly RotationTemplate[] | undefined;
   readonly earliestUnfrozenTransitionMinute: number | null;
   readonly groundOccupancyUntilMinute: number;
+  readonly operationalState?: TailOperationalState | undefined;
+  readonly pendingTransition?: PendingTailTransition | null | undefined;
+  readonly inFlightOccurrence?:
+    | Pick<
+        PublicScheduledLegView,
+        'id' | 'originId' | 'destinationId' | 'departureMinute' | 'arrivalMinute' | 'isFerry'
+      >
+    | null
+    | undefined;
   readonly frozenOccurrences: readonly GanttFrozenOccurrenceInput[];
 }
 
@@ -1832,37 +1849,40 @@ export function evaluateTailForFlightLine(params: {
     });
 
     // Check if adding/removing any run on this day conflicts with an active frozen occurrence on this tail
+    // (Legacy weekly worlds only; in `'realtime'` worlds, schedule changes stage post-landing transitions).
     const effectiveTransitionMin = Math.max(
       params.nextBoundaryMinute,
       tail.earliestUnfrozenTransitionMinute ?? params.nextBoundaryMinute,
     );
-    const hasFrozenOverlap = candidateDayRotations.some((candRot, runIdx) => {
-      const candSpan = runSpanMinutes[runIdx] ?? totalCycleMinutes;
-      return tail.frozenOccurrences.some((occ) => {
-        if (occ.arrivalMinute <= params.nextBoundaryMinute) return false;
-        const occDur = Math.max(
-          1,
-          occ.arrivalMinute - occ.departureMinute + (occ.dwellAfterArrivalMinutes ?? minTurn),
-        );
-        const occStartWeek = floorMod(occ.departureMinute, MINUTES_PER_WEEK);
-        const alreadyRunningThisSlot = tail.rotations.some(
-          (r) =>
-            String(r.rotationId) === String(candRot.rotationId) &&
-            r.departureMinuteOfWeek === candRot.departureMinuteOfWeek,
-        );
-        if (alreadyRunningThisSlot) return false;
-        return (
-          effectiveTransitionMin > params.nextBoundaryMinute &&
-          occ.departureMinute < effectiveTransitionMin &&
-          intervalsOverlapOnWeekRing(
-            candRot.departureMinuteOfWeek,
-            candSpan,
-            occStartWeek,
-            occDur,
-          )
-        );
+    const hasFrozenOverlap =
+      params.clockMode !== 'realtime' &&
+      candidateDayRotations.some((candRot, runIdx) => {
+        const candSpan = runSpanMinutes[runIdx] ?? totalCycleMinutes;
+        return tail.frozenOccurrences.some((occ) => {
+          if (occ.arrivalMinute <= params.nextBoundaryMinute) return false;
+          const occDur = Math.max(
+            1,
+            occ.arrivalMinute - occ.departureMinute + (occ.dwellAfterArrivalMinutes ?? minTurn),
+          );
+          const occStartWeek = floorMod(occ.departureMinute, MINUTES_PER_WEEK);
+          const alreadyRunningThisSlot = tail.rotations.some(
+            (r) =>
+              String(r.rotationId) === String(candRot.rotationId) &&
+              r.departureMinuteOfWeek === candRot.departureMinuteOfWeek,
+          );
+          if (alreadyRunningThisSlot) return false;
+          return (
+            effectiveTransitionMin > params.nextBoundaryMinute &&
+            occ.departureMinute < effectiveTransitionMin &&
+            intervalsOverlapOnWeekRing(
+              candRot.departureMinuteOfWeek,
+              candSpan,
+              occStartWeek,
+              occDur,
+            )
+          );
+        });
       });
-    });
 
     if (hasFrozenOverlap) {
       byWeekday[day] = {
@@ -2422,33 +2442,80 @@ export function buildEffectiveTailSnapshots(params: {
   readonly aircraftTypesById: ReadonlyMap<string, AircraftTypeFixture>;
   readonly pendingRotationsByAircraftId: ReadonlyMap<string, readonly RotationTemplate[]>;
   readonly pendingBaseByAircraftId?: ReadonlyMap<string, AirportId>;
+  readonly liveTailStateById?: ReadonlyMap<string, RealtimeTailStateView>;
+  readonly liveOwnInFlightByTailId?: ReadonlyMap<string, RealtimeFlightOccurrenceView>;
 }): readonly EffectiveTailSnapshot[] {
   const snapshots: EffectiveTailSnapshot[] = [];
 
   for (const ac of params.fleet) {
     if (ac.lifecycle !== 'active') continue;
     const acType = params.aircraftTypesById.get(ac.typeId);
+    const liveTail = params.liveTailStateById?.get(ac.id);
+    const liveFlight = params.liveOwnInFlightByTailId?.get(ac.id);
+    const effectivePendingTransition =
+      liveTail !== undefined ? liveTail.pendingTransition : (ac.pendingTransition ?? null);
+    const effectiveInFlight =
+      liveTail !== undefined
+        ? liveTail.inFlightOccurrenceId === null
+          ? null
+          : liveFlight
+            ? {
+                id: liveFlight.occurrenceId,
+                rotationId: asRotationId('ROT_LIVE'),
+                serviceId: liveFlight.serviceId,
+                operatingAirlineId: ac.ownerAirlineId,
+                originId: liveFlight.originId,
+                destinationId: liveFlight.destinationId,
+                departureMinute: liveFlight.departureMinute,
+                arrivalMinute: liveFlight.arrivalMinute,
+                capacity: liveFlight.capacity,
+                ...(liveFlight.boardedPassengers !== undefined
+                  ? { reservedSeats: liveFlight.boardedPassengers }
+                  : {}),
+                ...(liveFlight.isFerry !== undefined ? { isFerry: liveFlight.isFerry } : {}),
+              }
+            : (ac.inFlightOccurrence ?? null)
+        : (ac.inFlightOccurrence ?? null);
+    const effectiveBaseId =
+      params.pendingBaseByAircraftId?.get(ac.id) ??
+      liveTail?.maintenanceBaseId ??
+      ac.maintenanceBaseId;
+    const effectiveCurrentAirportId = liveTail?.currentAirportId ?? ac.currentAirportId;
+    const effectiveGroundOccupancy =
+      liveTail?.groundOccupancyUntilMinute ?? ac.groundOccupancyUntilMinute;
+    const effectiveOpState = liveTail?.operationalState ?? ac.operationalState;
+
     const latestPendingRev =
       ac.pendingRevisions.length > 0 ? ac.pendingRevisions[ac.pendingRevisions.length - 1] : null;
-    const committedRotations = latestPendingRev?.rotations ?? ac.activeRevision?.rotations ?? [];
+    const activeCommittedRotations = ac.activeRevision?.rotations ?? [];
+    const stagedTransitionRotations =
+      effectivePendingTransition?.action.kind === 'set_schedule'
+        ? effectivePendingTransition.action.rotations
+        : effectivePendingTransition?.action.kind === 'unassign_and_followup' ||
+            effectivePendingTransition?.action.kind === 'ferry_recall_to_base'
+          ? []
+          : undefined;
+    const committedRotations =
+      stagedTransitionRotations ?? latestPendingRev?.rotations ?? activeCommittedRotations;
     const effectiveRotations = params.pendingRotationsByAircraftId.get(ac.id) ?? committedRotations;
     const frozenOccurrences: GanttFrozenOccurrenceInput[] = [];
-    if (ac.inFlightOccurrence) {
+    if (effectiveInFlight) {
       frozenOccurrences.push({
-        id: ac.inFlightOccurrence.id,
-        rotationId: ac.inFlightOccurrence.rotationId,
-        serviceId: ac.inFlightOccurrence.serviceId,
-        departureMinute: ac.inFlightOccurrence.departureMinute,
-        arrivalMinute: ac.inFlightOccurrence.arrivalMinute,
-        reservedSeats: ac.inFlightOccurrence.reservedSeats ?? 0,
-        ...(ac.inFlightOccurrence.dwellAfterArrivalMinutes !== undefined
-          ? { dwellAfterArrivalMinutes: ac.inFlightOccurrence.dwellAfterArrivalMinutes }
+        id: effectiveInFlight.id,
+        rotationId: effectiveInFlight.rotationId,
+        serviceId: effectiveInFlight.serviceId,
+        departureMinute: effectiveInFlight.departureMinute,
+        arrivalMinute: effectiveInFlight.arrivalMinute,
+        reservedSeats: effectiveInFlight.reservedSeats ?? 0,
+        ...(effectiveInFlight.dwellAfterArrivalMinutes !== undefined
+          ? { dwellAfterArrivalMinutes: effectiveInFlight.dwellAfterArrivalMinutes }
           : {}),
         isInFlight: true,
       });
     }
     for (const occ of ac.nextOccurrences) {
       if (!occ.frozen) continue;
+      if (effectiveInFlight && occ.id === effectiveInFlight.id) continue;
       frozenOccurrences.push({
         id: occ.id,
         rotationId: occ.rotationId,
@@ -2469,13 +2536,18 @@ export function buildEffectiveTailSnapshots(params: {
       plannedAircraft: null,
       aircraftRef: { aircraftId: ac.id },
       label: ac.id,
-      baseId: params.pendingBaseByAircraftId?.get(ac.id) ?? ac.maintenanceBaseId,
+      baseId: effectiveBaseId,
+      currentAirportId: effectiveCurrentAirportId,
       typeId: ac.typeId,
       cabinConfig: ac.cabinConfig,
       configuredSeats: ac.configuredSeats ?? acType?.economySeats ?? 0,
       rotations: effectiveRotations,
+      activeCommittedRotations,
       earliestUnfrozenTransitionMinute: ac.earliestUnfrozenTransitionMinute,
-      groundOccupancyUntilMinute: ac.groundOccupancyUntilMinute,
+      groundOccupancyUntilMinute: effectiveGroundOccupancy,
+      ...(effectiveOpState !== undefined ? { operationalState: effectiveOpState } : {}),
+      pendingTransition: effectivePendingTransition,
+      inFlightOccurrence: effectiveInFlight,
       frozenOccurrences,
     });
   }

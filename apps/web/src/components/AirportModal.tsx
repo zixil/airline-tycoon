@@ -2,6 +2,7 @@ import {
   asBatchId,
   asCommandId,
   asUtcOffsetMinutes,
+  resolveWorldClockMode,
   type AirportId,
   type PublicAirportView,
   type RoutePairIndexItem,
@@ -23,7 +24,9 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { resolveAirportPlateauCategory } from '../screens/aircraftPhysicsUi.js';
+import { resolveLiveExpectedVersion } from '../screens/realtimeTailHelpers.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import {
   getAirportByIdMap,
   resolveLocalizedCountryName,
@@ -65,6 +68,10 @@ function AirportModalInner({
   const setLastError = useAppStore((s) => s.setLastError);
   const [notice, setNotice] = useState<string | null>(null);
   const cmdSeqRef = useRef(1);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const liveCashCents = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId && s.playerHud ? s.playerHud.cashCents : null,
+  );
 
   const airportById = useMemo(() => getAirportByIdMap(airports), [airports]);
   const airport = airportById.get(airportId) ?? null;
@@ -165,7 +172,7 @@ function AirportModalInner({
   const localizedName = resolveSearchAirportName(airport, locale);
 
   const establishmentCostCents = parseDecimalBigInt(world.settings.baseEstablishmentCostCents);
-  const playerCashCents = parseDecimalBigInt(world.player.cashCents);
+  const playerCashCents = parseDecimalBigInt(liveCashCents ?? world.player.cashCents);
   const zeroCapacity =
     airport.runwayCount <= 0 || airport.movementsPerHour <= 0 || airport.movementsPer15Minutes <= 0;
   const insufficientCash = playerCashCents < establishmentCostCents;
@@ -195,7 +202,10 @@ function AirportModalInner({
     setNotice(null);
     const seq = cmdSeqRef.current;
     cmdSeqRef.current += 1;
-    const suffix = `modal-${String(world.stateVersion)}-${String(seq)}`;
+    const expectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
+    const suffix = `modal-${String(expectedVersion)}-${String(seq)}`;
     const prefix = kind === 'EstablishBase' ? 'establish-base' : 'close-base';
     try {
       const receipt = await submitMutation.mutateAsync({
@@ -205,7 +215,7 @@ function AirportModalInner({
             id: asCommandId(`cmd-${prefix}-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command: {
               kind,
               airportId: airport.id,
@@ -214,10 +224,14 @@ function AirportModalInner({
         ],
       });
       setNotice(
-        t('airports.baseActionQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`batchStatus.${receipt.status}`),
-        }),
+        isRealtime
+          ? kind === 'EstablishBase'
+            ? t('realtime.airports.baseOpenedImmediateNotice', { iata: airport.iataCode })
+            : t('realtime.airports.baseClosedImmediateNotice', { iata: airport.iataCode })
+          : t('airports.baseActionQueuedNotice', {
+              batchId: receipt.batchId,
+              status: t(`batchStatus.${receipt.status}`),
+            }),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {

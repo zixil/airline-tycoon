@@ -15,24 +15,32 @@ export interface ShortcutGuardOptions {
   readonly isMutation?: boolean;
   /** When true, allows firing even when focus is inside an input/textarea/select/contenteditable. */
   readonly allowInInputs?: boolean;
+  /** When true, also ignores focused buttons, links, tabs, switches, and alertdialogs (required for `Space`). */
+  readonly ignoreInteractiveControls?: boolean;
 }
 
 const EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"], [role="searchbox"]';
+  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"], [role="searchbox"], [role="spinbutton"]';
+
+const INTERACTIVE_CONTROL_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [role="alertdialog"]';
+
+function resolveTargetElement(target: EventTarget | null): Element | null {
+  if (!target || typeof Element === 'undefined') {
+    return null;
+  }
+  return target instanceof Element
+    ? target
+    : typeof Node !== 'undefined' && target instanceof Node
+      ? target.parentElement
+      : null;
+}
 
 /**
  * Returns true if the event target (or an ancestor) is an editable form control or text region.
  */
 export function isEditableShortcutTarget(target: EventTarget | null): boolean {
-  if (!target || typeof Element === 'undefined') {
-    return false;
-  }
-  const el =
-    target instanceof Element
-      ? target
-      : typeof Node !== 'undefined' && target instanceof Node
-        ? target.parentElement
-        : null;
+  const el = resolveTargetElement(target);
   if (!el) {
     return false;
   }
@@ -40,6 +48,22 @@ export function isEditableShortcutTarget(target: EventTarget | null): boolean {
     return true;
   }
   return el.closest(EDITABLE_SELECTOR) !== null;
+}
+
+/**
+ * Returns true if the event target (or an ancestor) is an editable field OR a focusable
+ * interactive widget (`button`, `a[href]`, `[role="button"]`, `[role="tab"]`, etc.) where
+ * `Space` activates the focused control natively (`ADR 0015 §2.1`).
+ */
+export function isInteractiveShortcutTarget(target: EventTarget | null): boolean {
+  if (isEditableShortcutTarget(target)) {
+    return true;
+  }
+  const el = resolveTargetElement(target);
+  if (!el) {
+    return false;
+  }
+  return el.closest(INTERACTIVE_CONTROL_SELECTOR) !== null;
 }
 
 /**
@@ -64,32 +88,69 @@ export function shouldIgnoreShortcutEvent(
   if (!options?.allowInInputs && isEditableShortcutTarget(event.target)) {
     return true;
   }
+  if (options?.ignoreInteractiveControls && isInteractiveShortcutTarget(event.target)) {
+    return true;
+  }
   return false;
 }
 
 export interface UseGlobalGameShortcutsParams {
   readonly enabled: boolean;
   readonly hasOpenModal: boolean;
+  readonly hasSystemModalOpen?: boolean;
+  readonly isRealtimeWorld?: boolean;
   readonly activeScreen: AppScreenId;
   readonly onBackToMap: () => void;
+  readonly onToggleRealtimePause?: () => void;
 }
 
 /**
- * Global gameplay keyboard shortcut handler.
- * Suppresses all background shortcuts while any modal is open; when no modal is open
- * and a full-screen workspace is active, `Escape` returns cleanly to the map.
+ * Global gameplay keyboard shortcut handler:
+ * - `Space` (`ADR 0015 §2.1`): toggles Pause / Play on `'realtime'` worlds unless a system/confirmation
+ *   dialog is open or focus is inside an editable input or interactive control.
+ * - `Escape`: returns cleanly to the map when no modal is open and a full-screen workspace is active.
  */
 export function useGlobalGameShortcuts({
   enabled,
   hasOpenModal,
+  hasSystemModalOpen = false,
+  isRealtimeWorld = false,
   activeScreen,
   onBackToMap,
+  onToggleRealtimePause,
 }: UseGlobalGameShortcutsParams): void {
   useEffect(() => {
     if (!enabled) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        isRealtimeWorld &&
+        onToggleRealtimePause &&
+        !hasSystemModalOpen &&
+        (event.key === ' ' || event.code === 'Space')
+      ) {
+        if (
+          shouldIgnoreShortcutEvent(event, {
+            isMutation: true,
+            allowInInputs: false,
+            ignoreInteractiveControls: true,
+          })
+        ) {
+          return;
+        }
+        if (
+          typeof document !== 'undefined' &&
+          document.activeElement &&
+          isInteractiveShortcutTarget(document.activeElement)
+        ) {
+          return;
+        }
+        event.preventDefault();
+        onToggleRealtimePause();
+        return;
+      }
+
       if (hasOpenModal) {
         return;
       }
@@ -110,5 +171,13 @@ export function useGlobalGameShortcuts({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [activeScreen, enabled, hasOpenModal, onBackToMap]);
+  }, [
+    activeScreen,
+    enabled,
+    hasOpenModal,
+    hasSystemModalOpen,
+    isRealtimeWorld,
+    onBackToMap,
+    onToggleRealtimePause,
+  ]);
 }

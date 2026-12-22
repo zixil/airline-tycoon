@@ -91,6 +91,13 @@ import {
   type LegCompatibilityIssue,
 } from '../screens/scheduleHelpers.js';
 import { useAppStore, type FlightLineEditorTarget } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
+import {
+  describePostLandingStagingNotice,
+  describeTailOperationalState,
+  resolveLiveExpectedVersion,
+  type TailLiveStateLike,
+} from '../screens/realtimeTailHelpers.js';
 import { formatEnvelopeIssueCopy } from '../screens/envelopeIssueCopy.js';
 import { AirportPicker } from './AirportPicker.js';
 import { AviationGlyphSvg, AviationStatusIcon } from './AviationStatusIcon.js';
@@ -99,6 +106,7 @@ import { EnvelopeIssueIcon } from './EnvelopeIssueIcon.js';
 import { GameDialog } from './GameDialog.js';
 import { MainGanttWithGhost, type PrimaryGanttBar } from './MainGanttWithGhost.js';
 import { TimeStepInput } from './TimeStepInput.js';
+import { StatusBadge } from './UiPrimitives.js';
 
 export interface FlightLineEditorModalProps {
   readonly open: boolean;
@@ -130,6 +138,7 @@ export function FlightLineEditorModal({
   onClose,
 }: FlightLineEditorModalProps) {
   const { t } = useTranslation(['common', 'errors']);
+  const { t: tCommon } = useTranslation('common');
   const queryClient = useQueryClient();
   const recentAirportIds = useAppStore((s) => s.recentAirportIds);
   const startMapPick = useAppStore((s) => s.startMapPick);
@@ -138,11 +147,24 @@ export function FlightLineEditorModal({
   const openNonce = useAppStore((s) => s.flightLineEditorOpenNonce);
   const timeFormat = useAppStore((s) => s.timeFormat);
   const setTimeFormat = useAppStore((s) => s.setTimeFormat);
+  const worldClockMode = resolveWorldClockMode(world.settings);
+  const isRealtime = worldClockMode === 'realtime';
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
+
+  const liveTailStateById = useRealtimeStore((s) =>
+    open && isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
+  );
+  const liveOwnInFlightByTailId = useRealtimeStore((s) =>
+    open && isRealtime && s.worldId === world.worldId ? s.ownInFlightByTailId : null,
+  );
+  const liveCashCents = useRealtimeStore((s) =>
+    open && isRealtime && s.worldId === world.worldId && s.playerHud ? s.playerHud.cashCents : null,
+  );
 
   const fleetQuery = useFleetQuery(open ? world.worldId : null, world.stateVersion);
   const routesQuery = useRoutesQuery(open ? world.worldId : null, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
-    open ? world.worldId : null,
+    open && !isRealtime ? world.worldId : null,
     world.stateVersion,
     world.planQueueRevision,
   );
@@ -168,6 +190,12 @@ export function FlightLineEditorModal({
   const airportById = useMemo(() => {
     const map = new Map<string, PublicAirportView>();
     for (const ap of airports) map.set(ap.id, ap);
+    return map;
+  }, [airports]);
+
+  const iataByAirportId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ap of airports) map.set(ap.id, ap.iataCode);
     return map;
   }, [airports]);
 
@@ -240,8 +268,17 @@ export function FlightLineEditorModal({
       aircraftTypesById: aircraftTypeById,
       pendingRotationsByAircraftId: pendingRots,
       pendingBaseByAircraftId: pendingBases,
+      ...(liveTailStateById ? { liveTailStateById } : {}),
+      ...(liveOwnInFlightByTailId ? { liveOwnInFlightByTailId } : {}),
     });
-  }, [aircraftTypeById, fleetQuery.data?.fleet, pendingPlans, plannedFleet]);
+  }, [
+    aircraftTypeById,
+    fleetQuery.data?.fleet,
+    liveOwnInFlightByTailId,
+    liveTailStateById,
+    pendingPlans,
+    plannedFleet,
+  ]);
 
   const persistedFlightLines = useMemo(() => {
     if (planProjectionQuery.data?.plannedFlightLines) {
@@ -352,7 +389,7 @@ export function FlightLineEditorModal({
     airports.length > 0 &&
     !fleetQuery.isLoading &&
     !routesQuery.isLoading &&
-    !planProjectionQuery.isLoading;
+    (isRealtime || !planProjectionQuery.isLoading);
 
   const targetIdentityKey = `${world.worldId}:${String(openNonce)}:${target.flightLineId ?? 'new'}:${target.initialServiceId ?? ''}:${target.initialBaseId ?? ''}:${target.initialDestinationId ?? ''}:${(target.initialStopAirportIds ?? []).join(',')}`;
 
@@ -594,11 +631,10 @@ export function FlightLineEditorModal({
   const baseAirport = useMemo(() => airportById.get(baseId), [airportById, baseId]);
   const baseUtcOffsetMinutes = baseAirport?.utcOffsetMinutes ?? 0;
   const displayOffsetMinutes = timeReference === 'base_local' ? baseUtcOffsetMinutes : 0;
-  const nextBoundaryMinute =
-    planProjectionQuery.data?.nextBoundaryMinute ??
-    Math.ceil(world.simMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK;
-  const worldClockMode = resolveWorldClockMode(world.settings);
-  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
+  const nextBoundaryMinute = isRealtime
+    ? world.simMinute
+    : (planProjectionQuery.data?.nextBoundaryMinute ??
+      Math.ceil(world.simMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK);
 
   // Candidate tails matching Stop 1 base + selected aircraftTypeId
   const compatibleTails = useMemo(
@@ -753,8 +789,9 @@ export function FlightLineEditorModal({
     ],
   );
 
-  const availableCashCentsStr =
-    planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents;
+  const availableCashCentsStr = isRealtime
+    ? (liveCashCents ?? world.player.cashCents)
+    : (planProjectionQuery.data?.projectedRemainingCashCents ?? world.player.cashCents);
   const availableCashCents = parseDecimalBigInt(availableCashCentsStr);
   const selectedModelPriceCents = selectedAircraftType
     ? parseDecimalBigInt(selectedAircraftType.purchasePriceCents)
@@ -1022,6 +1059,7 @@ export function FlightLineEditorModal({
       airlineId: world.playerAirlineId,
       expectedVersion: world.stateVersion,
       batchTag: `fl-${String(draftFlightLineTemplate.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(effectiveQueueRevision)}`,
+      clockMode: worldClockMode,
     });
   }, [
     baseUtcOffsetMinutes,
@@ -1038,6 +1076,7 @@ export function FlightLineEditorModal({
     world.playerAirlineId,
     world.stateVersion,
     world.worldId,
+    worldClockMode,
   ]);
 
   // Debounced live non-mutating forecast whenever draft is valid, projection is synced, and no mutation is in flight
@@ -1047,9 +1086,10 @@ export function FlightLineEditorModal({
   );
   const projectionRevision = planProjectionQuery.data?.planQueueRevision;
   const isProjectionSynced =
-    !planProjectionQuery.isPending &&
-    !planProjectionQuery.isFetching &&
-    (projectionRevision === undefined || projectionRevision >= effectiveQueueRevision);
+    isRealtime ||
+    (!planProjectionQuery.isPending &&
+      !planProjectionQuery.isFetching &&
+      (projectionRevision === undefined || projectionRevision >= effectiveQueueRevision));
   const isForecastBlocked =
     !open ||
     isSubmitting ||
@@ -1069,21 +1109,25 @@ export function FlightLineEditorModal({
       if (controller.signal.aborted) {
         return;
       }
-      const amendBatches = compiledPlan.amendItems.map((item) => ({
-        batchId: item.batchId,
-        batch: item.batch,
-      }));
-      const expectedQueueRevision = getTrackedPlanQueueRevision(
-        queryClient,
-        world.worldId,
-        world.stateVersion,
-        effectiveQueueRevision,
-      );
+      const amendBatches = isRealtime
+        ? []
+        : compiledPlan.amendItems.map((item) => ({
+            batchId: item.batchId,
+            batch: item.batch,
+          }));
+      const expectedQueueRevision = isRealtime
+        ? undefined
+        : getTrackedPlanQueueRevision(
+            queryClient,
+            world.worldId,
+            world.stateVersion,
+            effectiveQueueRevision,
+          );
       forecastMutation.mutate(
         {
           ...(compiledPlan.trailingBatch ? { batch: compiledPlan.trailingBatch } : {}),
           ...(amendBatches.length > 0 ? { amendBatches } : {}),
-          expectedQueueRevision,
+          ...(expectedQueueRevision !== undefined ? { expectedQueueRevision } : {}),
           signal: controller.signal,
         },
         {
@@ -1225,25 +1269,30 @@ export function FlightLineEditorModal({
     setIsBuyingInline(true);
     setSubmitError(null);
     setInlineBuyNotice(null);
+    const liveExpectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
     const nonce = nextFlightLineBatchNonce();
-    const buyRef = `buy-${String(world.stateVersion)}-${nonce}`;
+    const buyRef = `buy-${String(liveExpectedVersion)}-${nonce}`;
     const baseIata = baseAirport?.iataCode ?? String(baseId);
-    const expectedQueueRevision = getTrackedPlanQueueRevision(
-      queryClient,
-      world.worldId,
-      world.stateVersion,
-      effectiveQueueRevision,
-    );
+    const expectedQueueRevision = isRealtime
+      ? undefined
+      : getTrackedPlanQueueRevision(
+          queryClient,
+          world.worldId,
+          world.stateVersion,
+          effectiveQueueRevision,
+        );
     try {
       await submitBatch.mutateAsync({
         batch: {
-          id: asBatchId(`batch-fl-buy-${String(world.stateVersion)}-${nonce}`),
+          id: asBatchId(`batch-fl-buy-${String(liveExpectedVersion)}-${nonce}`),
           commands: [
             {
-              id: asCommandId(`cmd-fl-buy-${String(world.stateVersion)}-${nonce}`),
+              id: asCommandId(`cmd-fl-buy-${String(liveExpectedVersion)}-${nonce}`),
               worldId: world.worldId,
               airlineId: world.playerAirlineId,
-              expectedVersion: world.stateVersion,
+              expectedVersion: liveExpectedVersion,
               command: {
                 kind: 'BuyAircraft',
                 ref: buyRef,
@@ -1253,18 +1302,23 @@ export function FlightLineEditorModal({
             },
           ],
         },
-        expectedQueueRevision,
+        ...(expectedQueueRevision !== undefined ? { expectedQueueRevision } : {}),
         label: t('common:queuedPlans.cmdBuyAircraft', {
           model: selectedAircraftType.name,
           base: baseIata,
         }),
       });
       setInlineBuyNotice(
-        t('common:flightLine.inlineBuyQueuedNotice', {
-          ref: buyRef,
-          model: selectedAircraftType.name,
-          base: baseIata,
-        }),
+        isRealtime
+          ? t('common:realtime.flightLine.inlineBuyImmediateNotice', {
+              model: selectedAircraftType.name,
+              base: baseIata,
+            })
+          : t('common:flightLine.inlineBuyQueuedNotice', {
+              ref: buyRef,
+              model: selectedAircraftType.name,
+              base: baseIata,
+            }),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -1486,6 +1540,9 @@ export function FlightLineEditorModal({
     abortLiveForecast();
     setIsSubmitting(true);
     setSubmitError(null);
+    const liveExpectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
     let currentQueueRevision = getTrackedPlanQueueRevision(
       queryClient,
       world.worldId,
@@ -1499,36 +1556,39 @@ export function FlightLineEditorModal({
       throughOffers,
       allTails: effectiveTails,
       ownerTailKeyByWeekday,
-      pendingPlans,
+      pendingPlans: isRealtime ? [] : pendingPlans,
       existingThroughServices: effectiveServicesBundle.throughServices,
       baseUtcOffsetMinutes,
       nextBoundaryMinute,
       worldId: world.worldId,
       airlineId: world.playerAirlineId,
-      expectedVersion: world.stateVersion,
-      batchTag: `fl-${String(draftFlightLineTemplate.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(currentQueueRevision)}-${nextFlightLineBatchNonce()}`,
+      expectedVersion: liveExpectedVersion,
+      batchTag: `fl-${String(draftFlightLineTemplate.id).toLowerCase()}-v${String(liveExpectedVersion)}-q${String(currentQueueRevision)}-${nextFlightLineBatchNonce()}`,
+      clockMode: worldClockMode,
     });
     let mutatedAny = false;
     try {
-      for (const item of submitPlan.amendItems) {
-        const res = await amendBatch.mutateAsync({
-          batchId: item.batchId,
-          payload: {
-            expectedWorldVersion: world.stateVersion,
-            expectedQueueRevision: currentQueueRevision,
-            expectedPlanRevision: item.expectedPlanRevision,
-            ...(item.label !== null ? { label: item.label } : {}),
-            batch: item.batch,
-          },
-          invalidateOnSuccess: false,
-        });
-        currentQueueRevision = res.planQueueRevision;
-        mutatedAny = true;
+      if (!isRealtime) {
+        for (const item of submitPlan.amendItems) {
+          const res = await amendBatch.mutateAsync({
+            batchId: item.batchId,
+            payload: {
+              expectedWorldVersion: world.stateVersion,
+              expectedQueueRevision: currentQueueRevision,
+              expectedPlanRevision: item.expectedPlanRevision,
+              ...(item.label !== null ? { label: item.label } : {}),
+              batch: item.batch,
+            },
+            invalidateOnSuccess: false,
+          });
+          currentQueueRevision = res.planQueueRevision;
+          mutatedAny = true;
+        }
       }
       if (submitPlan.trailingBatch) {
         const res = await submitBatch.mutateAsync({
           batch: submitPlan.trailingBatch,
-          expectedQueueRevision: currentQueueRevision,
+          ...(!isRealtime ? { expectedQueueRevision: currentQueueRevision } : {}),
           label: `${draftFlightLineTemplate.flightNumberPrefix} (${timings.legs[0]?.originIata ?? ''}↔${timings.legs[Math.max(0, stopAirportIds.length - 2)]?.destinationIata ?? ''})`,
           invalidateOnSuccess: false,
         });
@@ -1561,6 +1621,9 @@ export function FlightLineEditorModal({
     abortLiveForecast();
     setIsSubmitting(true);
     setSubmitError(null);
+    const liveExpectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
     let currentQueueRevision = getTrackedPlanQueueRevision(
       queryClient,
       world.worldId,
@@ -1572,35 +1635,38 @@ export function FlightLineEditorModal({
       isPersisted: isEditingPersisted,
       otherFlightLines: allEffectiveFlightLines,
       allTails: effectiveTails,
-      pendingPlans,
+      pendingPlans: isRealtime ? [] : pendingPlans,
       existingThroughServices: effectiveServicesBundle.throughServices,
       nextBoundaryMinute,
       worldId: world.worldId,
       airlineId: world.playerAirlineId,
-      expectedVersion: world.stateVersion,
-      batchTag: `delfl-${String(editingFlightLine.id).toLowerCase()}-v${String(world.stateVersion)}-q${String(currentQueueRevision)}-${nextFlightLineBatchNonce()}`,
+      expectedVersion: liveExpectedVersion,
+      batchTag: `delfl-${String(editingFlightLine.id).toLowerCase()}-v${String(liveExpectedVersion)}-q${String(currentQueueRevision)}-${nextFlightLineBatchNonce()}`,
+      clockMode: worldClockMode,
     });
     let mutatedAny = false;
     try {
-      for (const item of delPlan.amendItems) {
-        const res = await amendBatch.mutateAsync({
-          batchId: item.batchId,
-          payload: {
-            expectedWorldVersion: world.stateVersion,
-            expectedQueueRevision: currentQueueRevision,
-            expectedPlanRevision: item.expectedPlanRevision,
-            ...(item.label !== null ? { label: item.label } : {}),
-            batch: item.batch,
-          },
-          invalidateOnSuccess: false,
-        });
-        currentQueueRevision = res.planQueueRevision;
-        mutatedAny = true;
+      if (!isRealtime) {
+        for (const item of delPlan.amendItems) {
+          const res = await amendBatch.mutateAsync({
+            batchId: item.batchId,
+            payload: {
+              expectedWorldVersion: world.stateVersion,
+              expectedQueueRevision: currentQueueRevision,
+              expectedPlanRevision: item.expectedPlanRevision,
+              ...(item.label !== null ? { label: item.label } : {}),
+              batch: item.batch,
+            },
+            invalidateOnSuccess: false,
+          });
+          currentQueueRevision = res.planQueueRevision;
+          mutatedAny = true;
+        }
       }
       if (delPlan.trailingBatch) {
         const res = await submitBatch.mutateAsync({
           batch: delPlan.trailingBatch,
-          expectedQueueRevision: currentQueueRevision,
+          ...(!isRealtime ? { expectedQueueRevision: currentQueueRevision } : {}),
           label: `Delete ${editingFlightLine.flightNumberPrefix}`,
           invalidateOnSuccess: false,
         });
@@ -3241,6 +3307,42 @@ export function FlightLineEditorModal({
                             }
                           }
 
+                          const tailLiveLike: TailLiveStateLike | null =
+                            isRealtime && tail.kind === 'committed' && tail.aircraftId
+                              ? {
+                                  aircraftId: tail.aircraftId,
+                                  maintenanceBaseId: tail.baseId,
+                                  currentAirportId: tail.currentAirportId ?? tail.baseId,
+                                  groundOccupancyUntilMinute: tail.groundOccupancyUntilMinute,
+                                  operationalState: tail.operationalState,
+                                  pendingTransition: tail.pendingTransition,
+                                  inFlightOccurrence: tail.inFlightOccurrence,
+                                }
+                              : null;
+                          const tailOpDesc = tailLiveLike
+                            ? describeTailOperationalState(
+                                tCommon,
+                                tailLiveLike,
+                                iataByAirportId,
+                                world.simMinute,
+                              )
+                            : null;
+                          const hasAssignedDayOnThisDraft = activeWeekdays.some(
+                            (d) => ownerTailKeyByWeekday[d] === tail.tailKey,
+                          );
+                          const tailStagingNotice =
+                            tailLiveLike &&
+                            tailOpDesc &&
+                            tailOpDesc.opState !== 'idle_at_base' &&
+                            hasAssignedDayOnThisDraft
+                              ? describePostLandingStagingNotice(
+                                  tCommon,
+                                  tailLiveLike,
+                                  iataByAirportId,
+                                  'schedule',
+                                )
+                              : null;
+
                           return (
                             <div
                               key={tail.tailKey}
@@ -3265,17 +3367,23 @@ export function FlightLineEditorModal({
                                   <span className="font-mono font-bold text-[var(--text-primary)]">
                                     {tail.label}
                                   </span>
-                                  <span
-                                    className={`rounded px-1 py-0.5 text-[9px] font-semibold ${
-                                      tail.kind === 'planned'
-                                        ? 'bg-[#0EA5E9]/20 text-[#7DD3FC]'
-                                        : 'bg-[#10B981]/15 text-[#6EE7B7]'
-                                    }`}
-                                  >
-                                    {tail.kind === 'planned'
-                                      ? t('common:flightLine.plannedTailBadge')
-                                      : t('common:flightLine.ownedTailBadge')}
-                                  </span>
+                                  {tailOpDesc ? (
+                                    <span data-testid={`fl-tail-op-state-${tail.tailKey}`}>
+                                      <StatusBadge tone={tailOpDesc.tone} label={tailOpDesc.label} />
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className={`rounded px-1 py-0.5 text-[9px] font-semibold ${
+                                        tail.kind === 'planned'
+                                          ? 'bg-[#0EA5E9]/20 text-[#7DD3FC]'
+                                          : 'bg-[#10B981]/15 text-[#6EE7B7]'
+                                      }`}
+                                    >
+                                      {tail.kind === 'planned'
+                                        ? t('common:flightLine.plannedTailBadge')
+                                        : t('common:flightLine.ownedTailBadge')}
+                                    </span>
+                                  )}
                                   <span className="text-[10px] text-[var(--text-secondary)]">
                                     {tail.configuredSeats}s ·{' '}
                                     {formatBpsPercent(util.utilizationBps, locale)}
@@ -3421,6 +3529,15 @@ export function FlightLineEditorModal({
                                   </div>
                                 );
                               })()}
+                              {tailStagingNotice && (
+                                <div
+                                  data-testid={`fl-tail-staging-note-${tail.tailKey}`}
+                                  title={tailStagingNotice}
+                                  className="mt-1 truncate text-[10px] text-[#FDE68A]"
+                                >
+                                  ▲ {tailStagingNotice}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -3453,6 +3570,9 @@ export function FlightLineEditorModal({
               primaryBars={mainGanttPrimaryBars}
               ghostBars={ghostBars}
               clockMode={worldClockMode}
+              currentMinuteOfWeek={
+                isRealtime ? floorMod(world.simMinute + displayOffsetMinutes, MINUTES_PER_WEEK) : null
+              }
               compact
               docked
               reserveGhostSpace

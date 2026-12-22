@@ -12,6 +12,8 @@ import {
   GetJobResponseSchema,
   GetLastWeekReplayResponseSchema,
   GetReportsResponseSchema,
+  GetWorldFinanceResponseSchema,
+  GetWorldOverviewResponseSchema,
   ListAirportsResponseSchema,
   ListRoutePairsResponseSchema,
   ListRoutesResponseSchema,
@@ -19,6 +21,7 @@ import {
   ListWorldsResponseSchema,
   PlanProjectionResponseSchema,
   RoutePairDetailResponseSchema,
+  SetWorldClockResponseSchema,
   SubmitCommandBatchResponseSchema,
   SystemExitResponseSchema,
   SystemRuntimeResponseSchema,
@@ -48,6 +51,8 @@ import {
   type GetJobResponse,
   type GetLastWeekReplayResponse,
   type GetReportsResponse,
+  type GetWorldFinanceResponse,
+  type GetWorldOverviewResponse,
   type JobId,
   type ListAirportsResponse,
   type ListRoutePairsResponse,
@@ -57,6 +62,8 @@ import {
   type PlanProjectionResponse,
   type RoutePairDetailResponse,
   type SaveId,
+  type SetWorldClockRequest,
+  type SetWorldClockResponse,
   type SubmitCommandBatchRequest,
   type SubmitCommandBatchResponse,
   type SystemExitResponse,
@@ -335,6 +342,46 @@ export async function getReports(
   return requestJson(
     `/api/v1/worlds/${encodeURIComponent(worldId)}/reports${suffix}`,
     GetReportsResponseSchema,
+  );
+}
+
+export function getWorldStreamUrl(worldId: WorldId): string {
+  return `${getApiBaseUrl()}/api/v1/worlds/${encodeURIComponent(worldId)}/stream`;
+}
+
+export async function setWorldClock(
+  worldId: WorldId,
+  payload: SetWorldClockRequest,
+): Promise<SetWorldClockResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/clock`,
+    SetWorldClockResponseSchema,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function getWorldOverview(worldId: WorldId): Promise<GetWorldOverviewResponse> {
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/overview`,
+    GetWorldOverviewResponseSchema,
+  );
+}
+
+export async function getWorldFinance(
+  worldId: WorldId,
+  query?: { readonly fromWeek?: number; readonly toWeek?: number; readonly airlineId?: string },
+): Promise<GetWorldFinanceResponse> {
+  const params = new URLSearchParams();
+  if (query?.fromWeek !== undefined) params.set('fromWeek', String(query.fromWeek));
+  if (query?.toWeek !== undefined) params.set('toWeek', String(query.toWeek));
+  if (query?.airlineId !== undefined) params.set('airlineId', query.airlineId);
+  const suffix = params.toString() ? `?${params.toString()}` : '';
+  return requestJson(
+    `/api/v1/worlds/${encodeURIComponent(worldId)}/finance${suffix}`,
+    GetWorldFinanceResponseSchema,
   );
 }
 

@@ -1,6 +1,7 @@
 import {
   asSimMinute,
   asUtcOffsetMinutes,
+  resolveWorldClockMode,
   type AircraftTypeFixture,
   type AirportId,
   type CabinFaresCentsString,
@@ -52,6 +53,7 @@ import {
   resolveEffectiveOwnServicesFromPlans,
 } from '../screens/pendingPlanCompiler.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import { resolveSearchAirportName } from './airportSearch.js';
 import { AirfieldElevationIcon } from './AirfieldElevationIcon.js';
 import { GameDialog } from './GameDialog.js';
@@ -144,6 +146,13 @@ function SinglePairModalInner({
   const timeFormat = useAppStore((s) => s.timeFormat);
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const liveTailStateById = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
+  );
+  const liveOwnInFlightByTailId = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.ownInFlightByTailId : null,
+  );
 
   const [activeTab, setActiveTab] = useState<PairTabId>(initialTab);
   const [directionFilter, setDirectionFilter] = useState<PairDirectionFilter>('both');
@@ -161,7 +170,7 @@ function SinglePairModalInner({
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
   const routesQuery = useRoutesQuery(world.worldId, world.stateVersion, 'own');
   const planProjectionQuery = usePlanProjectionQuery(
-    world.worldId,
+    isRealtime ? null : world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
@@ -221,8 +230,17 @@ function SinglePairModalInner({
         aircraftTypesById: aircraftTypeById,
         pendingRotationsByAircraftId: extractPendingRotationsByAircraftId(pendingPlans),
         pendingBaseByAircraftId: extractPendingBaseByAircraftId(pendingPlans),
+        ...(liveTailStateById ? { liveTailStateById } : {}),
+        ...(liveOwnInFlightByTailId ? { liveOwnInFlightByTailId } : {}),
       }),
-    [aircraftTypeById, fleetQuery.data?.fleet, pendingPlans, plannedFleet],
+    [
+      aircraftTypeById,
+      fleetQuery.data?.fleet,
+      liveOwnInFlightByTailId,
+      liveTailStateById,
+      pendingPlans,
+      plannedFleet,
+    ],
   );
 
   const persistedFlightLines = useMemo(() => {
@@ -630,11 +648,19 @@ function SinglePairModalInner({
                     >
                       {pat.lastWeekTraffic && (
                         <span>
-                          {t('common:pairModal.lastWeekTrafficInline', {
-                            boarded: formatIntegerCount(pat.lastWeekTraffic.boardedPassengers, locale),
-                            offered: formatIntegerCount(pat.lastWeekTraffic.offeredSeats, locale),
-                            lf: formatBpsPercent(pat.lastWeekTraffic.loadFactorBps, locale),
-                          })}
+                          {t(
+                            isRealtime
+                              ? 'common:realtime.analytics.rolling7dTrafficInline'
+                              : 'common:pairModal.lastWeekTrafficInline',
+                            {
+                              boarded: formatIntegerCount(
+                                pat.lastWeekTraffic.boardedPassengers,
+                                locale,
+                              ),
+                              offered: formatIntegerCount(pat.lastWeekTraffic.offeredSeats, locale),
+                              lf: formatBpsPercent(pat.lastWeekTraffic.loadFactorBps, locale),
+                            },
+                          )}
                         </span>
                       )}
                       {pat.relationship === 'own' && pat.ownLastWeekFinancials && (() => {
@@ -974,7 +1000,9 @@ function SinglePairModalInner({
                       </div>
                       <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
                         <div className="text-[10px] text-[var(--text-secondary)]">
-                          {t('common:pairModal.metricPassengerLoad')}
+                          {isRealtime
+                            ? t('common:realtime.analytics.metricPassengerLoadRolling7d')
+                            : t('common:pairModal.metricPassengerLoad')}
                         </div>
                         <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
                           {activeCorridorSummary.lastWeekBoardedPassengers !== null &&
@@ -1006,7 +1034,9 @@ function SinglePairModalInner({
                                 {t('common:pairModal.metricCapacityShare')}
                               </th>
                               <th className="py-1 px-2 text-right font-medium">
-                                {t('common:pairModal.metricPassengerLoad')}
+                                {isRealtime
+                                  ? t('common:realtime.analytics.metricPassengerLoadRolling7d')
+                                  : t('common:pairModal.metricPassengerLoad')}
                               </th>
                               <th className="py-1 pl-2 text-right font-medium">
                                 {t('common:pairModal.metricMarketShare')}
@@ -1098,7 +1128,9 @@ function SinglePairModalInner({
                         </div>
                         <div className="rounded border border-[var(--border-subtle)]/70 bg-[var(--bg-surface)] px-2.5 py-1.5">
                           <div className="text-[10px] text-[var(--text-secondary)]">
-                            {t('common:pairModal.metricPassengerLoad')}
+                            {isRealtime
+                              ? t('common:realtime.analytics.metricPassengerLoadRolling7d')
+                              : t('common:pairModal.metricPassengerLoad')}
                           </div>
                           <div className="font-mono text-xs font-semibold text-[var(--text-primary)] tabular-nums">
                             {activeCorridorSummary.ownSummary.lastWeekBoardedPassengers !== null &&
@@ -1238,11 +1270,13 @@ function SinglePairModalInner({
 
                           <div className="border-t border-[var(--border-subtle)]/70 pt-2">
                             <div className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">
-                              {detail.marketShare.latestWeekIndex !== null
-                                ? t('common:pairModal.odShareWeekTitle', {
-                                    week: detail.marketShare.latestWeekIndex + 1,
-                                  })
-                                : t('common:pairModal.odShareUnavailable')}
+                              {isRealtime
+                                ? t('common:realtime.analytics.odShareRolling7dTitle')
+                                : detail.marketShare.latestWeekIndex !== null
+                                  ? t('common:pairModal.odShareWeekTitle', {
+                                      week: detail.marketShare.latestWeekIndex + 1,
+                                    })
+                                  : t('common:pairModal.odShareUnavailable')}
                             </div>
                             {item.shares.length === 0 ? (
                               <p className="text-[11px] text-[var(--text-muted)]">
@@ -1324,10 +1358,14 @@ function SinglePairModalInner({
                           <th className="px-2.5 py-2">{t('common:flightLine.colWeeklyCycles')}</th>
                           <th className="px-2.5 py-2">{t('common:flightLine.colFare')}</th>
                           <th className="px-2.5 py-2 text-right">
-                            {t('common:routes.colCapacityLoad')}
+                            {isRealtime
+                              ? t('common:realtime.analytics.colCapacityLoadRolling7d')
+                              : t('common:routes.colCapacityLoad')}
                           </th>
                           <th className="px-2.5 py-2 text-right">
-                            {t('common:routes.colFinancials')}
+                            {isRealtime
+                              ? t('common:realtime.analytics.colFinancialsRolling7d')
+                              : t('common:routes.colFinancials')}
                           </th>
                           <th className="px-2.5 py-2 text-right">
                             {t('common:flightLine.colActions')}

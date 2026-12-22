@@ -1716,5 +1716,98 @@
     "zeroSlotsDetail": "{{airport}} has zero operational runway or movement slot capacity.",
     "discontinuousTitle": "Discontinuous Route",
     "discontinuousDetail": "Consecutive legs do not connect at the same airport."
+  },
+  "realtime": {
+    "hud": {
+      "rolling7dProfitLabel": "Rolling 7d Profit",
+      "toggleTimezoneHint": "Toggle clock display between UTC and {{base}} local time",
+      "speedControlsAria": "Simulation clock speed controls",
+      "playAction": "Resume simulation clock",
+      "pauseAction": "Pause simulation clock",
+      "pausedBadge": "Paused",
+      "playingBadge": "Live"
+    },
+    "opState": {
+      "idleAtBase": "Idle at Base ({{base}})",
+      "turnaroundAtBase": "Turnaround at Base ({{base}})",
+      "atOutstation": "At Outstation {{airport}}",
+      "inFlight": "In Flight {{origin}} → {{dest}}",
+      "inFlightFerry": "Ferry {{origin}} → {{dest}}"
+    },
+    "transitions": {
+      "hudPillLabel": "Transitions",
+      "popoverTitle": "Staged Aircraft Transitions",
+      "popoverSubtitle": "Applies automatically after touchdown and mandatory ground turnaround.",
+      "triggerNextTouchdown": "after landing at {{airport}}",
+      "triggerBaseTouchdown": "upon return to base {{base}}",
+      "triggerFerryAfterTouchdown": "lands at {{airport}} → ferry to {{base}}",
+      "actionSetSchedule": "Activate updated schedule ({{count}} cycle(s))",
+      "actionUnassign": "Unassign commercial schedule",
+      "actionFerryRecall": "Recall & ferry to base {{base}}",
+      "followupCabinRefit": "Cabin refit",
+      "followupRebase": "Rebase to {{base}}",
+      "followupSell": "Sell aircraft",
+      "etaExact": "Est. {{time}}",
+      "etaAfterLanding": "Next leg ends {{time}}",
+      "cancelAction": "Cancel",
+      "cancelTransitionAction": "Cancel Transition",
+      "recallToBaseAction": "Recall to Base After Landing",
+      "mandatoryFerryCannotCancelHint": "Mandatory outstation positioning ferry cannot be canceled once commercial schedule is cleared; assign a new schedule to override."
+    },
+    "staging": {
+      "appliesUponLandingAtAirport": "Applies automatically upon landing at {{airport}}",
+      "appliesUponNextOrBaseLanding": "Applies automatically upon landing at {{airport}} (or upon return to base {{base}})",
+      "appliesUponReturnToBase": "Applies upon return to base {{base}}"
+    },
+    "cabin": {
+      "stagedTimingHint": "Aircraft is currently away or in turnaround; cabin refit will execute automatically upon return to base.",
+      "immediateTimingHint": "Aircraft is idle at base; cabin refit applies immediately upon confirmation.",
+      "stageRefitAction": "Stage Refit on Base Return",
+      "applyImmediateAction": "Apply Cabin Refit"
+    },
+    "fleet": {
+      "colLiveStatusAndTransitions": "Operational State / Transition",
+      "boughtImmediateNotice": "Delivered {{model}} immediately to your active fleet (Idle at Base).",
+      "transitionStagedNotice": "Staged post-landing transition for {{aircraftId}}: {{summary}}.",
+      "soldImmediateNotice": "Sold {{aircraftId}} immediately and credited proceeds to cash.",
+      "cabinAppliedImmediateNotice": "Reconfigured cabin on {{aircraftId}} immediately at base.",
+      "unassignedImmediateNotice": "Unassigned schedule on {{aircraftId}} (now Idle at Base).",
+      "rebasedImmediateNotice": "Rebased {{aircraftId}} immediately to {{base}}.",
+      "recalledNotice": "Recalled {{aircraftId}} to base {{base}}.",
+      "transitionCanceledNotice": "Canceled staged post-landing transition on {{aircraftId}}."
+    },
+    "flightLine": {
+      "inlineBuyImmediateNotice": "Delivered {{model}} immediately to {{base}} — ready to assign cycles below."
+    },
+    "airports": {
+      "baseOpenedImmediateNotice": "Opened operating base at {{iata}} immediately.",
+      "baseClosedImmediateNotice": "Closed operating base at {{iata}} immediately."
+    },
+    "rivals": {
+      "partnershipAppliedImmediateNotice": "Updated bilateral partnership immediately."
+    },
+    "settings": {
+      "partnerLimitAppliedNotice": "Updated bilateral partner limit to {{cap}} immediately.",
+      "clockScopeLabel": "Simulation Clock Mode",
+      "clockScopeValue": "Pausable real-time (5-min operational ticks, 6h booking waves, post-landing transitions)"
+    },
+    "analytics": {
+      "rolling7dPeriodBadge": "Rolling 7d",
+      "rolling7dFlightContribution": "Rolling 7d Flight Profit",
+      "rolling7dRevenue": "Rolling 7d Ticket Revenue",
+      "rolling7dOperatingCost": "Rolling 7d Flight Op Cost",
+      "rolling7dDeparturesLabel": "Rolling 7d Departures",
+      "ferryShort": "ferry",
+      "rolling7dLoadFactor": "Rolling 7d Load Factor",
+      "rolling7dDeparturesAndPax": "{{departures}} flights · {{pax}} pax (Rolling 7d)",
+      "alertPendingTransitions": "{{count}} aircraft have staged post-landing transitions awaiting touchdown.",
+      "rolling7dFinancePanelTitle": "Live Flight Operations — Rolling 7d",
+      "rolling7dRouteContributionTitle": "Route Contribution — Rolling 7d",
+      "colCapacityLoadRolling7d": "Seats/wk · Rolling 7d Load",
+      "colFinancialsRolling7d": "Rolling 7d Financials",
+      "metricPassengerLoadRolling7d": "Rolling 7d Pax Load",
+      "rolling7dTrafficInline": "Rolling 7d: {{boarded}} / {{offered}} ({{lf}})",
+      "odShareRolling7dTitle": "OD Market Share (Rolling 7d)"
+    }
   }
 }

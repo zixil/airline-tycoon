@@ -18,7 +18,9 @@ import {
   type CreateWorldSaveRequest,
   type ForecastBatchAmendmentItem,
   type JobId,
+  type RealtimeInvalidatedScope,
   type SaveId,
+  type SetWorldClockRequest,
   type SubmitCommandBatchRequest,
   type UpdateWorldSettingsRequest,
   type WorldId,
@@ -41,6 +43,8 @@ import {
   getReports,
   getRoutePairDetail,
   getSystemRuntime,
+  getWorldFinance,
+  getWorldOverview,
   getWorldSummary,
   importWorldSave,
   listAirports,
@@ -50,6 +54,7 @@ import {
   listWorldSaves,
   listWorlds,
   loadWorldSave,
+  setWorldClock,
   submitCommandBatch,
   updateWorldSettings,
 } from './client.js';
@@ -61,7 +66,9 @@ export const queryKeys = {
   allSaves: ['saves', 'all'] as const,
   worldSaves: (worldId: WorldId) => ['saves', 'world', worldId] as const,
   worldSummary: (worldId: WorldId) => ['world', worldId, 'summary'] as const,
-  airports: (worldId: WorldId, version: number) => ['world', worldId, version, 'airports'] as const,
+  worldOverview: (worldId: WorldId) => ['world', worldId, 'overview'] as const,
+  worldFinance: (worldId: WorldId) => ['world', worldId, 'finance'] as const,
+  airports: (worldId: WorldId) => ['world', worldId, 'airports'] as const,
   airportSummary: (
     worldId: WorldId,
     version: number,
@@ -230,6 +237,57 @@ export async function invalidateWorldQueries(qc: QueryClient, worldId: WorldId):
   void qc.invalidateQueries({ queryKey: queryKeys.worlds });
 }
 
+/**
+ * Selectively invalidates active TanStack Query caches matching `RealtimeInvalidatedScope[]`
+ * emitted by the real-time SSE stream (`ADR 0015 §3.2`) without invalidating immutable airport
+ * catalog data or forcing redundant refetches of unaffected workspaces.
+ */
+export function invalidateRealtimeWorldScopes(
+  qc: QueryClient,
+  worldId: WorldId,
+  scopes: readonly RealtimeInvalidatedScope[],
+): void {
+  if (scopes.length === 0) return;
+  const scopeSet = new Set<RealtimeInvalidatedScope>(scopes);
+
+  void qc.invalidateQueries({
+    queryKey: ['world', worldId],
+    predicate: (query) => {
+      const k2 = query.queryKey[2];
+      const k3 = query.queryKey[3];
+      if (k2 === 'airports') return false;
+      if (k2 === 'summary') {
+        return scopeSet.has('world') || scopeSet.has('rivals');
+      }
+      if (k2 === 'overview') {
+        return (
+          scopeSet.has('world') ||
+          scopeSet.has('fleet') ||
+          scopeSet.has('routes') ||
+          scopeSet.has('finance') ||
+          scopeSet.has('rivals')
+        );
+      }
+      if (k2 === 'finance' || k3 === 'reports') {
+        return scopeSet.has('finance') || scopeSet.has('rivals') || scopeSet.has('world');
+      }
+      if (k3 === 'fleet') {
+        return scopeSet.has('fleet');
+      }
+      if (k3 === 'routes' || k3 === 'airportSummary') {
+        return scopeSet.has('routes') || scopeSet.has('rivals');
+      }
+      if (k3 === 'routePairs' || k3 === 'routePairDetail') {
+        return scopeSet.has('routePairs') || scopeSet.has('routes') || scopeSet.has('rivals');
+      }
+      if (k3 === 'lastWeekReplay') {
+        return scopeSet.has('world');
+      }
+      return false;
+    },
+  });
+}
+
 export function useSystemRuntimeQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.systemRuntime,
@@ -296,9 +354,8 @@ export function useWorldSummaryQuery(worldId: WorldId | null) {
 const AIRPORTS_FETCH_PAGE_SIZE = 5_000;
 
 export function useAirportsQuery(worldId: WorldId | null, version: number | undefined) {
-  const safeVersion = version ?? 0;
   return useQuery({
-    queryKey: worldId ? queryKeys.airports(worldId, safeVersion) : ['world', 'none', 0, 'airports'],
+    queryKey: worldId ? queryKeys.airports(worldId) : ['world', 'none', 'airports'],
     queryFn: async () => {
       if (!worldId) throw new Error('No world selected');
       const firstPage = await listAirports(worldId, {
@@ -505,6 +562,61 @@ export function useReportsQuery(worldId: WorldId | null, version: number | undef
     },
     enabled: worldId !== null && version !== undefined,
     staleTime: VERSIONED_READ_STALE_TIME_MS,
+  });
+}
+
+export function useWorldOverviewQuery(worldId: WorldId | null, enabled = true) {
+  return useQuery({
+    queryKey: worldId ? queryKeys.worldOverview(worldId) : ['world', 'none', 'overview'],
+    queryFn: () => {
+      if (!worldId) throw new Error('No world selected');
+      return getWorldOverview(worldId);
+    },
+    enabled: enabled && worldId !== null,
+    staleTime: 10_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useWorldFinanceQuery(worldId: WorldId | null, enabled = true) {
+  return useQuery({
+    queryKey: worldId ? queryKeys.worldFinance(worldId) : ['world', 'none', 'finance'],
+    queryFn: () => {
+      if (!worldId) throw new Error('No world selected');
+      return getWorldFinance(worldId);
+    },
+    enabled: enabled && worldId !== null,
+    staleTime: 10_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useSetWorldClockMutation(worldId: WorldId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: SetWorldClockRequest) => {
+      if (!worldId) throw new Error('No world selected');
+      return setWorldClock(worldId, payload);
+    },
+    onSuccess: (res) => {
+      if (worldId && res.paused) {
+        qc.setQueryData<WorldSummaryResponse>(queryKeys.worldSummary(worldId), (prev) =>
+          prev
+            ? {
+                ...prev,
+                simMinute: res.simMinute,
+                stateVersion: Math.max(prev.stateVersion, res.stateVersion),
+                clock: {
+                  paused: res.paused,
+                  speed: res.speed,
+                  simMinute: res.simMinute,
+                  stateVersion: Math.max(prev.stateVersion, res.stateVersion),
+                },
+              }
+            : prev,
+        );
+      }
+    },
   });
 }
 

@@ -127,8 +127,17 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
         },
       );
       proxyReq.on('error', (err) => {
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: err.message } }));
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: err.message } }));
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+      res.on('close', () => {
+        if (!proxyReq.destroyed) {
+          proxyReq.destroy();
+        }
       });
       req.pipe(proxyReq);
       return;
@@ -169,6 +178,7 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
         proxyServer.close(() => {
           resolve();
         });
+        proxyServer.closeAllConnections();
       });
       if (serverProc.exitCode === null) {
         serverProc.kill('SIGTERM');
@@ -226,6 +236,25 @@ async function attachOfflineGuard(page: Page): Promise<string[]> {
           // Fall through to unmodified continue on non-JSON payloads
         }
       }
+    }
+    await route.continue();
+  });
+  return blockedExternal;
+}
+
+async function attachPureOfflineGuard(page: Page): Promise<string[]> {
+  const blockedExternal: string[] = [];
+  await page.route('**/*', async (route) => {
+    const urlStr = route.request().url();
+    if (urlStr.startsWith('data:') || urlStr.startsWith('blob:')) {
+      await route.continue();
+      return;
+    }
+    const parsed = new URL(urlStr);
+    if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+      blockedExternal.push(urlStr);
+      await route.abort('internetdisconnected');
+      return;
     }
     await route.continue();
   });
@@ -3483,6 +3512,229 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
 
       expect(blockedExternal).toEqual([]);
       expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test('RT-4 (ADR 0015): default realtime boot, live HUD clock/speed/Space guards, SSE airborne traffic, post-landing PendingTailTransition staging & cancellation, bilingual labels, and 0 idle frames', async ({
+    page,
+  }) => {
+    test.setTimeout(180_000);
+    const harness = await startFullStackHarness();
+    const blockedExternal = await attachPureOfflineGuard(page);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const conflictResponses: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('response', (resp) => {
+      if (resp.status() === 409 && resp.url().includes('/api/v1/')) {
+        conflictResponses.push(`${String(resp.status())} ${resp.request().method()} ${resp.url()}`);
+      }
+    });
+
+    try {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(harness.baseUrl, { waitUntil: 'domcontentloaded' });
+
+      // 1. Default new game boots into `clockMode: 'realtime'` paused at simMinute 0 with 0 idle frameCount delta
+      await openNewGameSetupFromMainMenu(page);
+      await page.getByTestId('setup-airline-name').fill('Pacific Realtime');
+      await page.getByTestId('setup-world-name').fill('RT-4 Live Operations');
+      await page.getByTestId('setup-seed').fill('rt4-e2e-live-seed');
+      await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
+      await page.getByTestId('setup-create-submit').click();
+      await waitForMapShell(page);
+
+      await expect(page.getByTestId('game-hud')).toHaveAttribute('data-clock-mode', 'realtime');
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      await expect(page.getByTestId('hud-live-clock')).toHaveAttribute('data-sim-minute', '0');
+      await expect(page.getByTestId('hud-queued-plans-btn')).toHaveCount(0);
+      await expect(page.getByTestId('advance-week-btn')).toHaveCount(0);
+      await expect(page.getByTestId('map-replay-toggle-btn')).toHaveCount(0);
+      await expect(page.getByTestId('map-replay-scrubber')).toHaveCount(0);
+
+      const frameHelpers = await createMapFrameHelpers(page);
+      const initialPausedFrames = await frameHelpers.waitIdleFrames();
+      await page.waitForTimeout(600);
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const afterPausedFrames = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(afterPausedFrames).toBe(initialPausedFrames);
+
+      // 2. Immediate live execution while paused: buy AC_NB_180 -> immediate Fleet `Idle at Base`, create 7/7 Flight Line
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('buy-aircraft-AC_NB_180')).toBeVisible();
+      await page.getByTestId('buy-aircraft-AC_NB_180').click();
+      await expect(page.getByTestId('hud-fleet-count')).toHaveText('1', { timeout: 15_000 });
+      await expect(page.getByTestId('hud-planned-fleet-cue')).toHaveCount(0);
+      await expect(page.getByTestId('hud-live-clock')).toHaveAttribute('data-sim-minute', '0');
+
+      await page.getByTestId('nav-fleet').click();
+      const firstOpBadge = page.locator('[data-testid^="tail-op-state-"]').first();
+      await expect(firstOpBadge).toBeVisible();
+      await expect(firstOpBadge).toContainText('Idle at Base');
+      const opBadgeTestId = (await firstOpBadge.getAttribute('data-testid')) ?? 'tail-op-state-AC_0001';
+      const tailId = opBadgeTestId.replace('tail-op-state-', '');
+
+      await page.getByTestId('nav-routes').click();
+      await page.getByTestId('routes-create-flight-line-btn').click();
+      await completeFlightLineModal(page, {
+        stops: [{ query: 'EST', airportId: 'APT_EST' }],
+        modelId: 'AC_NB_180',
+        departureTime: '08:00',
+        fareDollars: '290',
+        assignAllOnFirstTail: true,
+      });
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('WST → EST');
+      await expect(page.getByTestId('routes-portfolio-screen')).toContainText('EST → WST');
+
+      // 3. Space shortcut inside text `<input>` types space and NEVER toggles pause; global Space on map toggles Play/Pause
+      const searchInput = page.getByTestId('routes-search-input');
+      await searchInput.click();
+      await page.keyboard.type('WST EST');
+      await expect(searchInput).toHaveValue('WST EST');
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      await searchInput.fill('');
+      await searchInput.evaluate((el) => {
+        (el as HTMLElement).blur();
+      });
+
+      await backToMap(page);
+      await page.keyboard.press('Space');
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false');
+      await page.keyboard.press('Space');
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+
+      // Unpause at 32x -> live clock advances, SSE airborne aircraft render on WorldMapCanvas, and touchdown settles revenue
+      await page.getByTestId('hud-speed-btn-32').click();
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false');
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-speed', '32');
+
+      await page.waitForFunction(
+        () => {
+          const clockEl = document.querySelector('[data-testid="hud-live-clock"]');
+          const simMin = Number(clockEl?.getAttribute('data-sim-minute') ?? '0');
+          const activeFlights =
+            window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.activeFlightCount ?? 0;
+          return simMin > 0 && activeFlights > 0;
+        },
+        undefined,
+        { timeout: 25_000 },
+      );
+
+      // Let first WST -> EST leg (departs 08:00 WST = simMinute 960, arrives ~1280) complete touchdown & settle revenue
+      await page.waitForFunction(
+        () => {
+          const clockEl = document.querySelector('[data-testid="hud-live-clock"]');
+          return Number(clockEl?.getAttribute('data-sim-minute') ?? '0') >= 1_360;
+        },
+        undefined,
+        { timeout: 25_000 },
+      );
+      await page.keyboard.press('Space');
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+
+      // Verify Finance Rolling 7d panel & live settled ticket revenue
+      await page.getByTestId('nav-reports').click();
+      await expect(page.getByTestId('finance-rolling-7d-panel')).toBeVisible();
+      await expect(page.getByTestId('finance-rolling-7d-revenue')).toContainText('$');
+      await expect(page.getByTestId('finance-rolling-7d-revenue')).not.toContainText('$0.00');
+      await expect(page.getByTestId('ledger-ticket-revenue')).toContainText('$');
+      await expect(page.getByTestId('ledger-ticket-revenue')).not.toContainText('$0.00');
+
+      // 4. Stage PendingTailTransition on airborne tail, verify HUD `Transitions (1)` + Cancel, bilingual zh-CN, and auto-execution on landing
+      await page.getByTestId('nav-fleet').click();
+      const tailOpLocator = page.getByTestId(`tail-op-state-${tailId}`);
+      await expect(tailOpLocator).toBeVisible();
+      if (!((await tailOpLocator.textContent()) ?? '').includes('In Flight')) {
+        await page.getByTestId('hud-speed-btn-16').click();
+        await expect(tailOpLocator).toContainText('In Flight', { timeout: 25_000 });
+        await page.keyboard.press('Space');
+        await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      }
+      // Guarantee tail is paused mid-air (if landing boundary coincided with pause tick, catch next leg at 4x)
+      if (!((await tailOpLocator.textContent()) ?? '').includes('In Flight')) {
+        await page.getByTestId('hud-speed-btn-4').click();
+        await expect(tailOpLocator).toContainText('In Flight', { timeout: 25_000 });
+        await page.keyboard.press('Space');
+        await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      }
+      await expect(tailOpLocator).toContainText('In Flight');
+
+      // Stage RecallAircraftToBase -> HUD `Transitions (1)` & Fleet pendingTransition banner appear
+      await page.getByTestId(`recall-to-base-btn-${tailId}`).click();
+      await expect(page.getByTestId('hud-transitions-btn')).toBeVisible();
+      await expect(page.getByTestId('hud-transitions-count')).toHaveText('1');
+      await expect(page.getByTestId(`tail-pending-transition-${tailId}`)).toBeVisible();
+
+      // Open HUD Transitions popover -> CancelPendingTailTransition clears transition immediately
+      await page.getByTestId('hud-transitions-btn').click();
+      await expect(page.getByTestId('hud-transitions-popover')).toBeVisible();
+      await expect(page.getByTestId('hud-transitions-popover')).toContainText(tailId);
+      await page.getByTestId(`hud-cancel-transition-${tailId}`).click();
+      await expect(page.getByTestId('hud-transitions-btn')).toHaveCount(0, { timeout: 10_000 });
+      await expect(page.getByTestId(`tail-pending-transition-${tailId}`)).toHaveCount(0);
+
+      // Re-stage RecallAircraftToBase, verify Simplified Chinese parity (`待切换`, `近7日`), then let landing execute it
+      await page.getByTestId(`recall-to-base-btn-${tailId}`).click();
+      await expect(page.getByTestId('hud-transitions-count')).toHaveText('1');
+
+      await switchInGameLocale(page, 'zh-CN', 'nav-reports');
+      await expect(page.getByTestId('hud-transitions-btn')).toContainText('待切换');
+      await expect(page.getByTestId('finance-rolling-7d-panel')).toContainText('近7日');
+
+      await switchInGameLocale(page, 'en', 'nav-fleet');
+      await page.getByTestId('hud-speed-btn-32').click();
+      await expect(page.getByTestId('hud-transitions-btn')).toHaveCount(0, { timeout: 30_000 });
+      await expect(page.getByTestId(`tail-op-state-${tailId}`)).toContainText('Idle at Base', {
+        timeout: 30_000,
+      });
+
+      // 5. Strict zero-idle-frame guarantees (`Δ = 0` over 600 ms) when covered while unpaused AND when paused on map
+      await backToMap(page);
+      await page.getByTestId('hud-speed-btn-16').click();
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false');
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('workspace-overlay')).toBeVisible();
+      await page.waitForFunction(
+        () => {
+          const t = window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry();
+          return Boolean(t && t.suspended && t.isMapIdle);
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const coveredFramesStart = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      await page.waitForTimeout(600);
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const coveredFramesEnd = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(coveredFramesEnd).toBe(coveredFramesStart);
+
+      await backToMap(page);
+      await page.getByTestId('hud-clock-toggle-btn').click();
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      const finalPausedStart = await frameHelpers.waitIdleFrames();
+      await page.waitForTimeout(600);
+      await frameHelpers.waitForBrowserDoubleRaf();
+      const finalPausedEnd = await page.evaluate(
+        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
+      );
+      expect(finalPausedEnd).toBe(finalPausedStart);
+
+      expect(blockedExternal).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(conflictResponses).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {
       await harness.close();

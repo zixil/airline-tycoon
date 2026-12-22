@@ -8,6 +8,7 @@ import { GLOBE_SPACE_BACKGROUND_HEX, MERCATOR_OCEAN_BACKGROUND_HEX } from './sta
 import type {
   MapCameraController,
   MapDebugBridge,
+  MapFlightView,
   MapProjectionMode,
   MapRendererAdapter,
   MapRendererProps,
@@ -67,6 +68,10 @@ export function WorldMapCanvas({
   const adapterFactoryRef = useRef<WorldMapCanvasProps['adapterFactory']>(adapterFactory);
   const initialCameraRef = useRef<MapRendererProps['initialCamera']>(initialCamera);
   const skipFirstUpdateRef = useRef<boolean>(false);
+  const imperativeFlightsOverrideRef = useRef<{
+    readonly flights: readonly MapFlightView[];
+    readonly simMinute: number;
+  } | null>(null);
   const [webgl2Available] = useState<boolean>(() => detectWebGL2Support());
   const [debugProjectionOverride, setDebugProjectionOverride] = useState<{
     readonly sourceProp: MapProjectionMode;
@@ -99,29 +104,32 @@ export function WorldMapCanvas({
   }, []);
 
   const buildUpdateProps = useCallback(
-    (): MapRendererProps => ({
-      airports,
-      routes,
-      flights,
-      simMinute,
-      projection,
-      locale,
-      suspended,
-      ...(catalogId !== undefined ? { catalogId } : {}),
-      ...(partitionedRouteLayers !== undefined ? { partitionedRouteLayers } : {}),
-      ...(labelMode !== undefined ? { labelMode } : {}),
-      ...(baseAirportIds !== undefined ? { baseAirportIds } : {}),
-      ...(plannedBaseAirportIds !== undefined ? { plannedBaseAirportIds } : {}),
-      ...(iconOrientationMode !== undefined ? { iconOrientationMode } : {}),
-      ...(selectedAirportId !== undefined ? { selectedAirportId } : {}),
-      ...(accentColorHex !== undefined ? { accentColorHex } : {}),
-      ...(singleWorldMercator !== undefined ? { singleWorldMercator } : {}),
-      ...(feasibilityOverlay !== undefined ? { feasibilityOverlay } : {}),
-      ...(hasSelectAirportListener ? { onSelectAirport: stableOnSelectAirport } : {}),
-      ...(hasHoverAirportListener ? { onHoverAirport: stableOnHoverAirport } : {}),
-      ...(hasPickRoutePairsListener ? { onPickRoutePairs: stableOnPickRoutePairs } : {}),
-      ...(hasTelemetryListener ? { onTelemetry: stableOnTelemetry } : {}),
-    }),
+    (): MapRendererProps => {
+      const override = imperativeFlightsOverrideRef.current;
+      return {
+        airports,
+        routes,
+        flights: override ? override.flights : flights,
+        simMinute: override ? override.simMinute : simMinute,
+        projection,
+        locale,
+        suspended,
+        ...(catalogId !== undefined ? { catalogId } : {}),
+        ...(partitionedRouteLayers !== undefined ? { partitionedRouteLayers } : {}),
+        ...(labelMode !== undefined ? { labelMode } : {}),
+        ...(baseAirportIds !== undefined ? { baseAirportIds } : {}),
+        ...(plannedBaseAirportIds !== undefined ? { plannedBaseAirportIds } : {}),
+        ...(iconOrientationMode !== undefined ? { iconOrientationMode } : {}),
+        ...(selectedAirportId !== undefined ? { selectedAirportId } : {}),
+        ...(accentColorHex !== undefined ? { accentColorHex } : {}),
+        ...(singleWorldMercator !== undefined ? { singleWorldMercator } : {}),
+        ...(feasibilityOverlay !== undefined ? { feasibilityOverlay } : {}),
+        ...(hasSelectAirportListener ? { onSelectAirport: stableOnSelectAirport } : {}),
+        ...(hasHoverAirportListener ? { onHoverAirport: stableOnHoverAirport } : {}),
+        ...(hasPickRoutePairsListener ? { onPickRoutePairs: stableOnPickRoutePairs } : {}),
+        ...(hasTelemetryListener ? { onTelemetry: stableOnTelemetry } : {}),
+      };
+    },
     [
       catalogId,
       airports,
@@ -212,6 +220,21 @@ export function WorldMapCanvas({
       },
       focusPoint: (lon, lat, zoom) => {
         adapterRef.current?.focusPoint?.(lon, lat, zoom);
+      },
+      setRealtimeFlights: (rtFlights, rtMinute) => {
+        imperativeFlightsOverrideRef.current = { flights: rtFlights, simMinute: rtMinute };
+        if (adapterRef.current?.setRealtimeFlights) {
+          adapterRef.current.setRealtimeFlights(rtFlights, rtMinute);
+        } else if (adapterRef.current && latestUpdatePropsRef.current) {
+          adapterRef.current.update({
+            ...latestUpdatePropsRef.current,
+            flights: rtFlights,
+            simMinute: rtMinute,
+          });
+        }
+      },
+      clearRealtimeFlights: () => {
+        imperativeFlightsOverrideRef.current = null;
       },
     };
     onControllerReadyRef.current?.(controller);

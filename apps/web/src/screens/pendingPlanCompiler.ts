@@ -28,6 +28,7 @@ import {
   type RotationTemplate,
   type RouteServiceView,
   type RouteThroughServiceView,
+  type WorldClockMode,
   type WorldId,
 } from '@airline-tycoon/shared';
 import { MAX_THROUGH_DWELL_MINUTES } from './scheduleHelpers.js';
@@ -1012,6 +1013,22 @@ function appendAndSortCanonicalBatch(
   };
 }
 
+function isRealtimeTailDeferredToTouchdown(
+  tail: EffectiveTailSnapshot,
+  nextBoundaryMinute: number,
+): boolean {
+  if (tail.operationalState !== undefined) {
+    return tail.operationalState !== 'idle_at_base';
+  }
+  if (tail.inFlightOccurrence != null) {
+    return true;
+  }
+  if (tail.currentAirportId !== undefined && tail.currentAirportId !== tail.baseId) {
+    return true;
+  }
+  return tail.groundOccupancyUntilMinute > nextBoundaryMinute;
+}
+
 /**
  * Compiles creating or editing a Flight Line (including 0-tail route-only saves, single-tail,
  * or multi-tail per-weekday assignments, unassigning removed/incompatible tails, apex-safe
@@ -1032,6 +1049,7 @@ export function compileFlightLineSubmissionPlan(params: {
   readonly airlineId: AirlineId;
   readonly expectedVersion: number;
   readonly batchTag: string;
+  readonly clockMode?: WorldClockMode;
 }): CompiledMultiAircraftSubmissionPlan {
   const {
     flightLine,
@@ -1062,9 +1080,11 @@ export function compileFlightLineSubmissionPlan(params: {
     }
   }
 
+  const isRealtime = params.clockMode === 'realtime';
   const targets: MultiAircraftSubmissionTarget[] = [];
   const untouchedExternalRotations: RotationTemplate[] = [];
   const resultingAllRotations: RotationTemplate[] = [];
+  const deferredActiveRotationsInRealtime: RotationTemplate[] = [];
   let maxAffectedEffectiveMinute = nextBoundaryMinute;
 
   const repeatsPerDay = Math.max(1, Math.trunc(flightLine.repeatsPerDay ?? 1));
@@ -1127,11 +1147,14 @@ export function compileFlightLineSubmissionPlan(params: {
     const changed = !areRotationArraysEqual(tail.rotations, nextRotations);
     if (changed) {
       const effectiveFromMinute =
-        tail.kind === 'committed'
+        !isRealtime && tail.kind === 'committed'
           ? Math.max(nextBoundaryMinute, tail.earliestUnfrozenTransitionMinute ?? nextBoundaryMinute)
           : nextBoundaryMinute;
       if (effectiveFromMinute > maxAffectedEffectiveMinute) {
         maxAffectedEffectiveMinute = effectiveFromMinute;
+      }
+      if (isRealtime && isRealtimeTailDeferredToTouchdown(tail, nextBoundaryMinute)) {
+        deferredActiveRotationsInRealtime.push(...(tail.activeCommittedRotations ?? tail.rotations));
       }
       targets.push({
         kind: tail.kind,
@@ -1142,6 +1165,9 @@ export function compileFlightLineSubmissionPlan(params: {
       });
     } else {
       untouchedExternalRotations.push(...tail.rotations);
+      if (isRealtime && isRealtimeTailDeferredToTouchdown(tail, nextBoundaryMinute)) {
+        deferredActiveRotationsInRealtime.push(...(tail.activeCommittedRotations ?? tail.rotations));
+      }
     }
   }
 
@@ -1242,11 +1268,11 @@ export function compileFlightLineSubmissionPlan(params: {
     const belongsToThisFl = ts.legServiceIds.every((id) => ownedServiceSet.has(String(id)));
     if (!belongsToThisFl) continue;
     if (activeThroughIds.has(String(ts.id))) continue;
-    // Also skip if still matched by another rotation outside this Flight Line
+    // Also skip if still matched by another rotation outside this Flight Line (or an airborne activeRevision)
     if (
       hasMatchingThroughLegChainInRotations(
         ts.legServiceIds,
-        resultingAllRotations,
+        [...resultingAllRotations, ...deferredActiveRotationsInRealtime],
         MAX_THROUGH_DWELL_MINUTES,
       )
     ) {
@@ -1269,7 +1295,7 @@ export function compileFlightLineSubmissionPlan(params: {
   // Safely discontinue any superseded leg ServiceIds from previousFlightLine no longer used anywhere
   const newServiceSet = new Set<string>(flightLine.legServiceIds.map(String));
   const referencedServiceIdsAfter = new Set<string>();
-  for (const rot of resultingAllRotations) {
+  for (const rot of [...resultingAllRotations, ...deferredActiveRotationsInRealtime]) {
     for (const leg of rot.legs) {
       referencedServiceIdsAfter.add(String(leg.serviceId));
     }
@@ -1375,6 +1401,7 @@ export function compileDeleteFlightLineSubmissionPlan(params: {
   readonly airlineId: AirlineId;
   readonly expectedVersion: number;
   readonly batchTag: string;
+  readonly clockMode?: WorldClockMode;
 }): CompiledMultiAircraftSubmissionPlan {
   const {
     flightLine,
@@ -1390,9 +1417,11 @@ export function compileDeleteFlightLineSubmissionPlan(params: {
     batchTag,
   } = params;
 
+  const isRealtime = params.clockMode === 'realtime';
   const targets: MultiAircraftSubmissionTarget[] = [];
   const untouchedExternalRotations: RotationTemplate[] = [];
   const resultingAllRotations: RotationTemplate[] = [];
+  const deferredActiveRotationsInRealtime: RotationTemplate[] = [];
   let maxAffectedEffectiveMinute = nextBoundaryMinute;
 
   for (const tail of allTails) {
@@ -1400,13 +1429,23 @@ export function compileDeleteFlightLineSubmissionPlan(params: {
       (rot) => !rotationBelongsToFlightLine({ rotation: rot, flightLine }),
     );
     resultingAllRotations.push(...keptRotations);
-    if (keptRotations.length !== tail.rotations.length) {
+    const activeRots = tail.activeCommittedRotations ?? tail.rotations;
+    const activeHadDeletedFl = activeRots.some((rot) =>
+      rotationBelongsToFlightLine({ rotation: rot, flightLine }),
+    );
+    if (keptRotations.length !== tail.rotations.length || (isRealtime && activeHadDeletedFl)) {
+      if (isRealtime && isPersisted && keptRotations.length === 0) {
+        continue;
+      }
       const effectiveFromMinute =
-        tail.kind === 'committed'
+        !isRealtime && tail.kind === 'committed'
           ? Math.max(nextBoundaryMinute, tail.earliestUnfrozenTransitionMinute ?? nextBoundaryMinute)
           : nextBoundaryMinute;
       if (effectiveFromMinute > maxAffectedEffectiveMinute) {
         maxAffectedEffectiveMinute = effectiveFromMinute;
+      }
+      if (isRealtime && isRealtimeTailDeferredToTouchdown(tail, nextBoundaryMinute)) {
+        deferredActiveRotationsInRealtime.push(...activeRots);
       }
       targets.push({
         kind: tail.kind,
@@ -1428,7 +1467,7 @@ export function compileDeleteFlightLineSubmissionPlan(params: {
       otherReferencedServices.add(String(sid));
     }
   }
-  for (const rot of resultingAllRotations) {
+  for (const rot of [...resultingAllRotations, ...deferredActiveRotationsInRealtime]) {
     for (const leg of rot.legs) {
       otherReferencedServices.add(String(leg.serviceId));
     }
@@ -1456,7 +1495,7 @@ export function compileDeleteFlightLineSubmissionPlan(params: {
     if (
       hasMatchingThroughLegChainInRotations(
         ts.legServiceIds,
-        resultingAllRotations,
+        [...resultingAllRotations, ...deferredActiveRotationsInRealtime],
         MAX_THROUGH_DWELL_MINUTES,
       )
     ) {

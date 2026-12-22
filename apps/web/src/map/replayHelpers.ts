@@ -4,6 +4,7 @@ import {
   asUtcOffsetMinutes,
   type AirlineId,
   type CompletedWeekReplayFlightView,
+  type RealtimeFlightOccurrenceView,
 } from '@airline-tycoon/shared';
 import {
   formatAirportLocalTime,
@@ -28,6 +29,7 @@ export const REPLAY_BASE_SIM_MINUTES_PER_SEC = 15;
 
 const PARTNER_FLIGHT_RGBA: readonly [number, number, number, number] = [96, 182, 160, 240];
 const ORDINARY_RIVAL_FLIGHT_RGBA: readonly [number, number, number, number] = [184, 190, 200, 210];
+const OWN_FERRY_FLIGHT_RGBA: readonly [number, number, number, number] = [245, 196, 81, 245];
 
 /**
  * Advances the weekly replay cursor offset in `[0, MINUTES_PER_WEEK)` smoothly by `dtSec * speed`,
@@ -96,6 +98,74 @@ export function buildReplayMapFlights(params: {
       id: flt.occurrenceId,
       serviceId: flt.serviceId,
       label: `${flt.airlineName} · ${orig.iataCode}→${dest.iataCode}`,
+      origin: { lon: orig.lon, lat: orig.lat },
+      destination: { lon: dest.lon, lat: dest.lat },
+      departureMinute: flt.departureMinute,
+      arrivalMinute: flt.arrivalMinute,
+      cruiseAltitudeMeters: flt.relationship === 'own' ? 14_000 : 10_500,
+      status: 'airborne',
+      isPlayerOwned: flt.relationship === 'own',
+      colorRgba,
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Converts live SSE `RealtimeFlightOccurrenceView` records into `MapFlightView` markers,
+ * honoring carrier layer toggles (`showOwn`, `showPartner`, `showRival`, highlighted rivals),
+ * preserving DOT T-100 actor isolation, and visually distinguishing own positioning ferry flights.
+ */
+export function buildRealtimeMapFlights(params: {
+  readonly flights: readonly RealtimeFlightOccurrenceView[];
+  readonly airportById: ReadonlyMap<string, MapAirportView>;
+  readonly layerPrefs: MapRouteLayerPreferences;
+  readonly accentColorHex: string;
+  readonly rivalOrder?: readonly AirlineId[];
+}): readonly MapFlightView[] {
+  const { flights, airportById, layerPrefs, accentColorHex, rivalOrder } = params;
+  if (flights.length === 0) {
+    return [];
+  }
+
+  const [accR, accG, accB] = parseMapHexToRgb(accentColorHex);
+  const ownColor: readonly [number, number, number, number] = [accR, accG, accB, 255];
+  const highlightedRivals = new Set<string>(layerPrefs.highlightedRivalIds);
+
+  const out: MapFlightView[] = [];
+  for (const flt of flights) {
+    if (flt.status !== undefined && flt.status !== 'airborne') continue;
+    if (flt.relationship === 'own' && !layerPrefs.showOwn) continue;
+    if (flt.relationship === 'partner' && !layerPrefs.showPartner) continue;
+    if (flt.relationship === 'rival' && !layerPrefs.showRival) continue;
+
+    const orig = airportById.get(flt.originId);
+    const dest = airportById.get(flt.destinationId);
+    if (!orig || !dest) continue;
+
+    const isOwnFerry = flt.relationship === 'own' && flt.isFerry === true;
+    let colorRgba: readonly [number, number, number, number];
+    if (isOwnFerry) {
+      colorRgba = OWN_FERRY_FLIGHT_RGBA;
+    } else if (flt.relationship === 'own') {
+      colorRgba = ownColor;
+    } else if (flt.relationship === 'partner') {
+      colorRgba = PARTNER_FLIGHT_RGBA;
+    } else if (highlightedRivals.has(flt.airlineId)) {
+      const [rr, rg, rb] = resolveRivalHighlightRgb(flt.airlineId, rivalOrder);
+      colorRgba = [rr, rg, rb, 245];
+    } else {
+      colorRgba = ORDINARY_RIVAL_FLIGHT_RGBA;
+    }
+
+    const tailTag = flt.relationship === 'own' && flt.aircraftId ? ` (${flt.aircraftId})` : '';
+    const ferryTag = isOwnFerry ? ' [Ferry]' : '';
+
+    out.push({
+      id: flt.occurrenceId,
+      serviceId: flt.serviceId,
+      label: `${flt.airlineName}${tailTag} · ${orig.iataCode}→${dest.iataCode}${ferryTag}`,
       origin: { lon: orig.lon, lat: orig.lat },
       destination: { lon: dest.lon, lat: dest.lat },
       departureMinute: flt.departureMinute,

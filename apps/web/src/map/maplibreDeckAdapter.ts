@@ -57,6 +57,7 @@ import type {
   InterpolatedFlightPosition,
   MapAirportView,
   MapCameraView,
+  MapFlightView,
   MapIconOrientationMode,
   MapLocale,
   MapProjectionMode,
@@ -355,6 +356,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private webglRenderer: string | null = null;
   private readonly errors: string[] = [];
   private lastInterpolatedFlights: readonly InterpolatedFlightPosition[] = [];
+  private lastRenderedPositionedCount = -1;
   private projection: MapProjectionMode = 'mercator';
   private lastTelemetryEmitMs = -Infinity;
   private telemetryTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -1675,18 +1677,25 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     this.lastInterpolatedFlights = interpolated;
 
     const mapRef = this.map;
-    const positionedFlights: PositionedFlightDatum[] = interpolated.map((flt) => {
+    const positionedFlights: PositionedFlightDatum[] = [];
+    for (const flt of interpolated) {
+      if (
+        !flt.staticProbe &&
+        !computeHemisphereVisibility(mapRef, this.projection, flt.lon, flt.lat)
+      ) {
+        continue;
+      }
       const angle =
         orientationMode === 'billboard-projected'
           ? screenBearingToDeckIconAngleDeg(
               computeScreenHeadingFromMap(mapRef, flt.lon, flt.lat, flt.headingDeg),
             )
           : screenBearingToDeckIconAngleDeg(flt.headingDeg);
-      return {
+      positionedFlights.push({
         ...flt,
         iconAngleDeg: angle,
-      };
-    });
+      });
+    }
 
     const hasProbes = positionedFlights.some((f) => f.staticProbe !== undefined);
     const zoom = mapRef.getZoom();
@@ -1960,9 +1969,143 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       layers.push(this.cachedLabelLayer);
     }
 
+    this.lastRenderedPositionedCount = positionedFlights.length;
     this.isMapIdle = false;
     this.pendingRepaint = true;
     this.overlay.setProps({ layers });
+  }
+
+  /**
+   * High-frequency imperative real-time flight cursor update (`ADR 0015 §2.3`):
+   * Updates only `airline-active-aircraft` along great-circle trajectories without running
+   * React reconciliation or recomputing static route buffers / screen-space airport labels,
+   * and performs zero WebGL work while `suspended` by an opaque full-screen workspace.
+   */
+  public setRealtimeFlights(flights: readonly MapFlightView[], simMinute: number): void {
+    if (this.destroyed || !this.props) {
+      return;
+    }
+
+    const prevFlights = this.props.flights;
+    const prevMinute = this.props.simMinute;
+    if (prevFlights === flights && prevMinute === simMinute) {
+      return;
+    }
+
+    const prevActiveFlightCount = this.lastInterpolatedFlights.length;
+    this.props = {
+      ...this.props,
+      flights,
+      simMinute,
+    };
+
+    if (this.suspended || !this.map || !this.overlay || !this.styleLoaded || !this.webgl2Supported) {
+      if (this.suspended) {
+        this.dirtyWhileSuspended = true;
+      }
+      return;
+    }
+
+    // Ensure initial label/route caches have been populated at least once.
+    if (
+      this.cachedLabelKey === '' &&
+      (this.props.labelMode ?? 'city') !== 'none' &&
+      this.props.airports.length > 0
+    ) {
+      this.syncOverlayLayers();
+      return;
+    }
+
+    const orientationMode: MapIconOrientationMode =
+      this.props.iconOrientationMode ?? 'billboard-projected';
+    const interpolated: InterpolatedFlightPosition[] = [];
+    for (const flt of flights) {
+      // Hide realtime occurrences strictly once displaySimMinute reaches arrivalMinute.
+      if (simMinute < flt.departureMinute || simMinute >= flt.arrivalMinute) {
+        continue;
+      }
+      const pos = interpolateFlightAtTime(flt, simMinute);
+      if (pos) {
+        interpolated.push(pos);
+      }
+    }
+    this.lastInterpolatedFlights = interpolated;
+
+    const mapRef = this.map;
+    const positionedFlights: PositionedFlightDatum[] = [];
+    for (const flt of interpolated) {
+      if (
+        !flt.staticProbe &&
+        !computeHemisphereVisibility(mapRef, this.projection, flt.lon, flt.lat)
+      ) {
+        continue;
+      }
+      const angle =
+        orientationMode === 'billboard-projected'
+          ? screenBearingToDeckIconAngleDeg(
+              computeScreenHeadingFromMap(mapRef, flt.lon, flt.lat, flt.headingDeg),
+            )
+          : screenBearingToDeckIconAngleDeg(flt.headingDeg);
+      positionedFlights.push({
+        ...flt,
+        iconAngleDeg: angle,
+      });
+    }
+
+    if (positionedFlights.length === 0 && this.lastRenderedPositionedCount === 0) {
+      if (prevActiveFlightCount !== interpolated.length) {
+        this.scheduleTelemetryEmit(false);
+      }
+      return;
+    }
+
+    const aircraftLayer = new IconLayer<PositionedFlightDatum>({
+      id: 'airline-active-aircraft',
+      data: positionedFlights,
+      iconAtlas: this.airplaneAtlasUrl,
+      iconMapping: {
+        airplane: { x: 0, y: 0, width: 64, height: 64, mask: true },
+      },
+      getIcon: () => 'airplane',
+      getPosition: (d) => [d.lon, d.lat, d.altitudeMeters],
+      getColor: (d) => [d.colorRgba[0], d.colorRgba[1], d.colorRgba[2], d.colorRgba[3]],
+      getSize: (d) => (d.staticProbe ? 24 : d.isPlayerOwned ? 16 : 12),
+      getAngle: (d) => d.iconAngleDeg,
+      sizeUnits: 'pixels',
+      sizeMinPixels: 8,
+      sizeMaxPixels: 28,
+      billboard: orientationMode === 'billboard-projected',
+      alphaCutoff: 0.1,
+      pickable: false,
+      parameters: {
+        depthWriteEnabled: false,
+        cullMode: orientationMode === 'surface-flat' ? 'back' : 'none',
+      },
+    });
+
+    const layers = [];
+    if (this.cachedCountryLabelLayer) {
+      layers.push(this.cachedCountryLabelLayer);
+    }
+    if (this.cachedFeasibilityRingLayer) {
+      layers.push(this.cachedFeasibilityRingLayer);
+    }
+    for (const routeLayer of this.cachedRouteLayers) {
+      layers.push(routeLayer);
+    }
+    layers.push(aircraftLayer);
+    if (this.cachedLabelLayer) {
+      layers.push(this.cachedLabelLayer);
+    }
+
+    this.lastRenderedPositionedCount = positionedFlights.length;
+    this.isMapIdle = false;
+    this.pendingRepaint = true;
+    this.overlay.setProps({ layers });
+
+    if (prevActiveFlightCount !== interpolated.length) {
+      this.scheduleTelemetryEmit(false);
+    }
   }
 
   private flushTelemetry(): void {

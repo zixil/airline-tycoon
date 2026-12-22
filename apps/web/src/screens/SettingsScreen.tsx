@@ -1,6 +1,7 @@
 import {
   asBatchId,
   asCommandId,
+  resolveWorldClockMode,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { useMemo, useState, type ChangeEvent } from 'react';
@@ -17,6 +18,7 @@ import { PanelCard } from '../components/UiPrimitives.js';
 import { formatDecimalCentsString } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { resolveLiveExpectedVersion } from './realtimeTailHelpers.js';
 import { validatePartnerLimitInput } from './workspaceMetrics.js';
 
 export interface SettingsScreenProps {
@@ -31,6 +33,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
   const resetForNewWorld = useAppStore((s) => s.resetForNewWorld);
   const isSwitchingWorld = useAppStore((s) => s.isSwitchingWorld);
   const setSwitchingWorld = useAppStore((s) => s.setSwitchingWorld);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
 
   const [partnerCapRaw, setPartnerCapRaw] = useState<string>(
     String(world.settings.maxPartnersPerAirline),
@@ -87,7 +90,10 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
     if (!partnerLimitValidation.valid) return;
     setLastError(null);
     setNotice(null);
-    const suffix = `${String(world.stateVersion)}-${String(Date.now() % 100_000)}`;
+    const expectedVersion = isRealtime
+      ? resolveLiveExpectedVersion(world.worldId, world.stateVersion)
+      : world.stateVersion;
+    const suffix = `${String(expectedVersion)}-${String(Date.now() % 100_000)}`;
     try {
       const receipt = await submitMutation.mutateAsync({
         id: asBatchId(`batch-partner-cap-${suffix}`),
@@ -96,7 +102,7 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
             id: asCommandId(`cmd-partner-cap-${suffix}`),
             worldId: world.worldId,
             airlineId: world.playerAirlineId,
-            expectedVersion: world.stateVersion,
+            expectedVersion,
             command: {
               kind: 'SetPartnerLimit',
               maxPartnersPerAirline: parsedPartnerCap,
@@ -105,10 +111,12 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
         ],
       });
       setNotice(
-        t('fleet.batchQueuedNotice', {
-          batchId: receipt.batchId,
-          status: t(`batchStatus.${receipt.status}`),
-        }),
+        isRealtime
+          ? t('realtime.settings.partnerLimitAppliedNotice', { cap: parsedPartnerCap })
+          : t('fleet.batchQueuedNotice', {
+              batchId: receipt.batchId,
+              status: t(`batchStatus.${receipt.status}`),
+            }),
       );
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -251,9 +259,15 @@ export function SettingsScreen({ world, locale, onChangeLocale }: SettingsScreen
                 ),
               })}
             </dd>
-            <dt className="text-[var(--text-secondary)]">{t('settings.turnScopeLabel')}</dt>
+            <dt className="text-[var(--text-secondary)]">
+              {isRealtime
+                ? t('realtime.settings.clockScopeLabel')
+                : t('settings.turnScopeLabel')}
+            </dt>
             <dd className="text-right text-[var(--text-primary)]">
-              {t('settings.turnScopeValue')}
+              {isRealtime
+                ? t('realtime.settings.clockScopeValue')
+                : t('settings.turnScopeValue')}
             </dd>
           </dl>
 

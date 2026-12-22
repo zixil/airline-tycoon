@@ -1716,5 +1716,98 @@
     "zeroSlotsDetail": "{{airport}} 当前可用跑道数或滚动时刻容量为零。",
     "discontinuousTitle": "航段不连续",
     "discontinuousDetail": "相邻航段的到达机场与下一段始发机场不一致。"
+  },
+  "realtime": {
+    "hud": {
+      "rolling7dProfitLabel": "近7日毛利",
+      "toggleTimezoneHint": "在 UTC 与 {{base}} 基地当地时间之间切换时钟显示",
+      "speedControlsAria": "模拟时钟与倍速控制",
+      "playAction": "继续模拟时钟",
+      "pauseAction": "暂停模拟时钟",
+      "pausedBadge": "已暂停",
+      "playingBadge": "运行中"
+    },
+    "opState": {
+      "idleAtBase": "基地待命 ({{base}})",
+      "turnaroundAtBase": "基地过站 ({{base}})",
+      "atOutstation": "外站过站 {{airport}}",
+      "inFlight": "飞行中 {{origin}} → {{dest}}",
+      "inFlightFerry": "调机 {{origin}} → {{dest}}"
+    },
+    "transitions": {
+      "hudPillLabel": "待切换",
+      "popoverTitle": "待执行飞机切换计划",
+      "popoverSubtitle": "将在当前航班落地并完成强制地面过站后自动生效。",
+      "triggerNextTouchdown": "落地 {{airport}} 过站后",
+      "triggerBaseTouchdown": "返回基地 {{base}} 后",
+      "triggerFerryAfterTouchdown": "落地 {{airport}} → 空机调回 {{base}}",
+      "actionSetSchedule": "启用新排班（{{count}} 个班期）",
+      "actionUnassign": "解除商业排班",
+      "actionFerryRecall": "召回并空机调回基地 {{base}}",
+      "followupCabinRefit": "客舱改装",
+      "followupRebase": "转场至 {{base}}",
+      "followupSell": "出售飞机",
+      "etaExact": "预计 {{time}}",
+      "etaAfterLanding": "本段结束 {{time}}",
+      "cancelAction": "取消",
+      "cancelTransitionAction": "取消待切换",
+      "recallToBaseAction": "落地后召回基地",
+      "mandatoryFerryCannotCancelHint": "已解除商业排班的外站飞机必须完成空机调回基地，无法取消；如需覆盖请重新指派排班。"
+    },
+    "staging": {
+      "appliesUponLandingAtAirport": "将在飞机落地 {{airport}} 完成过站后自动生效",
+      "appliesUponNextOrBaseLanding": "将在飞机落地 {{airport}}（或返回基地 {{base}}）后自动生效",
+      "appliesUponReturnToBase": "将在飞机返回基地 {{base}} 后自动生效"
+    },
+    "cabin": {
+      "stagedTimingHint": "飞机当前正在执飞或过站中，客舱改装将在返回基地并完成过站后自动执行。",
+      "immediateTimingHint": "飞机当前在基地待命，确认后客舱改装立即生效。",
+      "stageRefitAction": "排定返场后改装",
+      "applyImmediateAction": "立即执行客舱改装"
+    },
+    "fleet": {
+      "colLiveStatusAndTransitions": "实时状态 / 待切换",
+      "boughtImmediateNotice": "{{model}} 已立即交付至现役机队（基地待命）。",
+      "transitionStagedNotice": "已为 {{aircraftId}} 排定落地后切换：{{summary}}。",
+      "soldImmediateNotice": "已立即出售 {{aircraftId}}，出售款已计入现金。",
+      "cabinAppliedImmediateNotice": "已立即在基地完成 {{aircraftId}} 的客舱改装。",
+      "unassignedImmediateNotice": "已解除 {{aircraftId}} 的排班（当前基地待命）。",
+      "rebasedImmediateNotice": "已将 {{aircraftId}} 立即转场至 {{base}} 基地。",
+      "recalledNotice": "已下达将 {{aircraftId}} 召回 {{base}} 基地指令。",
+      "transitionCanceledNotice": "已取消 {{aircraftId}} 的落地后待切换计划。"
+    },
+    "flightLine": {
+      "inlineBuyImmediateNotice": "{{model}} 已立即交付至 {{base}} 基地 — 可直接在下方指派班期。"
+    },
+    "airports": {
+      "baseOpenedImmediateNotice": "已立即在 {{iata}} 设立运营基地。",
+      "baseClosedImmediateNotice": "已立即关闭 {{iata}} 运营基地。"
+    },
+    "rivals": {
+      "partnershipAppliedImmediateNotice": "双边合作操作已立即生效。"
+    },
+    "settings": {
+      "partnerLimitAppliedNotice": "双边合作伙伴上限已立即更新为 {{cap}}。",
+      "clockScopeLabel": "模拟时钟模式",
+      "clockScopeValue": "可暂停实时制（5 分钟运行步进、6 小时订座波次、落地后平滑切换）"
+    },
+    "analytics": {
+      "rolling7dPeriodBadge": "近7日",
+      "rolling7dFlightContribution": "近7日航班毛利",
+      "rolling7dRevenue": "近7日客票收入",
+      "rolling7dOperatingCost": "近7日航班运行成本",
+      "rolling7dDeparturesLabel": "近7日完飞架次",
+      "ferryShort": "调机",
+      "rolling7dLoadFactor": "近7日客座率",
+      "rolling7dDeparturesAndPax": "{{departures}} 架次 · {{pax}} 人次（近7日）",
+      "alertPendingTransitions": "有 {{count}} 架飞机排定了落地后待执行切换计划。",
+      "rolling7dFinancePanelTitle": "实时航班运营表现 — 近7日滚动统计",
+      "rolling7dRouteContributionTitle": "航线贡献明细 — 近7日",
+      "colCapacityLoadRolling7d": "周运力 · 近7日客流",
+      "colFinancialsRolling7d": "近7日航段损益",
+      "metricPassengerLoadRolling7d": "近7日客流与客座率",
+      "rolling7dTrafficInline": "近7日：{{boarded}} / {{offered}}（{{lf}}）",
+      "odShareRolling7dTitle": "OD 市场份额（近7日）"
+    }
   }
 }

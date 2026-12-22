@@ -1,5 +1,6 @@
 import {
   MINUTES_PER_WEEK,
+  resolveWorldClockMode,
   type AirportId,
   type PublicAirportView,
   type WorldSummaryResponse,
@@ -25,6 +26,7 @@ import { formatIntegerCount } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import {
   WorldMapCanvas,
+  buildRealtimeMapFlights,
   buildReplayMapFlights,
   countAirborneReplayFlightsAtMinute,
   derivePlayerBaseAirportIds,
@@ -36,6 +38,7 @@ import {
   type MapCameraController,
   type MapFeasibilityOverlayRenderData,
   type MapFlightView,
+  type MapRendererAdapter,
   type MapRoutePickResult,
   type MapRouteView,
   type PartitionedRoutePair,
@@ -45,6 +48,10 @@ import {
 } from '../map/index.js';
 import { buildMapPickPreviewLegPairs } from '../state/mapPickController.js';
 import { useAppStore } from '../state/useAppStore.js';
+import {
+  computeInterpolatedSimMinute,
+  useRealtimeStore,
+} from '../state/useRealtimeStore.js';
 import { resolveAccentTokens } from '../theme/tokens.js';
 
 export interface WorldMapScreenProps {
@@ -57,6 +64,8 @@ export interface WorldMapScreenProps {
   readonly suspended?: boolean;
   /** True when an accessible modal is open over the map (dims & desaturates the canvas). */
   readonly dimmed?: boolean;
+  /** Optional custom adapter factory for deterministic headless/unit testing. */
+  readonly adapterFactory?: () => MapRendererAdapter;
 }
 
 interface ChooserState {
@@ -76,6 +85,7 @@ export function WorldMapScreen({
   locale,
   suspended = false,
   dimmed = false,
+  adapterFactory,
 }: WorldMapScreenProps) {
   const { t } = useTranslation('common');
   const mapProjection = useAppStore((s) => s.mapProjection);
@@ -339,9 +349,20 @@ export function WorldMapScreen({
     );
   }, [feasibilityRefBase, mapFeasibilityOverlay.enabled, mapFeasibilityOverlay.focusNonce]);
 
+  const isRealtime = Boolean(world && resolveWorldClockMode(world.settings) === 'realtime');
+  const realtimePaused = useRealtimeStore((s) =>
+    isRealtime && world
+      ? s.worldId === world.worldId
+        ? s.paused
+        : (world.clock?.paused ?? true)
+      : true,
+  );
+
   // Last-Week visual flight replay data & strict rAF loop teardown on pause / close / overlay open
   const replayData = lastWeekReplayQuery.data ?? null;
-  const replayAvailable = Boolean(replayOpen && hasCompletedWeek && replayData?.available);
+  const replayAvailable = Boolean(
+    !isRealtime && replayOpen && hasCompletedWeek && replayData?.available,
+  );
   const replayWeekStartMinute = replayData?.weekStartMinute ?? 0;
 
   const replayMapFlights: readonly MapFlightView[] = useMemo(() => {
@@ -378,10 +399,148 @@ export function WorldMapScreen({
 
   const stopReplayLoopImmediately = useReplayPlaybackLoop({
     active:
-      replayAvailable && replayPlaying && !replayBlockedByOverlay && replayMapFlights.length > 0,
+      !isRealtime &&
+      replayAvailable &&
+      replayPlaying &&
+      !replayBlockedByOverlay &&
+      replayMapFlights.length > 0,
     speed: replaySpeed,
     onAdvance: setReplayOffsetMinute,
   });
+
+  // 60 FPS SSE-interpolated airborne aircraft stream for `'realtime'` worlds (`ADR 0015 §2.3`),
+  // with strict 0-idle-frame `cancelAnimationFrame` teardown when paused or `suspended`.
+  const realtimeWorldId = isRealtime && world ? world.worldId : null;
+  const realtimeMapFlightsRef = useRef<readonly MapFlightView[]>(EMPTY_FLIGHTS);
+  const realtimeDisplayMinuteRef = useRef<number>(world?.simMinute ?? 0);
+
+  const rebuildRealtimeFlights = useCallback(() => {
+    if (!realtimeWorldId) {
+      realtimeMapFlightsRef.current = EMPTY_FLIGHTS;
+      return;
+    }
+    const rt = useRealtimeStore.getState();
+    const rawFlights = rt.worldId === realtimeWorldId ? rt.activeFlights : [];
+    realtimeMapFlightsRef.current = buildRealtimeMapFlights({
+      flights: rawFlights,
+      airportById,
+      layerPrefs: mapLayerPrefs,
+      accentColorHex: activeAccentHex,
+      rivalOrder,
+    });
+  }, [activeAccentHex, airportById, mapLayerPrefs, realtimeWorldId, rivalOrder]);
+
+  // Sync converted `MapFlightView[]` whenever SSE `activeFlights` or layer/airport inputs change,
+  // and push stationary updates immediately when paused so newly staged/loaded aircraft stay crisp.
+  useEffect(() => {
+    if (!realtimeWorldId) {
+      realtimeMapFlightsRef.current = EMPTY_FLIGHTS;
+      cameraControllerRef.current?.clearRealtimeFlights?.();
+      return;
+    }
+
+    const pushStationaryIfPaused = () => {
+      rebuildRealtimeFlights();
+      const rt = useRealtimeStore.getState();
+      const isPausedNow = rt.worldId === realtimeWorldId ? rt.paused : true;
+      const simNow =
+        rt.worldId === realtimeWorldId ? rt.anchorSimMinute : (world?.simMinute ?? 0);
+      if (isPausedNow || suspended) {
+        realtimeDisplayMinuteRef.current = simNow;
+        cameraControllerRef.current?.setRealtimeFlights?.(
+          realtimeMapFlightsRef.current,
+          simNow,
+        );
+      }
+    };
+
+    pushStationaryIfPaused();
+
+    let prevActiveFlights = useRealtimeStore.getState().activeFlights;
+    let prevAnchorMinute = useRealtimeStore.getState().anchorSimMinute;
+    const unsubscribe = useRealtimeStore.subscribe((state) => {
+      if (state.worldId !== realtimeWorldId) return;
+      const flightsChanged = state.activeFlights !== prevActiveFlights;
+      const anchorChanged = state.anchorSimMinute !== prevAnchorMinute;
+      if (!flightsChanged && !anchorChanged) return;
+      prevActiveFlights = state.activeFlights;
+      prevAnchorMinute = state.anchorSimMinute;
+      if (flightsChanged) {
+        rebuildRealtimeFlights();
+      }
+      if (state.paused || suspended) {
+        realtimeDisplayMinuteRef.current = state.anchorSimMinute;
+        cameraControllerRef.current?.setRealtimeFlights?.(
+          realtimeMapFlightsRef.current,
+          state.anchorSimMinute,
+        );
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [
+    realtimeWorldId,
+    rebuildRealtimeFlights,
+    suspended,
+    world?.simMinute,
+  ]);
+
+  // Run 60 FPS `requestAnimationFrame` ONLY while `isRealtime && !realtimePaused && !suspended`.
+  useEffect(() => {
+    if (!realtimeWorldId || realtimePaused || suspended) {
+      if (realtimeWorldId) {
+        const rt = useRealtimeStore.getState();
+        const stationaryMin =
+          rt.worldId === realtimeWorldId ? rt.anchorSimMinute : (world?.simMinute ?? 0);
+        realtimeDisplayMinuteRef.current = stationaryMin;
+        rebuildRealtimeFlights();
+        cameraControllerRef.current?.setRealtimeFlights?.(
+          realtimeMapFlightsRef.current,
+          stationaryMin,
+        );
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+
+    const step = (nowPerfMs: number) => {
+      if (cancelled) return;
+      const rt = useRealtimeStore.getState();
+      if (rt.worldId !== realtimeWorldId || rt.paused) {
+        return;
+      }
+      const interpMinute = computeInterpolatedSimMinute(
+        {
+          anchorSimMinute: rt.anchorSimMinute,
+          anchorPerfMs: rt.anchorPerfMs,
+          paused: false,
+          speed: rt.speed,
+        },
+        nowPerfMs,
+        realtimeDisplayMinuteRef.current,
+      );
+      realtimeDisplayMinuteRef.current = interpMinute;
+      cameraControllerRef.current?.setRealtimeFlights?.(
+        realtimeMapFlightsRef.current,
+        interpMinute,
+      );
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    rafId = window.requestAnimationFrame(step);
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+  }, [realtimePaused, realtimeWorldId, rebuildRealtimeFlights, suspended, world?.simMinute]);
 
   const homeBaseAirport = world ? (rawAirportById.get(world.player.homeAirportId) ?? null) : null;
   const homeBaseIata = homeBaseAirport?.iataCode ?? world?.player.homeAirportId ?? 'UTC';
@@ -452,9 +611,19 @@ export function WorldMapScreen({
     ? (rawAirportById.get(effectiveSelectedAirportId) ?? null)
     : null;
 
-  const handleControllerReady = useCallback((controller: MapCameraController | null) => {
-    cameraControllerRef.current = controller;
-  }, []);
+  const handleControllerReady = useCallback(
+    (controller: MapCameraController | null) => {
+      cameraControllerRef.current = controller;
+      if (controller && realtimeWorldId) {
+        rebuildRealtimeFlights();
+        const rt = useRealtimeStore.getState();
+        const initMin =
+          rt.worldId === realtimeWorldId ? rt.anchorSimMinute : realtimeDisplayMinuteRef.current;
+        controller.setRealtimeFlights?.(realtimeMapFlightsRef.current, initMin);
+      }
+    },
+    [realtimeWorldId, rebuildRealtimeFlights],
+  );
 
   const handleZoomIn = useCallback(() => {
     cameraControllerRef.current?.zoomBy(1);
@@ -560,6 +729,7 @@ export function WorldMapScreen({
           initialCamera={{ centerLon: 12, centerLat: 22, zoom: 1.75, bearing: 0, pitch: 0 }}
           suspended={suspended}
           fullViewport
+          {...(adapterFactory ? { adapterFactory } : {})}
           onSelectAirport={handleSelectAirportOnCanvas}
           {...(mapFeasibilityOverlay.enabled
             ? { onHoverAirport: setHoveredFeasibilityAirportId }
@@ -659,20 +829,24 @@ export function WorldMapScreen({
                       patchMapFeasibilityOverlay({ payloadMode });
                     },
                   },
-                  replayOpen,
-                  replayHasCompletedWeek: hasCompletedWeek,
-                  onToggleReplay: () => {
-                    setReplayOpen((prev) => {
-                      const next = !prev;
-                      if (!next) {
-                        stopReplayLoopImmediately();
-                        setReplayPlaying(false);
-                      } else {
-                        setReplayPlaying(false);
-                      }
-                      return next;
-                    });
-                  },
+                  ...(isRealtime
+                    ? {}
+                    : {
+                        replayOpen,
+                        replayHasCompletedWeek: hasCompletedWeek,
+                        onToggleReplay: () => {
+                          setReplayOpen((prev) => {
+                            const next = !prev;
+                            if (!next) {
+                              stopReplayLoopImmediately();
+                              setReplayPlaying(false);
+                            } else {
+                              setReplayPlaying(false);
+                            }
+                            return next;
+                          });
+                        },
+                      }),
                 }
               : {})}
             onSetProjection={setMapProjection}
@@ -689,8 +863,8 @@ export function WorldMapScreen({
             }}
           />
 
-          {/* Top-Center Collapsible Last-Week Visual Flight Replay Scrubber */}
-          {!isMapPickActive && world && replayOpen && (
+          {/* Top-Center Collapsible Last-Week Visual Flight Replay Scrubber (weekly mode only) */}
+          {!isRealtime && !isMapPickActive && world && replayOpen && (
             <div className="pointer-events-none absolute left-1/2 top-3 z-20 max-w-[calc(100vw-11rem)] -translate-x-1/2">
               <MapReplayScrubber
                 available={Boolean(hasCompletedWeek && replayData?.available)}

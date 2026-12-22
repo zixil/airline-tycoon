@@ -57,7 +57,7 @@ import {
 import type { ShadowVault } from '../persistence/shadowVault.js';
 import type { FencedWorldAdvanceCoordinator, TurnCommittedHookContext } from '../workers/coordinator.js';
 import type { WorkerRealtimeCheckpointPayload } from '../workers/protocol.js';
-import { nowMs } from '../telemetry/perf.js';
+import { emitPerfLog, nowMs } from '../telemetry/perf.js';
 
 export const REALTIME_BATCH_INTERVAL_MS = 100;
 export const REALTIME_MAX_WALL_DT_SEC = 0.25;
@@ -902,8 +902,10 @@ export class RealtimeClockController {
     session: RealtimeWorldSession,
     checkpoint: WorkerRealtimeCheckpointPayload,
   ): Promise<void> {
+    const ckptStart = nowMs();
     const workerClient = this.coordinator.getWorkerClient();
     let committedWorld: WorldRecord;
+    const sqlStart = nowMs();
     try {
       committedWorld = await this.persistence.worlds.commitRealtimeCheckpoint({
         worldId: session.worldId,
@@ -958,6 +960,8 @@ export class RealtimeClockController {
       throw commitErr;
     }
 
+    const sqlCommitMs = nowMs() - sqlStart;
+    const vaultStart = nowMs();
     await this.shadowVault.writeWorldSnapshot({
       worldId: session.worldId,
       version: committedWorld.currentVersion,
@@ -970,6 +974,8 @@ export class RealtimeClockController {
           : {}),
     });
 
+    const shadowVaultMs = nowMs() - vaultStart;
+    const ackStart = nowMs();
     const ack = await workerClient.request({
       kind: 'AckRealtimeCheckpoint',
       worldId: session.worldId,
@@ -1014,6 +1020,23 @@ export class RealtimeClockController {
           : {}),
       });
     }
+
+    emitPerfLog({
+      logger: this.logger,
+      perfOp: 'world.realtimeCheckpoint',
+      totalMs: nowMs() - ckptStart,
+      stagesMs: {
+        sqlCommitMs,
+        shadowVaultMs,
+        workerAckMs: nowMs() - ackStart,
+      },
+      meta: {
+        worldId: session.worldId,
+        version: committedWorld.currentVersion,
+        simMinute: Number(checkpoint.simMinute),
+        crossedWeekClose: checkpoint.crossedWeekClose,
+      },
+    });
   }
 
   private async flushSessionIfDirtyLocked(session: RealtimeWorldSession): Promise<boolean> {
@@ -1075,10 +1098,12 @@ export class RealtimeClockController {
     ticksToRun: number,
     emitCheckpoint: boolean,
   ): Promise<void> {
+    const batchStart = nowMs();
     const preState = session.liveState;
     const prevSimMinute = Number(preState.clock.simMinute);
     const workerClient = this.coordinator.getWorkerClient();
 
+    const workerStart = nowMs();
     const advanced = await workerClient.request({
       kind: 'AdvanceRealtimeTicks',
       worldId: session.worldId,
@@ -1097,6 +1122,8 @@ export class RealtimeClockController {
       );
     }
 
+    const workerTickMs = nowMs() - workerStart;
+    const deserStart = nowMs();
     const nextState = deserializeWorldStateFromJson(advanced.liveStateJson);
     const syncedState: WorldState =
       nextState.currentVersion === advanced.liveVersion
@@ -1137,8 +1164,12 @@ export class RealtimeClockController {
       this.stopSessionTimer(session);
     }
 
+    const hostDeserializeMs = nowMs() - deserStart;
+    let checkpointCommitMs = 0;
     if (advanced.checkpoint) {
+      const ckptCallStart = nowMs();
       await this.commitWorkerCheckpointLocked(session, advanced.checkpoint);
+      checkpointCommitMs = nowMs() - ckptCallStart;
     } else {
       this.onLiveStateUpdated?.({
         worldId: session.worldId,
@@ -1149,6 +1180,7 @@ export class RealtimeClockController {
       });
     }
 
+    const projStart = nowMs();
     const playerAirline = findHumanPlayerAirline(syncedState);
     const playerHud = buildRealtimePlayerHudMetrics(syncedState, playerAirline);
     const tailStates = buildRealtimeTailStates(syncedState, playerAirline);
@@ -1265,6 +1297,25 @@ export class RealtimeClockController {
       };
       this.broadcastToSession(session, tickFrame);
     }
+
+    emitPerfLog({
+      logger: this.logger,
+      perfOp: 'world.realtimeTickBatch',
+      totalMs: nowMs() - batchStart,
+      stagesMs: {
+        workerTickMs,
+        hostDeserializeMs,
+        checkpointCommitMs,
+        projectionAndSseMs: nowMs() - projStart,
+      },
+      meta: {
+        worldId: session.worldId,
+        speed: session.speed,
+        ticksAdvanced: advanced.ticksAdvanced,
+        simMinute: Number(syncedState.clock.simMinute),
+        crossedWeekClose: advanced.crossedWeekClose,
+      },
+    });
   }
 
   public async setClock(params: {

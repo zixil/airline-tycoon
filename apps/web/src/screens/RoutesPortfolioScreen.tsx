@@ -1,6 +1,7 @@
 import {
   MINUTES_PER_WEEK,
   compareCodepoint,
+  resolveWorldClockMode,
   type AircraftTypeFixture,
   type CabinFaresCents,
   type CabinFaresCentsString,
@@ -17,6 +18,7 @@ import {
   usePlanProjectionQuery,
   useReportsQuery,
   useRoutesQuery,
+  useWorldFinanceQuery,
 } from '../api/index.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -28,6 +30,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import {
   buildEffectiveTailSnapshots,
   computeFlightLineTimings,
@@ -126,6 +129,13 @@ export function RoutesPortfolioScreen({
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const timeFormat = useAppStore((s) => s.timeFormat);
   const openTailSchedule = useAppStore((s) => s.openTailSchedule);
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const liveTailStateById = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
+  );
+  const liveOwnInFlightByTailId = useRealtimeStore((s) =>
+    isRealtime && s.worldId === world.worldId ? s.ownInFlightByTailId : null,
+  );
 
   const [routeScope, setRouteScope] = useState<RoutePortfolioScope>('own');
   const [allRelFilter, setAllRelFilter] = useState<AllRoutesRelationshipFilter>('all');
@@ -148,11 +158,12 @@ export function RoutesPortfolioScreen({
     routeScope === 'all',
   );
   const planProjectionQuery = usePlanProjectionQuery(
-    world.worldId,
+    isRealtime ? null : world.worldId,
     world.stateVersion,
     world.planQueueRevision ?? 0,
   );
-  const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
+  const financeQuery = useWorldFinanceQuery(isRealtime ? world.worldId : null);
+  const reportsQuery = useReportsQuery(isRealtime ? null : world.worldId, world.stateVersion);
 
   const airportById = useMemo(() => {
     const map = new Map<string, PublicAirportView>();
@@ -199,8 +210,17 @@ export function RoutesPortfolioScreen({
         aircraftTypesById: aircraftTypeById,
         pendingRotationsByAircraftId: extractPendingRotationsByAircraftId(pendingPlans),
         pendingBaseByAircraftId: extractPendingBaseByAircraftId(pendingPlans),
+        ...(liveTailStateById ? { liveTailStateById } : {}),
+        ...(liveOwnInFlightByTailId ? { liveOwnInFlightByTailId } : {}),
       }),
-    [aircraftTypeById, fleetQuery.data?.fleet, pendingPlans, plannedFleet],
+    [
+      aircraftTypeById,
+      fleetQuery.data?.fleet,
+      liveOwnInFlightByTailId,
+      liveTailStateById,
+      pendingPlans,
+      plannedFleet,
+    ],
   );
 
   const persistedFlightLines = useMemo(() => {
@@ -270,7 +290,10 @@ export function RoutesPortfolioScreen({
         readonly legContributionCents: string;
       }
     >();
-    for (const entry of latestTrafficSummary.items) {
+    const items = isRealtime
+      ? (financeQuery.data?.rolling7dServiceTraffic ?? [])
+      : latestTrafficSummary.items;
+    for (const entry of items) {
       map.set(entry.serviceId, {
         offeredSeats: entry.offeredSeats,
         boardedPassengers: entry.boardedPassengers,
@@ -281,7 +304,7 @@ export function RoutesPortfolioScreen({
       });
     }
     return map;
-  }, [latestTrafficSummary.items]);
+  }, [financeQuery.data?.rolling7dServiceTraffic, isRealtime, latestTrafficSummary.items]);
 
   const committedOwnServiceById = useMemo(() => {
     const map = new Map<string, RouteServiceView>();
@@ -948,7 +971,7 @@ export function RoutesPortfolioScreen({
             </button>
           </div>
 
-          {pendingPlans.length > 0 && onOpenQueuedPlans && (
+          {!isRealtime && pendingPlans.length > 0 && onOpenQueuedPlans && (
             <button
               type="button"
               onClick={onOpenQueuedPlans}
@@ -1039,9 +1062,17 @@ export function RoutesPortfolioScreen({
                       <th className="px-3 py-2 text-right">{t('pairModal.metricFlightsPerWeek')}</th>
                       <th className="px-3 py-2 text-right">{t('flightLine.colFare')}</th>
                       <th className="px-3 py-2 text-right">{t('pairModal.metricWeeklyCapacity')}</th>
-                      <th className="px-3 py-2 text-right">{t('pairModal.metricPassengerLoad')}</th>
+                      <th className="px-3 py-2 text-right">
+                        {isRealtime
+                          ? t('realtime.analytics.metricPassengerLoadRolling7d')
+                          : t('pairModal.metricPassengerLoad')}
+                      </th>
                       <th className="px-3 py-2 text-right">{t('pairModal.metricMarketShare')}</th>
-                      <th className="px-3 py-2 text-right">{t('routes.colFinancials')}</th>
+                      <th className="px-3 py-2 text-right">
+                        {isRealtime
+                          ? t('realtime.analytics.colFinancialsRolling7d')
+                          : t('routes.colFinancials')}
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)]/50">
@@ -1387,8 +1418,16 @@ export function RoutesPortfolioScreen({
                   <th className="px-3 py-2">{t('flightLine.colModel')}</th>
                   <th className="px-3 py-2">{t('flightLine.colFare')}</th>
                   <th className="px-3 py-2">{t('flightLine.colWeeklyCycles')}</th>
-                  <th className="px-3 py-2 text-right">{t('routes.colCapacityLoad')}</th>
-                  <th className="px-3 py-2 text-right">{t('routes.colFinancials')}</th>
+                  <th className="px-3 py-2 text-right">
+                    {isRealtime
+                      ? t('realtime.analytics.colCapacityLoadRolling7d')
+                      : t('routes.colCapacityLoad')}
+                  </th>
+                  <th className="px-3 py-2 text-right">
+                    {isRealtime
+                      ? t('realtime.analytics.colFinancialsRolling7d')
+                      : t('routes.colFinancials')}
+                  </th>
                   <th className="px-3 py-2 text-right">{t('flightLine.colActions')}</th>
                 </tr>
               </thead>

@@ -18,6 +18,8 @@ import {
   type PlannedAircraftView,
   type RealPhysicsAircraftType,
   type SeatClassId,
+  type TailOperationalState,
+  type WorldClockMode,
 } from '@airline-tycoon/shared';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -56,6 +58,9 @@ export interface CabinConfiguratorModalProps {
   readonly nextBoundaryMinute: number;
   readonly locale: SupportedLocale;
   readonly isSubmitting: boolean;
+  readonly clockMode?: WorldClockMode;
+  readonly tailOperationalState?: TailOperationalState;
+  readonly stagingNotice?: string | null;
   /** Optional localized server error returned by a rejected amendment (keeps draft open & editable). */
   readonly serverError?: string | null;
   readonly suspendedForMapPick?: boolean;
@@ -208,12 +213,22 @@ export function CabinConfiguratorModal({
   nextBoundaryMinute,
   locale,
   isSubmitting,
+  clockMode = 'weekly',
+  tailOperationalState,
+  stagingNotice = null,
   serverError = null,
   suspendedForMapPick = false,
   onClose,
   onSubmit,
 }: CabinConfiguratorModalProps) {
   const { t } = useTranslation('common');
+  const isRealtime = clockMode === 'realtime';
+  const isRealtimeStagedOnReturn =
+    isRealtime &&
+    !plannedAircraft &&
+    !draftPurchaseLabel &&
+    tailOperationalState !== undefined &&
+    tailOperationalState !== 'idle_at_base';
 
   const isPendingMode = plannedAircraft !== undefined || draftPurchaseLabel !== undefined;
   const targetLabel =
@@ -330,14 +345,16 @@ export function CabinConfiguratorModal({
       if (aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
         return t('cabin.disabledNotActive');
       }
-      if (aircraft.inFlightOccurrenceId !== null) {
-        return t('cabin.disabledAirborne');
-      }
-      if (hasAssignedSchedule) {
-        return t('cabin.disabledAssignedSchedule');
-      }
-      if (hasOutstandingCommitments) {
-        return t('cabin.disabledCommitments');
+      if (!isRealtime) {
+        if (aircraft.inFlightOccurrenceId !== null) {
+          return t('cabin.disabledAirborne');
+        }
+        if (hasAssignedSchedule) {
+          return t('cabin.disabledAssignedSchedule');
+        }
+        if (hasOutstandingCommitments) {
+          return t('cabin.disabledCommitments');
+        }
       }
     }
     if (!stats.validMinSeats) {
@@ -380,6 +397,7 @@ export function CabinConfiguratorModal({
     effectiveCashCentsBig,
     hasAssignedSchedule,
     hasOutstandingCommitments,
+    isRealtime,
     locale,
     maxPaxWithinMzfw,
     refitCostCents,
@@ -564,6 +582,15 @@ export function CabinConfiguratorModal({
             {matchesFactoryDefault
               ? t('cabin.pendingFactoryOmitNote')
               : t('cabin.pendingOrderNote')}
+          </div>
+        )}
+
+        {isRealtimeStagedOnReturn && stagingNotice && (
+          <div
+            data-testid="cabin-realtime-staging-banner"
+            className="rounded-[5px] border border-[var(--status-warning)]/60 bg-[var(--status-warning)]/14 px-3 py-2 text-xs text-[#FDE68A]"
+          >
+            ▲ {stagingNotice}
           </div>
         )}
 
@@ -1011,7 +1038,13 @@ export function CabinConfiguratorModal({
       {/* Footer */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-5 py-3">
         <p className="text-[11px] text-[var(--text-secondary)]">
-          {isPendingMode ? t('cabin.pendingTimingHint') : t('cabin.queuedTimingHint')}
+          {isPendingMode
+            ? t('cabin.pendingTimingHint')
+            : isRealtimeStagedOnReturn
+              ? (stagingNotice ?? t('realtime.cabin.stagedTimingHint'))
+              : isRealtime
+                ? t('realtime.cabin.immediateTimingHint')
+                : t('cabin.queuedTimingHint')}
         </p>
         <div className="flex items-center gap-2">
           <button
@@ -1041,7 +1074,11 @@ export function CabinConfiguratorModal({
                 ? t('cabin.applyDraftAction')
                 : isPendingMode
                   ? t('cabin.amendPendingAction')
-                  : t('cabin.submitAction')}
+                  : isRealtimeStagedOnReturn
+                    ? t('realtime.cabin.stageRefitAction')
+                    : isRealtime
+                      ? t('realtime.cabin.applyImmediateAction')
+                      : t('cabin.submitAction')}
           </button>
         </div>
       </div>

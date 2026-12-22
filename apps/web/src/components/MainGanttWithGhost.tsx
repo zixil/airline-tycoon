@@ -1,5 +1,7 @@
 import {
   MINUTES_PER_DAY,
+  MINUTES_PER_WEEK,
+  floorMod,
   requiresWeeklyBaseMaintenanceWindow,
   type WorldClockMode,
 } from '@airline-tycoon/shared';
@@ -49,6 +51,8 @@ export interface MainGanttWithGhostProps {
   readonly reserveGhostSpace?: boolean;
   readonly timeFormat?: TimeDisplayFormat | undefined;
   readonly clockMode?: WorldClockMode;
+  /** Optional current simulation minute-of-week (`0..10079`) in display timezone for live real-time cursor. */
+  readonly currentMinuteOfWeek?: number | null | undefined;
   readonly testId?: string;
 }
 
@@ -127,12 +131,23 @@ export function MainGanttWithGhost({
   reserveGhostSpace = false,
   timeFormat,
   clockMode,
+  currentMinuteOfWeek = null,
   testId = 'main-gantt',
 }: MainGanttWithGhostProps) {
   const { t } = useTranslation('common');
   const storeTimeFormat = useAppStore((s) => s.timeFormat);
   const effectiveTimeFormat = timeFormat ?? storeTimeFormat;
   const showMaintenanceBars = requiresWeeklyBaseMaintenanceWindow(clockMode);
+  const normalizedCursorWeekMin =
+    currentMinuteOfWeek !== null && Number.isFinite(currentMinuteOfWeek)
+      ? floorMod(Math.floor(currentMinuteOfWeek), MINUTES_PER_WEEK)
+      : null;
+  const cursorDayIndex =
+    normalizedCursorWeekMin !== null ? Math.floor(normalizedCursorWeekMin / MINUTES_PER_DAY) : null;
+  const cursorMinOfDay =
+    normalizedCursorWeekMin !== null && cursorDayIndex !== null
+      ? normalizedCursorWeekMin - cursorDayIndex * MINUTES_PER_DAY
+      : 0;
   const outerBorderVerticalPx = 2; // 1px top + 1px bottom border on day-track under border-box
   const ghostBorderTopPx = 1; // 1px dashed border-t on ghost-track under border-box
   const laneHeightPx = docked ? 13 : compact ? 20 : 24;
@@ -294,6 +309,16 @@ export function MainGanttWithGhost({
                     className="pointer-events-none absolute inset-y-0 bg-[#EF4444]/16 border-r border-dashed border-[#FCA5A5]/60"
                   />
                 ))}
+
+                {/* Live real-time simulation clock cursor */}
+                {cursorDayIndex === dayIdx && (
+                  <div
+                    data-testid={`${testId}-live-cursor`}
+                    data-minute-of-day={String(cursorMinOfDay)}
+                    style={{ left: pct(cursorMinOfDay) }}
+                    className="pointer-events-none absolute inset-y-0 z-20 w-0.5 bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]"
+                  />
+                )}
 
                 {/* Primary sub-lanes (packed non-overlapping) */}
                 {packedPrimary.items.map(({ bar, laneIndex }) => {

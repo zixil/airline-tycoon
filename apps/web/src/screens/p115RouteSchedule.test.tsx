@@ -74,7 +74,7 @@ const WORLD: WorldSummaryResponse = {
     effectivePartnerCap: 3,
     baseEstablishmentCostCents: '1500000000',
     extraBaseWeeklyOverheadCents: '250000',
-    clockMode: 'realtime',
+    clockMode: 'weekly',
   },
   playerAirlineId: asAirlineId('AIRLINE_PLAYER'),
   player: {
@@ -2906,6 +2906,13 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
   });
 
   it('RT-1 (ADR 0015): renders 0 ghost_maintenance / maintenance bars, clean Continuous Line Maintenance bilingual copy, and enables 7/7 high-utilization assignment in clockMode="realtime"', async () => {
+    const rtWorld: WorldSummaryResponse = {
+      ...WORLD,
+      settings: {
+        ...WORLD.settings,
+        clockMode: 'realtime',
+      },
+    };
     const busyTail: OwnAircraftView = {
       id: asAircraftId('AC_0001'),
       ownerAirlineId: WORLD.playerAirlineId,
@@ -2976,7 +2983,7 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
           <FlightLineEditorModal
             open
             target={{ flightLineId: null, initialBaseId: HKG.id, initialDestinationId: TPE.id }}
-            world={WORLD}
+            world={rtWorld}
             airports={[HKG, TPE, JFK]}
             locale="en"
             suspendedForMapPick={false}
@@ -3048,7 +3055,7 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     render(
       <QueryClientProvider client={qc2}>
         <I18nextProvider i18n={i18n2}>
-          <RouteEditorScreen world={WORLD} locale="en" />
+          <RouteEditorScreen world={rtWorld} locale="en" />
         </I18nextProvider>
       </QueryClientProvider>,
     );

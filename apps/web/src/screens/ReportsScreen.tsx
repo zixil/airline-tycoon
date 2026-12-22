@@ -1,10 +1,14 @@
-import type { WorldSummaryResponse } from '@airline-tycoon/shared';
+import { resolveWorldClockMode, type WorldSummaryResponse } from '@airline-tycoon/shared';
 import type { EChartsCoreOption } from 'echarts';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAirportsQuery, useReportsQuery } from '../api/index.js';
+import {
+  useAirportsQuery,
+  useReportsQuery,
+  useWorldFinanceQuery,
+} from '../api/index.js';
 import { EChartPanel } from '../components/EChartPanel.js';
-import { MetricTile, PanelCard } from '../components/UiPrimitives.js';
+import { MetricTile, PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
   formatDecimalCentsString,
@@ -75,8 +79,12 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
   const { t } = useTranslation('common');
   const [chartsMode, setChartsMode] = useState<'charts' | 'tables'>('charts');
   const [contribSort, setContribSort] = useState<ContributionSortMode>('contrib_desc');
+  const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
 
-  const reportsQuery = useReportsQuery(world.worldId, world.stateVersion);
+  const financeQuery = useWorldFinanceQuery(isRealtime ? world.worldId : null);
+  const reportsQuery = useReportsQuery(isRealtime ? null : world.worldId, world.stateVersion);
+  const reportsData = isRealtime ? financeQuery.data : reportsQuery.data;
+  const isReportsLoading = isRealtime ? financeQuery.isLoading : reportsQuery.isLoading;
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
 
   const airportIataById = useMemo(() => {
@@ -88,8 +96,8 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
   }, [airportsQuery.data?.airports]);
 
   const weekly = useMemo(
-    () => reportsQuery.data?.weeklyReports ?? [],
-    [reportsQuery.data?.weeklyReports],
+    () => reportsData?.weeklyReports ?? [],
+    [reportsData?.weeklyReports],
   );
   const weeklySummaries = useMemo(
     () => weekly.map(extractWeeklyReportMetrics),
@@ -98,12 +106,18 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
   const latestWeek = weeklySummaries[weeklySummaries.length - 1] ?? null;
 
   const entries = useMemo(
-    () => reportsQuery.data?.ledgerEntries ?? [],
-    [reportsQuery.data?.ledgerEntries],
+    () => reportsData?.ledgerEntries ?? [],
+    [reportsData?.ledgerEntries],
   );
   const expenseBreakdown = useMemo(
     () => classifyLedgerOperatingExpenses(entries),
     [entries],
+  );
+
+  const rolling7d = reportsData?.rolling7d ?? world.rolling7d ?? null;
+  const rolling7dServiceTraffic = useMemo(
+    () => reportsData?.rolling7dServiceTraffic ?? [],
+    [reportsData?.rolling7dServiceTraffic],
   );
 
   const latestServiceTraffic = useMemo(
@@ -111,8 +125,13 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
     [weekly],
   );
 
+  const activeContributionItems = useMemo(
+    () => (isRealtime ? rolling7dServiceTraffic : latestServiceTraffic.items),
+    [isRealtime, latestServiceTraffic.items, rolling7dServiceTraffic],
+  );
+
   const sortedRouteContributions = useMemo(() => {
-    const list = [...latestServiceTraffic.items];
+    const list = [...activeContributionItems];
     list.sort((a, b) => {
       if (contribSort === 'contrib_desc') {
         const diff =
@@ -135,7 +154,7 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
       return routeA.localeCompare(routeB) || a.serviceId.localeCompare(b.serviceId);
     });
     return list;
-  }, [airportIataById, contribSort, latestServiceTraffic.items]);
+  }, [activeContributionItems, airportIataById, contribSort]);
 
   const cashChartOption: EChartsCoreOption = useMemo(() => {
     const weeks = weeklySummaries.map((w) => `W${String(w.weekIndex + 1)}`);
@@ -274,14 +293,60 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
     };
   }, [t, weekly]);
 
-  if (reportsQuery.isLoading) {
+  if (isReportsLoading) {
     return <p className="text-sm text-[var(--text-secondary)]">{t('states.loading')}</p>;
   }
 
-  const ledger = reportsQuery.data?.currentLedger;
+  const ledger = reportsData?.currentLedger;
 
   return (
     <div className="space-y-4" data-testid="reports-screen">
+      {/* Real-Time Rolling 7-Day Live Flight Financials (`GET /finance`, ADR 0015) */}
+      {isRealtime && rolling7d && (
+        <PanelCard
+          title={t('realtime.analytics.rolling7dFinancePanelTitle')}
+          testId="finance-rolling-7d-panel"
+          actions={
+            <StatusBadge tone="info" label={t('realtime.analytics.rolling7dPeriodBadge')} />
+          }
+        >
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+            <MetricTile
+              label={t('realtime.analytics.rolling7dFlightContribution')}
+              value={formatDecimalCentsString(rolling7d.flightContributionCents, locale)}
+              testId="finance-rolling-7d-contribution"
+            />
+            <MetricTile
+              label={t('realtime.analytics.rolling7dRevenue')}
+              value={formatDecimalCentsString(rolling7d.legRevenueCents, locale)}
+              testId="finance-rolling-7d-revenue"
+            />
+            <MetricTile
+              label={t('realtime.analytics.rolling7dOperatingCost')}
+              value={formatDecimalCentsString(rolling7d.totalOperatingCostCents, locale)}
+              testId="finance-rolling-7d-cost"
+            />
+            <MetricTile
+              label={t('realtime.analytics.rolling7dDeparturesLabel')}
+              value={
+                rolling7d.ferryDepartures > 0
+                  ? `${formatIntegerCount(rolling7d.commercialDepartures, locale)} (+${String(rolling7d.ferryDepartures)} ${t('realtime.analytics.ferryShort')})`
+                  : formatIntegerCount(rolling7d.commercialDepartures, locale)
+              }
+              testId="finance-rolling-7d-departures"
+            />
+            <MetricTile
+              label={t('realtime.analytics.rolling7dLoadFactor')}
+              value={
+                rolling7d.loadFactorBps !== null
+                  ? `${formatBpsPercent(rolling7d.loadFactorBps, locale)} (${formatIntegerCount(rolling7d.boardedPassengers, locale)} / ${formatIntegerCount(rolling7d.offeredSeats, locale)})`
+                  : '—'
+              }
+              testId="finance-rolling-7d-lf"
+            />
+          </div>
+        </PanelCard>
+      )}
       {/* 1. Lead with Cash & Profitability Trend Charts + Accessible Tabular Toggle */}
       <PanelCard
         title={t('reports.chartsSectionTitle')}
@@ -625,12 +690,14 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
         </div>
       )}
 
-      {/* 3. Sortable Last-Week Route Contribution Table */}
+      {/* 3. Sortable Rolling 7d / Last-Week Route Contribution Table */}
       <PanelCard
         title={
-          latestServiceTraffic.weekIndex !== null
-            ? t('reports.routeContributionTitle', { week: latestServiceTraffic.weekIndex + 1 })
-            : t('reports.colLegContribution')
+          isRealtime
+            ? t('realtime.analytics.rolling7dRouteContributionTitle')
+            : latestServiceTraffic.weekIndex !== null
+              ? t('reports.routeContributionTitle', { week: latestServiceTraffic.weekIndex + 1 })
+              : t('reports.colLegContribution')
         }
         actions={
           sortedRouteContributions.length > 0 ? (
