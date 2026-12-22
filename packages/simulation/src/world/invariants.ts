@@ -1,6 +1,7 @@
 import {
   CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
+  WORLD_CLOCK_MODES,
   asSimMinute,
   compareCodepoint,
   computeConfiguredCabinStats,
@@ -735,6 +736,15 @@ export function validateWorldStateInvariants(params: {
     return fail(
       'LIFECYCLE_INTEGRITY',
       `WorldState.settings.extraBaseWeeklyOverheadCents must be nonnegative`,
+    );
+  }
+  if (
+    state.settings.clockMode !== undefined &&
+    !(WORLD_CLOCK_MODES as readonly unknown[]).includes(state.settings.clockMode)
+  ) {
+    return fail(
+      'LIFECYCLE_INTEGRITY',
+      `WorldState.settings.clockMode must be "realtime" | "weekly"`,
     );
   }
 

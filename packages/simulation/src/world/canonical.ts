@@ -289,6 +289,7 @@ function canonicalizeWorldSettings(settings: WorldSettings): Record<string, unkn
       ? { extraBaseWeeklyOverheadCents: settings.extraBaseWeeklyOverheadCents }
       : {}),
     ...(settings.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+    ...(settings.clockMode === 'realtime' ? { clockMode: 'realtime' } : {}),
   };
 }
 

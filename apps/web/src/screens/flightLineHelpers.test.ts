@@ -1238,4 +1238,170 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
       'THRU_FL01_R2_CAN_SHA_PEK',
     ]);
   });
+
+  it('RT-1 (ADR 0015): allows 7/7 high-utilization daily assignment and suppresses ghost_maintenance bars in clockMode="realtime" while preserving 420m checks in legacy "weekly" mode', () => {
+    const flId = asFlightLineId('FL_RT1');
+    const svcOut = asServiceId('SVC_FLRT1_PEK_CAN');
+    const svcIn = asServiceId('SVC_FLRT1_CAN_PEK');
+    const svcs = [svcOut, svcIn];
+    // Stretch dwells so 1 daily run occupies ~1,380m (23h), leaving only ~60m/day base gap (< 420m!)
+    const baseTimings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 360,
+      legDwellMinutes: [45, 45],
+      legFlightNumbers: ['PA801', 'PA802'],
+      legServiceIds: svcs,
+      existingServices: [],
+    });
+    const outstationStretch = 1_380 - baseTimings.totalBlockMinutes - 45;
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, CAN.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 360,
+      legDwellMinutes: [outstationStretch, 45],
+      legFlightNumbers: ['PA801', 'PA802'],
+      legServiceIds: svcs,
+      existingServices: [],
+    });
+    expect(timings.totalCycleMinutes).toBe(1_380);
+
+    const fl: FlightLineView = {
+      id: flId,
+      airlineId: AIRLINE_ID,
+      flightNumberPrefix: 'PA800',
+      legFlightNumbers: ['PA801', 'PA802'],
+      baseId: PEK.id,
+      stopAirportIds: [PEK.id, CAN.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 360,
+      legDwellMinutes: [outstationStretch, 45],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: svcs,
+      throughDraftFares: [],
+    };
+    const emptyTail = makeTail({
+      aircraftId: asAircraftId('AC_0009'),
+      typeId: NB_TYPE.id,
+      baseId: PEK.id,
+    });
+
+    // Legacy weekly mode caps at 6/7 days because day 7 leaves < 420m base idle
+    const weeklyDays = computeGreedyAssignAllFitDays({
+      tail: emptyTail,
+      flightLine: fl,
+      legs: timings.legs,
+      totalCycleMinutes: timings.totalCycleMinutes,
+      candidateWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      alreadySelectedOnThisTail: [],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: new Map(),
+      nextBoundaryMinute: 10_080,
+      clockMode: 'weekly',
+    });
+    expect(weeklyDays).toEqual([0, 1, 2, 3, 4, 5]);
+
+    const weeklyEvalDay6 = evaluateTailForFlightLine({
+      tail: emptyTail,
+      flightLine: fl,
+      legs: timings.legs,
+      totalCycleMinutes: timings.totalCycleMinutes,
+      selectedWeekdaysOnThisTail: [0, 1, 2, 3, 4, 5],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: new Map(),
+      nextBoundaryMinute: 10_080,
+      clockMode: 'weekly',
+    });
+    expect(weeklyEvalDay6.byWeekday[6]?.fits).toBe(false);
+    expect(weeklyEvalDay6.byWeekday[6]?.conflict?.kind).toBe('breaks_maintenance_window');
+
+    // Realtime mode permits all 7/7 days under Continuous Line Maintenance!
+    const realtimeDays = computeGreedyAssignAllFitDays({
+      tail: emptyTail,
+      flightLine: fl,
+      legs: timings.legs,
+      totalCycleMinutes: timings.totalCycleMinutes,
+      candidateWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      alreadySelectedOnThisTail: [],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: new Map(),
+      nextBoundaryMinute: 10_080,
+      clockMode: 'realtime',
+    });
+    expect(realtimeDays).toEqual([0, 1, 2, 3, 4, 5, 6]);
+
+    // Candidate tail ghost layer emits 0 ghost_maintenance bars in realtime mode (vs >=1 in weekly mode)
+    const scheduledTail = makeTail({
+      aircraftId: asAircraftId('AC_0010'),
+      typeId: NB_TYPE.id,
+      baseId: PEK.id,
+      rotations: [
+        buildFlightLineCycleRotation({
+          flightLineId: asFlightLineId('FL_OTHER'),
+          weekdayIndex: 0,
+          aircraftRef: { aircraftId: asAircraftId('AC_0010') },
+          departureMinuteOfWeek: 480,
+          legServiceIds: svcs,
+          legDwellMinutes: [45, 45],
+        }),
+      ],
+    });
+    const serviceMap = new Map<string, RouteServiceView>([
+      [
+        String(svcOut),
+        {
+          id: svcOut,
+          airlineId: AIRLINE_ID,
+          originId: PEK.id,
+          destinationId: CAN.id,
+          fareCents: '20000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+        },
+      ],
+      [
+        String(svcIn),
+        {
+          id: svcIn,
+          airlineId: AIRLINE_ID,
+          originId: CAN.id,
+          destinationId: PEK.id,
+          fareCents: '20000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+        },
+      ],
+    ]);
+
+    const weeklyGhosts = buildCandidateTailGhostLayer({
+      tail: scheduledTail,
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: serviceMap,
+      displayOffsetMinutes: PEK.utcOffsetMinutes,
+      currentSimMinute: 10_080,
+      clockMode: 'weekly',
+    });
+    expect(weeklyGhosts.some((g) => g.kind === 'ghost_maintenance')).toBe(true);
+
+    const realtimeGhosts = buildCandidateTailGhostLayer({
+      tail: scheduledTail,
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: serviceMap,
+      displayOffsetMinutes: PEK.utcOffsetMinutes,
+      currentSimMinute: 10_080,
+      clockMode: 'realtime',
+    });
+    expect(realtimeGhosts.some((g) => g.kind === 'ghost_flight')).toBe(true);
+    expect(realtimeGhosts.some((g) => g.kind === 'ghost_maintenance')).toBe(false);
+  });
 });

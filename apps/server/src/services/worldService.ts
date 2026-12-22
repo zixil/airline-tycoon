@@ -16,6 +16,7 @@ import {
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
   resolveEffectiveLegSeatCapacity,
+  resolveWorldClockMode,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
   type AirlineId,
@@ -1346,6 +1347,7 @@ export class WorldService {
         ...(state.settings.allowAiBaseExpansion !== undefined
           ? { allowAiBaseExpansion: state.settings.allowAiBaseExpansion }
           : {}),
+        clockMode: resolveWorldClockMode(state.settings),
       },
       playerAirlineId: playerAirline.id,
       player: {
@@ -1481,6 +1483,7 @@ export class WorldService {
         pruneCompletedBookings: request.pruneCompletedBookings ?? true,
         coalesceEpochManifests: request.coalesceEpochManifests ?? true,
         allowAiBaseExpansion: request.allowAiBaseExpansion ?? true,
+        clockMode: request.clockMode ?? 'realtime',
         airlines,
       },
       transformInitialState: (initial) => {

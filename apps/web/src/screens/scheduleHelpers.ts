@@ -11,6 +11,7 @@ import {
   floorMod,
   hasRealAircraftPhysics,
   isAircraftHighPlateauUncertifiedForAirport,
+  requiresWeeklyBaseMaintenanceWindow,
   shouldEmitCabinReconfiguration,
   type AircraftCabinConfig,
   type AircraftRef,
@@ -22,6 +23,7 @@ import {
   type RotationTemplate,
   type RouteServiceView,
   type RouteThroughServiceView,
+  type WorldClockMode,
   type WorldId,
 } from '@airline-tycoon/shared';
 import {
@@ -1304,8 +1306,10 @@ export function computeGanttLayout(params: {
   readonly currentSimMinute?: number;
   readonly earliestUnfrozenTransitionMinute?: number | null;
   readonly groundOccupancyUntilMinute?: number;
+  readonly clockMode?: WorldClockMode;
 }): GanttLayoutResult {
   const displayOffset = params.displayOffsetMinutes ?? 0;
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(params.clockMode);
   const primarySource: GanttBarSource = params.isPlanned ? 'planned' : 'draft';
   const bars: GanttBarSegment[] = [];
   const continuousBars: ContinuousGanttSegment[] = [];
@@ -1500,8 +1504,13 @@ export function computeGanttLayout(params: {
     }
   }
 
-  // Emit distinct base maintenance window and idle gap bars (when non-overlapping)
-  if (!hasOverlap && bestMaintWindow && bestMaintWindow.end - bestMaintWindow.start > 0) {
+  // Emit distinct base maintenance window (legacy weekly mode only) and idle gap bars (when non-overlapping)
+  if (
+    requireBaseMaintenance &&
+    !hasOverlap &&
+    bestMaintWindow &&
+    bestMaintWindow.end - bestMaintWindow.start > 0
+  ) {
     const maintDur = bestMaintWindow.end - bestMaintWindow.start;
     pushSegments(
       splitIntoDisplaySegments({
@@ -1521,6 +1530,7 @@ export function computeGanttLayout(params: {
     let idleIdx = 0;
     for (const win of idleWindows) {
       if (
+        requireBaseMaintenance &&
         bestMaintWindow &&
         win.start === bestMaintWindow.start &&
         win.end === bestMaintWindow.end
@@ -1806,8 +1816,11 @@ export function computeGanttLayout(params: {
     continuousBars,
     displayOffsetMinutes: displayOffset,
     maxBaseMaintenanceGapMinutes: maxGap,
-    maintenanceReserveMinutes: maxGap - MIN_MAINTENANCE_WINDOW_MINUTES,
-    meetsMaintenanceRequirement: !hasOverlap && maxGap >= MIN_MAINTENANCE_WINDOW_MINUTES,
+    maintenanceReserveMinutes: requireBaseMaintenance
+      ? maxGap - MIN_MAINTENANCE_WINDOW_MINUTES
+      : maxGap,
+    meetsMaintenanceRequirement:
+      !hasOverlap && (!requireBaseMaintenance || maxGap >= MIN_MAINTENANCE_WINDOW_MINUTES),
     hasOverlap,
     totalBlockMinutes,
     totalTurnaroundMinutes,
@@ -1841,6 +1854,7 @@ export function proposeAutoSpacedMultiLegSchedule(params: {
   readonly firstLegOriginUtcOffsetMinutes: number;
   readonly firstLegDestUtcOffsetMinutes: number;
   readonly existingBlockMinutesByServiceId?: ReadonlyMap<string, number>;
+  readonly clockMode?: WorldClockMode;
 }): AutoSpaceProposal {
   const candidateHours = [7, 8, 9, 10, 12, 14, 16, 18];
   const candidatePatterns: readonly {
@@ -1887,6 +1901,7 @@ export function proposeAutoSpacedMultiLegSchedule(params: {
         labelByServiceId: new Map(),
         fallbackBlockMinutes: firstBlock,
         minTurnaroundMinutes: params.minTurnaroundMinutes,
+        ...(params.clockMode !== undefined ? { clockMode: params.clockMode } : {}),
       });
       if (layout.meetsMaintenanceRequirement) {
         const flags: [boolean, boolean, boolean, boolean, boolean, boolean, boolean] = [
@@ -2862,12 +2877,16 @@ function intervalsOverlapOnWeeklyRing(
 export function computeMaxFixedTimeWeeklyFrequency(
   cycleMinutes: number,
   maxIntraOrFinalBaseExcessDwellMinutes = 0,
+  clockMode?: WorldClockMode,
 ): number {
   if (cycleMinutes <= 0) return 7;
   if (cycleMinutes >= MINUTES_PER_WEEK) return 0;
   const minDayStep = Math.max(1, Math.ceil(cycleMinutes / MINUTES_PER_DAY));
   let maxDays = Math.floor(7 / minDayStep);
   if (maxDays <= 0) return 0;
+  if (!requiresWeeklyBaseMaintenanceWindow(clockMode)) {
+    return maxDays;
+  }
 
   // Verify at least one gap around the 7-day circle provides >= 420m base maintenance
   while (maxDays > 0) {
@@ -2989,8 +3008,10 @@ export function validateWaveDayOccupancy(params: {
     readonly startWeekMin: number;
     readonly durationMinutes: number;
   }[];
+  readonly clockMode?: WorldClockMode;
 }): WaveOccupancyValidationResult {
   const fallbackBlock = params.fallbackBlockMinutes ?? 120;
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(params.clockMode);
   const legs = expandWaveDraftLegs(params.wave, params.minTurnaroundMinutes);
   const svcByPair = new Map<string, ResolvedDraftService>();
   for (const s of params.resolvedServices) {
@@ -3028,6 +3049,7 @@ export function validateWaveDayOccupancy(params: {
   const maxFixedTimeWeeklyFrequency = computeMaxFixedTimeWeeklyFrequency(
     cycleMinutes,
     maxBaseExcess,
+    params.clockMode,
   );
 
   const firstLeg = legs[0];
@@ -3121,7 +3143,7 @@ export function validateWaveDayOccupancy(params: {
     }
     const allSpans = [...otherSpans, ...activeDays.map(makeWaveSpan)];
     const maxBaseGap = evaluateCombinedMaintenanceGap(allSpans, params.maintenanceBaseId);
-    if (cycleMinutes > 0 && maxBaseGap < MIN_MAINTENANCE_WINDOW_MINUTES) {
+    if (requireBaseMaintenance && cycleMinutes > 0 && maxBaseGap < MIN_MAINTENANCE_WINDOW_MINUTES) {
       return { valid: false, conflictKind: 'maintenance_window', maxBaseGap };
     }
     return { valid: true, conflictKind: null, maxBaseGap };
@@ -3202,7 +3224,7 @@ export function validateWaveDayOccupancy(params: {
     );
     const allSpans = [...otherSpans, ...weekdayFlagsToIndices(testMask).map(makeWaveSpan)];
     const gap = evaluateCombinedMaintenanceGap(allSpans, params.maintenanceBaseId);
-    if (cycleMinutes > 0 && gap < MIN_MAINTENANCE_WINDOW_MINUTES) {
+    if (requireBaseMaintenance && cycleMinutes > 0 && gap < MIN_MAINTENANCE_WINDOW_MINUTES) {
       dayStatuses.push({
         dayIndex: d,
         selected,
@@ -3266,7 +3288,9 @@ export function validateWaveDayOccupancy(params: {
       countActiveWeekdays(params.wave.operatingDays) > 0 && currentEval.valid,
     maxBaseMaintenanceGapMinutes: currentEval.maxBaseGap,
     meetsMaintenanceRequirement:
-      cycleMinutes === 0 || currentEval.maxBaseGap >= MIN_MAINTENANCE_WINDOW_MINUTES,
+      !requireBaseMaintenance ||
+      cycleMinutes === 0 ||
+      currentEval.maxBaseGap >= MIN_MAINTENANCE_WINDOW_MINUTES,
   };
 }
 
@@ -3285,6 +3309,7 @@ export function chooseDefaultCadenceForWave(params: {
   readonly minTurnaroundMinutes: number;
   readonly maintenanceBaseId?: string;
   readonly fallbackBlockMinutes?: number;
+  readonly clockMode?: WorldClockMode;
 }): WeekdayFlags {
   const probe = validateWaveDayOccupancy({
     ...params,

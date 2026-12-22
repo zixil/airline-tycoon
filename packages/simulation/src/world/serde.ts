@@ -28,6 +28,7 @@ import {
   type CabinFaresBigIntCents,
   type Difficulty,
   type SimMinute,
+  type WorldClockMode,
 } from '@airline-tycoon/shared';
 import { EVENT_PRIORITY, type EventPriorityCode } from '../clock/index.js';
 import type { AirlineLedgerBalances } from '../ledger/index.js';
@@ -428,6 +429,19 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     settingsObj.allowAiBaseExpansion === undefined
       ? undefined
       : asBool(settingsObj.allowAiBaseExpansion, 'WorldState.settings.allowAiBaseExpansion');
+  const rawClockMode = settingsObj.clockMode;
+  let clockMode: WorldClockMode | undefined;
+  if (rawClockMode !== undefined) {
+    if (rawClockMode === 'realtime' || rawClockMode === 'weekly') {
+      clockMode = rawClockMode;
+    } else {
+      const renderedClockMode =
+        typeof rawClockMode === 'string' ? rawClockMode : typeof rawClockMode;
+      throw new RangeError(
+        `WorldState.settings.clockMode must be "realtime" | "weekly", received ${renderedClockMode}`,
+      );
+    }
+  }
   const settings = {
     maxPartnersPerAirline: asSafeInt(
       settingsObj.maxPartnersPerAirline,
@@ -440,6 +454,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     ...(baseEstablishmentCostCents !== undefined ? { baseEstablishmentCostCents } : {}),
     ...(extraBaseWeeklyOverheadCents !== undefined ? { extraBaseWeeklyOverheadCents } : {}),
     ...(allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+    ...(clockMode === 'realtime' ? { clockMode: 'realtime' as const } : {}),
   };
 
   const airlinesObj = asObj(root.airlines, 'WorldState.airlines');

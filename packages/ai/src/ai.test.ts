@@ -38,6 +38,7 @@ import {
   type AirlineWeekReport,
   type BookingManifestState,
   type CatalogIndex,
+  type CommercialServiceState,
   type WorldState,
 } from '@airline-tycoon/simulation';
 import {
@@ -2286,5 +2287,142 @@ describe('packages/ai M3-A Pure Deterministic Rival AI Engine', () => {
     });
     expect(reentryPlan.acceptedBatches).toHaveLength(0);
     expect(reentryPlan.decisionLog.evaluations[0]?.rejectionCode).toBe('COOLDOWN_ROUTE_REVERSAL');
+  });
+
+  it('RT-1 (ADR 0015): proposeNonDestructiveNearestSlotRotations permits 7/7 high-utilization daily schedules (< 420m base idle) in clockMode="realtime" while preserving >= 420m in legacy weekly mode and rejecting overlaps/discontinuities', () => {
+    const catalog = buildTestCatalog();
+    const { state: weeklyState, aiId } = createTwoAirlineWorld();
+    const realtimeState: WorldState = {
+      ...weeklyState,
+      settings: {
+        ...weeklyState.settings,
+        clockMode: 'realtime',
+      },
+    };
+    const nb180 = must(M0_CATALOG_BUNDLE.aircraftTypes[1], 'AC_NB_180');
+    const wst = asAirportId('APT_WST');
+    const est = asAirportId('APT_EST');
+    const mid = asAirportId('APT_MID');
+    const svcOut = asServiceId('svc:ai:rt1:WST:EST');
+    const svcIn = asServiceId('svc:ai:rt1:EST:WST');
+    const servicesWithDrafts: Record<string, CommercialServiceState> = {
+      [svcOut]: {
+        id: svcOut,
+        airlineId: aiId,
+        originId: wst,
+        destinationId: est,
+        fareCents: 35_000n,
+        fareHistory: [{ fareCents: 35_000n, effectiveAtMinute: asSimMinute(0) }],
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+      [svcIn]: {
+        id: svcIn,
+        airlineId: aiId,
+        originId: est,
+        destinationId: wst,
+        fareCents: 35_000n,
+        fareHistory: [{ fareCents: 35_000n, effectiveAtMinute: asSimMinute(0) }],
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+    };
+
+    // 300 + 750 + 300 + 40 = 1,390m/day -> 7 * 1,390 = 9,730m/week, leaving 350m total weekly base idle (< 420m)
+    const highUtilizationLegs = [
+      {
+        serviceId: svcOut,
+        originId: wst,
+        destinationId: est,
+        blockMinutes: 300,
+        dwellAfterArrivalMinutes: 750,
+      },
+      {
+        serviceId: svcIn,
+        originId: est,
+        destinationId: wst,
+        blockMinutes: 300,
+        dwellAfterArrivalMinutes: nb180.turnaroundMinutes,
+      },
+    ] as const;
+    const dailyDepartures = [0, 1440, 2880, 4320, 5760, 7200, 8640] as const;
+
+    const weeklyProposal = proposeNonDestructiveNearestSlotRotations({
+      state: weeklyState,
+      catalog,
+      aircraftRef: { batchRef: 'ac-rt1' },
+      aircraftType: nb180,
+      maintenanceBaseId: wst,
+      servicesWithDrafts,
+      existingKeptRotations: [],
+      proposedLegSpecs: highUtilizationLegs,
+      desiredUtcDepartures: dailyDepartures,
+      maxShiftMinutes: 120,
+      rotationIdPrefix: 'rot:rt1:weekly',
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+    });
+    expect(weeklyProposal).toBeNull();
+
+    const realtimeProposal = proposeNonDestructiveNearestSlotRotations({
+      state: realtimeState,
+      catalog,
+      aircraftRef: { batchRef: 'ac-rt1' },
+      aircraftType: nb180,
+      maintenanceBaseId: wst,
+      servicesWithDrafts,
+      existingKeptRotations: [],
+      proposedLegSpecs: highUtilizationLegs,
+      desiredUtcDepartures: dailyDepartures,
+      maxShiftMinutes: 120,
+      rotationIdPrefix: 'rot:rt1:realtime',
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+    });
+    expect(realtimeProposal).not.toBeNull();
+    expect(realtimeProposal?.rotations).toHaveLength(7);
+    expect(realtimeProposal?.totalAbsShiftMinutes).toBe(0);
+
+    // Realtime mode still rejects overlapping rotations on the same tail
+    const existingDay0 = must(realtimeProposal?.rotations[0], 'day0 rotation');
+    const overlappingProposal = proposeNonDestructiveNearestSlotRotations({
+      state: realtimeState,
+      catalog,
+      aircraftRef: { batchRef: 'ac-rt1' },
+      aircraftType: nb180,
+      maintenanceBaseId: wst,
+      servicesWithDrafts,
+      existingKeptRotations: [existingDay0],
+      proposedLegSpecs: highUtilizationLegs,
+      desiredUtcDepartures: [60],
+      maxShiftMinutes: 30,
+      rotationIdPrefix: 'rot:rt1:overlap',
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+    });
+    expect(overlappingProposal).toBeNull();
+
+    // Realtime mode still rejects broken circular airport continuity
+    const brokenContinuityProposal = proposeNonDestructiveNearestSlotRotations({
+      state: realtimeState,
+      catalog,
+      aircraftRef: { batchRef: 'ac-rt1' },
+      aircraftType: nb180,
+      maintenanceBaseId: wst,
+      servicesWithDrafts,
+      existingKeptRotations: [],
+      proposedLegSpecs: [
+        highUtilizationLegs[0],
+        {
+          serviceId: svcIn,
+          originId: est,
+          destinationId: mid,
+          blockMinutes: 200,
+          dwellAfterArrivalMinutes: nb180.turnaroundMinutes,
+        },
+      ],
+      desiredUtcDepartures: [0, 1440],
+      maxShiftMinutes: 60,
+      rotationIdPrefix: 'rot:rt1:discontinuous',
+      nextBoundaryMinute: asSimMinute(MINUTES_PER_WEEK),
+    });
+    expect(brokenContinuityProposal).toBeNull();
   });
 });

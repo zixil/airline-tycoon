@@ -14,7 +14,11 @@ import {
   DEFAULT_STARTING_CASH_CENTS,
   computeWorldStateHash,
   createInitialWorldState,
+  deserializeWorldStateFromJson,
+  requiresWeeklyBaseMaintenanceWindow,
+  resolveWorldClockMode,
   serializeCanonicalWorldState,
+  serializeWorldStateToJson,
   type WorldState,
 } from './index.js';
 
@@ -140,5 +144,74 @@ describe('packages/simulation canonical hashing and WorldState', () => {
       clock: { ...state.clock, simMinute: asSimMinute(1) },
     };
     expect(computeWorldStateHash(mutatedClock) !== baseHash).toBe(true);
+  });
+
+  it('RT-1 (ADR 0015): resolves clockMode, omits clockMode from canonical JSON for legacy/weekly worlds, and round-trips realtime worlds cleanly', () => {
+    expect(resolveWorldClockMode(undefined)).toBe('weekly');
+    expect(resolveWorldClockMode(null)).toBe('weekly');
+    expect(resolveWorldClockMode('weekly')).toBe('weekly');
+    expect(resolveWorldClockMode('realtime')).toBe('realtime');
+    expect(resolveWorldClockMode({})).toBe('weekly');
+    expect(resolveWorldClockMode({ clockMode: 'weekly' })).toBe('weekly');
+    expect(resolveWorldClockMode({ clockMode: 'realtime' })).toBe('realtime');
+    expect(requiresWeeklyBaseMaintenanceWindow(undefined)).toBe(true);
+    expect(requiresWeeklyBaseMaintenanceWindow({ settings: {} })).toBe(true);
+    expect(requiresWeeklyBaseMaintenanceWindow({ settings: { clockMode: 'weekly' } })).toBe(true);
+    expect(requiresWeeklyBaseMaintenanceWindow({ settings: { clockMode: 'realtime' } })).toBe(
+      false,
+    );
+
+    const baseSeed = {
+      worldId: asWorldId('world-rt1-clockmode'),
+      ownerId: 'local-player',
+      name: 'RT-1 ClockMode Test',
+      seed: 'rt1-clockmode-seed',
+      catalogId: asCatalogId('cat-m0-synthetic-v1'),
+      catalogVersion: '1.0.0-m0',
+      airlines: [
+        {
+          id: asAirlineId('AIRLINE_HUMAN'),
+          name: 'Realtime Air',
+          isHuman: true,
+          homeAirportId: asAirportId('APT_WST'),
+        },
+      ],
+    } as const;
+
+    const omittedState = createInitialWorldState(baseSeed).state;
+    const explicitWeeklyState = createInitialWorldState({
+      ...baseSeed,
+      clockMode: 'weekly',
+    }).state;
+    const realtimeState = createInitialWorldState({
+      ...baseSeed,
+      clockMode: 'realtime',
+    }).state;
+
+    const omittedJson = serializeCanonicalWorldState(omittedState);
+    const weeklyJson = serializeCanonicalWorldState(explicitWeeklyState);
+    const realtimeJson = serializeCanonicalWorldState(realtimeState);
+
+    expect(omittedJson).not.toContain('clockMode');
+    expect(weeklyJson).toBe(omittedJson);
+    expect(computeWorldStateHash(explicitWeeklyState)).toBe(computeWorldStateHash(omittedState));
+
+    expect(realtimeJson).toContain('"clockMode":"realtime"');
+    expect(computeWorldStateHash(realtimeState)).not.toBe(computeWorldStateHash(omittedState));
+
+    const roundTrippedRealtime = deserializeWorldStateFromJson(
+      serializeWorldStateToJson(realtimeState),
+    );
+    expect(roundTrippedRealtime.settings.clockMode).toBe('realtime');
+    expect(resolveWorldClockMode(roundTrippedRealtime.settings)).toBe('realtime');
+    expect(requiresWeeklyBaseMaintenanceWindow(roundTrippedRealtime)).toBe(false);
+    expect(computeWorldStateHash(roundTrippedRealtime)).toBe(computeWorldStateHash(realtimeState));
+
+    const roundTrippedOmitted = deserializeWorldStateFromJson(
+      serializeWorldStateToJson(omittedState),
+    );
+    expect(roundTrippedOmitted.settings.clockMode).toBeUndefined();
+    expect(resolveWorldClockMode(roundTrippedOmitted.settings)).toBe('weekly');
+    expect(requiresWeeklyBaseMaintenanceWindow(roundTrippedOmitted)).toBe(true);
   });
 });

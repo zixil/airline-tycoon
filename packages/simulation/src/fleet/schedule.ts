@@ -6,6 +6,7 @@ import {
   computeMaxExtraFlightMinutes,
   floorDiv,
   floorMod,
+  requiresWeeklyBaseMaintenanceWindow,
   resolveEffectiveLegSeatCapacity,
   type AircraftId,
   type AircraftTypeFixture,
@@ -92,9 +93,11 @@ export function validateCircularScheduleRevision(params: {
   readonly catalog: CatalogIndex;
   readonly revision: ScheduleRevision;
   readonly requirePeriodicCycle?: boolean;
+  readonly requireBaseMaintenanceWindow?: boolean;
 }): ValidationResult<CompiledScheduleRevision> {
   const { aircraft, aircraftType, services, catalog, revision } = params;
   const requirePeriodicCycle = params.requirePeriodicCycle ?? true;
+  const requireBaseMaintenanceWindow = params.requireBaseMaintenanceWindow ?? true;
 
   if (!Number.isSafeInteger(revision.effectiveFromMinute) || revision.effectiveFromMinute < 0) {
     return {
@@ -432,7 +435,7 @@ export function validateCircularScheduleRevision(params: {
       }
     }
 
-    if (maxBaseIdleMinutes < MIN_BASE_MAINTENANCE_MINUTES) {
+    if (requireBaseMaintenanceWindow && maxBaseIdleMinutes < MIN_BASE_MAINTENANCE_MINUTES) {
       return {
         ok: false,
         error: {
@@ -890,6 +893,7 @@ export function validateAircraftTimelineTransitions(params: {
 
   const schedule = state.schedules[aircraftId];
   const orderedRevisions = getOrderedAircraftRevisions(schedule);
+  const enforceBaseMaintenanceWindow = requiresWeeklyBaseMaintenanceWindow(state);
   let maxRotationDurationMinutes = 0;
 
   for (let i = 0; i < orderedRevisions.length; i += 1) {
@@ -913,6 +917,7 @@ export function validateAircraftTimelineTransitions(params: {
       catalog,
       revision: rev,
       requirePeriodicCycle,
+      requireBaseMaintenanceWindow: enforceBaseMaintenanceWindow,
     });
     if (!compiled.ok) {
       return compiled;
@@ -1098,116 +1103,118 @@ export function validateAircraftTimelineTransitions(params: {
   }
 
   // Build contiguous idle ground windows (excluding turnaround) across [scanStart, scanEnd)
-  // and verify >= 420m base maintenance across every transition week from nextBoundaryMinute.
-  const idleWindows: IdleGroundWindow[] = [];
-  if (legs.length === 0) {
-    const idleStart = Math.max(scanStart, aircraft.groundOccupancyUntilMinute);
-    if (scanEnd > idleStart) {
-      idleWindows.push({
-        airportId: aircraft.currentAirportId,
-        startMinute: idleStart,
-        endMinute: scanEnd,
-      });
-    }
-  } else {
-    const first = legs[0];
-    if (first) {
-      const hasEarlierStoredLeg = getOccurrencesForAircraft(state.occurrences, aircraftId).some(
-        (occ) => occ.departureMinute >= rebaseFloor && occ.departureMinute < first.departureMinute,
-      );
-      if (!hasEarlierStoredLeg) {
-        const preStart = Math.max(scanStart, aircraft.groundOccupancyUntilMinute);
-        if (first.departureMinute > preStart) {
+  // and verify >= 420m base maintenance across every transition week when legacy weekly mode applies.
+  if (enforceBaseMaintenanceWindow) {
+    const idleWindows: IdleGroundWindow[] = [];
+    if (legs.length === 0) {
+      const idleStart = Math.max(scanStart, aircraft.groundOccupancyUntilMinute);
+      if (scanEnd > idleStart) {
+        idleWindows.push({
+          airportId: aircraft.currentAirportId,
+          startMinute: idleStart,
+          endMinute: scanEnd,
+        });
+      }
+    } else {
+      const first = legs[0];
+      if (first) {
+        const hasEarlierStoredLeg = getOccurrencesForAircraft(state.occurrences, aircraftId).some(
+          (occ) => occ.departureMinute >= rebaseFloor && occ.departureMinute < first.departureMinute,
+        );
+        if (!hasEarlierStoredLeg) {
+          const preStart = Math.max(scanStart, aircraft.groundOccupancyUntilMinute);
+          if (first.departureMinute > preStart) {
+            idleWindows.push({
+              airportId: aircraft.currentAirportId,
+              startMinute: preStart,
+              endMinute: first.departureMinute,
+            });
+          }
+        }
+      }
+
+      for (let i = 0; i + 1 < legs.length; i += 1) {
+        const cur = legs[i];
+        const next = legs[i + 1];
+        if (!cur || !next) continue;
+        const idleStart = cur.arrivalMinute + aircraftType.turnaroundMinutes;
+        if (next.departureMinute > idleStart) {
           idleWindows.push({
-            airportId: aircraft.currentAirportId,
-            startMinute: preStart,
-            endMinute: first.departureMinute,
+            airportId: cur.destinationId,
+            startMinute: idleStart,
+            endMinute: next.departureMinute,
+          });
+        }
+      }
+
+      const last = legs[legs.length - 1];
+      if (last) {
+        const postStart = last.arrivalMinute + aircraftType.turnaroundMinutes;
+        if (scanEnd > postStart) {
+          idleWindows.push({
+            airportId: last.destinationId,
+            startMinute: postStart,
+            endMinute: scanEnd,
           });
         }
       }
     }
 
-    for (let i = 0; i + 1 < legs.length; i += 1) {
-      const cur = legs[i];
-      const next = legs[i + 1];
-      if (!cur || !next) continue;
-      const idleStart = cur.arrivalMinute + aircraftType.turnaroundMinutes;
-      if (next.departureMinute > idleStart) {
-        idleWindows.push({
-          airportId: cur.destinationId,
-          startMinute: idleStart,
-          endMinute: next.departureMinute,
-        });
-      }
-    }
-
-    const last = legs[legs.length - 1];
-    if (last) {
-      const postStart = last.arrivalMinute + aircraftType.turnaroundMinutes;
-      if (scanEnd > postStart) {
-        idleWindows.push({
-          airportId: last.destinationId,
-          startMinute: postStart,
-          endMinute: scanEnd,
-        });
-      }
-    }
-  }
-
-  const qualifiedBaseWindows = idleWindows.filter(
-    (w) =>
-      w.airportId === aircraft.maintenanceBaseId &&
-      w.endMinute - w.startMinute >= MIN_BASE_MAINTENANCE_MINUTES,
-  );
-
-  const firstCheckWeek = floorDiv(nextBoundaryMinute, MINUTES_PER_WEEK);
-  const lastCheckWeek = floorDiv(maxEffective, MINUTES_PER_WEEK) + 1;
-
-  for (let week = firstCheckWeek; week <= lastCheckWeek; week += 1) {
-    const weekStart = week * MINUTES_PER_WEEK;
-    const weekEnd = weekStart + MINUTES_PER_WEEK;
-    const overlapping = qualifiedBaseWindows.filter(
-      (w) => w.startMinute < weekEnd && w.endMinute > weekStart,
+    const qualifiedBaseWindows = idleWindows.filter(
+      (w) =>
+        w.airportId === aircraft.maintenanceBaseId &&
+        w.endMinute - w.startMinute >= MIN_BASE_MAINTENANCE_MINUTES,
     );
-    if (overlapping.length === 0) {
-      return {
-        ok: false,
-        error: {
-          code: 'MAINTENANCE_WINDOW',
-          message: `Aircraft "${aircraftId}" lacks a contiguous ${String(MIN_BASE_MAINTENANCE_MINUTES)}-minute idle window at base "${aircraft.maintenanceBaseId}" during transition week ${String(week)}`,
-          details: {
-            reason: 'TRANSITION_WEEK_MAINTENANCE_MISSING',
-            aircraftId,
-            week,
-            maintenanceBaseId: aircraft.maintenanceBaseId,
-          },
-        },
-      };
-    }
 
-    // Prevent a single <840m boundary-straddling window from serving two consecutive full weeks alone.
-    if (week < lastCheckWeek) {
-      const twoWeekEnd = weekEnd + MINUTES_PER_WEEK;
-      const twoWeekOverlapping = qualifiedBaseWindows.filter(
-        (w) => w.startMinute < twoWeekEnd && w.endMinute > weekStart,
+    const firstCheckWeek = floorDiv(nextBoundaryMinute, MINUTES_PER_WEEK);
+    const lastCheckWeek = floorDiv(maxEffective, MINUTES_PER_WEEK) + 1;
+
+    for (let week = firstCheckWeek; week <= lastCheckWeek; week += 1) {
+      const weekStart = week * MINUTES_PER_WEEK;
+      const weekEnd = weekStart + MINUTES_PER_WEEK;
+      const overlapping = qualifiedBaseWindows.filter(
+        (w) => w.startMinute < weekEnd && w.endMinute > weekStart,
       );
-      const hasTwoDistinct = twoWeekOverlapping.length >= 2;
-      const hasDoubleLength = twoWeekOverlapping.some(
-        (w) => w.endMinute - w.startMinute >= 2 * MIN_BASE_MAINTENANCE_MINUTES,
-      );
-      if (!hasTwoDistinct && !hasDoubleLength) {
+      if (overlapping.length === 0) {
         return {
           ok: false,
           error: {
             code: 'MAINTENANCE_WINDOW',
-            message: `Aircraft "${aircraftId}" shares a single straddling maintenance window across consecutive weeks ${String(week)} and ${String(week + 1)}`,
+            message: `Aircraft "${aircraftId}" lacks a contiguous ${String(MIN_BASE_MAINTENANCE_MINUTES)}-minute idle window at base "${aircraft.maintenanceBaseId}" during transition week ${String(week)}`,
             details: {
-              reason: 'STRADDLING_SINGLE_MAINTENANCE_WINDOW',
+              reason: 'TRANSITION_WEEK_MAINTENANCE_MISSING',
               aircraftId,
               week,
+              maintenanceBaseId: aircraft.maintenanceBaseId,
             },
           },
         };
+      }
+
+      // Prevent a single <840m boundary-straddling window from serving two consecutive full weeks alone.
+      if (week < lastCheckWeek) {
+        const twoWeekEnd = weekEnd + MINUTES_PER_WEEK;
+        const twoWeekOverlapping = qualifiedBaseWindows.filter(
+          (w) => w.startMinute < twoWeekEnd && w.endMinute > weekStart,
+        );
+        const hasTwoDistinct = twoWeekOverlapping.length >= 2;
+        const hasDoubleLength = twoWeekOverlapping.some(
+          (w) => w.endMinute - w.startMinute >= 2 * MIN_BASE_MAINTENANCE_MINUTES,
+        );
+        if (!hasTwoDistinct && !hasDoubleLength) {
+          return {
+            ok: false,
+            error: {
+              code: 'MAINTENANCE_WINDOW',
+              message: `Aircraft "${aircraftId}" shares a single straddling maintenance window across consecutive weeks ${String(week)} and ${String(week + 1)}`,
+              details: {
+                reason: 'STRADDLING_SINGLE_MAINTENANCE_WINDOW',
+                aircraftId,
+                week,
+              },
+            },
+          };
+        }
       }
     }
   }

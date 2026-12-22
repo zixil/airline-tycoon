@@ -15,6 +15,7 @@ import {
   floorDiv,
   floorMod,
   normalizeCabinFaresNumber,
+  requiresWeeklyBaseMaintenanceWindow,
   resolveActiveCabinClasses4,
   resolvePrimaryFareFromCabinFares,
   type AircraftCabinConfig,
@@ -38,6 +39,7 @@ import {
   type RotationTemplate,
   type RouteServiceView,
   type RouteThroughServiceView,
+  type WorldClockMode,
 } from '@airline-tycoon/shared';
 import type { TFunction } from 'i18next';
 import {
@@ -1655,6 +1657,7 @@ export function evaluateTailForFlightLine(params: {
   readonly serviceById: ReadonlyMap<string, RouteServiceView>;
   readonly flightLineLabelByRotationId?: ReadonlyMap<string, string>;
   readonly nextBoundaryMinute: number;
+  readonly clockMode?: WorldClockMode;
 }): {
   readonly tailEligibleForModelAndBase: boolean;
   readonly cabinIssue: LegCompatibilityIssue | null;
@@ -1950,7 +1953,7 @@ export function evaluateTailForFlightLine(params: {
       continue;
     }
 
-    // Check >= 420m contiguous base maintenance window with all R daily runs included
+    // Check non-overlap (and >= 420m contiguous base maintenance window in legacy weekly mode) across all R daily runs
     const combinedRotations: RotationTemplate[] = [
       ...otherRotations,
       ...[...selectedDayRotations.entries()]
@@ -1966,6 +1969,7 @@ export function evaluateTailForFlightLine(params: {
       minTurnaroundMinutes: minTurn,
       maintenanceBaseId: tail.baseId,
       destinationByServiceId: destMap,
+      ...(params.clockMode !== undefined ? { clockMode: params.clockMode } : {}),
     });
 
     if (layout.hasOverlap) {
@@ -1977,7 +1981,7 @@ export function evaluateTailForFlightLine(params: {
       continue;
     }
 
-    if (!layout.meetsMaintenanceRequirement) {
+    if (requiresWeeklyBaseMaintenanceWindow(params.clockMode) && !layout.meetsMaintenanceRequirement) {
       byWeekday[day] = {
         weekdayIndex: day,
         fits: false,
@@ -2028,6 +2032,7 @@ export function computeGreedyAssignAllFitDays(params: {
   readonly airportById: ReadonlyMap<string, PublicAirportView>;
   readonly serviceById: ReadonlyMap<string, RouteServiceView>;
   readonly nextBoundaryMinute: number;
+  readonly clockMode?: WorldClockMode;
 }): readonly number[] {
   const chosen = [...params.alreadySelectedOnThisTail];
   const added: number[] = [];
@@ -2044,6 +2049,7 @@ export function computeGreedyAssignAllFitDays(params: {
       airportById: params.airportById,
       serviceById: params.serviceById,
       nextBoundaryMinute: params.nextBoundaryMinute,
+      ...(params.clockMode !== undefined ? { clockMode: params.clockMode } : {}),
     });
     if (evalRes.byWeekday[day]?.fits) {
       chosen.push(day);
@@ -2227,8 +2233,8 @@ export function packGanttRowSubLanes<T extends PackableGanttInterval>(
 }
 
 /**
- * Projects a candidate aircraft's existing flights, frozen commitments, and `420m` maintenance
- * gap onto the 7-day Main Gantt inside `FlightLineEditorModal` (Steps 3 & 4).
+ * Projects a candidate aircraft's existing flights and frozen commitments (plus legacy `420m`
+ * maintenance gap only in `'weekly'` worlds) onto the 7-day Main Gantt inside `FlightLineEditorModal`.
  */
 export function buildCandidateTailGhostLayer(params: {
   readonly tail: EffectiveTailSnapshot;
@@ -2239,9 +2245,11 @@ export function buildCandidateTailGhostLayer(params: {
   readonly serviceById: ReadonlyMap<string, RouteServiceView>;
   readonly displayOffsetMinutes: number;
   readonly currentSimMinute: number;
+  readonly clockMode?: WorldClockMode;
 }): readonly MainGanttGhostBar[] {
   const { tail, aircraftType, airportById, serviceById, displayOffsetMinutes } = params;
   const minTurn = aircraftType?.turnaroundMinutes ?? 45;
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(params.clockMode);
 
   const filteredRotations = tail.rotations.filter((rot) => {
     if (
@@ -2289,6 +2297,7 @@ export function buildCandidateTailGhostLayer(params: {
     currentSimMinute: params.currentSimMinute,
     earliestUnfrozenTransitionMinute: tail.earliestUnfrozenTransitionMinute,
     groundOccupancyUntilMinute: tail.groundOccupancyUntilMinute,
+    ...(params.clockMode !== undefined ? { clockMode: params.clockMode } : {}),
   });
 
   const ghostBars: MainGanttGhostBar[] = [];
@@ -2302,7 +2311,7 @@ export function buildCandidateTailGhostLayer(params: {
         kind: 'ghost_flight',
         label: bar.kind === 'leg' ? bar.label : '',
       });
-    } else if (bar.kind === 'maintenance') {
+    } else if (bar.kind === 'maintenance' && requireBaseMaintenance) {
       ghostBars.push({
         id: `ghost-${bar.id}`,
         dayIndex: bar.dayIndex,

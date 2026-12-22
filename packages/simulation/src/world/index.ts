@@ -1,7 +1,10 @@
 import {
+  WORLD_CLOCK_MODES,
   asSimMinute,
   compareCodepoint,
   createSeededRng,
+  requiresWeeklyBaseMaintenanceWindow,
+  resolveWorldClockMode,
   type AircraftCabinConfig,
   type AircraftId,
   type AircraftTypeId,
@@ -29,9 +32,12 @@ import {
   type ServiceId,
   type SimMinute,
   type ThroughServiceId,
+  type WorldClockMode,
   type WorldId,
   type WorldStatus,
 } from '@airline-tycoon/shared';
+
+export { requiresWeeklyBaseMaintenanceWindow, resolveWorldClockMode, type WorldClockMode };
 import {
   EVENT_PRIORITY,
   RULES_VERSION,
@@ -84,6 +90,13 @@ export interface WorldSettings {
    * Omitted from canonical JSON when `undefined` or `false` so legacy/golden replay hashes stay bit-identical.
    */
   readonly allowAiBaseExpansion?: boolean;
+  /**
+   * Optional clock & maintenance regime (`ADR 0015`): `'realtime'` for live single-player worlds
+   * (Continuous Line Maintenance without a `>= 420m` weekly base maintenance gap), or `'weekly'`
+   * for legacy turn-based saves and golden replay fixtures. Omitted from canonical JSON when
+   * `undefined` or `'weekly'` so historical replay hashes remain bit-identical.
+   */
+  readonly clockMode?: WorldClockMode;
 }
 
 export interface SimulationClockCursor {
@@ -410,6 +423,7 @@ export interface CreateInitialWorldStateInput {
   readonly baseEstablishmentCostCents?: bigint;
   readonly extraBaseWeeklyOverheadCents?: bigint;
   readonly allowAiBaseExpansion?: boolean;
+  readonly clockMode?: WorldClockMode;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -432,6 +446,13 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
   if (input.extraBaseWeeklyOverheadCents !== undefined && input.extraBaseWeeklyOverheadCents < 0n) {
     throw new RangeError(
       `extraBaseWeeklyOverheadCents must be nonnegative, received ${input.extraBaseWeeklyOverheadCents.toString()}`,
+    );
+  }
+
+  const rawClockMode: unknown = input.clockMode;
+  if (rawClockMode !== undefined && !WORLD_CLOCK_MODES.includes(rawClockMode as WorldClockMode)) {
+    throw new RangeError(
+      `clockMode must be "realtime" | "weekly", received ${JSON.stringify(rawClockMode)}`,
     );
   }
 
@@ -507,6 +528,7 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
         ? { extraBaseWeeklyOverheadCents: input.extraBaseWeeklyOverheadCents }
         : {}),
       ...(input.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+      ...(input.clockMode === 'realtime' ? { clockMode: 'realtime' as const } : {}),
     },
     cohortGenerationWatermarkMinute: asSimMinute(0),
     airlines,

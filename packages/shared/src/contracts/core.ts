@@ -46,6 +46,51 @@ export type ApiErrorEnvelope = z.infer<typeof ApiErrorEnvelopeSchema>;
 export const WorldStatusSchema = z.enum(['READY', 'RUNNING', 'FAILED']);
 export type WorldStatus = z.infer<typeof WorldStatusSchema>;
 
+export const WORLD_CLOCK_MODES = ['realtime', 'weekly'] as const;
+export const WorldClockModeSchema = z.enum(WORLD_CLOCK_MODES);
+export type WorldClockMode = z.infer<typeof WorldClockModeSchema>;
+
+/**
+ * Resolves the authoritative clock mode for a world or settings record (`ADR 0015 §1.2`).
+ * Legacy worlds, historical saves, and headless fixtures omitting `clockMode` default to `'weekly'`,
+ * while newly created live gameplay worlds set `clockMode: 'realtime'`.
+ */
+export function resolveWorldClockMode(
+  input?:
+    | WorldClockMode
+    | { readonly clockMode?: WorldClockMode | undefined }
+    | { readonly settings?: { readonly clockMode?: WorldClockMode | undefined } | undefined }
+    | null,
+): WorldClockMode {
+  if (typeof input === 'string') {
+    return input === 'realtime' ? 'realtime' : 'weekly';
+  }
+  if (input && typeof input === 'object') {
+    if ('settings' in input && input.settings !== undefined) {
+      return input.settings.clockMode === 'realtime' ? 'realtime' : 'weekly';
+    }
+    if ('clockMode' in input) {
+      return input.clockMode === 'realtime' ? 'realtime' : 'weekly';
+    }
+  }
+  return 'weekly';
+}
+
+/**
+ * Returns `true` when the legacy `>= 420m` contiguous weekly base maintenance dwell window
+ * applies (`clockMode === 'weekly'`), and `false` under Continuous Line Maintenance
+ * (`clockMode === 'realtime'`, `ADR 0015 §3`).
+ */
+export function requiresWeeklyBaseMaintenanceWindow(
+  input?:
+    | WorldClockMode
+    | { readonly clockMode?: WorldClockMode | undefined }
+    | { readonly settings?: { readonly clockMode?: WorldClockMode | undefined } | undefined }
+    | null,
+): boolean {
+  return resolveWorldClockMode(input) !== 'realtime';
+}
+
 export const JobStatusSchema = z.enum(['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED']);
 export type JobStatus = z.infer<typeof JobStatusSchema>;
 

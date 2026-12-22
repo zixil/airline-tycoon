@@ -3039,6 +3039,10 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         'data-ghost-active',
         'true',
       );
+      // RT-1 (ADR 0015): Newly created worlds run Continuous Line Maintenance (`clockMode: 'realtime'`)
+      // -> 0 `ghost_maintenance` bars and clean non-420m Ghost Overlay subtitle
+      await expect(page.getByTestId('fl-main-gantt-ghost-ghost_maintenance')).toHaveCount(0);
+      await expect(page.getByTestId('fl-main-gantt-subtitle')).not.toContainText('420');
       const firstMonGhostBar = day0RowTrack
         .locator('[data-testid^="fl-main-gantt-ghost-ghost_"]')
         .first();
@@ -3070,6 +3074,12 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('nav-schedule').click();
       await expect(page.getByTestId('tail-schedule-workspace')).toBeVisible();
       await expect(page.getByTestId('schedule-assigned-fl-FL_01')).toBeVisible();
+      // RT-1 (ADR 0015): 0 `maintenance` bars and Continuous Line Maintenance copy in Tail Schedule Gantt
+      await expect(page.getByTestId('schedule-tail-gantt-bar-maintenance')).toHaveCount(0);
+      await expect(page.getByTestId('schedule-tail-gantt-subtitle')).toContainText(
+        'Continuous line maintenance',
+      );
+      await expect(page.getByTestId('tail-schedule-workspace')).not.toContainText('420m');
       const scheduleFl02Card = page.getByTestId('schedule-available-fl-FL_02');
       await expect(scheduleFl02Card).toBeVisible();
       await scheduleFl02Card.scrollIntoViewIfNeeded();

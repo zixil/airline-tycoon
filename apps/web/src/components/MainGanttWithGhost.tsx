@@ -1,4 +1,8 @@
-import { MINUTES_PER_DAY } from '@airline-tycoon/shared';
+import {
+  MINUTES_PER_DAY,
+  requiresWeeklyBaseMaintenanceWindow,
+  type WorldClockMode,
+} from '@airline-tycoon/shared';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatGanttHourTick, type TimeDisplayFormat } from '../i18n/format.js';
@@ -44,6 +48,7 @@ export interface MainGanttWithGhostProps {
   readonly docked?: boolean;
   readonly reserveGhostSpace?: boolean;
   readonly timeFormat?: TimeDisplayFormat | undefined;
+  readonly clockMode?: WorldClockMode;
   readonly testId?: string;
 }
 
@@ -121,11 +126,13 @@ export function MainGanttWithGhost({
   docked = false,
   reserveGhostSpace = false,
   timeFormat,
+  clockMode,
   testId = 'main-gantt',
 }: MainGanttWithGhostProps) {
   const { t } = useTranslation('common');
   const storeTimeFormat = useAppStore((s) => s.timeFormat);
   const effectiveTimeFormat = timeFormat ?? storeTimeFormat;
+  const showMaintenanceBars = requiresWeeklyBaseMaintenanceWindow(clockMode);
   const outerBorderVerticalPx = 2; // 1px top + 1px bottom border on day-track under border-box
   const ghostBorderTopPx = 1; // 1px dashed border-t on ghost-track under border-box
   const laneHeightPx = docked ? 13 : compact ? 20 : 24;
@@ -207,8 +214,12 @@ export function MainGanttWithGhost({
 
       <div className={docked ? 'max-h-[268px] space-y-0.5 overflow-y-auto pr-0.5' : 'space-y-1'}>
         {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
-          const dayPrimary = primaryBars.filter((b) => b.dayIndex === dayIdx);
-          const dayGhost = ghostBars.filter((b) => b.dayIndex === dayIdx);
+          const dayPrimary = primaryBars.filter(
+            (b) => b.dayIndex === dayIdx && (showMaintenanceBars || b.style !== 'maintenance'),
+          );
+          const dayGhost = ghostBars.filter(
+            (b) => b.dayIndex === dayIdx && (showMaintenanceBars || b.kind !== 'ghost_maintenance'),
+          );
           const dayFreeze = freezeHorizonBands.filter((b) => b.dayIndex === dayIdx);
 
           const packedPrimary = packGanttRowSubLanes(dayPrimary);

@@ -4,6 +4,7 @@ import {
   asRotationId,
   compareCodepoint,
   floorMod,
+  requiresWeeklyBaseMaintenanceWindow,
   type AircraftId,
   type AircraftRef,
   type AircraftTypeFixture,
@@ -131,8 +132,9 @@ function verifyTailRingAndMaintenance(params: {
   readonly rotations: readonly CompiledTailRotationSummary[];
   readonly turnaroundMinutes: number;
   readonly maintenanceBaseId: AirportId;
+  readonly requireBaseMaintenanceWindow: boolean;
 }): boolean {
-  const { rotations, turnaroundMinutes, maintenanceBaseId } = params;
+  const { rotations, turnaroundMinutes, maintenanceBaseId, requireBaseMaintenanceWindow } = params;
   if (rotations.length === 0) {
     return true;
   }
@@ -173,6 +175,10 @@ function verifyTailRingAndMaintenance(params: {
       return false;
     }
 
+    if (!requireBaseMaintenanceWindow) {
+      continue;
+    }
+
     for (let l = 0; l + 1 < cur.legs.length; l += 1) {
       const leg = cur.legs[l];
       if (leg && leg.destinationId === maintenanceBaseId) {
@@ -194,7 +200,7 @@ function verifyTailRingAndMaintenance(params: {
     }
   }
 
-  return maxBaseIdle >= MIN_BASE_MAINTENANCE_MINUTES;
+  return !requireBaseMaintenanceWindow || maxBaseIdle >= MIN_BASE_MAINTENANCE_MINUTES;
 }
 
 let ringSlotScratch = new Int32Array(2_048);
@@ -545,6 +551,7 @@ export function proposeNonDestructiveNearestSlotRotations(params: {
   const addedTemplates: RotationTemplate[] = [];
   let totalAbsShiftMinutes = 0;
   let maxSingleShiftMinutes = 0;
+  const requireBaseMaintenanceWindow = requiresWeeklyBaseMaintenanceWindow(state);
 
   const sortedDesired = [...desiredUtcDepartures].sort((a, b) => a - b);
 
@@ -567,12 +574,13 @@ export function proposeNonDestructiveNearestSlotRotations(params: {
         legs: proposedLegSpecs,
       };
 
-      // 1. Check tail ring non-overlap, circular continuity, and >= 420m base maintenance.
+      // 1. Check tail ring non-overlap, circular continuity, and (>= 420m base maintenance in legacy weekly mode).
       if (
         !verifyTailRingAndMaintenance({
           rotations: [...workingTailSummaries, candidateSummary],
           turnaroundMinutes: aircraftType.turnaroundMinutes,
           maintenanceBaseId,
+          requireBaseMaintenanceWindow,
         })
       ) {
         continue;

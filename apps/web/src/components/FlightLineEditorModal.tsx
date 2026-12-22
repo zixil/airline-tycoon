@@ -9,6 +9,8 @@ import {
   compareCodepoint,
   floorMod,
   hasRealAircraftPhysics,
+  requiresWeeklyBaseMaintenanceWindow,
+  resolveWorldClockMode,
   type AircraftTypeFixture,
   type AirportId,
   type CabinClass4,
@@ -595,6 +597,8 @@ export function FlightLineEditorModal({
   const nextBoundaryMinute =
     planProjectionQuery.data?.nextBoundaryMinute ??
     Math.ceil(world.simMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK;
+  const worldClockMode = resolveWorldClockMode(world.settings);
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
 
   // Candidate tails matching Stop 1 base + selected aircraftTypeId
   const compatibleTails = useMemo(
@@ -852,6 +856,7 @@ export function FlightLineEditorModal({
           serviceById,
           flightLineLabelByRotationId,
           nextBoundaryMinute,
+          clockMode: worldClockMode,
         }),
       );
     }
@@ -867,6 +872,7 @@ export function FlightLineEditorModal({
     serviceById,
     timings.legs,
     timings.totalCycleMinutes,
+    worldClockMode,
   ]);
 
   // Active Ghost Overlay tail ONLY when player explicitly hovers a tail row or pins it
@@ -884,6 +890,7 @@ export function FlightLineEditorModal({
       serviceById,
       displayOffsetMinutes,
       currentSimMinute: world.simMinute,
+      clockMode: worldClockMode,
     });
   }, [
     activeGhostTail,
@@ -894,6 +901,7 @@ export function FlightLineEditorModal({
     selectedAircraftType,
     serviceById,
     world.simMinute,
+    worldClockMode,
   ]);
 
   // Build Main Gantt primary bars with non-overlapping sub-lane groups (>24h carry-in vs. outbound)
@@ -1461,6 +1469,7 @@ export function FlightLineEditorModal({
       airportById,
       serviceById,
       nextBoundaryMinute,
+      clockMode: worldClockMode,
     });
     if (added.length === 0) return;
     markDirty();
@@ -3431,13 +3440,19 @@ export function FlightLineEditorModal({
               title={`${t('common:flightLine.mainGanttTitle')} · ${refAxisFullLabel}`}
               subtitle={
                 activeGhostTail
-                  ? t('common:flightLine.ghostOverlayActiveSubtitle', {
-                      tail: activeGhostTail.label,
-                    })
+                  ? t(
+                      requireBaseMaintenance
+                        ? 'common:flightLine.ghostOverlayActiveSubtitle'
+                        : 'common:flightLine.ghostOverlayActiveSubtitleRealtime',
+                      {
+                        tail: activeGhostTail.label,
+                      },
+                    )
                   : t('common:flightLine.mainGanttSubtitle')
               }
               primaryBars={mainGanttPrimaryBars}
               ghostBars={ghostBars}
+              clockMode={worldClockMode}
               compact
               docked
               reserveGhostSpace

@@ -74,6 +74,7 @@ const WORLD: WorldSummaryResponse = {
     effectivePartnerCap: 3,
     baseEstablishmentCostCents: '1500000000',
     extraBaseWeeklyOverheadCents: '250000',
+    clockMode: 'realtime',
   },
   playerAirlineId: asAirlineId('AIRLINE_PLAYER'),
   player: {
@@ -1035,8 +1036,8 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
         dayIndex: 2,
         startMinOfDay: 300,
         endMinOfDay: 720,
-        kind: 'ghost_maintenance',
-        label: '420m Maint',
+        kind: 'ghost_fit',
+        label: 'FL_03 Fit',
       },
     ];
 
@@ -1494,12 +1495,12 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
         label: 'WST→TXH',
       },
       {
-        id: 'g-maint',
+        id: 'g-fit',
         dayIndex: 0,
         startMinOfDay: 780,
         endMinOfDay: 1200,
-        kind: 'ghost_maintenance',
-        label: '420m',
+        kind: 'ghost_fit',
+        label: 'WST→EST',
       },
       {
         id: 'g-frozen-overlap',
@@ -2902,5 +2903,177 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       'Profit',
     );
     expect(screen.getByTestId('pair-own-fin-profit-SVC_FL01_HKG_JFK').textContent).toContain('%');
+  });
+
+  it('RT-1 (ADR 0015): renders 0 ghost_maintenance / maintenance bars, clean Continuous Line Maintenance bilingual copy, and enables 7/7 high-utilization assignment in clockMode="realtime"', async () => {
+    const busyTail: OwnAircraftView = {
+      id: asAircraftId('AC_0001'),
+      ownerAirlineId: WORLD.playerAirlineId,
+      typeId: NB_TYPE.id,
+      maintenanceBaseId: HKG.id,
+      currentAirportId: HKG.id,
+      lifecycle: 'active',
+      purchasePriceCents: '5200000000',
+      accumulatedDepreciationCents: '0',
+      purchasedAtMinute: 0,
+      groundOccupancyUntilMinute: 10_080,
+      retirementEffectiveMinute: null,
+      ageWeeks: 1,
+      inFlightOccurrenceId: null,
+      configuredSeats: 180,
+      activeRevision: {
+        revisionId: asAircraftId('REV_OTHER') as unknown as NonNullable<
+          OwnAircraftView['activeRevision']
+        >['revisionId'],
+        effectiveFromMinute: 0,
+        rotations: [
+          {
+            rotationId: asRotationId('ROT_FL_OTHER_D1'),
+            aircraft: { aircraftId: asAircraftId('AC_0001') },
+            departureMinuteOfWeek: 60,
+            legs: [
+              { legId: 'l1', serviceId: asServiceId('SVC_OTHER_1'), dwellAfterArrivalMinutes: 45 },
+              { legId: 'l2', serviceId: asServiceId('SVC_OTHER_2'), dwellAfterArrivalMinutes: 45 },
+            ],
+          },
+        ],
+      },
+      pendingRevisions: [],
+      earliestUnfrozenTransitionMinute: 10_080,
+      nextOccurrences: [],
+    };
+    const otherServices: RouteServiceView[] = [
+      {
+        id: asServiceId('SVC_OTHER_1'),
+        airlineId: WORLD.playerAirlineId,
+        originId: HKG.id,
+        destinationId: TPE.id,
+        fareCents: '16000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+      {
+        id: asServiceId('SVC_OTHER_2'),
+        airlineId: WORLD.playerAirlineId,
+        originId: TPE.id,
+        destinationId: HKG.id,
+        fareCents: '16000',
+        lifecycle: 'active',
+        discontinueEffectiveMinute: null,
+      },
+    ];
+
+    mockBaseApis({
+      fleet: [busyTail],
+      services: otherServices,
+      flightLines: [],
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+    const { unmount } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: null, initialBaseId: HKG.id, initialDestinationId: TPE.id }}
+            world={WORLD}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-candidate-tail-AC_0001')).toBeTruthy();
+    });
+    // Pin AC_0001 to project its existing schedule onto the docked Flight Line Gantt
+    fireEvent.click(screen.getByTestId('fl-pin-ghost-AC_0001'));
+    expect(screen.queryAllByTestId('fl-main-gantt-ghost-ghost_flight').length).toBeGreaterThan(0);
+    expect(screen.queryAllByTestId('fl-main-gantt-ghost-ghost_maintenance')).toHaveLength(0);
+    const flSubtitleEn = screen.getByTestId('fl-main-gantt-subtitle').textContent;
+    expect(flSubtitleEn).not.toContain('420');
+    expect(flSubtitleEn).toContain('AC_0001');
+    unmount();
+
+    // Render Tail Schedule workspace (`RouteEditorScreen`) with an unassigned 23h/day 7/7 Flight Line (< 420m base gap)
+    const highUtilFl: FlightLineView = {
+      id: asFlightLineId('FL_23H'),
+      airlineId: WORLD.playerAirlineId,
+      flightNumberPrefix: 'PH900',
+      legFlightNumbers: ['PH901', 'PH902'],
+      baseId: HKG.id,
+      stopAirportIds: [HKG.id, TPE.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 360,
+      legDwellMinutes: [1100, 45],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [asServiceId('SVC_23H_1'), asServiceId('SVC_23H_2')],
+      throughDraftFares: [],
+    };
+    const emptyTail: OwnAircraftView = {
+      ...busyTail,
+      id: asAircraftId('AC_0002'),
+      activeRevision: null,
+    };
+    mockBaseApis({
+      fleet: [emptyTail],
+      flightLines: [highUtilFl],
+      services: [
+        {
+          id: asServiceId('SVC_23H_1'),
+          airlineId: WORLD.playerAirlineId,
+          originId: HKG.id,
+          destinationId: TPE.id,
+          fareCents: '18000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+        },
+        {
+          id: asServiceId('SVC_23H_2'),
+          airlineId: WORLD.playerAirlineId,
+          originId: TPE.id,
+          destinationId: HKG.id,
+          fareCents: '18000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+        },
+      ],
+    });
+
+    const { qc: qc2, i18n: i18n2 } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc2}>
+        <I18nextProvider i18n={i18n2}>
+          <RouteEditorScreen world={WORLD} locale="en" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('schedule-assign-all-fit-FL_23H')).toBeTruthy();
+    });
+    // Click Assign All Fit Days -> all 7/7 days assign cleanly (zero 420m maintenance block!)
+    fireEvent.click(screen.getByTestId('schedule-assign-all-fit-FL_23H'));
+    for (let d = 0; d < 7; d += 1) {
+      expect(screen.getByTestId(`schedule-unassign-day-FL_23H-${String(d)}`)).toBeTruthy();
+    }
+    expect(screen.queryAllByTestId('schedule-tail-gantt-bar-maintenance')).toHaveLength(0);
+    const tailSubtitleEn = screen.getByTestId('schedule-tail-gantt-subtitle').textContent;
+    expect(tailSubtitleEn).toContain('Continuous line maintenance');
+    expect(tailSubtitleEn).not.toContain('420');
+    expect(screen.getByTestId('tail-schedule-workspace').textContent).not.toContain('420m');
+
+    // Switch live to zh-CN and verify clean Chinese Continuous Line Maintenance copy
+    await i18n2.changeLanguage('zh-CN');
+    await waitFor(() => {
+      expect(screen.getByTestId('schedule-tail-gantt-subtitle').textContent).toContain(
+        '航线连续过站维护',
+      );
+    });
+    expect(screen.getByTestId('tail-schedule-workspace').textContent).not.toContain('420');
   });
 });

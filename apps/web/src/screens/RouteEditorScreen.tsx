@@ -6,6 +6,8 @@ import {
   asServiceId,
   asThroughServiceId,
   compareCodepoint,
+  requiresWeeklyBaseMaintenanceWindow,
+  resolveWorldClockMode,
   type AircraftTypeFixture,
   type CommandBatch,
   type CommandEnvelope,
@@ -223,6 +225,8 @@ export function RouteEditorScreen({
     planProjectionQuery.data?.nextBoundaryMinute ??
     fleetQuery.data?.nextBoundaryMinute ??
     Math.ceil(world.simMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK;
+  const worldClockMode = resolveWorldClockMode(world.settings);
+  const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
 
   const effectiveServicesBundle = useMemo(
     () =>
@@ -412,6 +416,7 @@ export function RouteEditorScreen({
       currentSimMinute: world.simMinute,
       earliestUnfrozenTransitionMinute: selectedTail.earliestUnfrozenTransitionMinute,
       groundOccupancyUntilMinute: selectedTail.groundOccupancyUntilMinute,
+      clockMode: worldClockMode,
     });
   }, [
     airportById,
@@ -421,13 +426,14 @@ export function RouteEditorScreen({
     selectedAircraftType?.turnaroundMinutes,
     selectedTail,
     world.simMinute,
+    worldClockMode,
   ]);
 
   const primaryBars: readonly PrimaryGanttBar[] = useMemo(() => {
     if (!tailGanttLayout) return [];
     const bars: PrimaryGanttBar[] = [];
     for (const seg of tailGanttLayout.bars) {
-      if (seg.kind === 'idle') continue;
+      if (seg.kind === 'idle' || (!requireBaseMaintenance && seg.kind === 'maintenance')) continue;
       const style: PrimaryGanttBar['style'] = seg.isInFlight
         ? 'in_flight'
         : seg.kind === 'frozen'
@@ -449,7 +455,7 @@ export function RouteEditorScreen({
       });
     }
     return bars;
-  }, [tailGanttLayout]);
+  }, [requireBaseMaintenance, tailGanttLayout]);
 
   // Flight Lines compatible with the selected aircraft (same Base + same Model)
   const compatibleFlightLines = useMemo(() => {
@@ -492,6 +498,7 @@ export function RouteEditorScreen({
         serviceById,
         flightLineLabelByRotationId,
         nextBoundaryMinute,
+        clockMode: worldClockMode,
       });
       return {
         flightLine: fl,
@@ -511,6 +518,7 @@ export function RouteEditorScreen({
     selectedAircraftType,
     selectedTail,
     serviceById,
+    worldClockMode,
   ]);
 
   // Flight Lines currently assigned to `selectedTail` (including any legacy/other-model lines if present)
@@ -644,6 +652,7 @@ export function RouteEditorScreen({
       airportById,
       serviceById,
       nextBoundaryMinute,
+      clockMode: worldClockMode,
     });
     if (addedDays.length === 0) return;
     const baseOffset = airportById.get(fl.baseId)?.utcOffsetMinutes ?? 0;
@@ -1094,7 +1103,11 @@ export function RouteEditorScreen({
             {t('common:flightLine.tailScheduleTitle')}
           </h2>
           <p className="text-xs text-[var(--text-secondary)]">
-            {t('common:flightLine.tailScheduleSubtitle')}
+            {t(
+              requireBaseMaintenance
+                ? 'common:flightLine.tailScheduleSubtitle'
+                : 'common:flightLine.tailScheduleSubtitleRealtime',
+            )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -1248,10 +1261,14 @@ export function RouteEditorScreen({
                 ? t('common:flightLine.tailGhostPreviewSubtitle', {
                     flightLine: `${activeGhostDetail.flightLine.flightNumberPrefix} (${activeGhostDetail.flightLine.id})`,
                   })
-                : t('common:flightLine.tailGanttStats', {
-                    util: formatBpsPercent(tailGanttLayout.utilizationBps, locale),
-                    maint: formatDurationMinutes(tailGanttLayout.maxBaseMaintenanceGapMinutes),
-                  })
+                : requireBaseMaintenance
+                  ? t('common:flightLine.tailGanttStats', {
+                      util: formatBpsPercent(tailGanttLayout.utilizationBps, locale),
+                      maint: formatDurationMinutes(tailGanttLayout.maxBaseMaintenanceGapMinutes),
+                    })
+                  : t('common:flightLine.tailGanttStatsRealtime', {
+                      util: formatBpsPercent(tailGanttLayout.utilizationBps, locale),
+                    })
             }
             primaryBars={primaryBars}
             ghostBars={ghostBars}
@@ -1259,15 +1276,18 @@ export function RouteEditorScreen({
             emptyHint={t('common:flightLine.tailEmptyGanttHint')}
             reserveGhostSpace
             timeFormat={timeFormat}
+            clockMode={worldClockMode}
             headerRight={
               <div className="flex shrink-0 items-center gap-2">
-                <StatusBadge
-                  tone={tailGanttLayout.meetsMaintenanceRequirement ? 'success' : 'danger'}
-                  label={t('common:flightLine.maintBadge', {
-                    gap: tailGanttLayout.maxBaseMaintenanceGapMinutes,
-                    min: MIN_MAINTENANCE_WINDOW_MINUTES,
-                  })}
-                />
+                {requireBaseMaintenance && (
+                  <StatusBadge
+                    tone={tailGanttLayout.meetsMaintenanceRequirement ? 'success' : 'danger'}
+                    label={t('common:flightLine.maintBadge', {
+                      gap: tailGanttLayout.maxBaseMaintenanceGapMinutes,
+                      min: MIN_MAINTENANCE_WINDOW_MINUTES,
+                    })}
+                  />
+                )}
                 <div
                   role="group"
                   aria-label={t('common:appearance.timeFormatLabel')}

@@ -34,6 +34,7 @@ import {
   CabinFaresCentsStringSchema,
   ErrorCodeSchema,
   JobStatusSchema,
+  WorldClockModeSchema,
   WorldStatusSchema,
 } from './core.js';
 
@@ -61,6 +62,7 @@ export const CreateWorldRequestSchema = z.object({
   pruneCompletedBookings: z.boolean().optional(),
   coalesceEpochManifests: z.boolean().optional(),
   allowAiBaseExpansion: z.boolean().optional(),
+  clockMode: WorldClockModeSchema.optional(),
   autosaveEnabled: z.boolean().optional(),
 });
 export type CreateWorldRequest = z.infer<typeof CreateWorldRequestSchema>;
@@ -184,6 +186,7 @@ export const WorldSummaryResponseSchema = z.object({
     pruneCompletedBookings: z.boolean().optional(),
     coalesceEpochManifests: z.boolean().optional(),
     allowAiBaseExpansion: z.boolean().optional(),
+    clockMode: WorldClockModeSchema.optional(),
   }),
   playerAirlineId: AirlineIdSchema,
   player: PlayerAirlineSummarySchema,

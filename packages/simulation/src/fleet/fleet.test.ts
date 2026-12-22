@@ -18,6 +18,7 @@ import {
   type CommandEnvelope,
 } from '@airline-tycoon/shared';
 import {
+  advanceWeek,
   applyCommandBatch,
   computeEarliestUnfrozenTransitionMinute,
   computeWorldStateHash,
@@ -25,7 +26,9 @@ import {
   createInitialWorldState,
   deriveOccurrenceId,
   executeAircraftRetirementEvent,
+  forecastCommandBatch,
   isOccurrenceBookableForAircraft,
+  validateWorldStateInvariants,
   verifyAccountingEquation,
   type WorldState,
 } from '../index.js';
@@ -769,6 +772,192 @@ describe('M1-B SellAircraft, idle/outstation RetireAircraft, replay idempotency,
         expect(isOccurrenceBookableForAircraft(retiredAc, asSimMinute(14_580))).toBe(true);
         expect(isOccurrenceBookableForAircraft(retiredAc, asSimMinute(20_160))).toBe(false);
       }
+    }
+  });
+
+  it('RT-1 (ADR 0015): bypasses >= 420m weekly base maintenance in clockMode="realtime" (Continuous Line Maintenance) while retaining turnaround, overlap, and airport continuity invariants', () => {
+    const legacyWeeklyState = createWorldWithServices();
+    const realtimeState: WorldState = {
+      ...legacyWeeklyState,
+      settings: {
+        ...legacyWeeklyState.settings,
+        clockMode: 'realtime',
+      },
+    };
+
+    // 7/7 daily schedule where each day runs 4 back-to-back BASE <-> A shuttles + 100m outstation dwell:
+    // Per day: 4 * 320m + 100m = 1,380m (23h 00m) occupied, leaving only 60m/day base idle (< 420m!).
+    const build7x23hRotations = (finalTurnaroundDwell = 40) =>
+      Array.from({ length: 7 }, (_, day) => ({
+        rotationId: asRotationId(`RT1_D${String(day + 1)}`),
+        aircraft: { batchRef: 'rt1_p1' } as const,
+        departureMinuteOfWeek: day * 1_440,
+        legs: [
+          { legId: 'L1', serviceId: asServiceId('S_BA'), dwellAfterArrivalMinutes: 140 },
+          { legId: 'L2', serviceId: asServiceId('S_ABASE'), dwellAfterArrivalMinutes: 40 },
+          { legId: 'L3', serviceId: asServiceId('S_BA'), dwellAfterArrivalMinutes: 40 },
+          { legId: 'L4', serviceId: asServiceId('S_ABASE'), dwellAfterArrivalMinutes: 40 },
+          { legId: 'L5', serviceId: asServiceId('S_BA'), dwellAfterArrivalMinutes: 40 },
+          { legId: 'L6', serviceId: asServiceId('S_ABASE'), dwellAfterArrivalMinutes: 40 },
+          { legId: 'L7', serviceId: asServiceId('S_BA'), dwellAfterArrivalMinutes: 40 },
+          {
+            legId: 'L8',
+            serviceId: asServiceId('S_ABASE'),
+            dwellAfterArrivalMinutes: finalTurnaroundDwell,
+          },
+        ],
+      }));
+
+    const highUtilBatch = makeBatch('b-rt1-7x23h', [
+      {
+        kind: 'BuyAircraft',
+        ref: 'rt1_p1',
+        typeId: asAircraftTypeId('AC_NB'),
+        baseId: asAirportId('APT_BASE'),
+      },
+      {
+        kind: 'SetAircraftSchedule',
+        aircraft: { batchRef: 'rt1_p1' },
+        revision: {
+          revisionId: asRevisionId('REV_RT1_7X23H'),
+          effectiveFromMinute: 0,
+          rotations: build7x23hRotations(40),
+        },
+      },
+    ]);
+
+    // 1. Legacy weekly world rejects 60m max base idle with MAINTENANCE_WINDOW
+    const weeklyRes = applyCommandBatch({
+      state: legacyWeeklyState,
+      batch: highUtilBatch,
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(weeklyRes.ok).toBe(false);
+    if (!weeklyRes.ok) {
+      expect(weeklyRes.error.code).toBe('MAINTENANCE_WINDOW');
+    }
+
+    // 2. Realtime world accepts the exact 7/7 high-utilization schedule across forecast, command application, invariants, and step execution
+    const forecastRes = forecastCommandBatch({
+      state: realtimeState,
+      airlineId: PLAYER,
+      batch: highUtilBatch,
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(forecastRes.valid).toBe(true);
+    expect(forecastRes.conflicts).toHaveLength(0);
+
+    const realtimeRes = applyCommandBatch({
+      state: realtimeState,
+      batch: highUtilBatch,
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+      materializeOccurrences: true,
+    });
+    expect(realtimeRes.ok).toBe(true);
+    if (realtimeRes.ok) {
+      expect(validateWorldStateInvariants({ state: realtimeRes.state, catalog }).ok).toBe(true);
+      const stepped = advanceWeek({ state: realtimeRes.state, catalog });
+      expect(validateWorldStateInvariants({ state: stepped.state, catalog }).ok).toBe(true);
+    }
+
+    // 3. Realtime world STILL rejects < minTurnaroundMinutes (39m < 40m turnaround)
+    const shortTurnRes = applyCommandBatch({
+      state: realtimeState,
+      batch: makeBatch('b-rt1-short-turn', [
+        {
+          kind: 'BuyAircraft',
+          ref: 'rt1_p1',
+          typeId: asAircraftTypeId('AC_NB'),
+          baseId: asAirportId('APT_BASE'),
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'rt1_p1' },
+          revision: {
+            revisionId: asRevisionId('REV_RT1_SHORT_TURN'),
+            effectiveFromMinute: 0,
+            rotations: build7x23hRotations(39),
+          },
+        },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(shortTurnRes.ok).toBe(false);
+    if (!shortTurnRes.ok) {
+      expect(shortTurnRes.error.code).toBe('INVALID_INPUT');
+    }
+
+    // 4. Realtime world STILL rejects overlapping rotations (110m extra dwell pushes Day 1 past 1,440m into Day 2's 1,440m departure)
+    const overlapRes = applyCommandBatch({
+      state: realtimeState,
+      batch: makeBatch('b-rt1-overlap', [
+        {
+          kind: 'BuyAircraft',
+          ref: 'rt1_p1',
+          typeId: asAircraftTypeId('AC_NB'),
+          baseId: asAirportId('APT_BASE'),
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'rt1_p1' },
+          revision: {
+            revisionId: asRevisionId('REV_RT1_OVERLAP'),
+            effectiveFromMinute: 0,
+            rotations: build7x23hRotations(110),
+          },
+        },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(overlapRes.ok).toBe(false);
+    if (!overlapRes.ok) {
+      expect(overlapRes.error.code).toBe('AIRCRAFT_BUSY');
+    }
+
+    // 5. Realtime world STILL rejects broken circular airport continuity (ending at APT_A while next day departs APT_BASE)
+    const brokenContinuityRes = applyCommandBatch({
+      state: realtimeState,
+      batch: makeBatch('b-rt1-discont', [
+        {
+          kind: 'BuyAircraft',
+          ref: 'rt1_p1',
+          typeId: asAircraftTypeId('AC_NB'),
+          baseId: asAirportId('APT_BASE'),
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'rt1_p1' },
+          revision: {
+            revisionId: asRevisionId('REV_RT1_DISCONT'),
+            effectiveFromMinute: 0,
+            rotations: [
+              {
+                rotationId: asRotationId('RT1_ONEWAY_1'),
+                aircraft: { batchRef: 'rt1_p1' },
+                departureMinuteOfWeek: 0,
+                legs: [{ legId: 'L1', serviceId: asServiceId('S_BA'), dwellAfterArrivalMinutes: 40 }],
+              },
+              {
+                rotationId: asRotationId('RT1_ONEWAY_2'),
+                aircraft: { batchRef: 'rt1_p1' },
+                departureMinuteOfWeek: 1_440,
+                legs: [{ legId: 'L1', serviceId: asServiceId('S_BA'), dwellAfterArrivalMinutes: 40 }],
+              },
+            ],
+          },
+        },
+      ]),
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+    });
+    expect(brokenContinuityRes.ok).toBe(false);
+    if (!brokenContinuityRes.ok) {
+      expect(brokenContinuityRes.error.code).toBe('SCHEDULE_TRANSITION');
     }
   });
 });
