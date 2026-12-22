@@ -3,6 +3,7 @@ import {
   MINUTES_PER_WEEK,
   areCabinFaresBigIntEqual,
   asEventId,
+  asRevisionId,
   asSimMinute,
   cabinFaresNumberToBigInt,
   compareCodepoint,
@@ -707,7 +708,7 @@ export function validateThroughServiceHasMatchingSchedule(params: {
     }
   }
 
-  const matches = materializeThroughServiceOccurrences({
+  let matches = materializeThroughServiceOccurrences({
     state,
     throughServiceId,
     catalog,
@@ -716,6 +717,47 @@ export function validateThroughServiceHasMatchingSchedule(params: {
     bookingEpochMinute: nextBoundaryMinute,
     requireBookable: true,
   });
+
+  if (matches.length === 0) {
+    // Also check pending real-time post-landing `set_schedule` transitions on owned aircraft (`ADR 0015 §4.3`).
+    let hasPendingScheduleTransition = false;
+    const syntheticSchedules: Record<string, WorldState['schedules'][string]> = {
+      ...state.schedules,
+    };
+    for (const ac of Object.values(state.fleet)) {
+      if (
+        ac.ownerAirlineId === ts.airlineId &&
+        ac.lifecycle === 'active' &&
+        ac.pendingTransition?.action.kind === 'set_schedule' &&
+        ac.pendingTransition.action.rotations.length > 0
+      ) {
+        hasPendingScheduleTransition = true;
+        syntheticSchedules[ac.id] = {
+          aircraftId: ac.id,
+          activeRevision: {
+            revisionId: asRevisionId(`rev:pt-ts-check:${ac.id}`),
+            effectiveFromMinute: Number(nextBoundaryMinute),
+            rotations: [...ac.pendingTransition.action.rotations],
+          },
+          pendingRevisions: [],
+        };
+      }
+    }
+    if (hasPendingScheduleTransition) {
+      matches = materializeThroughServiceOccurrences({
+        state: {
+          ...state,
+          schedules: syntheticSchedules,
+        },
+        throughServiceId,
+        catalog,
+        fromMinute: nextBoundaryMinute,
+        toMinute: Number(nextBoundaryMinute) + 2 * MINUTES_PER_WEEK,
+        bookingEpochMinute: nextBoundaryMinute,
+        requireBookable: true,
+      });
+    }
+  }
 
   if (matches.length === 0) {
     return {
@@ -809,6 +851,30 @@ export function applyCancelService(params: {
   }
 
   const cutoff = asSimMinute(effectiveFromMinute);
+  if (
+    cutoff === state.clock.simMinute &&
+    state.clock.phase > EVENT_PRIORITY.NEWLY_STAGED_SAME_MINUTE_LIFECYCLE
+  ) {
+    const updatedImmediate: CommercialServiceState = {
+      ...existing,
+      lifecycle: 'discontinued',
+      discontinueEffectiveMinute: cutoff,
+    };
+    return {
+      ok: true,
+      value: {
+        state: {
+          ...state,
+          services: {
+            ...state.services,
+            [serviceId]: updatedImmediate,
+          },
+        },
+        event: null,
+      },
+    };
+  }
+
   const priority =
     cutoff === nextBoundaryMinute
       ? EVENT_PRIORITY.NEWLY_STAGED_SAME_MINUTE_LIFECYCLE
@@ -931,6 +997,30 @@ export function applyCancelThroughService(params: {
   }
 
   const cutoff = asSimMinute(effectiveFromMinute);
+  if (
+    cutoff === state.clock.simMinute &&
+    state.clock.phase > EVENT_PRIORITY.NEWLY_STAGED_SAME_MINUTE_LIFECYCLE
+  ) {
+    const updatedImmediate: ThroughServiceState = {
+      ...existing,
+      lifecycle: 'discontinued',
+      discontinueEffectiveMinute: cutoff,
+    };
+    return {
+      ok: true,
+      value: {
+        state: {
+          ...state,
+          throughServices: {
+            ...state.throughServices,
+            [throughServiceId]: updatedImmediate,
+          },
+        },
+        event: null,
+      },
+    };
+  }
+
   const priority =
     cutoff === nextBoundaryMinute
       ? EVENT_PRIORITY.NEWLY_STAGED_SAME_MINUTE_LIFECYCLE

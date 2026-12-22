@@ -765,6 +765,8 @@ export function allocateBookingEpoch(params: {
   readonly coalesceEpochManifests?: boolean;
   /** Optional multi-worker `SharedArrayBuffer` round evaluator (`ARCHITECTURE.md` §3 & §7). */
   readonly parallelExecutor?: ParallelEpochExecutor;
+  /** Booking epoch duration in UTC minutes (`10_080` weekly default, `360` for real-time 6h waves). */
+  readonly epochDurationMinutes?: number;
   /** Optional wall-clock-free dependency-inverted stage profiler (`ARCHITECTURE.md` §7). */
   readonly profiler?: SimulationProfiler;
 }): AllocateBookingEpochResult {
@@ -776,10 +778,20 @@ export function allocateBookingEpoch(params: {
   const coalesceManifests =
     params.coalesceEpochManifests ?? Boolean(state.settings.coalesceEpochManifests);
   const parallelExecutor = params.parallelExecutor;
+  const epochDurationMinutes = params.epochDurationMinutes ?? MINUTES_PER_WEEK;
 
-  if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
+  if (
+    !Number.isSafeInteger(epochDurationMinutes) ||
+    epochDurationMinutes <= 0 ||
+    MINUTES_PER_WEEK % epochDurationMinutes !== 0
+  ) {
     throw new RangeError(
-      `bookingEpochMinute (${String(bookingEpochMinute)}) must be a UTC week boundary`,
+      `epochDurationMinutes (${String(epochDurationMinutes)}) must be a positive divisor of ${String(MINUTES_PER_WEEK)}`,
+    );
+  }
+  if (bookingEpochMinute % epochDurationMinutes !== 0) {
+    throw new RangeError(
+      `bookingEpochMinute (${String(bookingEpochMinute)}) must be aligned to epochDurationMinutes (${String(epochDurationMinutes)})`,
     );
   }
   if (bookingEpochMinute < state.cohortGenerationWatermarkMinute) {
@@ -794,10 +806,13 @@ export function allocateBookingEpoch(params: {
     SEGMENT_COEFFICIENTS.premium.maxDisplacementMinutes,
   );
 
-  // Max UTC anchor in epoch E is < E + 10080 + maxDisp; max departure is + maxDisp beyond anchor.
-  const maxDepartureSearchMinute = Number(bookingEpochMinute) + MINUTES_PER_WEEK + 2 * maxDisp;
+  // Max UTC anchor in epoch E is < E + epochDurationMinutes + maxDisp; max departure is + maxDisp beyond anchor.
+  const maxDepartureSearchMinute =
+    Number(bookingEpochMinute) + epochDurationMinutes + 2 * maxDisp;
   const horizonDurationMinutes =
-    MINUTES_PER_WEEK + 2 * maxDisp + MAX_THROUGH_ELAPSED_MINUTES + MINUTES_PER_WEEK;
+    epochDurationMinutes < MINUTES_PER_WEEK
+      ? Math.max(4_320, epochDurationMinutes + 2 * maxDisp + MAX_THROUGH_ELAPSED_MINUTES)
+      : MINUTES_PER_WEEK + 2 * maxDisp + MAX_THROUGH_ELAPSED_MINUTES + MINUTES_PER_WEEK;
 
   // When `onlyOdKeys` is supplied (isolated forecast / AI candidate evaluation), restrict
   // materialization strictly to aircraft operating at least one unit that serves `onlyOdKeys`
@@ -1221,6 +1236,7 @@ export function allocateBookingEpoch(params: {
         catalog,
         bookingEpochMinute,
         cohortGenerationWatermarkMinute: materializedState.cohortGenerationWatermarkMinute,
+        epochDurationMinutes,
         ...(scopedKeysForPacked
           ? { reachableOdPairKeys: scopedKeysForPacked }
           : !pool.reachableOdIndices
@@ -2227,6 +2243,7 @@ export function allocateBookingEpoch(params: {
     catalog,
     bookingEpochMinute,
     cohortGenerationWatermarkMinute: materializedState.cohortGenerationWatermarkMinute,
+    epochDurationMinutes,
     reachableOdPairKeys: scopedReachableOdKeys,
     ...(!onlyOdKeys && pool.reachableOdIndices ? { reachableOdIndices: pool.reachableOdIndices } : {}),
     ...(onlyOdKeys ? { onlyOdKeys } : {}),

@@ -83,7 +83,7 @@ describe('Single-port static web hosting (apps/server/src/staticWeb.ts)', () => 
 
   it('serves static assets with explicit MIME types, SPA fallback, /api/* 404 preservation, and path-traversal rejection', async () => {
     const { distDir } = createFixtureDist();
-    const persistence = await createPersistence({ driver: 'pglite' });
+    const persistence = await createPersistence({ driver: 'pglite', pgliteDataDir: 'memory://' });
     const app = buildServerApp({
       persistence,
       staticWebDistDir: distDir,
@@ -187,7 +187,7 @@ describe('Single-port static web hosting (apps/server/src/staticWeb.ts)', () => 
 
   it('disables static web serving cleanly when serveStaticWeb is false', async () => {
     const { distDir } = createFixtureDist();
-    const persistence = await createPersistence({ driver: 'pglite' });
+    const persistence = await createPersistence({ driver: 'pglite', pgliteDataDir: 'memory://' });
     const app = buildServerApp({
       persistence,
       staticWebDistDir: distDir,

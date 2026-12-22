@@ -344,18 +344,20 @@ function getOrBuildPublicProjectionBase(
 
   for (const occId of Object.keys(duePromoted.occurrences).sort(compareCodepoint)) {
     const occ = duePromoted.occurrences[occId];
-    if (!occ || !pubFleet[occ.aircraftId] || !pubServices[occ.serviceId]) continue;
+    if (!occ || !pubFleet[occ.aircraftId] || (!occ.isFerry && !pubServices[occ.serviceId])) continue;
+    const occWithoutCabin = { ...occ };
+    Reflect.deleteProperty(occWithoutCabin, 'reservedSeatsByCabin');
     if (Number(occ.departureMinute) < simMinuteNum) {
       const relevantCarryIn =
         Number(occ.arrivalMinute) + occ.reservedDwellAfterArrivalMinutes >=
           Math.max(0, simMinuteNum - 60) ||
         pubFleet[occ.aircraftId]?.inFlightOccurrenceId === occ.id;
       if (relevantCarryIn) {
-        publicCarryOccurrences[occId] = { ...occ, reservedSeats: 0, frozen: true };
+        publicCarryOccurrences[occId] = { ...occWithoutCabin, reservedSeats: 0, frozen: true };
         recordPubOcc(occ.aircraftId, occId);
       }
     } else if (!catalog && !strippedRevisionIds.has(occ.revisionId)) {
-      publicCarryOccurrences[occId] = { ...occ, reservedSeats: 0, frozen: false };
+      publicCarryOccurrences[occId] = { ...occWithoutCabin, reservedSeats: 0, frozen: false };
       recordPubOcc(occ.aircraftId, occId);
     }
   }
@@ -646,7 +648,11 @@ export function projectWorldStateForActor(params: {
   const retainedActorEvents: QueuedSimulationEvent[] = [];
   for (const ev of duePromoted.eventQueue) {
     let belongsToActor = false;
-    if (ev.kind === 'revision_activation' || ev.kind === 'aircraft_retirement') {
+    if (
+      ev.kind === 'revision_activation' ||
+      ev.kind === 'aircraft_retirement' ||
+      ev.kind === 'tail_transition'
+    ) {
       const acId = typeof ev.payload.aircraftId === 'string' ? ev.payload.aircraftId : '';
       belongsToActor = ownAircraftIds.has(acId);
     } else if (ev.kind === 'service_discontinuation') {
@@ -682,6 +688,19 @@ export function projectWorldStateForActor(params: {
   const isolatedRng = createSeededRng(
     `${duePromoted.seed}:public-projection:${actorAirlineId}:${String(simMinuteNum)}`,
   ).snapshot();
+
+  const nextRollingSettledLegs =
+    duePromoted.rollingSettledLegs !== undefined && duePromoted.rollingSettledLegs.length > 0
+      ? duePromoted.rollingSettledLegs.map((rec) =>
+          rec.airlineId === actorAirlineId
+            ? rec
+            : {
+                ...rec,
+                legRevenueCents: 0n,
+                legOperatingCostCents: 0n,
+              },
+        )
+      : undefined;
 
   const preliminaryState: WorldState = {
     worldId: duePromoted.worldId,
@@ -719,6 +738,7 @@ export function projectWorldStateForActor(params: {
     eventQueue: normalizedQueue,
     settledIds: nextSettledIds,
     eventSequenceCounter: normalizedQueue.length,
+    ...(nextRollingSettledLegs !== undefined ? { rollingSettledLegs: nextRollingSettledLegs } : {}),
   };
 
   if (!catalog || horizonEnd <= cachedBase.baseHorizonEnd) {

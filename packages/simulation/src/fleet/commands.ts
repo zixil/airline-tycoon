@@ -15,6 +15,8 @@ import {
   isAircraftHighPlateauUncertifiedForAirport,
   normalizeCabinFaresNumber,
   resolveAircraftCabinConfig,
+  resolveEffectiveLegSeatCapacity,
+  resolveWorldClockMode,
   type AircraftCabinConfig,
   type AircraftId,
   type AircraftRef,
@@ -27,6 +29,8 @@ import {
   type CommandId,
   type FlightLineId,
   type FlightLineTemplate,
+  type PendingTailTransition,
+  type PendingTailTransitionFollowup,
   type RotationTemplate,
   type ScheduleRevision,
   type SimMinute,
@@ -59,6 +63,7 @@ import {
 import { validateGlobalAirportSlots } from '../network/slots.js';
 import {
   getAirlineOperatingBaseIds,
+  resolveTailOperationalState,
   type AircraftRetirementEvent,
   type AircraftScheduleState,
   type AircraftState,
@@ -74,11 +79,24 @@ import {
   type ValidationResult,
 } from './feasibility.js';
 import {
+  REALTIME_MATERIALIZATION_HORIZON_MINUTES,
+  clampPriorLegReservedDwellForTransition,
+  dispatchPositioningFerryToBase,
+  evaluateNextTouchdownScheduleMatch,
+  executePendingTailTransitionAtGround,
+  executeTailFollowupAtBase,
+  materializeAndEnqueueRealtimeDepartures,
+  resolveFerryHopPathToBase,
+  validatePendingTailFollowupUpfront,
+  voidUnflownAircraftOccurrencesFrom,
+} from './realtimeTransitions.js';
+import {
   collectRetainedFrozenOccurrences,
   getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   materializeAircraftOccurrences,
   validateAircraftTimelineTransitions,
+  validateCircularScheduleRevision,
 } from './schedule.js';
 
 export function resolveAircraftRef(
@@ -433,17 +451,21 @@ export function applyCloseBase(params: {
   const sortedAcIds = Object.keys(state.fleet).sort(compareCodepoint);
   for (const acId of sortedAcIds) {
     const ac = state.fleet[acId];
-    if (
-      ac &&
-      ac.ownerAirlineId === airlineId &&
-      ac.lifecycle !== 'sold' &&
-      ac.maintenanceBaseId === airportId
-    ) {
+    if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') {
+      continue;
+    }
+    const pendingRebaseTarget =
+      ac.pendingTransition?.action.kind === 'unassign_and_followup'
+        ? ac.pendingTransition.action.rebaseToAirportId
+        : ac.pendingTransition?.action.kind === 'ferry_recall_to_base'
+          ? ac.pendingTransition.action.followup?.rebaseToAirportId
+          : undefined;
+    if (ac.maintenanceBaseId === airportId || pendingRebaseTarget === airportId) {
       return {
         ok: false,
         error: {
           code: 'AIRCRAFT_BUSY',
-          message: `Cannot close operating base "${airportId}" while aircraft "${ac.id}" is assigned to it`,
+          message: `Cannot close operating base "${airportId}" while aircraft "${ac.id}" is assigned or transitioning to it`,
           details: { reason: 'BASE_HAS_AIRCRAFT', airlineId, airportId, aircraftId: ac.id },
           params: {
             aircraftId: ac.id,
@@ -480,8 +502,10 @@ export function applyRebaseAircraft(params: {
   readonly newBaseId: AirportId;
   readonly nextBoundaryMinute: SimMinute;
   readonly catalog: CatalogIndex;
+  readonly nextEventSequence?: number;
 }): ValidationResult<{
   readonly state: WorldState;
+  readonly stagedEvent?: QueuedSimulationEvent;
 }> {
   const { state, airlineId, aircraftId, newBaseId, nextBoundaryMinute, catalog } = params;
 
@@ -586,6 +610,109 @@ export function applyRebaseAircraft(params: {
   );
   if (baseCompatErr) {
     return { ok: false, error: baseCompatErr };
+  }
+
+  if (resolveWorldClockMode(state.settings) === 'realtime') {
+    const opState = resolveTailOperationalState(aircraft, nextBoundaryMinute);
+    if (opState === 'idle_at_base') {
+      const orderedRevs = getOrderedAircraftRevisions(state.schedules[aircraftId]);
+      let governingAtBoundary: ScheduleRevision | null = null;
+      let hasFutureScheduledRotations = false;
+      for (const rev of orderedRevs) {
+        if (rev.effectiveFromMinute <= nextBoundaryMinute) {
+          governingAtBoundary = rev;
+        } else if (rev.rotations.length > 0) {
+          hasFutureScheduledRotations = true;
+        }
+      }
+      const hasActiveScheduledRotations =
+        Boolean(governingAtBoundary && governingAtBoundary.rotations.length > 0) ||
+        hasFutureScheduledRotations;
+      if (hasActiveScheduledRotations) {
+        return {
+          ok: false,
+          error: {
+            code: 'AIRCRAFT_BUSY',
+            message: `Aircraft "${aircraftId}" has active scheduled rotations; unassign its schedule before rebasing`,
+            details: { reason: 'AIRCRAFT_HAS_ACTIVE_SCHEDULE', aircraftId },
+            params: { aircraftId },
+          },
+        };
+      }
+
+      const imm = executeTailFollowupAtBase({
+        state,
+        aircraftId,
+        atMinute: nextBoundaryMinute,
+        catalog,
+        followup: { rebaseToAirportId: newBaseId },
+        settlementTag: `rebase:${String(nextBoundaryMinute)}`,
+      });
+      return { ok: true, value: { state: imm.state } };
+    }
+
+    const existingFerryAction =
+      aircraft.pendingTransition?.trigger === 'ferry_after_touchdown' &&
+      aircraft.pendingTransition.action.kind === 'ferry_recall_to_base'
+        ? aircraft.pendingTransition.action
+        : null;
+    const nextPt: PendingTailTransition = existingFerryAction
+      ? {
+          trigger: 'ferry_after_touchdown',
+          queuedAtMinute: Number(nextBoundaryMinute),
+          action: {
+            ...existingFerryAction,
+            followup: { rebaseToAirportId: newBaseId },
+          },
+        }
+      : {
+          trigger: 'base_touchdown',
+          queuedAtMinute: Number(nextBoundaryMinute),
+          action: {
+            kind: 'unassign_and_followup',
+            rebaseToAirportId: newBaseId,
+          },
+        };
+
+    let nextQueue = state.eventQueue.filter(
+      (ev) => !(ev.kind === 'tail_transition' && ev.payload.aircraftId === aircraftId),
+    );
+    let stagedEvent: QueuedSimulationEvent | undefined;
+    let nextSeq = params.nextEventSequence ?? state.eventSequenceCounter ?? 0;
+
+    if (opState === 'turnaround_at_base') {
+      nextSeq += 1;
+      stagedEvent = {
+        id: asEventId(
+          `tail-trans:${aircraftId}:${String(aircraft.groundOccupancyUntilMinute)}`,
+        ),
+        kind: 'tail_transition',
+        simMinute: aircraft.groundOccupancyUntilMinute,
+        priority: EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT,
+        sequence: nextSeq,
+        payload: { aircraftId },
+      };
+      nextQueue = [...nextQueue, stagedEvent];
+    }
+
+    return {
+      ok: true,
+      value: {
+        state: {
+          ...state,
+          fleet: {
+            ...state.fleet,
+            [aircraftId]: {
+              ...aircraft,
+              pendingTransition: nextPt,
+            },
+          },
+          eventQueue: nextQueue,
+          ...(stagedEvent ? { eventSequenceCounter: nextSeq } : {}),
+        },
+        ...(stagedEvent ? { stagedEvent } : {}),
+      },
+    };
   }
 
   if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
@@ -712,12 +839,15 @@ export function applySellAircraft(params: {
   readonly airlineId: AirlineId;
   readonly aircraftId: AircraftId;
   readonly nextBoundaryMinute: SimMinute;
+  readonly catalog?: CatalogIndex;
+  readonly nextEventSequence?: number;
 }): ValidationResult<{
   readonly state: WorldState;
   readonly saleProceedsCents: bigint;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
+  readonly stagedEvent?: QueuedSimulationEvent;
 }> {
-  const { state, airlineId, aircraftId, nextBoundaryMinute } = params;
+  const { state, airlineId, aircraftId, nextBoundaryMinute, catalog } = params;
 
   const airline = state.airlines[airlineId];
   if (!airline) {
@@ -755,6 +885,163 @@ export function applySellAircraft(params: {
         message: `Aircraft "${aircraftId}" cannot be immediately sold in lifecycle "${aircraft.lifecycle}"`,
         details: { reason: 'AIRCRAFT_NOT_ACTIVE', aircraftId, lifecycle: aircraft.lifecycle },
         params: { aircraftId },
+      },
+    };
+  }
+
+  if (resolveWorldClockMode(state.settings) === 'realtime') {
+    const opState = resolveTailOperationalState(aircraft, nextBoundaryMinute);
+    if (opState === 'idle_at_base') {
+      const voided = voidUnflownAircraftOccurrencesFrom({
+        state,
+        aircraftId,
+        fromMinute: nextBoundaryMinute,
+      }).state;
+      const acType = catalog?.aircraftTypes.get(aircraft.typeId);
+      const dwellClamped = acType
+        ? clampPriorLegReservedDwellForTransition({
+            state: voided,
+            aircraftId,
+            turnaroundMinutes: acType.turnaroundMinutes,
+          })
+        : voided;
+      const ageMinutes = Math.max(0, Number(nextBoundaryMinute) - Number(aircraft.purchasedAtMinute));
+      const settlementId = `sell:${aircraftId}`;
+      const workingAirline = dwellClamped.airlines[airlineId] ?? airline;
+      const sale = postAircraftSale({
+        airlineId,
+        balances: workingAirline.ledger,
+        purchasePriceCents: aircraft.purchasePriceCents,
+        accumulatedDepreciationCents: aircraft.accumulatedDepreciationCents,
+        ageMinutes,
+        settlementId,
+        settledIds: new Set(dwellClamped.settledIds),
+      });
+      const prevSched = dwellClamped.schedules[aircraftId];
+      const referencedRevIds = new Set<string>();
+      for (const occ of getOccurrencesForAircraft(dwellClamped.occurrences, aircraftId)) {
+        referencedRevIds.add(occ.revisionId);
+      }
+      const archivedMap = new Map<string, ScheduleRevision>();
+      for (const arch of prevSched?.archivedRevisions ?? []) {
+        if (referencedRevIds.has(arch.revisionId)) archivedMap.set(arch.revisionId, arch);
+      }
+      if (prevSched?.activeRevision && referencedRevIds.has(prevSched.activeRevision.revisionId)) {
+        archivedMap.set(prevSched.activeRevision.revisionId, prevSched.activeRevision);
+      }
+      const keptArchived = [...archivedMap.values()];
+      const cleanAc = { ...aircraft };
+      Reflect.deleteProperty(cleanAc, 'pendingTransition');
+      const cleanedQueue = dwellClamped.eventQueue.filter(
+        (ev) =>
+          !(
+            (ev.kind === 'revision_activation' ||
+              ev.kind === 'tail_transition' ||
+              ev.kind === 'aircraft_retirement') &&
+            ev.payload.aircraftId === aircraftId
+          ),
+      );
+      return {
+        ok: true,
+        value: {
+          state: {
+            ...dwellClamped,
+            airlines: {
+              ...dwellClamped.airlines,
+              [airlineId]: {
+                ...workingAirline,
+                ledger: sale.balances,
+              },
+            },
+            fleet: {
+              ...dwellClamped.fleet,
+              [aircraftId]: {
+                ...cleanAc,
+                lifecycle: 'sold',
+                saleSettlementId: settlementId,
+              },
+            },
+            schedules: {
+              ...dwellClamped.schedules,
+              [aircraftId]: {
+                aircraftId,
+                activeRevision: null,
+                pendingRevisions: [],
+                ...(keptArchived.length > 0 ? { archivedRevisions: keptArchived } : {}),
+              },
+            },
+            eventQueue: cleanedQueue,
+            settledIds: sale.skippedDuplicate
+              ? dwellClamped.settledIds
+              : [...dwellClamped.settledIds, settlementId],
+          },
+          saleProceedsCents: sale.saleProceedsCents,
+          ledgerEntries: sale.entries,
+        },
+      };
+    }
+
+    const existingFerryAction =
+      aircraft.pendingTransition?.trigger === 'ferry_after_touchdown' &&
+      aircraft.pendingTransition.action.kind === 'ferry_recall_to_base'
+        ? aircraft.pendingTransition.action
+        : null;
+    const nextPt: PendingTailTransition = existingFerryAction
+      ? {
+          trigger: 'ferry_after_touchdown',
+          queuedAtMinute: Number(nextBoundaryMinute),
+          action: {
+            ...existingFerryAction,
+            followup: { sellAircraft: true },
+          },
+        }
+      : {
+          trigger: 'base_touchdown',
+          queuedAtMinute: Number(nextBoundaryMinute),
+          action: {
+            kind: 'unassign_and_followup',
+            sellAircraft: true,
+          },
+        };
+
+    let nextQueue = state.eventQueue.filter(
+      (ev) => !(ev.kind === 'tail_transition' && ev.payload.aircraftId === aircraftId),
+    );
+    let stagedEvent: QueuedSimulationEvent | undefined;
+    let nextSeq = params.nextEventSequence ?? state.eventSequenceCounter ?? 0;
+    if (opState === 'turnaround_at_base') {
+      nextSeq += 1;
+      stagedEvent = {
+        id: asEventId(
+          `tail-trans:${aircraftId}:${String(aircraft.groundOccupancyUntilMinute)}`,
+        ),
+        kind: 'tail_transition',
+        simMinute: aircraft.groundOccupancyUntilMinute,
+        priority: EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT,
+        sequence: nextSeq,
+        payload: { aircraftId },
+      };
+      nextQueue = [...nextQueue, stagedEvent];
+    }
+
+    return {
+      ok: true,
+      value: {
+        state: {
+          ...state,
+          fleet: {
+            ...state.fleet,
+            [aircraftId]: {
+              ...aircraft,
+              pendingTransition: nextPt,
+            },
+          },
+          eventQueue: nextQueue,
+          ...(stagedEvent ? { eventSequenceCounter: nextSeq } : {}),
+        },
+        saleProceedsCents: 0n,
+        ledgerEntries: [],
+        ...(stagedEvent ? { stagedEvent } : {}),
       },
     };
   }
@@ -898,12 +1185,14 @@ export function applyReconfigureAircraftCabin(params: {
   readonly nextBoundaryMinute: SimMinute;
   readonly catalog: CatalogIndex;
   readonly batchRefs: ReadonlyMap<string, AircraftId>;
+  readonly nextEventSequence?: number;
 }): ValidationResult<{
   readonly state: WorldState;
   readonly resolvedAircraftId: AircraftId;
   readonly normalizedCabinConfig: AircraftCabinConfig;
   readonly refitCostCents: bigint;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
+  readonly stagedEvent?: QueuedSimulationEvent;
 }> {
   const {
     state,
@@ -991,6 +1280,201 @@ export function applyReconfigureAircraftCabin(params: {
         code: 'INVALID_INPUT',
         message: `Aircraft type "${aircraftType.modelCode}" does not support cabin reconfiguration`,
         details: { reason: 'CABIN_RECONFIG_UNSUPPORTED', aircraftTypeId: aircraftType.id },
+      },
+    };
+  }
+
+  if (resolveWorldClockMode(state.settings) === 'realtime') {
+    const validatedFollowup = validatePendingTailFollowupUpfront({
+      state,
+      aircraft,
+      aircraftType,
+      followup: { cabinConfig },
+      catalog,
+    });
+    if (!validatedFollowup.ok) {
+      return validatedFollowup;
+    }
+    const nextConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+    const prevConfig = resolveAircraftCabinConfig(aircraftType, aircraft.cabinConfig);
+    const refitCostCents = computeCabinRefitCostCents(prevConfig, nextConfig, aircraftType);
+    const opState = resolveTailOperationalState(aircraft, nextBoundaryMinute);
+
+    if (opState === 'idle_at_base') {
+      let workingState = voidUnflownAircraftOccurrencesFrom({
+        state,
+        aircraftId,
+        fromMinute: nextBoundaryMinute,
+      }).state;
+      workingState = clampPriorLegReservedDwellForTransition({
+        state: workingState,
+        aircraftId,
+        turnaroundMinutes: aircraftType.turnaroundMinutes,
+      });
+
+      const workingAirline = workingState.airlines[airlineId] ?? airline;
+      const settlementId = `cabin-refit:${aircraftId}:${commandId}`;
+      const posted = postCabinRefitExpense({
+        airlineId,
+        balances: workingAirline.ledger,
+        refitCostCents,
+        settlementId,
+        settledIds: new Set(workingState.settledIds),
+      });
+      if (!posted.ok) {
+        return {
+          ok: false,
+          error: {
+            code: posted.code,
+            message: posted.message,
+            ...(posted.params ? { params: posted.params } : {}),
+          },
+        };
+      }
+
+      const cleanAc = { ...aircraft };
+      Reflect.deleteProperty(cleanAc, 'pendingTransition');
+      const updatedAircraft: AircraftState = {
+        ...cleanAc,
+        cabinConfig: nextConfig,
+      };
+
+      // Keep `activeRevision` if still physically feasible under the new cabin layout; otherwise unassign cleanly.
+      let nextSchedules = workingState.schedules;
+      const curSched = workingState.schedules[aircraftId];
+      if (curSched?.activeRevision && curSched.activeRevision.rotations.length > 0) {
+        const revCheck = validateCircularScheduleRevision({
+          aircraft: updatedAircraft,
+          aircraftType,
+          services: workingState.services,
+          catalog,
+          revision: curSched.activeRevision,
+          requirePeriodicCycle: true,
+          requireBaseMaintenanceWindow: false,
+        });
+        if (!revCheck.ok) {
+          const referencedRevIds = new Set<string>();
+          for (const occ of getOccurrencesForAircraft(workingState.occurrences, aircraftId)) {
+            referencedRevIds.add(occ.revisionId);
+          }
+          const archivedMap = new Map<string, ScheduleRevision>();
+          for (const arch of curSched.archivedRevisions ?? []) {
+            if (referencedRevIds.has(arch.revisionId)) archivedMap.set(arch.revisionId, arch);
+          }
+          if (referencedRevIds.has(curSched.activeRevision.revisionId)) {
+            archivedMap.set(curSched.activeRevision.revisionId, curSched.activeRevision);
+          }
+          const keptArchived = [...archivedMap.values()];
+          nextSchedules = {
+            ...workingState.schedules,
+            [aircraftId]: {
+              aircraftId,
+              activeRevision: null,
+              pendingRevisions: [],
+              ...(keptArchived.length > 0 ? { archivedRevisions: keptArchived } : {}),
+            },
+          };
+        }
+      }
+
+      const cleanedQueue = workingState.eventQueue.filter(
+        (ev) => !(ev.kind === 'tail_transition' && ev.payload.aircraftId === aircraftId),
+      );
+
+      return {
+        ok: true,
+        value: {
+          state: {
+            ...workingState,
+            airlines: {
+              ...workingState.airlines,
+              [airlineId]: {
+                ...workingAirline,
+                ledger: posted.balances,
+              },
+            },
+            fleet: {
+              ...workingState.fleet,
+              [aircraftId]: updatedAircraft,
+            },
+            schedules: nextSchedules,
+            eventQueue: cleanedQueue,
+            settledIds:
+              posted.skippedDuplicate || refitCostCents === 0n
+                ? workingState.settledIds
+                : [...workingState.settledIds, settlementId],
+          },
+          resolvedAircraftId: aircraftId,
+          normalizedCabinConfig: nextConfig,
+          refitCostCents,
+          ledgerEntries: posted.entries,
+        },
+      };
+    }
+
+    const existingFerryAction =
+      aircraft.pendingTransition?.trigger === 'ferry_after_touchdown' &&
+      aircraft.pendingTransition.action.kind === 'ferry_recall_to_base'
+        ? aircraft.pendingTransition.action
+        : null;
+    const nextPt: PendingTailTransition = existingFerryAction
+      ? {
+          trigger: 'ferry_after_touchdown',
+          queuedAtMinute: Number(nextBoundaryMinute),
+          action: {
+            ...existingFerryAction,
+            followup: { cabinConfig: nextConfig },
+          },
+        }
+      : {
+          trigger: 'base_touchdown',
+          queuedAtMinute: Number(nextBoundaryMinute),
+          action: {
+            kind: 'unassign_and_followup',
+            cabinConfig: nextConfig,
+          },
+        };
+
+    let nextQueue = state.eventQueue.filter(
+      (ev) => !(ev.kind === 'tail_transition' && ev.payload.aircraftId === aircraftId),
+    );
+    let stagedEvent: QueuedSimulationEvent | undefined;
+    let nextSeq = params.nextEventSequence ?? state.eventSequenceCounter ?? 0;
+    if (opState === 'turnaround_at_base') {
+      nextSeq += 1;
+      stagedEvent = {
+        id: asEventId(
+          `tail-trans:${aircraftId}:${String(aircraft.groundOccupancyUntilMinute)}`,
+        ),
+        kind: 'tail_transition',
+        simMinute: aircraft.groundOccupancyUntilMinute,
+        priority: EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT,
+        sequence: nextSeq,
+        payload: { aircraftId },
+      };
+      nextQueue = [...nextQueue, stagedEvent];
+    }
+
+    return {
+      ok: true,
+      value: {
+        state: {
+          ...state,
+          fleet: {
+            ...state.fleet,
+            [aircraftId]: {
+              ...aircraft,
+              pendingTransition: nextPt,
+            },
+          },
+          eventQueue: nextQueue,
+          ...(stagedEvent ? { eventSequenceCounter: nextSeq } : {}),
+        },
+        resolvedAircraftId: aircraftId,
+        normalizedCabinConfig: nextConfig,
+        refitCostCents,
+        ledgerEntries: [],
+        ...(stagedEvent ? { stagedEvent } : {}),
       },
     };
   }
@@ -1256,7 +1740,7 @@ export function applySetAircraftSchedule(params: {
   readonly state: WorldState;
   readonly resolvedAircraftId: AircraftId;
   readonly resolvedRevision: ScheduleRevision;
-  readonly event: QueuedSimulationEvent;
+  readonly event?: QueuedSimulationEvent;
 }> {
   const {
     state,
@@ -1268,6 +1752,7 @@ export function applySetAircraftSchedule(params: {
     batchRefs,
     nextEventSequence,
   } = params;
+  const isRealtime = resolveWorldClockMode(state.settings) === 'realtime';
 
   const targetAcRes = resolveAircraftRef(aircraftRef, batchRefs);
   if (!targetAcRes.ok) {
@@ -1306,9 +1791,13 @@ export function applySetAircraftSchedule(params: {
     };
   }
 
+  const minAllowedEffective = isRealtime
+    ? Math.min(Number(state.clock.simMinute), Number(nextBoundaryMinute))
+    : Number(nextBoundaryMinute);
   if (
     !Number.isSafeInteger(revision.effectiveFromMinute) ||
-    revision.effectiveFromMinute < nextBoundaryMinute
+    revision.effectiveFromMinute < 0 ||
+    (!isRealtime && revision.effectiveFromMinute < minAllowedEffective)
   ) {
     return {
       ok: false,
@@ -1332,39 +1821,6 @@ export function applySetAircraftSchedule(params: {
       error: {
         code: 'INVALID_INPUT',
         message: `Unknown aircraftType "${aircraft.typeId}"`,
-      },
-    };
-  }
-
-  // Verify revision does not cut into frozen rotation commitments or outstanding ground occupancy.
-  const { occurrencesById } = collectRetainedFrozenOccurrences({
-    state,
-    aircraftId,
-    catalog,
-    committedBeforeMinute: nextBoundaryMinute,
-  });
-
-  let minSafeEffective = Math.max(Number(nextBoundaryMinute), Number(aircraft.groundOccupancyUntilMinute));
-  for (const occ of occurrencesById.values()) {
-    const endWithGround =
-      occ.arrivalMinute + Math.max(aircraftType.turnaroundMinutes, occ.reservedDwellAfterArrivalMinutes);
-    if (endWithGround > minSafeEffective) {
-      minSafeEffective = endWithGround;
-    }
-  }
-
-  if (revision.effectiveFromMinute < minSafeEffective) {
-    return {
-      ok: false,
-      error: {
-        code: 'SCHEDULE_TRANSITION',
-        message: `Revision "${revision.revisionId}" effectiveFromMinute (${String(revision.effectiveFromMinute)}) precedes earliest unfrozen minute (${String(minSafeEffective)}) on "${aircraftId}"`,
-        details: {
-          reason: 'EFFECTIVE_BEFORE_FROZEN_COMMITMENTS_END',
-          aircraftId,
-          effectiveFromMinute: revision.effectiveFromMinute,
-          earliestUnfrozenMinute: minSafeEffective,
-        },
       },
     };
   }
@@ -1403,6 +1859,327 @@ export function applySetAircraftSchedule(params: {
           : {}),
       })),
     });
+  }
+
+  // Verify revision does not cut into frozen rotation commitments or outstanding ground occupancy.
+  const { occurrencesById } = collectRetainedFrozenOccurrences({
+    state,
+    aircraftId,
+    catalog,
+    committedBeforeMinute: nextBoundaryMinute,
+  });
+
+  let minSafeEffective = Math.max(Number(nextBoundaryMinute), Number(aircraft.groundOccupancyUntilMinute));
+  for (const occ of occurrencesById.values()) {
+    const endWithGround =
+      occ.arrivalMinute + Math.max(aircraftType.turnaroundMinutes, occ.reservedDwellAfterArrivalMinutes);
+    if (endWithGround > minSafeEffective) {
+      minSafeEffective = endWithGround;
+    }
+  }
+
+  // Real-time immediate execution & post-landing `PendingTailTransition` state machine (`ADR 0015 §4.2–§4.3`):
+  // Applies whenever `isRealtime` and the schedule command targets `currentSimMinute` / `nextBoundaryMinute`
+  // (or cuts inside `minSafeEffective` instead of explicitly deferring to a future `>= minSafeEffective` minute).
+  const useRealtimeImmediateOrTransition =
+    isRealtime &&
+    (revision.effectiveFromMinute <= Number(nextBoundaryMinute) ||
+      revision.effectiveFromMinute < minSafeEffective);
+
+  if (useRealtimeImmediateOrTransition) {
+    const effectiveNowNum = Math.max(Number(state.clock.simMinute), Number(nextBoundaryMinute));
+    const candidateRev: ScheduleRevision = {
+      revisionId: revision.revisionId,
+      effectiveFromMinute: effectiveNowNum,
+      rotations: resolvedRotations,
+    };
+
+    // Validate ring feasibility, service ownership, turnarounds, High-Plateau, and physical leg envelopes upfront.
+    const compiledCheck = validateCircularScheduleRevision({
+      aircraft,
+      aircraftType,
+      services: state.services,
+      catalog,
+      revision: candidateRev,
+      requirePeriodicCycle: resolvedRotations.length > 0,
+      requireBaseMaintenanceWindow: false,
+    });
+    if (!compiledCheck.ok) {
+      return compiledCheck;
+    }
+
+    if (resolvedRotations.length > 0) {
+      const firstCompiled = compiledCheck.value.rotations[0];
+      if (firstCompiled && firstCompiled.firstOriginId !== aircraft.maintenanceBaseId) {
+        return {
+          ok: false,
+          error: {
+            code: 'SCHEDULE_TRANSITION',
+            message: `Aircraft "${aircraftId}" is stationed at base "${aircraft.maintenanceBaseId}" but rotation "${firstCompiled.rotationId}" departs "${firstCompiled.firstOriginId}"`,
+            details: {
+              reason: 'INITIAL_LOCATION_MISMATCH',
+              aircraftId,
+              currentAirportId: aircraft.maintenanceBaseId,
+              departureOriginId: firstCompiled.firstOriginId,
+            },
+          },
+        };
+      }
+    }
+
+    const opState = resolveTailOperationalState(aircraft, effectiveNowNum);
+    if (opState === 'idle_at_base') {
+      let workingState = voidUnflownAircraftOccurrencesFrom({
+        state,
+        aircraftId,
+        fromMinute: effectiveNowNum,
+      }).state;
+      workingState = clampPriorLegReservedDwellForTransition({
+        state: workingState,
+        aircraftId,
+        turnaroundMinutes: aircraftType.turnaroundMinutes,
+      });
+
+      const curSched = workingState.schedules[aircraftId];
+      const conflictId =
+        curSched?.activeRevision?.revisionId === candidateRev.revisionId ||
+        (curSched?.archivedRevisions ?? []).some((r) => r.revisionId === candidateRev.revisionId);
+      if (conflictId) {
+        return {
+          ok: false,
+          error: {
+            code: 'INVALID_INPUT',
+            message: `Duplicate revisionId "${candidateRev.revisionId}" on aircraft "${aircraftId}"`,
+            details: {
+              reason: 'DUPLICATE_REVISION_ID',
+              aircraftId,
+              revisionId: candidateRev.revisionId,
+            },
+          },
+        };
+      }
+
+      const referencedRevIds = new Set<string>();
+      for (const occ of getOccurrencesForAircraft(workingState.occurrences, aircraftId)) {
+        referencedRevIds.add(occ.revisionId);
+      }
+      const archivedMap = new Map<string, ScheduleRevision>();
+      for (const arch of curSched?.archivedRevisions ?? []) {
+        if (referencedRevIds.has(arch.revisionId)) archivedMap.set(arch.revisionId, arch);
+      }
+      if (curSched?.activeRevision && referencedRevIds.has(curSched.activeRevision.revisionId)) {
+        archivedMap.set(curSched.activeRevision.revisionId, curSched.activeRevision);
+      }
+      const keptArchived = [...archivedMap.values()];
+
+      const cleanAircraft = { ...aircraft };
+      Reflect.deleteProperty(cleanAircraft, 'pendingTransition');
+      const cleanedQueue = workingState.eventQueue.filter(
+        (ev) =>
+          !(
+            (ev.kind === 'revision_activation' || ev.kind === 'tail_transition') &&
+            ev.payload.aircraftId === aircraftId
+          ),
+      );
+
+      return {
+        ok: true,
+        value: {
+          state: {
+            ...workingState,
+            fleet: {
+              ...workingState.fleet,
+              [aircraftId]: cleanAircraft,
+            },
+            schedules: {
+              ...workingState.schedules,
+              [aircraftId]: {
+                aircraftId,
+                activeRevision: resolvedRotations.length > 0 ? candidateRev : null,
+                pendingRevisions: [],
+                ...(keptArchived.length > 0 ? { archivedRevisions: keptArchived } : {}),
+              },
+            },
+            eventQueue: cleanedQueue,
+          },
+          resolvedAircraftId: aircraftId,
+          resolvedRevision: candidateRev,
+        },
+      };
+    }
+
+    // Tail is `in_flight`, `turnaround_outstation`, or `turnaround_at_base`: validate steady-state ring slots
+    // upfront and stage latest-wins `PendingTailTransition` (`next_touchdown` vs `base_touchdown`).
+    if (resolvedRotations.length > 0) {
+      const candidateRingAirports = new Set<AirportId>([aircraft.maintenanceBaseId]);
+      for (const rot of compiledCheck.value.rotations) {
+        for (const leg of rot.legs) {
+          candidateRingAirports.add(leg.originId);
+          candidateRingAirports.add(leg.destinationId);
+        }
+      }
+      const ringPreviewState: WorldState = {
+        ...state,
+        fleet: {
+          ...state.fleet,
+          [aircraftId]: {
+            ...aircraft,
+            currentAirportId: aircraft.maintenanceBaseId,
+            groundOccupancyUntilMinute: asSimMinute(effectiveNowNum),
+            inFlightOccurrenceId: null,
+          },
+        },
+        schedules: {
+          ...state.schedules,
+          [aircraftId]: {
+            aircraftId,
+            activeRevision: candidateRev,
+            pendingRevisions: [],
+          },
+        },
+        occurrences: Object.fromEntries(
+          Object.entries(state.occurrences).filter(([, o]) => o.aircraftId !== aircraftId),
+        ),
+      };
+      const ringSlotCheck = validateGlobalAirportSlots({
+        state: ringPreviewState,
+        nextBoundaryMinute: asSimMinute(effectiveNowNum),
+        catalog,
+        onlyAirportIds: candidateRingAirports,
+      });
+      if (!ringSlotCheck.ok) {
+        return ringSlotCheck;
+      }
+    }
+
+    const airborneOcc =
+      aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null
+        ? state.occurrences[aircraft.inFlightOccurrenceId]
+        : undefined;
+    const readyAirportId = airborneOcc ? airborneOcc.destinationId : aircraft.currentAirportId;
+    const readyMinute = airborneOcc
+      ? Number(airborneOcc.arrivalMinute) + aircraftType.turnaroundMinutes
+      : Math.max(effectiveNowNum, Number(aircraft.groundOccupancyUntilMinute));
+
+    const match =
+      resolvedRotations.length > 0
+        ? evaluateNextTouchdownScheduleMatch({
+            state,
+            aircraft,
+            aircraftType,
+            rotations: resolvedRotations,
+            readyAirportId,
+            readyMinute,
+            targetRevisionId: candidateRev.revisionId,
+            catalog,
+          })
+        : { eligible: false, bridgeLegs: [], revisionEffectiveMinute: readyMinute };
+
+    const trigger =
+      resolvedRotations.length > 0 && match.eligible ? 'next_touchdown' : 'base_touchdown';
+    const nextPt: PendingTailTransition =
+      resolvedRotations.length > 0
+        ? {
+            trigger,
+            queuedAtMinute: effectiveNowNum,
+            action: {
+              kind: 'set_schedule',
+              rotations: resolvedRotations,
+            },
+          }
+        : {
+            trigger: 'base_touchdown',
+            queuedAtMinute: effectiveNowNum,
+            action: {
+              kind: 'unassign_and_followup',
+            },
+          };
+
+    // Clear any superseded future `pendingRevisions` & `revision_activation`/`tail_transition` events on `aircraftId`.
+    const prevSched = state.schedules[aircraftId];
+    const nextQueue = state.eventQueue.filter(
+      (ev) =>
+        !(
+          (ev.kind === 'revision_activation' || ev.kind === 'tail_transition') &&
+          ev.payload.aircraftId === aircraftId
+        ),
+    );
+
+    let stagedState: WorldState = {
+      ...state,
+      fleet: {
+        ...state.fleet,
+        [aircraftId]: {
+          ...aircraft,
+          pendingTransition: nextPt,
+        },
+      },
+      ...(prevSched && prevSched.pendingRevisions.length > 0
+        ? {
+            schedules: {
+              ...state.schedules,
+              [aircraftId]: {
+                ...prevSched,
+                pendingRevisions: [],
+              },
+            },
+          }
+        : {}),
+      eventQueue: nextQueue,
+    };
+
+    let stagedEvent: QueuedSimulationEvent | undefined;
+    if (opState !== 'in_flight' && (trigger === 'next_touchdown' || opState === 'turnaround_at_base')) {
+      if (readyMinute <= Number(state.clock.simMinute)) {
+        const execNow = executePendingTailTransitionAtGround({
+          state: stagedState,
+          aircraftId,
+          atMinute: state.clock.simMinute,
+          catalog,
+          nextEventSequence,
+        });
+        stagedState = execNow.state;
+      } else {
+        stagedEvent = {
+          id: asEventId(`tail-trans:${aircraftId}:${String(readyMinute)}`),
+          kind: 'tail_transition',
+          simMinute: asSimMinute(readyMinute),
+          priority: EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT,
+          sequence: nextEventSequence,
+          payload: { aircraftId },
+        };
+        stagedState = {
+          ...stagedState,
+          eventQueue: [...stagedState.eventQueue, stagedEvent],
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      value: {
+        state: stagedState,
+        resolvedAircraftId: aircraftId,
+        resolvedRevision: candidateRev,
+        ...(stagedEvent ? { event: stagedEvent } : {}),
+      },
+    };
+  }
+
+  if (revision.effectiveFromMinute < minSafeEffective) {
+    return {
+      ok: false,
+      error: {
+        code: 'SCHEDULE_TRANSITION',
+        message: `Revision "${revision.revisionId}" effectiveFromMinute (${String(revision.effectiveFromMinute)}) precedes earliest unfrozen minute (${String(minSafeEffective)}) on "${aircraftId}"`,
+        details: {
+          reason: 'EFFECTIVE_BEFORE_FROZEN_COMMITMENTS_END',
+          aircraftId,
+          effectiveFromMinute: revision.effectiveFromMinute,
+          earliestUnfrozenMinute: minSafeEffective,
+        },
+      },
+    };
   }
 
   const resolvedRevision: ScheduleRevision = {
@@ -1718,10 +2495,14 @@ export function applyRetireAircraft(params: {
   });
 
   const eventId = asEventId(`retire:${aircraftId}`);
-  const priority =
+  const baseRetirePriority =
     retirementSimMinute === nextBoundaryMinute
       ? EVENT_PRIORITY.NEWLY_STAGED_SAME_MINUTE_LIFECYCLE
       : EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT;
+  const priority =
+    retirementSimMinute === state.clock.simMinute && state.clock.phase > baseRetirePriority
+      ? state.clock.phase
+      : baseRetirePriority;
 
   const retirementEvent: AircraftRetirementEvent = {
     kind: 'aircraft_retirement',
@@ -2569,12 +3350,531 @@ export function applyUpsertFlightLine(params: {
   };
 }
 
+function triggerAircraftRecallOrUnassignToBase(params: {
+  readonly state: WorldState;
+  readonly aircraftId: AircraftId;
+  readonly atMinute: SimMinute;
+  readonly catalog: CatalogIndex;
+  readonly preferredStopChain?: readonly AirportId[] | undefined;
+  readonly followup?: PendingTailTransitionFollowup | undefined;
+  readonly nextEventSequence: number;
+}): {
+  readonly state: WorldState;
+  readonly ledgerEntries: readonly SimulationLedgerEntry[];
+  readonly stagedEvents: readonly QueuedSimulationEvent[];
+  readonly nextEventSequence: number;
+} {
+  const { state, aircraftId, atMinute, catalog, preferredStopChain, followup } = params;
+  let seq = params.nextEventSequence;
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft || aircraft.lifecycle !== 'active') {
+    return { state, ledgerEntries: [], stagedEvents: [], nextEventSequence: seq };
+  }
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!aircraftType) {
+    return { state, ledgerEntries: [], stagedEvents: [], nextEventSequence: seq };
+  }
+
+  const opState = resolveTailOperationalState(aircraft, atMinute);
+  if (opState === 'idle_at_base') {
+    const imm = executeTailFollowupAtBase({
+      state,
+      aircraftId,
+      atMinute,
+      catalog,
+      followup,
+      settlementTag: `recall:${String(atMinute)}`,
+    });
+    return {
+      state: imm.state,
+      ledgerEntries: imm.ledgerEntries,
+      stagedEvents: [],
+      nextEventSequence: seq,
+    };
+  }
+
+  if (opState === 'turnaround_at_base') {
+    let workingState = voidUnflownAircraftOccurrencesFrom({
+      state,
+      aircraftId,
+      fromMinute: atMinute,
+    }).state;
+    workingState = clampPriorLegReservedDwellForTransition({
+      state: workingState,
+      aircraftId,
+      turnaroundMinutes: aircraftType.turnaroundMinutes,
+    });
+    const prevSched = workingState.schedules[aircraftId];
+    const referencedRevIds = new Set<string>();
+    for (const occ of getOccurrencesForAircraft(workingState.occurrences, aircraftId)) {
+      referencedRevIds.add(occ.revisionId);
+    }
+    const archivedMap = new Map<string, ScheduleRevision>();
+    for (const arch of prevSched?.archivedRevisions ?? []) {
+      if (referencedRevIds.has(arch.revisionId)) archivedMap.set(arch.revisionId, arch);
+    }
+    if (prevSched?.activeRevision && referencedRevIds.has(prevSched.activeRevision.revisionId)) {
+      archivedMap.set(prevSched.activeRevision.revisionId, prevSched.activeRevision);
+    }
+    const keptArchived = [...archivedMap.values()];
+
+    const activeFollowup =
+      followup !== undefined &&
+      (followup.cabinConfig !== undefined ||
+        followup.rebaseToAirportId !== undefined ||
+        followup.sellAircraft === true)
+        ? followup
+        : undefined;
+
+    let nextQueue = workingState.eventQueue.filter(
+      (ev) =>
+        !(
+          (ev.kind === 'revision_activation' || ev.kind === 'tail_transition') &&
+          ev.payload.aircraftId === aircraftId
+        ),
+    );
+    const stagedEvents: QueuedSimulationEvent[] = [];
+    let nextAircraft: AircraftState;
+
+    if (activeFollowup !== undefined) {
+      seq += 1;
+      const ev: QueuedSimulationEvent = {
+        id: asEventId(
+          `tail-trans:${aircraftId}:${String(aircraft.groundOccupancyUntilMinute)}`,
+        ),
+        kind: 'tail_transition',
+        simMinute: aircraft.groundOccupancyUntilMinute,
+        priority: EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT,
+        sequence: seq,
+        payload: { aircraftId },
+      };
+      nextQueue = [...nextQueue, ev];
+      stagedEvents.push(ev);
+      nextAircraft = {
+        ...aircraft,
+        pendingTransition: {
+          trigger: 'base_touchdown',
+          queuedAtMinute: Number(atMinute),
+          action: {
+            kind: 'unassign_and_followup',
+            ...activeFollowup,
+          },
+        },
+      };
+    } else {
+      const cleanAc = { ...aircraft };
+      Reflect.deleteProperty(cleanAc, 'pendingTransition');
+      nextAircraft = cleanAc;
+    }
+
+    return {
+      state: {
+        ...workingState,
+        fleet: {
+          ...workingState.fleet,
+          [aircraftId]: nextAircraft,
+        },
+        schedules: {
+          ...workingState.schedules,
+          [aircraftId]: {
+            aircraftId,
+            activeRevision: null,
+            pendingRevisions: [],
+            ...(keptArchived.length > 0 ? { archivedRevisions: keptArchived } : {}),
+          },
+        },
+        eventQueue: nextQueue,
+        eventSequenceCounter: seq,
+      },
+      ledgerEntries: [],
+      stagedEvents,
+      nextEventSequence: seq,
+    };
+  }
+
+  if (opState === 'in_flight' && aircraft.inFlightOccurrenceId) {
+    const airborneOcc = state.occurrences[aircraft.inFlightOccurrenceId];
+    const cutFrom = airborneOcc ? Number(airborneOcc.arrivalMinute) : Number(atMinute);
+    let workingState = voidUnflownAircraftOccurrencesFrom({
+      state,
+      aircraftId,
+      fromMinute: cutFrom,
+    }).state;
+    if (airborneOcc) {
+      workingState = clampPriorLegReservedDwellForTransition({
+        state: workingState,
+        aircraftId,
+        turnaroundMinutes: aircraftType.turnaroundMinutes,
+        targetOccurrenceId: airborneOcc.id,
+      });
+    }
+
+    const landingAirportId = airborneOcc ? airborneOcc.destinationId : aircraft.currentAirportId;
+    const ferryHops = resolveFerryHopPathToBase({
+      state: workingState,
+      aircraft,
+      fromAirportId: landingAirportId,
+      catalog,
+      preferredStopChain,
+    });
+
+    const prevSched = workingState.schedules[aircraftId];
+    const referencedRevIds = new Set<string>();
+    for (const occ of getOccurrencesForAircraft(workingState.occurrences, aircraftId)) {
+      referencedRevIds.add(occ.revisionId);
+    }
+    const archivedMap = new Map<string, ScheduleRevision>();
+    for (const arch of prevSched?.archivedRevisions ?? []) {
+      if (referencedRevIds.has(arch.revisionId)) archivedMap.set(arch.revisionId, arch);
+    }
+    if (prevSched?.activeRevision && referencedRevIds.has(prevSched.activeRevision.revisionId)) {
+      archivedMap.set(prevSched.activeRevision.revisionId, prevSched.activeRevision);
+    }
+    const keptArchived = [...archivedMap.values()];
+
+    seq += 1;
+    const clearRev: ScheduleRevision = {
+      revisionId: asRevisionId(`rev:recall:${aircraftId}:${String(atMinute)}:${String(seq)}`),
+      effectiveFromMinute: cutFrom,
+      rotations: [],
+    };
+
+    const nextPt: PendingTailTransition = {
+      trigger: 'ferry_after_touchdown',
+      queuedAtMinute: Number(atMinute),
+      action: {
+        kind: 'ferry_recall_to_base',
+        ...(ferryHops.length > 0 ? { ferryHopAirportIds: [...ferryHops] } : {}),
+        ...(followup ? { followup } : {}),
+      },
+    };
+
+    const cleanedQueue = workingState.eventQueue.filter(
+      (ev) =>
+        !(
+          (ev.kind === 'revision_activation' || ev.kind === 'tail_transition') &&
+          ev.payload.aircraftId === aircraftId
+        ),
+    );
+
+    return {
+      state: {
+        ...workingState,
+        fleet: {
+          ...workingState.fleet,
+          [aircraftId]: {
+            ...aircraft,
+            pendingTransition: nextPt,
+          },
+        },
+        schedules: {
+          ...workingState.schedules,
+          [aircraftId]: {
+            aircraftId,
+            activeRevision: clearRev,
+            pendingRevisions: [],
+            ...(keptArchived.length > 0 ? { archivedRevisions: keptArchived } : {}),
+          },
+        },
+        eventQueue: cleanedQueue,
+        eventSequenceCounter: seq,
+      },
+      ledgerEntries: [],
+      stagedEvents: [],
+      nextEventSequence: seq,
+    };
+  }
+
+  // `opState === 'turnaround_outstation'`
+  const ferryHops = resolveFerryHopPathToBase({
+    state,
+    aircraft,
+    fromAirportId: aircraft.currentAirportId,
+    catalog,
+    preferredStopChain,
+  });
+
+  let workingState = voidUnflownAircraftOccurrencesFrom({
+    state,
+    aircraftId,
+    fromMinute: atMinute,
+  }).state;
+  workingState = clampPriorLegReservedDwellForTransition({
+    state: workingState,
+    aircraftId,
+    turnaroundMinutes: aircraftType.turnaroundMinutes,
+  });
+
+  const prevSched = workingState.schedules[aircraftId];
+  const referencedRevIds = new Set<string>();
+  for (const occ of getOccurrencesForAircraft(workingState.occurrences, aircraftId)) {
+    referencedRevIds.add(occ.revisionId);
+  }
+  const archivedMap = new Map<string, ScheduleRevision>();
+  for (const arch of prevSched?.archivedRevisions ?? []) {
+    if (referencedRevIds.has(arch.revisionId)) archivedMap.set(arch.revisionId, arch);
+  }
+  if (prevSched?.activeRevision && referencedRevIds.has(prevSched.activeRevision.revisionId)) {
+    archivedMap.set(prevSched.activeRevision.revisionId, prevSched.activeRevision);
+  }
+  const keptArchived = [...archivedMap.values()];
+
+  seq += 1;
+  const clearRev: ScheduleRevision = {
+    revisionId: asRevisionId(`rev:recall:${aircraftId}:${String(atMinute)}:${String(seq)}`),
+    effectiveFromMinute: Number(atMinute),
+    rotations: [],
+  };
+
+  const nextPt: PendingTailTransition = {
+    trigger: 'ferry_after_touchdown',
+    queuedAtMinute: Number(atMinute),
+    action: {
+      kind: 'ferry_recall_to_base',
+      ...(ferryHops.length > 0 ? { ferryHopAirportIds: [...ferryHops] } : {}),
+      ...(followup ? { followup } : {}),
+    },
+  };
+
+  const cleanedQueue = workingState.eventQueue.filter(
+    (ev) =>
+      !(
+        (ev.kind === 'revision_activation' || ev.kind === 'tail_transition') &&
+        ev.payload.aircraftId === aircraftId
+      ),
+  );
+
+  workingState = {
+    ...workingState,
+    fleet: {
+      ...workingState.fleet,
+      [aircraftId]: {
+        ...aircraft,
+        pendingTransition: nextPt,
+      },
+    },
+    schedules: {
+      ...workingState.schedules,
+      [aircraftId]: {
+        aircraftId,
+        activeRevision: clearRev,
+        pendingRevisions: [],
+        ...(keptArchived.length > 0 ? { archivedRevisions: keptArchived } : {}),
+      },
+    },
+    eventQueue: cleanedQueue,
+    eventSequenceCounter: seq,
+  };
+
+  const earliestFerryDep = Math.max(Number(atMinute), Number(aircraft.groundOccupancyUntilMinute));
+  const ferryRes = dispatchPositioningFerryToBase({
+    state: workingState,
+    aircraftId,
+    earliestDepartureMinute: earliestFerryDep,
+    catalog,
+    preferredHops: ferryHops,
+    nextEventSequence: seq,
+  });
+
+  return {
+    state: ferryRes.state,
+    ledgerEntries: [],
+    stagedEvents: ferryRes.departureEvents,
+    nextEventSequence: ferryRes.nextEventSequence,
+  };
+}
+
+export function applyRecallAircraftToBase(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly aircraftId: AircraftId;
+  readonly followup?: PendingTailTransitionFollowup | undefined;
+  readonly nextBoundaryMinute: SimMinute;
+  readonly catalog: CatalogIndex;
+  readonly nextEventSequence: number;
+}): ValidationResult<{
+  readonly state: WorldState;
+  readonly ledgerEntries: readonly SimulationLedgerEntry[];
+  readonly stagedEvents: readonly QueuedSimulationEvent[];
+  readonly nextEventSequence: number;
+}> {
+  const { state, airlineId, aircraftId, followup, nextBoundaryMinute, catalog, nextEventSequence } =
+    params;
+
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft "${aircraftId}"`,
+        details: { reason: 'UNKNOWN_AIRCRAFT', aircraftId },
+      },
+    };
+  }
+  if (aircraft.ownerAirlineId !== airlineId) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Aircraft "${aircraftId}" is not owned by airline "${airlineId}"`,
+      },
+    };
+  }
+  if (aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" cannot be recalled in lifecycle "${aircraft.lifecycle}"`,
+        details: { reason: 'AIRCRAFT_NOT_ACTIVE', aircraftId, lifecycle: aircraft.lifecycle },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!aircraftType) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft type "${aircraft.typeId}"`,
+      },
+    };
+  }
+
+  const validatedFollowup = validatePendingTailFollowupUpfront({
+    state,
+    aircraft,
+    aircraftType,
+    followup,
+    catalog,
+  });
+  if (!validatedFollowup.ok) {
+    return validatedFollowup;
+  }
+
+  const res = triggerAircraftRecallOrUnassignToBase({
+    state,
+    aircraftId,
+    atMinute: nextBoundaryMinute,
+    catalog,
+    followup: validatedFollowup.value,
+    nextEventSequence,
+  });
+
+  return {
+    ok: true,
+    value: res,
+  };
+}
+
+export function applyCancelPendingTailTransition(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly aircraftId: AircraftId;
+}): ValidationResult<{ readonly state: WorldState }> {
+  const { state, airlineId, aircraftId } = params;
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Unknown aircraft "${aircraftId}"`,
+        details: { reason: 'UNKNOWN_AIRCRAFT', aircraftId },
+      },
+    };
+  }
+  if (aircraft.ownerAirlineId !== airlineId) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Aircraft "${aircraftId}" is not owned by airline "${airlineId}"`,
+      },
+    };
+  }
+  if (aircraft.lifecycle !== 'active') {
+    return {
+      ok: false,
+      error: {
+        code: 'AIRCRAFT_BUSY',
+        message: `Aircraft "${aircraftId}" is not active`,
+        details: { reason: 'AIRCRAFT_NOT_ACTIVE', aircraftId },
+        params: { aircraftId },
+      },
+    };
+  }
+
+  const pt = aircraft.pendingTransition;
+  if (!pt) {
+    return { ok: true, value: { state } };
+  }
+
+  if (pt.trigger === 'ferry_after_touchdown') {
+    const activeRev = state.schedules[aircraftId]?.activeRevision;
+    const hasCommercialSchedule = Boolean(activeRev && activeRev.rotations.length > 0);
+    const airborneOcc =
+      aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null
+        ? state.occurrences[aircraft.inFlightOccurrenceId]
+        : undefined;
+    const willBeAtOutstation = airborneOcc
+      ? airborneOcc.destinationId !== aircraft.maintenanceBaseId
+      : aircraft.currentAirportId !== aircraft.maintenanceBaseId;
+    if (!hasCommercialSchedule && willBeAtOutstation) {
+      return {
+        ok: false,
+        error: {
+          code: 'SCHEDULE_TRANSITION',
+          message: `Cannot cancel mandatory positioning ferry recovery on "${aircraftId}" without an active schedule returning to base "${aircraft.maintenanceBaseId}"`,
+          details: {
+            reason: 'MANDATORY_FERRY_CANNOT_CANCEL',
+            aircraftId,
+            maintenanceBaseId: aircraft.maintenanceBaseId,
+          },
+        },
+      };
+    }
+  }
+
+  const cleanAircraft = { ...aircraft };
+  Reflect.deleteProperty(cleanAircraft, 'pendingTransition');
+  const cleanedQueue = state.eventQueue.filter(
+    (ev) => !(ev.kind === 'tail_transition' && ev.payload.aircraftId === aircraftId),
+  );
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        fleet: {
+          ...state.fleet,
+          [aircraftId]: cleanAircraft,
+        },
+        eventQueue: cleanedQueue,
+      },
+    },
+  };
+}
+
 export function applyDeleteFlightLine(params: {
   readonly state: WorldState;
   readonly airlineId: AirlineId;
   readonly flightLineId: FlightLineId;
-}): ValidationResult<FlightLineMutationSuccess> {
-  const { state, airlineId, flightLineId } = params;
+  readonly catalog?: CatalogIndex;
+  readonly nextBoundaryMinute?: SimMinute;
+  readonly nextEventSequence?: number;
+}): ValidationResult<{
+  readonly state: WorldState;
+  readonly ledgerEntries?: readonly SimulationLedgerEntry[];
+  readonly touchedAircraftIds?: readonly AircraftId[];
+  readonly stagedEvents?: readonly QueuedSimulationEvent[];
+  readonly nextEventSequence?: number;
+}> {
+  const { state, airlineId, flightLineId, catalog } = params;
   const airline = state.airlines[airlineId];
   if (!airline) {
     return {
@@ -2587,7 +3887,8 @@ export function applyDeleteFlightLine(params: {
   }
 
   const existing = airline.flightLines;
-  if (!existing || !existing[flightLineId]) {
+  const deletedLine = existing ? existing[flightLineId] : undefined;
+  if (!existing || !deletedLine) {
     return {
       ok: false,
       error: {
@@ -2621,16 +3922,166 @@ export function applyDeleteFlightLine(params: {
     };
   })();
 
+  let workingState: WorldState = {
+    ...state,
+    airlines: {
+      ...state.airlines,
+      [airlineId]: nextAirline,
+    },
+  };
+
+  const touchedAircraftIds: AircraftId[] = [];
+  const stagedEvents: QueuedSimulationEvent[] = [];
+  const ledgerEntries: SimulationLedgerEntry[] = [];
+  let seq = params.nextEventSequence ?? workingState.eventSequenceCounter ?? 0;
+
+  if (catalog && resolveWorldClockMode(workingState.settings) === 'realtime') {
+    const atMinute = params.nextBoundaryMinute ?? workingState.clock.simMinute;
+    const rotationListMatchesLine = (
+      rotations: readonly { readonly legs: readonly { readonly serviceId: string }[] }[],
+      line: FlightLineState,
+    ): boolean => {
+      if (rotations.length === 0) return false;
+      const expected = line.legServiceIds;
+      if (expected.length === 0) return false;
+      return rotations.every((rot) => {
+        if (rot.legs.length === 0) return false;
+        if (rot.legs.length === expected.length) {
+          return rot.legs.every((leg, idx) => leg.serviceId === expected[idx]);
+        }
+        if (expected.length % rot.legs.length === 0) {
+          for (let start = 0; start < expected.length; start += rot.legs.length) {
+            let runMatch = true;
+            for (let i = 0; i < rot.legs.length; i += 1) {
+              if (rot.legs[i]?.serviceId !== expected[start + i]) {
+                runMatch = false;
+                break;
+              }
+            }
+            if (runMatch) return true;
+          }
+        }
+        return false;
+      });
+    };
+
+    const remainingSameSpecLines = remainingKeys
+      .map((k) => existing[k])
+      .filter(
+        (rem): rem is FlightLineState =>
+          rem !== undefined &&
+          rem.aircraftTypeId === deletedLine.aircraftTypeId &&
+          rem.baseId === deletedLine.baseId,
+      );
+
+    const uniqueDeletedServices = new Set<string>(deletedLine.legServiceIds);
+    for (const remKey of remainingKeys) {
+      const remFl = existing[remKey];
+      if (!remFl) continue;
+      for (const sId of remFl.legServiceIds) {
+        uniqueDeletedServices.delete(sId);
+      }
+    }
+
+    const extractExistingFollowup = (
+      pt: PendingTailTransition | undefined,
+    ): PendingTailTransitionFollowup | undefined => {
+      if (!pt) return undefined;
+      if (pt.action.kind === 'unassign_and_followup') {
+        const hasAny =
+          pt.action.cabinConfig !== undefined ||
+          pt.action.rebaseToAirportId !== undefined ||
+          pt.action.sellAircraft === true;
+        return hasAny
+          ? {
+              ...(pt.action.cabinConfig !== undefined ? { cabinConfig: pt.action.cabinConfig } : {}),
+              ...(pt.action.rebaseToAirportId !== undefined
+                ? { rebaseToAirportId: pt.action.rebaseToAirportId }
+                : {}),
+              ...(pt.action.sellAircraft === true ? { sellAircraft: true } : {}),
+            }
+          : undefined;
+      }
+      if (pt.action.kind === 'ferry_recall_to_base') {
+        return pt.action.followup;
+      }
+      return undefined;
+    };
+
+    const sortedAcIds = Object.keys(workingState.fleet).sort(compareCodepoint);
+    for (const rawAcId of sortedAcIds) {
+      const ac = workingState.fleet[rawAcId];
+      if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle !== 'active') {
+        continue;
+      }
+
+      const pendingAction = ac.pendingTransition?.action;
+      const pendingTargetsDeletedLine =
+        pendingAction?.kind === 'set_schedule' &&
+        (pendingAction.flightLineId === flightLineId ||
+          (ac.typeId === deletedLine.aircraftTypeId &&
+            ac.maintenanceBaseId === deletedLine.baseId &&
+            rotationListMatchesLine(pendingAction.rotations, deletedLine) &&
+            !remainingSameSpecLines.some((rem) =>
+              rotationListMatchesLine(pendingAction.rotations, rem),
+            )));
+
+      const sched = workingState.schedules[ac.id];
+      const activeRotations = sched?.activeRevision?.rotations ?? [];
+      const activeMatchesDeleted =
+        ac.typeId === deletedLine.aircraftTypeId &&
+        ac.maintenanceBaseId === deletedLine.baseId &&
+        rotationListMatchesLine(activeRotations, deletedLine) &&
+        !remainingSameSpecLines.some((rem) => rotationListMatchesLine(activeRotations, rem));
+
+      const inFlightOcc =
+        ac.inFlightOccurrenceId !== undefined && ac.inFlightOccurrenceId !== null
+          ? workingState.occurrences[ac.inFlightOccurrenceId]
+          : undefined;
+      const orphanAirborneMatchesDeleted =
+        activeRotations.length === 0 &&
+        ac.typeId === deletedLine.aircraftTypeId &&
+        ac.maintenanceBaseId === deletedLine.baseId &&
+        Boolean(inFlightOcc && !inFlightOcc.isFerry && uniqueDeletedServices.has(inFlightOcc.serviceId));
+
+      if (activeMatchesDeleted || orphanAirborneMatchesDeleted) {
+        const preservedFollowup = extractExistingFollowup(ac.pendingTransition);
+        const recallRes = triggerAircraftRecallOrUnassignToBase({
+          state: workingState,
+          aircraftId: ac.id,
+          atMinute,
+          catalog,
+          preferredStopChain: deletedLine.stopAirportIds,
+          followup: preservedFollowup,
+          nextEventSequence: seq,
+        });
+        workingState = recallRes.state;
+        seq = recallRes.nextEventSequence;
+        ledgerEntries.push(...recallRes.ledgerEntries);
+        stagedEvents.push(...recallRes.stagedEvents);
+        touchedAircraftIds.push(ac.id);
+      } else if (pendingTargetsDeletedLine) {
+        const cancelRes = applyCancelPendingTailTransition({
+          state: workingState,
+          airlineId,
+          aircraftId: ac.id,
+        });
+        if (cancelRes.ok) {
+          workingState = cancelRes.value.state;
+          touchedAircraftIds.push(ac.id);
+        }
+      }
+    }
+  }
+
   return {
     ok: true,
     value: {
-      state: {
-        ...state,
-        airlines: {
-          ...state.airlines,
-          [airlineId]: nextAirline,
-        },
-      },
+      state: workingState,
+      ...(ledgerEntries.length > 0 ? { ledgerEntries } : {}),
+      ...(touchedAircraftIds.length > 0 ? { touchedAircraftIds } : {}),
+      ...(stagedEvents.length > 0 ? { stagedEvents } : {}),
+      nextEventSequence: seq,
     },
   };
 }
@@ -2779,12 +4230,18 @@ export function applyCommandBatch(params: {
           airlineId: envelope.airlineId,
           aircraftId: cmd.aircraftId,
           nextBoundaryMinute,
+          catalog,
+          nextEventSequence: nextEventSeq,
         });
         if (!res.ok) {
           return { ok: false, error: res.error, failedCommandId: envelope.id };
         }
         workingState = res.value.state;
         ledgerEntries.push(...res.value.ledgerEntries);
+        if (res.value.stagedEvent) {
+          nextEventSeq = Math.max(nextEventSeq, res.value.stagedEvent.sequence);
+          stagedEvents.push(res.value.stagedEvent);
+        }
         touchedAircraftIds.add(cmd.aircraftId);
         break;
       }
@@ -2820,12 +4277,17 @@ export function applyCommandBatch(params: {
           nextBoundaryMinute,
           catalog,
           batchRefs,
+          nextEventSequence: nextEventSeq,
         });
         if (!res.ok) {
           return { ok: false, error: res.error, failedCommandId: envelope.id };
         }
         workingState = res.value.state;
         ledgerEntries.push(...res.value.ledgerEntries);
+        if (res.value.stagedEvent) {
+          nextEventSeq = Math.max(nextEventSeq, res.value.stagedEvent.sequence);
+          stagedEvents.push(res.value.stagedEvent);
+        }
         touchedAircraftIds.add(res.value.resolvedAircraftId);
         resolvedCmd = {
           kind: 'ReconfigureAircraftCabin',
@@ -2867,6 +4329,37 @@ export function applyCommandBatch(params: {
               touchedAircraftIds.add(sched.aircraftId);
             }
           }
+          // In real-time mode, clamp already-materialized open future occurrences (`Math.max(reservedSeats, targetCap)`).
+          if (resolveWorldClockMode(workingState.settings) === 'realtime') {
+            const settledSet = new Set<string>(workingState.settledIds);
+            let occsChanged = false;
+            const updatedOccs: Record<string, ScheduledLegState> = { ...workingState.occurrences };
+            for (const [occId, occ] of Object.entries(workingState.occurrences)) {
+              if (
+                occ.serviceId !== cmd.serviceId ||
+                Number(occ.departureMinute) < Number(nextBoundaryMinute) ||
+                settledSet.has(`leg-settle:${occId}`)
+              ) {
+                continue;
+              }
+              const ac = workingState.fleet[occ.aircraftId];
+              if (!ac || ac.inFlightOccurrenceId === occId) continue;
+              const acType = catalog.aircraftTypes.get(ac.typeId);
+              if (!acType) continue;
+              const targetCap = resolveEffectiveLegSeatCapacity(acType, ac.cabinConfig, nextCap);
+              const clampedCap = Math.max(occ.reservedSeats, targetCap);
+              if (clampedCap !== occ.capacity) {
+                updatedOccs[occId] = { ...occ, capacity: clampedCap };
+                occsChanged = true;
+              }
+            }
+            if (occsChanged) {
+              workingState = {
+                ...workingState,
+                occurrences: updatedOccs,
+              };
+            }
+          }
         }
         break;
       }
@@ -2906,7 +4399,9 @@ export function applyCommandBatch(params: {
           return { ok: false, error: res.error, failedCommandId: envelope.id };
         }
         workingState = res.value.state;
-        stagedEvents.push(res.value.event);
+        if (res.value.event) {
+          stagedEvents.push(res.value.event);
+        }
         touchedAircraftIds.add(res.value.resolvedAircraftId);
         resolvedCmd = {
           kind: 'SetAircraftSchedule',
@@ -3076,6 +4571,7 @@ export function applyCommandBatch(params: {
           newBaseId: cmd.newBaseId,
           nextBoundaryMinute,
           catalog,
+          nextEventSequence: nextEventSeq,
         });
         if (!res.ok) {
           return {
@@ -3085,6 +4581,10 @@ export function applyCommandBatch(params: {
           };
         }
         workingState = res.value.state;
+        if (res.value.stagedEvent) {
+          nextEventSeq = Math.max(nextEventSeq, res.value.stagedEvent.sequence);
+          stagedEvents.push(res.value.stagedEvent);
+        }
         touchedAircraftIds.add(cmd.aircraftId);
         break;
       }
@@ -3112,6 +4612,9 @@ export function applyCommandBatch(params: {
           state: workingState,
           airlineId: envelope.airlineId,
           flightLineId: cmd.flightLineId,
+          catalog,
+          nextBoundaryMinute,
+          nextEventSequence: nextEventSeq,
         });
         if (!res.ok) {
           return {
@@ -3121,6 +4624,63 @@ export function applyCommandBatch(params: {
           };
         }
         workingState = res.value.state;
+        if (res.value.ledgerEntries) {
+          ledgerEntries.push(...res.value.ledgerEntries);
+        }
+        if (res.value.nextEventSequence !== undefined && res.value.nextEventSequence > nextEventSeq) {
+          nextEventSeq = res.value.nextEventSequence;
+        }
+        if (res.value.stagedEvents) {
+          stagedEvents.push(...res.value.stagedEvents);
+        }
+        if (res.value.touchedAircraftIds) {
+          for (const acId of res.value.touchedAircraftIds) {
+            touchedAircraftIds.add(acId);
+          }
+        }
+        break;
+      }
+
+      case 'CancelPendingTailTransition': {
+        const res = applyCancelPendingTailTransition({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          aircraftId: cmd.aircraftId,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        touchedAircraftIds.add(cmd.aircraftId);
+        break;
+      }
+
+      case 'RecallAircraftToBase': {
+        const res = applyRecallAircraftToBase({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          aircraftId: cmd.aircraftId,
+          followup: cmd.followup,
+          nextBoundaryMinute,
+          catalog,
+          nextEventSequence: nextEventSeq,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
+        nextEventSeq = Math.max(nextEventSeq, res.value.nextEventSequence);
+        ledgerEntries.push(...res.value.ledgerEntries);
+        stagedEvents.push(...res.value.stagedEvents);
+        touchedAircraftIds.add(cmd.aircraftId);
         break;
       }
     }
@@ -3246,5 +4806,58 @@ export function applyCommandBatch(params: {
     stagedEvents,
     retirementEvents,
     resolvedAircraftRefs,
+  };
+}
+
+/**
+ * Executes an atomic `CommandBatch` immediately at `state.clock.simMinute` under the `ADR 0015`
+ * real-time operational model, materializing the 72-hour rolling occurrence lookahead and
+ * enqueueing `departure` events for any newly scheduled flights on touched aircraft.
+ */
+export function applyRealtimeCommandBatch(params: {
+  readonly state: WorldState;
+  readonly batch: CommandBatch;
+  readonly catalog: CatalogIndex;
+}): BatchExecutionResult {
+  const { state, batch, catalog } = params;
+  const nowMinute = state.clock.simMinute;
+  const res = applyCommandBatch({
+    state,
+    batch,
+    catalog,
+    nextBoundaryMinute: nowMinute,
+    materializeOccurrences: true,
+  });
+  if (!res.ok) {
+    return res;
+  }
+
+  let postState = res.state;
+  const maxSeq = postState.eventQueue.reduce(
+    (max, ev) => (ev.sequence > max ? ev.sequence : max),
+    Math.max(postState.clock.sequence, postState.eventSequenceCounter ?? 0),
+  );
+  const activeAcIds = Object.keys(postState.fleet)
+    .sort(compareCodepoint)
+    .map((id) => postState.fleet[id]?.id)
+    .filter((id): id is AircraftId => id !== undefined && postState.fleet[id]?.lifecycle !== 'sold');
+
+  const matDep = materializeAndEnqueueRealtimeDepartures({
+    state: postState,
+    aircraftIds: activeAcIds,
+    fromMinute: Number(nowMinute),
+    horizonMinutes: REALTIME_MATERIALIZATION_HORIZON_MINUTES,
+    catalog,
+    nextEventSequence: maxSeq,
+  });
+  postState = {
+    ...matDep.state,
+    currentVersion: postState.currentVersion + 1,
+  };
+
+  return {
+    ...res,
+    state: postState,
+    stagedEvents: [...res.stagedEvents, ...matDep.newDepartureEvents],
   };
 }

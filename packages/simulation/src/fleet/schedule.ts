@@ -8,6 +8,7 @@ import {
   floorMod,
   requiresWeeklyBaseMaintenanceWindow,
   resolveEffectiveLegSeatCapacity,
+  resolveWorldClockMode,
   type AircraftId,
   type AircraftTypeFixture,
   type AirportId,
@@ -686,12 +687,21 @@ export function collectRetainedFrozenOccurrences(params: {
   }
   const schedule = state.schedules[aircraftId];
 
+  const isRealtime = resolveWorldClockMode(state.settings) === 'realtime';
+
   for (const key of frozenRotationKeys) {
     const existingGroup = groupedExisting.get(key) ?? [];
     const sample = existingGroup[0];
     if (!sample) continue;
 
-    const rev = findRevisionById(schedule, sample.revisionId);
+    const isArchivedRevision =
+      schedule?.activeRevision?.revisionId !== sample.revisionId &&
+      !(schedule?.pendingRevisions.some((r) => r.revisionId === sample.revisionId) ?? false);
+
+    const rev =
+      isRealtime && (isArchivedRevision || sample.isFerry === true)
+        ? null
+        : findRevisionById(schedule, sample.revisionId);
     const rot = rev?.rotations.find((r) => r.rotationId === sample.rotationId);
 
     if (rot) {
@@ -1082,7 +1092,10 @@ export function validateAircraftTimelineTransitions(params: {
 
   // Check final empty-revision / retirement base location invariant.
   const finalRevision = orderedRevisions[orderedRevisions.length - 1] ?? null;
-  if (!finalRevision || finalRevision.rotations.length === 0) {
+  if (
+    (!finalRevision || finalRevision.rotations.length === 0) &&
+    aircraft.pendingTransition?.trigger !== 'ferry_after_touchdown'
+  ) {
     const lastLeg = legs[legs.length - 1];
     const finalAirportId = lastLeg ? lastLeg.destinationId : aircraft.currentAirportId;
     if (finalAirportId !== aircraft.maintenanceBaseId) {

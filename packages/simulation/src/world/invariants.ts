@@ -332,6 +332,12 @@ export function validateWorldStateInvariants(params: {
           `Sold aircraft "${aircraft.id}" is missing its persisted saleSettlementId marker`,
         );
       }
+      if (aircraft.pendingTransition !== undefined) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Sold aircraft "${aircraft.id}" cannot carry a pendingTransition`,
+        );
+      }
       if (aircraft.inFlightOccurrenceId) {
         return fail(
           'LIFECYCLE_INTEGRITY',
@@ -370,7 +376,68 @@ export function validateWorldStateInvariants(params: {
         );
       }
 
-      if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
+      if (aircraft.pendingTransition !== undefined) {
+      const pt = aircraft.pendingTransition;
+      if (!Number.isSafeInteger(pt.queuedAtMinute) || pt.queuedAtMinute < 0) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Aircraft "${aircraft.id}" pendingTransition has invalid queuedAtMinute`,
+        );
+      }
+      const followup =
+        pt.action.kind === 'unassign_and_followup'
+          ? pt.action
+          : pt.action.kind === 'ferry_recall_to_base'
+            ? pt.action.followup
+            : undefined;
+      if (followup?.cabinConfig !== undefined) {
+        if (!hasRealAircraftPhysics(aircraftType)) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" pendingTransition defines cabinConfig on non-physics aircraftType "${aircraft.typeId}"`,
+          );
+        }
+        const pendingCabinStats = computeConfiguredCabinStats(
+          aircraftType,
+          followup.cabinConfig.sections,
+        );
+        if (!pendingCabinStats.valid) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" pendingTransition has invalid cabinConfig`,
+          );
+        }
+      }
+      if (followup?.rebaseToAirportId !== undefined) {
+        const targetBase = catalog.airports.get(followup.rebaseToAirportId);
+        if (!targetBase) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" pendingTransition references unknown rebaseToAirportId "${followup.rebaseToAirportId}"`,
+          );
+        }
+        const ownerAirline = state.airlines[aircraft.ownerAirlineId];
+        if (
+          ownerAirline &&
+          !getAirlineOperatingBaseIds(ownerAirline).includes(followup.rebaseToAirportId)
+        ) {
+          return fail(
+            'FLEET_AND_LOCATION_CONTINUITY',
+            `Aircraft "${aircraft.id}" pendingTransition targets non-owned base "${followup.rebaseToAirportId}"`,
+          );
+        }
+        const targetCompatErr = validateAirportAircraftCompatibility(
+          targetBase,
+          aircraftType,
+          followup.cabinConfig ?? aircraft.cabinConfig,
+        );
+        if (targetCompatErr !== null) {
+          return fail('FLEET_AND_LOCATION_CONTINUITY', targetCompatErr.message);
+        }
+      }
+    }
+
+    if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
         const airborneOcc = state.occurrences[aircraft.inFlightOccurrenceId];
         if (!airborneOcc || airborneOcc.aircraftId !== aircraft.id) {
           return fail(
@@ -573,7 +640,14 @@ export function validateWorldStateInvariants(params: {
   }
 
   for (const occ of Object.values(state.occurrences)) {
-    if (occ.capacity <= 0) {
+    if (occ.isFerry === true) {
+      if (occ.capacity !== 0 || occ.reservedSeats !== 0) {
+        return fail(
+          'SEAT_AND_MANIFEST_CONSERVATION',
+          `Ferry occurrence "${occ.id}" must have capacity === 0 and reservedSeats === 0`,
+        );
+      }
+    } else if (occ.capacity <= 0) {
       return fail(
         'SEAT_AND_MANIFEST_CONSERVATION',
         `Occurrence "${occ.id}" must have positive capacity`,
@@ -619,7 +693,7 @@ export function validateWorldStateInvariants(params: {
         `Occurrence "${occ.id}" has invalid endpoints or non-positive duration`,
       );
     }
-    if (!state.fleet[occ.aircraftId] || !state.services[occ.serviceId]) {
+    if (!state.fleet[occ.aircraftId] || (!occ.isFerry && !state.services[occ.serviceId])) {
       return fail(
         'FLEET_AND_LOCATION_CONTINUITY',
         `Occurrence "${occ.id}" references missing aircraft or service`,
@@ -706,9 +780,10 @@ export function validateWorldStateInvariants(params: {
     }
   }
 
-  const nextBoundaryMinute = asSimMinute(
-    Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK,
-  );
+  const isRealtimeClock = state.settings.clockMode === 'realtime';
+  const nextBoundaryMinute = isRealtimeClock
+    ? state.clock.simMinute
+    : asSimMinute(Math.ceil(Number(state.clock.simMinute) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK);
 
   // 5b. Bilateral partnership offers, active relationships, cutoffs, and configurable cap integrity
   if (

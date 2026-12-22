@@ -4,6 +4,7 @@ import {
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  resolveWorldClockMode,
   type AircraftId,
   type AirlineId,
   type AirportId,
@@ -32,10 +33,14 @@ import {
   type ClockPosition,
   type EventPriorityCode,
 } from '../clock/index.js';
+import { BOOKING_WAVE_MINUTES, WAVES_PER_WEEK } from '../demand/cohorts.js';
 import {
+  REALTIME_MATERIALIZATION_HORIZON_MINUTES,
   activateDueScheduleRevisions,
   applyCommandBatch,
   executeAircraftRetirementEvent,
+  executePendingTailTransitionAtGround,
+  materializeAndEnqueueRealtimeDepartures,
   type DomainValidationError,
 } from '../fleet/index.js';
 import {
@@ -60,6 +65,7 @@ import {
   type CommercialServiceState,
   type QueuedEventKind,
   type QueuedSimulationEvent,
+  type RollingSettledLegRecord,
   type ScheduledLegState,
   type ThroughServiceState,
   type WeeklyAirlineMetricsBucket,
@@ -78,6 +84,59 @@ import {
   type WeekReport,
 } from './economics.js';
 import type { SimulationProfiler } from './profiler.js';
+
+/** Authoritative 5-minute operational tick quantum for `clockMode === 'realtime'` (`ADR 0015 §2.1`). */
+export const TICK_MINUTES = 5;
+export { BOOKING_WAVE_MINUTES, WAVES_PER_WEEK, REALTIME_MATERIALIZATION_HORIZON_MINUTES };
+
+/**
+ * Deterministic intra-week 6h-aligned evaluation offset (`0 < offset < 10,080`) for rival `k` of `K`
+ * (`ADR 0015 §2.4`): `floor(((k + 1) * 28) / (K + 1)) * 360`.
+ */
+export function aiEvalOffsetMinutes(rivalOrdinal: number, totalRivalCount: number): number {
+  if (
+    !Number.isSafeInteger(totalRivalCount) ||
+    totalRivalCount <= 0 ||
+    !Number.isSafeInteger(rivalOrdinal) ||
+    rivalOrdinal < 0 ||
+    rivalOrdinal >= totalRivalCount
+  ) {
+    throw new RangeError(
+      `Invalid rivalOrdinal (${String(rivalOrdinal)}) or totalRivalCount (${String(totalRivalCount)})`,
+    );
+  }
+  return Math.floor(((rivalOrdinal + 1) * WAVES_PER_WEEK) / (totalRivalCount + 1)) * BOOKING_WAVE_MINUTES;
+}
+
+function computeStaggeredRivalEvalScheduleForWeek(
+  state: WorldState,
+  weekIndex: number,
+): readonly { readonly airlineId: AirlineId; readonly evalMinute: SimMinute }[] {
+  const rivals = Object.values(state.airlines)
+    .filter((a) => !a.isHuman && a.status !== 'bankrupt')
+    .sort((a, b) => compareCodepoint(a.id, b.id));
+  const K = rivals.length;
+  if (K === 0) {
+    return [];
+  }
+  const weekStart = weekIndex * MINUTES_PER_WEEK;
+  const usedOffsets = new Set<number>();
+  const schedule: { readonly airlineId: AirlineId; readonly evalMinute: SimMinute }[] = [];
+  for (let k = 0; k < K; k += 1) {
+    const rival = rivals[k];
+    if (!rival) continue;
+    let offset = aiEvalOffsetMinutes(k, K);
+    while (usedOffsets.has(offset) && offset + TICK_MINUTES < MINUTES_PER_WEEK) {
+      offset += TICK_MINUTES;
+    }
+    usedOffsets.add(offset);
+    schedule.push({
+      airlineId: rival.id,
+      evalMinute: asSimMinute(weekStart + offset),
+    });
+  }
+  return schedule;
+}
 
 export interface CommandBatchStepOutcome {
   readonly batchId: BatchId;
@@ -125,6 +184,8 @@ export type AiPlanningHook = (context: {
   readonly catalog: CatalogIndex;
   readonly weekIndex: number;
   readonly weekReport: WeekReport;
+  /** Optional single-rival or subset filter used by staggered real-time `ai_planning` ticks (`ADR 0015 §2.4`). */
+  readonly targetAirlineIds?: readonly AirlineId[];
 }) => readonly CommandBatch[] | AiPlanningHookOutput;
 
 export interface AdvanceToParams {
@@ -167,6 +228,13 @@ export interface AdvanceToParams {
    * headless benchmarks pay zero extra overhead.
    */
   readonly captureLastWeekReplay?: boolean;
+  /**
+   * Optional real-time 3-cadence (`5m` / `360m` / `10,080m` + staggered AI) stepping flag (`ADR 0015 §2`).
+   * Automatically enabled by `advanceRealtimeTicks` (and whenever a `'realtime'` world already has
+   * `360m` wave watermarks or `tail_transition` events), while defaulting to `false` on legacy
+   * `advanceWeek` / transitional `POST /advance` calls.
+   */
+  readonly useRealtimeCadence?: boolean;
   /** Optional wall-clock-free dependency-inverted stage profiler outside canonical `WorldState`. */
   readonly profiler?: SimulationProfiler;
 }
@@ -480,6 +548,14 @@ function handleArrivalEvent(params: {
   readonly bookingsByOccurrence: ReadonlyMap<OccurrenceId, readonly string[]>;
   readonly workingSettledIds: string[];
   readonly workingSettledSet: Set<string>;
+  readonly workingRollingSettledLegs?: RollingSettledLegRecord[];
+  readonly pushEvent: (
+    kind: QueuedEventKind,
+    id: EventId,
+    simMinute: SimMinute,
+    priority: EventPriorityCode,
+    payload: Readonly<Record<string, unknown>>,
+  ) => void;
 }): readonly SimulationLedgerEntry[] {
   const {
     state,
@@ -493,6 +569,8 @@ function handleArrivalEvent(params: {
     bookingsByOccurrence,
     workingSettledIds,
     workingSettledSet,
+    workingRollingSettledLegs,
+    pushEvent,
   } = params;
   const occurrenceId = event.payload.occurrenceId as OccurrenceId | undefined;
   if (!occurrenceId) {
@@ -664,11 +742,28 @@ function handleArrivalEvent(params: {
       (nestBucket.completedOdTripsByMarket[trip.odKey] ?? 0n) + trip.passengerCount;
   }
 
-  const requiredDwell = Math.max(
-    aircraftType.turnaroundMinutes,
-    occ.reservedDwellAfterArrivalMinutes,
-  );
+  const isRealtimeClock = resolveWorldClockMode(state.settings) === 'realtime';
+  const requiredDwell = isRealtimeClock
+    ? aircraftType.turnaroundMinutes
+    : Math.max(aircraftType.turnaroundMinutes, occ.reservedDwellAfterArrivalMinutes);
   const groundOccupancyUntilMinute = asSimMinute(occ.arrivalMinute + requiredDwell);
+
+  if (workingRollingSettledLegs) {
+    workingRollingSettledLegs.push({
+      occurrenceId: occ.id,
+      serviceId: occ.serviceId,
+      airlineId: operatingAirline.id,
+      originId: occ.originId,
+      destinationId: occ.destinationId,
+      departureMinute: occ.departureMinute,
+      arrivalMinute: occ.arrivalMinute,
+      offeredSeats: occ.capacity,
+      boardedPassengers: occ.reservedSeats,
+      legRevenueCents: totalLegRevenueCents,
+      legOperatingCostCents: costBreakdown.totalOperatingCostCents,
+      ...(occ.isFerry === true ? { isFerry: true } : {}),
+    });
+  }
 
   workingAirlines[operatingAirline.id] = {
     ...operatingAirline,
@@ -680,6 +775,25 @@ function handleArrivalEvent(params: {
     groundOccupancyUntilMinute,
     inFlightOccurrenceId: null,
   };
+
+  // Evaluate armed post-landing `PendingTailTransition` (`ADR 0015 §4.3`) and enqueue `tail_transition`
+  // at `groundOccupancyUntilMinute` (`priority 20`, immediately after mandatory turnaround completes).
+  const pt = aircraft.pendingTransition;
+  if (pt !== undefined) {
+    const shouldScheduleTransition =
+      pt.trigger === 'next_touchdown' ||
+      pt.trigger === 'ferry_after_touchdown' ||
+      occ.destinationId === aircraft.maintenanceBaseId;
+    if (shouldScheduleTransition) {
+      pushEvent(
+        'tail_transition',
+        asEventId(`tail-trans:${aircraft.id}:${String(groundOccupancyUntilMinute)}`),
+        groundOccupancyUntilMinute,
+        EVENT_PRIORITY.STAGED_LIFECYCLE_AND_RETIREMENT,
+        { aircraftId: aircraft.id },
+      );
+    }
+  }
 
   return settled.entries;
 }
@@ -1272,6 +1386,7 @@ function handleAccountingCloseEvent(params: {
   readonly pruneCompletedBookings?: boolean;
   readonly captureServiceTraffic?: boolean;
   readonly captureLastWeekReplay?: boolean;
+  readonly realtimeCadence?: boolean;
   readonly profiler?: SimulationProfiler;
   readonly pushEvent: (
     kind: QueuedEventKind,
@@ -1297,6 +1412,7 @@ function handleAccountingCloseEvent(params: {
     pruneCompletedBookings,
     captureServiceTraffic,
     captureLastWeekReplay,
+    realtimeCadence,
     profiler,
     pushEvent,
   } = params;
@@ -1477,64 +1593,96 @@ function handleAccountingCloseEvent(params: {
     stopPruneTimer?.();
   }
 
-  // Optional M3 AI planning hook at priority 30 right after weekly accounting close.
-  // Evaluates against the committed post-close snapshot and enqueues accepted AI batches
-  // for priority 40 revalidation at the same UTC week boundary.
-  if (aiPlanningHook && !humanBankrupt) {
-    const stopAiTimer = profiler?.startStage('aiPlanning');
-    const rawOutput = aiPlanningHook({
-      state: closedState,
-      catalog,
-      weekIndex: closingWeekIndex,
-      weekReport,
-    });
-    stopAiTimer?.();
-    const isHookOutput = (
-      val: readonly CommandBatch[] | AiPlanningHookOutput,
-    ): val is AiPlanningHookOutput => 'commandBatches' in val;
-    const aiBatches: readonly CommandBatch[] = isHookOutput(rawOutput)
-      ? rawOutput.commandBatches
-      : rawOutput;
-    const aiDecisionLogs = isHookOutput(rawOutput) ? rawOutput.decisionLogs : undefined;
-
-    for (const batch of aiBatches) {
-      const frozenAtVersion =
-        batch.commands[0]?.expectedVersion ?? closedState.currentVersion;
+  if (realtimeCadence) {
+    // In real-time mode (`ADR 0015 §2.3–§2.5`), stagger AI rival evaluations across `360m`-aligned
+    // offsets inside `openingWeekIndex` (`<= 1` rival per tick) and schedule the opening `360m` wave.
+    const staggered = computeStaggeredRivalEvalScheduleForWeek(closedState, openingWeekIndex);
+    for (const item of staggered) {
       pushEvent(
-        'command_batch',
-        asEventId(`ai-cmd-batch:${batch.id}:w${String(openingWeekIndex)}`),
-        weekEndMinute,
-        EVENT_PRIORITY.QUEUED_COMMAND_BATCHES,
-        { batch, frozenAtVersion },
+        'ai_planning',
+        asEventId(`ai-plan:w${String(openingWeekIndex)}:${item.airlineId}`),
+        item.evalMinute,
+        EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
+        { weekIndex: openingWeekIndex, airlineId: item.airlineId },
       );
     }
 
-    if (aiDecisionLogs !== undefined) {
-      closedState = {
-        ...closedState,
-        operationalMeta: {
-          ...(closedState.operationalMeta ?? {}),
-          lastAiDecisionLogs: aiDecisionLogs,
-        },
-      };
+    if (closedState.cohortGenerationWatermarkMinute <= weekEndMinute) {
+      pushEvent(
+        'demand_refresh',
+        asEventId(`demand:rt:${String(weekEndMinute)}`),
+        weekEndMinute,
+        EVENT_PRIORITY.DEMAND_AND_BOOKING,
+        { bookingEpochMinute: weekEndMinute, epochDurationMinutes: BOOKING_WAVE_MINUTES },
+      );
     }
-  }
+    pushEvent(
+      'accounting_close',
+      asEventId(`close:w${String(openingWeekIndex)}`),
+      asSimMinute(closeMinuteNum + MINUTES_PER_WEEK),
+      EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
+      { weekIndex: openingWeekIndex },
+    );
+  } else {
+    // Optional M3 AI planning hook at priority 30 right after weekly accounting close.
+    // Evaluates against the committed post-close snapshot and enqueues accepted AI batches
+    // for priority 40 revalidation at the same UTC week boundary.
+    if (aiPlanningHook && !humanBankrupt) {
+      const stopAiTimer = profiler?.startStage('aiPlanning');
+      const rawOutput = aiPlanningHook({
+        state: closedState,
+        catalog,
+        weekIndex: closingWeekIndex,
+        weekReport,
+      });
+      stopAiTimer?.();
+      const isHookOutput = (
+        val: readonly CommandBatch[] | AiPlanningHookOutput,
+      ): val is AiPlanningHookOutput => 'commandBatches' in val;
+      const aiBatches: readonly CommandBatch[] = isHookOutput(rawOutput)
+        ? rawOutput.commandBatches
+        : rawOutput;
+      const aiDecisionLogs = isHookOutput(rawOutput) ? rawOutput.decisionLogs : undefined;
 
-  // Schedule opening week's demand refresh (priority 60) and closing accounting_close (priority 30 next week).
-  pushEvent(
-    'demand_refresh',
-    asEventId(`demand:w${String(openingWeekIndex)}`),
-    weekEndMinute,
-    EVENT_PRIORITY.DEMAND_AND_BOOKING,
-    { bookingEpochMinute: weekEndMinute },
-  );
-  pushEvent(
-    'accounting_close',
-    asEventId(`close:w${String(openingWeekIndex)}`),
-    asSimMinute(closeMinuteNum + MINUTES_PER_WEEK),
-    EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
-    { weekIndex: openingWeekIndex },
-  );
+      for (const batch of aiBatches) {
+        const frozenAtVersion =
+          batch.commands[0]?.expectedVersion ?? closedState.currentVersion;
+        pushEvent(
+          'command_batch',
+          asEventId(`ai-cmd-batch:${batch.id}:w${String(openingWeekIndex)}`),
+          weekEndMinute,
+          EVENT_PRIORITY.QUEUED_COMMAND_BATCHES,
+          { batch, frozenAtVersion },
+        );
+      }
+
+      if (aiDecisionLogs !== undefined) {
+        closedState = {
+          ...closedState,
+          operationalMeta: {
+            ...(closedState.operationalMeta ?? {}),
+            lastAiDecisionLogs: aiDecisionLogs,
+          },
+        };
+      }
+    }
+
+    // Schedule opening week's demand refresh (priority 60) and closing accounting_close (priority 30 next week).
+    pushEvent(
+      'demand_refresh',
+      asEventId(`demand:w${String(openingWeekIndex)}`),
+      weekEndMinute,
+      EVENT_PRIORITY.DEMAND_AND_BOOKING,
+      { bookingEpochMinute: weekEndMinute },
+    );
+    pushEvent(
+      'accounting_close',
+      asEventId(`close:w${String(openingWeekIndex)}`),
+      asSimMinute(closeMinuteNum + MINUTES_PER_WEEK),
+      EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
+      { weekIndex: openingWeekIndex },
+    );
+  }
 
   return {
     state: closedState,
@@ -1577,6 +1725,17 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
   }
 
   let workingState = params.state;
+  const isRealtimeWorld = resolveWorldClockMode(workingState.settings) === 'realtime';
+  const realtimeCadence =
+    params.useRealtimeCadence ??
+    (isRealtimeWorld &&
+      (Number(workingState.cohortGenerationWatermarkMinute) % MINUTES_PER_WEEK !== 0 ||
+        workingState.eventQueue.some(
+          (e) =>
+            e.id.startsWith('demand:rt:') ||
+            e.id.startsWith('ai-plan:w') ||
+            e.kind === 'tail_transition',
+        )));
 
   // Guard: target cannot move backward behind current clock cursor.
   const targetPos: ClockPosition = { simMinute: targetMinute, phase: targetPhase };
@@ -1625,24 +1784,104 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     queuedEventIds.add(id);
   };
 
-  // Deterministic bootstrap of week-boundary events if not yet queued.
+  // Deterministic bootstrap of week-boundary / real-time wave events if not yet queued.
   const currentWeekIdx = Math.floor(Number(workingState.clock.simMinute) / MINUTES_PER_WEEK);
-  const currentEpochMinute = asSimMinute(currentWeekIdx * MINUTES_PER_WEEK);
-  const demandEventId = asEventId(`demand:w${String(currentWeekIdx)}`);
-  if (
-    workingState.cohortGenerationWatermarkMinute <= currentEpochMinute &&
-    compareClockPositions(
-      { simMinute: currentEpochMinute, phase: EVENT_PRIORITY.DEMAND_AND_BOOKING },
-      workingState.clock,
-    ) >= 0
-  ) {
+  if (realtimeCadence) {
+    // Ensure rolling 72h lookahead occurrences & departures exist for any schedules already active at bootstrap.
+    const activeAcIds = Object.keys(workingState.fleet)
+      .sort(compareCodepoint)
+      .map((id) => workingState.fleet[id]?.id)
+      .filter(
+        (id): id is AircraftId =>
+          id !== undefined && workingState.fleet[id]?.lifecycle !== 'sold',
+      );
+    if (activeAcIds.length > 0) {
+      const matBoot = materializeAndEnqueueRealtimeDepartures({
+        state: workingState,
+        aircraftIds: activeAcIds,
+        fromMinute: Number(workingState.clock.simMinute),
+        horizonMinutes: REALTIME_MATERIALIZATION_HORIZON_MINUTES,
+        catalog,
+        nextEventSequence: seqCounter,
+      });
+      workingState = {
+        ...workingState,
+        occurrences: matBoot.state.occurrences,
+      };
+      for (const depEv of matBoot.newDepartureEvents) {
+        if (
+          compareClockPositions(
+            { simMinute: depEv.simMinute, phase: depEv.priority },
+            workingState.clock,
+          ) >= 0
+        ) {
+          pushEvent(depEv.kind, depEv.id, depEv.simMinute, depEv.priority, depEv.payload);
+        }
+      }
+    }
+
+    const watermarkNum = Number(workingState.cohortGenerationWatermarkMinute);
+    const alignedSimWave =
+      Math.floor(Number(workingState.clock.simMinute) / BOOKING_WAVE_MINUTES) *
+      BOOKING_WAVE_MINUTES;
+    let bootWaveNum = Math.max(watermarkNum, alignedSimWave);
+    if (
+      compareClockPositions(
+        { simMinute: asSimMinute(bootWaveNum), phase: EVENT_PRIORITY.DEMAND_AND_BOOKING },
+        workingState.clock,
+      ) < 0
+    ) {
+      bootWaveNum += BOOKING_WAVE_MINUTES;
+    }
+    const bootWaveMin = asSimMinute(bootWaveNum);
     pushEvent(
       'demand_refresh',
-      demandEventId,
-      currentEpochMinute,
+      asEventId(`demand:rt:${String(bootWaveNum)}`),
+      bootWaveMin,
       EVENT_PRIORITY.DEMAND_AND_BOOKING,
-      { bookingEpochMinute: currentEpochMinute },
+      { bookingEpochMinute: bootWaveMin, epochDurationMinutes: BOOKING_WAVE_MINUTES },
     );
+
+    const staggered = computeStaggeredRivalEvalScheduleForWeek(workingState, currentWeekIdx);
+    for (const item of staggered) {
+      if (
+        compareClockPositions(
+          {
+            simMinute: item.evalMinute,
+            phase: EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
+          },
+          workingState.clock,
+        ) > 0 ||
+        (item.evalMinute === workingState.clock.simMinute &&
+          workingState.clock.phase < EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING)
+      ) {
+        pushEvent(
+          'ai_planning',
+          asEventId(`ai-plan:w${String(currentWeekIdx)}:${item.airlineId}`),
+          item.evalMinute,
+          EVENT_PRIORITY.ACCOUNTING_CLOSE_AND_AI_PLANNING,
+          { weekIndex: currentWeekIdx, airlineId: item.airlineId },
+        );
+      }
+    }
+  } else {
+    const currentEpochMinute = asSimMinute(currentWeekIdx * MINUTES_PER_WEEK);
+    const demandEventId = asEventId(`demand:w${String(currentWeekIdx)}`);
+    if (
+      workingState.cohortGenerationWatermarkMinute <= currentEpochMinute &&
+      compareClockPositions(
+        { simMinute: currentEpochMinute, phase: EVENT_PRIORITY.DEMAND_AND_BOOKING },
+        workingState.clock,
+      ) >= 0
+    ) {
+      pushEvent(
+        'demand_refresh',
+        demandEventId,
+        currentEpochMinute,
+        EVENT_PRIORITY.DEMAND_AND_BOOKING,
+        { bookingEpochMinute: currentEpochMinute },
+      );
+    }
   }
 
   const nextCloseMinute = asSimMinute((currentWeekIdx + 1) * MINUTES_PER_WEEK);
@@ -1689,6 +1928,10 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     return workingAccumulator;
   };
 
+  const workingRollingSettledLegs: RollingSettledLegRecord[] | undefined = isRealtimeWorld
+    ? [...(workingState.rollingSettledLegs ?? [])]
+    : undefined;
+
   const flushWorkingFlightState = (): void => {
     if (!flightStateDirty) {
       return;
@@ -1699,6 +1942,9 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
       fleet: { ...workingFleet },
       ...(workingAccumulator !== undefined
         ? { weekAccumulator: freezeMutableWeeklyAccumulator(workingAccumulator) }
+        : {}),
+      ...(workingRollingSettledLegs !== undefined && workingRollingSettledLegs.length > 0
+        ? { rollingSettledLegs: [...workingRollingSettledLegs] }
         : {}),
     };
     flightStateDirty = false;
@@ -1821,9 +2067,58 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           bookingsByOccurrence,
           workingSettledIds,
           workingSettledSet,
+          ...(workingRollingSettledLegs ? { workingRollingSettledLegs } : {}),
+          pushEvent,
         });
         flightStateDirty = true;
         ledgerEntries.push(...entries);
+        stopTimer?.();
+        break;
+      }
+
+      case 'tail_transition': {
+        const stopTimer = profiler?.startStage('lifecycleAndCommands');
+        flushWorkingFlightState();
+        const aircraftId = ev.payload.aircraftId as AircraftId | undefined;
+        if (!aircraftId) {
+          throw new RangeError(`tail_transition event "${ev.id}" missing aircraftId`);
+        }
+        const syncedState: WorldState = {
+          ...workingState,
+          bookings: workingBookings,
+          settledIds: workingSettledIds,
+          eventQueue: heap.toSortedArray(),
+          eventSequenceCounter: seqCounter,
+        };
+        const transRes = executePendingTailTransitionAtGround({
+          state: syncedState,
+          aircraftId,
+          atMinute: ev.simMinute,
+          catalog,
+          nextEventSequence: seqCounter,
+        });
+        workingState = transRes.state;
+        if (transRes.nextEventSequence > seqCounter) {
+          seqCounter = transRes.nextEventSequence;
+        }
+        reloadWorkingFlightState();
+        syncSettledFromState(workingState.settledIds);
+        if (workingState.bookings !== syncedState.bookings) {
+          workingBookings = { ...workingState.bookings };
+          bookingsByOccurrence.clear();
+          indexBookings(Object.values(workingBookings));
+        }
+        ledgerEntries.push(...transRes.ledgerEntries);
+
+        const rebuiltHeap = new EventMinHeap<QueuedSimulationEvent>(workingState.eventQueue);
+        while (!heap.isEmpty()) {
+          heap.pop();
+        }
+        queuedEventIds.clear();
+        for (const qEv of rebuiltHeap.toSortedArray()) {
+          heap.push(qEv);
+          queuedEventIds.add(qEv.id);
+        }
         stopTimer?.();
         break;
       }
@@ -1883,10 +2178,29 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           ...(pruneCompletedBookings !== undefined ? { pruneCompletedBookings } : {}),
           ...(captureServiceTraffic !== undefined ? { captureServiceTraffic } : {}),
           ...(captureLastWeekReplay !== undefined ? { captureLastWeekReplay } : {}),
+          realtimeCadence,
           ...(profiler ? { profiler } : {}),
           pushEvent,
         });
         workingState = res.state;
+        if (workingRollingSettledLegs) {
+          const cutoff = Number(ev.simMinute) - MINUTES_PER_WEEK;
+          let writeIdx = 0;
+          for (let i = 0; i < workingRollingSettledLegs.length; i += 1) {
+            const item = workingRollingSettledLegs[i];
+            if (item && Number(item.arrivalMinute) >= cutoff) {
+              workingRollingSettledLegs[writeIdx] = item;
+              writeIdx += 1;
+            }
+          }
+          workingRollingSettledLegs.length = writeIdx;
+          const restClosed = { ...workingState };
+          Reflect.deleteProperty(restClosed, 'rollingSettledLegs');
+          workingState =
+            workingRollingSettledLegs.length > 0
+              ? { ...restClosed, rollingSettledLegs: [...workingRollingSettledLegs] }
+              : restClosed;
+        }
         reloadWorkingFlightState();
         if (res.pruned) {
           workingBookings = { ...workingState.bookings };
@@ -1916,7 +2230,72 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
       }
 
       case 'ai_planning': {
-        // Standalone M3 AI planning event hook (no-op in M1 unless hook supplied).
+        if (aiPlanningHook && !workingState.pausedForBankruptcy) {
+          flushWorkingFlightState();
+          const stopAiTimer = profiler?.startStage('aiPlanning');
+          const rivalAirlineId =
+            typeof ev.payload.airlineId === 'string'
+              ? (ev.payload.airlineId as AirlineId)
+              : undefined;
+          const planWeekIdx =
+            typeof ev.payload.weekIndex === 'number'
+              ? ev.payload.weekIndex
+              : Math.floor(Number(ev.simMinute) / MINUTES_PER_WEEK);
+          const syncedState: WorldState = {
+            ...workingState,
+            bookings: workingBookings,
+            settledIds: workingSettledIds,
+            eventQueue: heap.toSortedArray(),
+          };
+          const fallbackReport =
+            weekReports[weekReports.length - 1] ??
+            buildWeekReport({
+              state: syncedState,
+              weekIndex: planWeekIdx,
+              weekStartMinute: asSimMinute(planWeekIdx * MINUTES_PER_WEEK),
+              weekEndMinute: ev.simMinute,
+              accumulator: getOrCreateWeekAccumulator(syncedState, planWeekIdx),
+              overheadByAirlineCents: {},
+              depreciationByAirlineCents: {},
+            });
+          const rawOutput = aiPlanningHook({
+            state: syncedState,
+            catalog,
+            weekIndex: planWeekIdx,
+            weekReport: fallbackReport,
+            ...(rivalAirlineId ? { targetAirlineIds: [rivalAirlineId] } : {}),
+          });
+          stopAiTimer?.();
+          const isHookOutput = (
+            val: readonly CommandBatch[] | AiPlanningHookOutput,
+          ): val is AiPlanningHookOutput => 'commandBatches' in val;
+          const aiBatches: readonly CommandBatch[] = isHookOutput(rawOutput)
+            ? rawOutput.commandBatches
+            : rawOutput;
+          const aiDecisionLogs = isHookOutput(rawOutput) ? rawOutput.decisionLogs : undefined;
+
+          for (const batch of aiBatches) {
+            const frozenAtVersion =
+              batch.commands[0]?.expectedVersion ?? syncedState.currentVersion;
+            pushEvent(
+              'command_batch',
+              asEventId(`ai-cmd-batch:${batch.id}:m${String(ev.simMinute)}`),
+              ev.simMinute,
+              EVENT_PRIORITY.QUEUED_COMMAND_BATCHES,
+              { batch, frozenAtVersion },
+            );
+          }
+
+          if (aiDecisionLogs !== undefined) {
+            workingState = {
+              ...workingState,
+              operationalMeta: {
+                ...(workingState.operationalMeta ?? {}),
+                lastAiDecisionLogs: aiDecisionLogs,
+              },
+            };
+          }
+        }
         break;
       }
 
@@ -2006,6 +2385,32 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           workingState = committedState;
           reloadWorkingFlightState();
           syncSettledFromState(workingState.settledIds);
+          if (workingState.bookings !== stateForBatch.bookings) {
+            workingBookings = { ...workingState.bookings };
+            bookingsByOccurrence.clear();
+            indexBookings(Object.values(workingBookings));
+          }
+          if (realtimeCadence) {
+            const activeAcIds = Object.keys(workingState.fleet)
+              .sort(compareCodepoint)
+              .map((id) => workingState.fleet[id]?.id)
+              .filter(
+                (id): id is AircraftId =>
+                  id !== undefined && workingState.fleet[id]?.lifecycle !== 'sold',
+              );
+            const matAfterBatch = materializeAndEnqueueRealtimeDepartures({
+              state: workingState,
+              aircraftIds: activeAcIds,
+              fromMinute: Number(ev.simMinute),
+              horizonMinutes: REALTIME_MATERIALIZATION_HORIZON_MINUTES,
+              catalog,
+              nextEventSequence: seqCounter,
+            });
+            workingState = matAfterBatch.state;
+            if (matAfterBatch.nextEventSequence > seqCounter) {
+              seqCounter = matAfterBatch.nextEventSequence;
+            }
+          }
           ledgerEntries.push(...batchRes.ledgerEntries);
 
           // Synchronize heap with any added/superseded events from applyCommandBatch.
@@ -2034,6 +2439,12 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
       case 'demand_refresh': {
         flushWorkingFlightState();
         const bookingEpochMinute = ev.simMinute;
+        const epochDurationMinutes =
+          typeof ev.payload.epochDurationMinutes === 'number'
+            ? ev.payload.epochDurationMinutes
+            : realtimeCadence
+              ? BOOKING_WAVE_MINUTES
+              : MINUTES_PER_WEEK;
         const allocRes = allocateBookingEpoch({
           state: {
             ...workingState,
@@ -2042,6 +2453,7 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           },
           catalog,
           bookingEpochMinute,
+          epochDurationMinutes,
           ...(nestedLogitParams ? { nestedLogitParams } : {}),
           ...(allowTransfers !== undefined ? { allowTransfers } : {}),
           ...(coalesceEpochManifests !== undefined ? { coalesceEpochManifests } : {}),
@@ -2058,29 +2470,47 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         indexBookings(allocRes.newBookings);
         bookingSummaries.push(allocRes.summary);
 
-        // Schedule departure events (priority 70) for all materialized occurrences departing in
-        // [bookingEpochMinute, bookingEpochMinute + MINUTES_PER_WEEK) (including empty flights!).
-        const weekEndExclusive = Number(bookingEpochMinute) + MINUTES_PER_WEEK;
-        const weekOccurrences = Object.values(workingState.occurrences)
-          .filter(
-            (occ) =>
-              occ.departureMinute >= bookingEpochMinute &&
-              occ.departureMinute < weekEndExclusive &&
-              !workingSettledSet.has(`leg-settle:${occ.id}`),
-          )
+        const departureHorizonEnd =
+          Number(bookingEpochMinute) +
+          (epochDurationMinutes < MINUTES_PER_WEEK
+            ? REALTIME_MATERIALIZATION_HORIZON_MINUTES
+            : MINUTES_PER_WEEK);
+        const horizonOccurrences = Object.values(workingState.occurrences)
+          .filter((occ) => {
+            if (
+              occ.departureMinute < bookingEpochMinute ||
+              occ.departureMinute >= departureHorizonEnd ||
+              workingSettledSet.has(`leg-settle:${occ.id}`)
+            ) {
+              return false;
+            }
+            const ac = workingState.fleet[occ.aircraftId];
+            return ac?.inFlightOccurrenceId !== occ.id;
+          })
           .sort((a, b) =>
             a.departureMinute !== b.departureMinute
               ? a.departureMinute - b.departureMinute
               : compareCodepoint(a.id, b.id),
           );
 
-        for (const occ of weekOccurrences) {
+        for (const occ of horizonOccurrences) {
           pushEvent(
             'departure',
             asEventId(`dep:${occ.id}`),
             occ.departureMinute,
             EVENT_PRIORITY.DEPARTURES,
             { occurrenceId: occ.id },
+          );
+        }
+
+        if (realtimeCadence && epochDurationMinutes === BOOKING_WAVE_MINUTES) {
+          const nextWaveMin = asSimMinute(Number(bookingEpochMinute) + BOOKING_WAVE_MINUTES);
+          pushEvent(
+            'demand_refresh',
+            asEventId(`demand:rt:${String(nextWaveMin)}`),
+            nextWaveMin,
+            EVENT_PRIORITY.DEMAND_AND_BOOKING,
+            { bookingEpochMinute: nextWaveMin, epochDurationMinutes: BOOKING_WAVE_MINUTES },
           );
         }
         break;
@@ -2123,13 +2553,25 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         }
       : workingState.clock;
 
+  let prunedRollingLegs: readonly RollingSettledLegRecord[] | undefined;
+  if (workingRollingSettledLegs !== undefined) {
+    const cutoff = Number(finalClock.simMinute) - MINUTES_PER_WEEK;
+    const filtered = workingRollingSettledLegs.filter((rec) => Number(rec.arrivalMinute) >= cutoff);
+    if (filtered.length > 0) {
+      prunedRollingLegs = filtered;
+    }
+  }
+  const workingWithoutRolling = { ...workingState };
+  Reflect.deleteProperty(workingWithoutRolling, 'rollingSettledLegs');
+
   const finalState: WorldState = {
-    ...workingState,
+    ...workingWithoutRolling,
     bookings: { ...workingBookings },
     settledIds: [...workingSettledIds],
     clock: finalClock,
     eventSequenceCounter: seqCounter,
     eventQueue: heap.toSortedArray(),
+    ...(prunedRollingLegs !== undefined ? { rollingSettledLegs: prunedRollingLegs } : {}),
   };
 
   return {
@@ -2208,5 +2650,100 @@ export function advanceWeek(params: AdvanceWeekParams): AdvanceWeekResult {
   return {
     ...res,
     weekReport: lastReport,
+  };
+}
+
+export interface AdvanceRealtimeTicksParams {
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+  /** Number of 5-minute operational ticks (`TICK_MINUTES = 5`) to advance (`>= 1`). */
+  readonly tickCount?: number;
+  readonly commandBatches?: readonly CommandBatch[];
+  readonly economicConfig?: Partial<SimulationEconomicConfig>;
+  readonly nestedLogitParams?: NestedLogitParams;
+  readonly aiPlanningHook?: AiPlanningHook;
+  readonly allowTransfers?: boolean;
+  readonly pruneCompletedBookings?: boolean;
+  readonly coalesceEpochManifests?: boolean;
+  readonly parallelExecutor?: ParallelEpochExecutor;
+  readonly useItineraryPoolCache?: boolean;
+  readonly minOdWeeklyDemandThreshold?: number;
+  readonly captureServiceTraffic?: boolean;
+  readonly captureLastWeekReplay?: boolean;
+  readonly profiler?: SimulationProfiler;
+}
+
+export interface AdvanceRealtimeTicksResult extends AdvanceToResult {
+  readonly ticksAdvanced: number;
+  readonly targetSimMinute: SimMinute;
+}
+
+/**
+ * Advances a `clockMode: 'realtime'` world across `1..N` deterministic 5-minute operational ticks
+ * (`ADR 0015 §2`), executing `360m` (`6h`, 28/week) 4-cabin Nested Logit booking waves, per-leg
+ * departure/arrival settlements, post-landing `PendingTailTransition` activations, staggered AI
+ * rival planning evaluations, and `10,080m` weekly accounting closes.
+ */
+export function advanceRealtimeTicks(
+  params: AdvanceRealtimeTicksParams,
+): AdvanceRealtimeTicksResult {
+  const { state, catalog } = params;
+  if (resolveWorldClockMode(state.settings) !== 'realtime') {
+    throw new RangeError(
+      `advanceRealtimeTicks requires a world with clockMode === 'realtime', received '${resolveWorldClockMode(state.settings)}'`,
+    );
+  }
+  const tickCount = params.tickCount ?? 1;
+  if (!Number.isSafeInteger(tickCount) || tickCount < 1) {
+    throw new RangeError(
+      `tickCount must be a positive safe integer (>= 1), received ${String(tickCount)}`,
+    );
+  }
+
+  const curMin = Number(state.clock.simMinute);
+  const alignedBase =
+    curMin % TICK_MINUTES === 0 ? curMin : Math.floor(curMin / TICK_MINUTES) * TICK_MINUTES;
+  const targetSimMinute = asSimMinute(alignedBase + tickCount * TICK_MINUTES);
+
+  const res = advanceTo({
+    state,
+    catalog,
+    targetMinute: targetSimMinute,
+    targetPhase: EVENT_PRIORITY.DEPARTURES,
+    useRealtimeCadence: true,
+    ...(params.commandBatches ? { commandBatches: params.commandBatches } : {}),
+    ...(params.economicConfig ? { economicConfig: params.economicConfig } : {}),
+    ...(params.nestedLogitParams ? { nestedLogitParams: params.nestedLogitParams } : {}),
+    ...(params.aiPlanningHook ? { aiPlanningHook: params.aiPlanningHook } : {}),
+    ...(params.allowTransfers !== undefined ? { allowTransfers: params.allowTransfers } : {}),
+    ...(params.pruneCompletedBookings !== undefined
+      ? { pruneCompletedBookings: params.pruneCompletedBookings }
+      : {}),
+    ...(params.coalesceEpochManifests !== undefined
+      ? { coalesceEpochManifests: params.coalesceEpochManifests }
+      : {}),
+    ...(params.parallelExecutor ? { parallelExecutor: params.parallelExecutor } : {}),
+    ...(params.useItineraryPoolCache !== undefined
+      ? { useItineraryPoolCache: params.useItineraryPoolCache }
+      : {}),
+    ...(params.minOdWeeklyDemandThreshold !== undefined
+      ? { minOdWeeklyDemandThreshold: params.minOdWeeklyDemandThreshold }
+      : {}),
+    ...(params.captureServiceTraffic !== undefined
+      ? { captureServiceTraffic: params.captureServiceTraffic }
+      : {}),
+    ...(params.captureLastWeekReplay !== undefined
+      ? { captureLastWeekReplay: params.captureLastWeekReplay }
+      : {}),
+    ...(params.profiler ? { profiler: params.profiler } : {}),
+  });
+
+  const actualAdvancedMinutes = Math.max(0, Number(res.state.clock.simMinute) - curMin);
+  const ticksAdvanced = Math.floor(actualAdvancedMinutes / TICK_MINUTES);
+
+  return {
+    ...res,
+    ticksAdvanced,
+    targetSimMinute,
   };
 }

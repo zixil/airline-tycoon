@@ -2,6 +2,7 @@ import {
   AircraftCabinConfigSchema,
   CABIN_CLASS4_ORDER,
   FlightLineTemplateSchema,
+  PendingTailTransitionSchema,
   RngStateSnapshotSchema,
   ScheduleRevisionSchema,
   WorldStatusSchema,
@@ -27,6 +28,7 @@ import {
   type CabinClass4,
   type CabinFaresBigIntCents,
   type Difficulty,
+  type PendingTailTransition,
   type SimMinute,
   type WorldClockMode,
 } from '@airline-tycoon/shared';
@@ -52,6 +54,7 @@ import type {
   PassengerSegment,
   QueuedEventKind,
   QueuedSimulationEvent,
+  RollingSettledLegRecord,
   ScheduledLegState,
   ServiceLifecycle,
   SimulationClockCursor,
@@ -277,6 +280,7 @@ const VALID_EVENT_KINDS = new Set<QueuedEventKind>([
   'revision_activation',
   'service_discontinuation',
   'aircraft_retirement',
+  'tail_transition',
 ]);
 
 function parseEventKind(val: unknown, label: string): QueuedEventKind {
@@ -573,6 +577,31 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       obj.rebasedAtMinute === undefined
         ? undefined
         : asSimMin(obj.rebasedAtMinute, `fleet.${key}.rebasedAtMinute`);
+    let pendingTransition: PendingTailTransition | undefined;
+    if (obj.pendingTransition !== undefined) {
+      const parsedPt = PendingTailTransitionSchema.parse(obj.pendingTransition);
+      if (parsedPt.action.kind === 'set_schedule') {
+        pendingTransition = {
+          ...parsedPt,
+          action: {
+            ...parsedPt.action,
+            rotations: parsedPt.action.rotations.map((rot) => ({
+              ...rot,
+              legs: rot.legs.map((leg) => ({
+                legId: leg.legId,
+                serviceId: leg.serviceId,
+                dwellAfterArrivalMinutes: leg.dwellAfterArrivalMinutes,
+                ...(leg.extraFlightMinutes !== undefined && leg.extraFlightMinutes > 0
+                  ? { extraFlightMinutes: leg.extraFlightMinutes }
+                  : {}),
+              })),
+            })),
+          },
+        };
+      } else {
+        pendingTransition = parsedPt;
+      }
+    }
 
     fleet[key] = {
       id,
@@ -610,6 +639,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       ...(ageWeeks !== undefined ? { ageWeeks } : {}),
       ...(cabinConfig !== undefined ? { cabinConfig } : {}),
       ...(rebasedAtMinute !== undefined ? { rebasedAtMinute } : {}),
+      ...(pendingTransition !== undefined ? { pendingTransition } : {}),
     };
   }
 
@@ -769,6 +799,11 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         return byCabin !== undefined ? { reservedSeatsByCabin: byCabin } : {};
       })(),
       frozen: asBool(obj.frozen, `occurrences.${key}.frozen`),
+      ...(obj.isFerry !== undefined
+        ? asBool(obj.isFerry, `occurrences.${key}.isFerry`)
+          ? { isFerry: true }
+          : {}
+        : {}),
     };
   }
 
@@ -928,6 +963,73 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     };
   }
 
+  let rollingSettledLegs: RollingSettledLegRecord[] | undefined;
+  if (root.rollingSettledLegs !== undefined) {
+    if (!Array.isArray(root.rollingSettledLegs)) {
+      throw new TypeError('WorldState.rollingSettledLegs must be an array');
+    }
+    rollingSettledLegs = root.rollingSettledLegs.map((item, idx) => {
+      const obj = asObj(item, `WorldState.rollingSettledLegs[${String(idx)}]`);
+      const isFerry =
+        obj.isFerry === undefined
+          ? undefined
+          : asBool(obj.isFerry, `WorldState.rollingSettledLegs[${String(idx)}].isFerry`);
+      return {
+        occurrenceId: asOccurrenceId(
+          asNonEmptyStr(
+            obj.occurrenceId,
+            `WorldState.rollingSettledLegs[${String(idx)}].occurrenceId`,
+          ),
+        ),
+        serviceId: asServiceId(
+          asNonEmptyStr(obj.serviceId, `WorldState.rollingSettledLegs[${String(idx)}].serviceId`),
+        ),
+        airlineId: asAirlineId(
+          asNonEmptyStr(obj.airlineId, `WorldState.rollingSettledLegs[${String(idx)}].airlineId`),
+        ),
+        originId: asAirportId(
+          asNonEmptyStr(obj.originId, `WorldState.rollingSettledLegs[${String(idx)}].originId`),
+        ),
+        destinationId: asAirportId(
+          asNonEmptyStr(
+            obj.destinationId,
+            `WorldState.rollingSettledLegs[${String(idx)}].destinationId`,
+          ),
+        ),
+        departureMinute: asSimMin(
+          obj.departureMinute,
+          `WorldState.rollingSettledLegs[${String(idx)}].departureMinute`,
+        ),
+        arrivalMinute: asSimMin(
+          obj.arrivalMinute,
+          `WorldState.rollingSettledLegs[${String(idx)}].arrivalMinute`,
+        ),
+        offeredSeats: asSafeInt(
+          obj.offeredSeats,
+          `WorldState.rollingSettledLegs[${String(idx)}].offeredSeats`,
+          0,
+        ),
+        boardedPassengers: asSafeInt(
+          obj.boardedPassengers,
+          `WorldState.rollingSettledLegs[${String(idx)}].boardedPassengers`,
+          0,
+        ),
+        legRevenueCents: asDecimalBigInt(
+          obj.legRevenueCents,
+          `WorldState.rollingSettledLegs[${String(idx)}].legRevenueCents`,
+        ),
+        legOperatingCostCents: asDecimalBigInt(
+          obj.legOperatingCostCents,
+          `WorldState.rollingSettledLegs[${String(idx)}].legOperatingCostCents`,
+        ),
+        ...(isFerry === true ? { isFerry: true } : {}),
+      };
+    });
+    if (rollingSettledLegs.length === 0) {
+      rollingSettledLegs = undefined;
+    }
+  }
+
   const pausedForBankruptcy =
     root.pausedForBankruptcy === undefined
       ? undefined
@@ -964,6 +1066,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     settledIds,
     ...(eventSequenceCounter !== undefined ? { eventSequenceCounter } : {}),
     ...(weekAccumulator !== undefined ? { weekAccumulator } : {}),
+    ...(rollingSettledLegs !== undefined ? { rollingSettledLegs } : {}),
     ...(pausedForBankruptcy !== undefined ? { pausedForBankruptcy } : {}),
   };
 }

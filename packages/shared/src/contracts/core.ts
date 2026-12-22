@@ -50,6 +50,32 @@ export const WORLD_CLOCK_MODES = ['realtime', 'weekly'] as const;
 export const WorldClockModeSchema = z.enum(WORLD_CLOCK_MODES);
 export type WorldClockMode = z.infer<typeof WorldClockModeSchema>;
 
+export const REALTIME_SPEED_MULTIPLIERS = [1, 4, 16, 32] as const;
+export const RealtimeSpeedMultiplierSchema = z.union([
+  z.literal(1),
+  z.literal(4),
+  z.literal(16),
+  z.literal(32),
+]);
+export type RealtimeSpeedMultiplier = z.infer<typeof RealtimeSpeedMultiplierSchema>;
+
+export const TAIL_OPERATIONAL_STATES = [
+  'idle_at_base',
+  'turnaround_at_base',
+  'turnaround_outstation',
+  'in_flight',
+] as const;
+export const TailOperationalStateSchema = z.enum(TAIL_OPERATIONAL_STATES);
+export type TailOperationalState = z.infer<typeof TailOperationalStateSchema>;
+
+export const PENDING_TAIL_TRANSITION_TRIGGERS = [
+  'next_touchdown',
+  'base_touchdown',
+  'ferry_after_touchdown',
+] as const;
+export const PendingTailTransitionTriggerSchema = z.enum(PENDING_TAIL_TRANSITION_TRIGGERS);
+export type PendingTailTransitionTrigger = z.infer<typeof PendingTailTransitionTriggerSchema>;
+
 /**
  * Resolves the authoritative clock mode for a world or settings record (`ADR 0015 §1.2`).
  * Legacy worlds, historical saves, and headless fixtures omitting `clockMode` default to `'weekly'`,

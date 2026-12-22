@@ -67,9 +67,11 @@ export interface CreateWorldAiPlanningHookOptions {
 export function createWorldAiPlanningHook(
   options: CreateWorldAiPlanningHookOptions = {},
 ): AiPlanningHook {
-  return ({ state, catalog, weekReport }): AiPlanningHookOutput => {
+  return ({ state, catalog, weekReport, targetAirlineIds }): AiPlanningHookOutput => {
+    const targetSet =
+      targetAirlineIds && targetAirlineIds.length > 0 ? new Set<AirlineId>(targetAirlineIds) : null;
     const aiAirlines = Object.values(state.airlines)
-      .filter((a) => !a.isHuman && a.status !== 'bankrupt')
+      .filter((a) => !a.isHuman && a.status !== 'bankrupt' && (!targetSet || targetSet.has(a.id)))
       .sort((a, b) => compareCodepoint(a.id, b.id));
 
     if (aiAirlines.length === 0) {

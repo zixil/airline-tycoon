@@ -98,7 +98,9 @@
     "cmdOfferPartnership": "向 {{airlineId}} 发起双边合作邀请",
     "cmdAcceptPartnership": "接受双边合作邀请 {{offerId}}",
     "cmdEndPartnership": "终止双边合作 {{partnershipId}}",
-    "cmdSetPartnerLimit": "将世界双边合作上限设为 {{limit}}"
+    "cmdSetPartnerLimit": "将世界双边合作上限设为 {{limit}}",
+    "cmdCancelPendingTailTransition": "取消飞机 {{aircraftId}} 的待执行落地变更",
+    "cmdRecallAircraftToBase": "召回飞机 {{aircraftId}} 调机返回运营基地"
   },
   "recovery": {
     "bannerTitle": "已从备份恢复战役数据",

@@ -98,7 +98,9 @@
     "cmdOfferPartnership": "Offer bilateral partnership to {{airlineId}}",
     "cmdAcceptPartnership": "Accept partnership offer {{offerId}}",
     "cmdEndPartnership": "End partnership {{partnershipId}}",
-    "cmdSetPartnerLimit": "Set world bilateral partner limit to {{limit}}"
+    "cmdSetPartnerLimit": "Set world bilateral partner limit to {{limit}}",
+    "cmdCancelPendingTailTransition": "Cancel pending transition for {{aircraftId}}",
+    "cmdRecallAircraftToBase": "Recall {{aircraftId}} to operating base"
   },
   "recovery": {
     "bannerTitle": "Campaign Backup Restored",

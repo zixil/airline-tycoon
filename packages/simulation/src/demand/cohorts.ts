@@ -38,17 +38,27 @@ export interface DemandCohort {
   readonly potentialTravelers: bigint;
 }
 
+/** Real-time 6-hour booking wave cadence (`360m`, `28` waves per `10,080m` week, `ADR 0015 §2.3`). */
+export const BOOKING_WAVE_MINUTES = 360;
+export const WAVES_PER_WEEK = 28;
+
 /**
- * Authoritative booking epoch mapping (GAME_DESIGN.md §5 & ARCHITECTURE.md §8):
- * bookingEpoch = max(initialEpoch, floorDiv(utcAnchor - maxDisplacement, 10080) * 10080).
+ * Authoritative booking epoch mapping (GAME_DESIGN.md §5, ARCHITECTURE.md §8, ADR 0015 §2.3):
+ * bookingEpoch = max(initialEpoch, floorDiv(utcAnchor - maxDisplacement, epochDurationMinutes) * epochDurationMinutes).
  */
 export function computeCohortBookingEpoch(
   utcAnchorMinute: number,
   maxDisplacementMinutes: number,
   initialEpochMinute = 0,
+  epochDurationMinutes: number = MINUTES_PER_WEEK,
 ): SimMinute {
+  if (!Number.isSafeInteger(epochDurationMinutes) || epochDurationMinutes <= 0) {
+    throw new RangeError(
+      `epochDurationMinutes must be a positive safe integer, received ${String(epochDurationMinutes)}`,
+    );
+  }
   const earliestRaw = utcAnchorMinute - maxDisplacementMinutes;
-  const epochRaw = floorDiv(earliestRaw, MINUTES_PER_WEEK) * MINUTES_PER_WEEK;
+  const epochRaw = floorDiv(earliestRaw, epochDurationMinutes) * epochDurationMinutes;
   return asSimMinute(Math.max(initialEpochMinute, epochRaw));
 }
 
@@ -219,10 +229,11 @@ function formatSlotCanonicalSuffix(slot: MatchedEpochSlot): string {
 function createEpochPlanLookup(
   bookingEpochMinute: SimMinute,
   initialEpoch: SimMinute,
+  epochDurationMinutes: number = MINUTES_PER_WEEK,
 ): (originOffset: number, segment: PassengerSegment) => OffsetSegmentEpochPlan {
   const bookingWeek = floorDiv(bookingEpochMinute, MINUTES_PER_WEEK);
   const minLocalWeek = bookingWeek - 1;
-  const maxLocalWeek = bookingWeek + 1;
+  const maxLocalWeek = epochDurationMinutes < MINUTES_PER_WEEK ? bookingWeek + 2 : bookingWeek + 1;
   const planByOffsetAndSegment = new Map<string, OffsetSegmentEpochPlan>();
 
   return (originOffset: number, segment: PassengerSegment): OffsetSegmentEpochPlan => {
@@ -250,7 +261,12 @@ function createEpochPlanLookup(
             continue;
           }
 
-          const assignedEpoch = computeCohortBookingEpoch(utcAnchorNum, maxDisp, initialEpoch);
+          const assignedEpoch = computeCohortBookingEpoch(
+            utcAnchorNum,
+            maxDisp,
+            initialEpoch,
+            epochDurationMinutes,
+          );
           if (assignedEpoch !== bookingEpochMinute) {
             continue;
           }
@@ -454,6 +470,7 @@ export function generatePackedCohortsForBookingEpoch(params: {
   readonly rulesVersion?: string;
   readonly onlyOdKeys?: ReadonlySet<string>;
   readonly minOdWeeklyDemandThreshold?: number;
+  readonly epochDurationMinutes?: number;
   readonly useSharedMemory?: boolean;
   readonly reuseArena?: boolean;
 }): PackedEpochCohorts {
@@ -468,10 +485,20 @@ export function generatePackedCohortsForBookingEpoch(params: {
   const initialEpoch = params.initialEpochMinute ?? asSimMinute(0);
   const rulesVersion = params.rulesVersion ?? RULES_VERSION;
   const minThresholdBig = BigInt(Math.max(0, Math.trunc(params.minOdWeeklyDemandThreshold ?? 0)));
+  const epochDurationMinutes = params.epochDurationMinutes ?? MINUTES_PER_WEEK;
 
-  if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
+  if (
+    !Number.isSafeInteger(epochDurationMinutes) ||
+    epochDurationMinutes <= 0 ||
+    MINUTES_PER_WEEK % epochDurationMinutes !== 0
+  ) {
     throw new RangeError(
-      `bookingEpochMinute (${String(bookingEpochMinute)}) must be aligned to a UTC week boundary (${String(MINUTES_PER_WEEK)})`,
+      `epochDurationMinutes (${String(epochDurationMinutes)}) must be a positive divisor of ${String(MINUTES_PER_WEEK)}`,
+    );
+  }
+  if (bookingEpochMinute % epochDurationMinutes !== 0) {
+    throw new RangeError(
+      `bookingEpochMinute (${String(bookingEpochMinute)}) must be aligned to epochDurationMinutes (${String(epochDurationMinutes)})`,
     );
   }
   if (bookingEpochMinute < cohortGenerationWatermarkMinute) {
@@ -483,7 +510,11 @@ export function generatePackedCohortsForBookingEpoch(params: {
   const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
   const A = catalog.airportCount;
   const sortedAirports = catalog.sortedAirports;
-  const getEpochPlan = createEpochPlanLookup(bookingEpochMinute, initialEpoch);
+  const getEpochPlan = createEpochPlanLookup(
+    bookingEpochMinute,
+    initialEpoch,
+    epochDurationMinutes,
+  );
   const rankByAirportIdx = staticDemand.colonRankByAirportIdx;
   const airportIdxByRank = staticDemand.colonAirportIdxByRank;
 
@@ -709,7 +740,11 @@ export function generatePackedCohortsForBookingEpoch(params: {
 
   const totalPotentialDemand = onlyOdKeys
     ? scopedTotalPotential
-    : staticDemand.computeEpochTotalPotentialDemand(bookingEpochMinute, initialEpoch);
+    : staticDemand.computeEpochTotalPotentialDemand(
+        bookingEpochMinute,
+        initialEpoch,
+        epochDurationMinutes,
+      );
   const unreachableDemand = onlyOdKeys
     ? scopedUnreachable
     : totalPotentialDemand - reachablePotentialDemand;
@@ -722,7 +757,7 @@ export function generatePackedCohortsForBookingEpoch(params: {
 
   return {
     bookingEpochMinute,
-    nextWatermarkMinute: asSimMinute(bookingEpochMinute + MINUTES_PER_WEEK),
+    nextWatermarkMinute: asSimMinute(Number(bookingEpochMinute) + epochDurationMinutes),
     count,
     originIndices: originIndices.subarray(0, count),
     destIndices: destIndices.subarray(0, count),
@@ -759,6 +794,8 @@ export function generateCohortsForBookingEpoch(params: {
   readonly onlyOdKeys?: ReadonlySet<string>;
   /** Optional sparse weekly OD demand threshold (default `0` = 100% lossless). */
   readonly minOdWeeklyDemandThreshold?: number;
+  /** Booking epoch duration in UTC minutes (`10_080` weekly default, `360` for real-time 6h waves). */
+  readonly epochDurationMinutes?: number;
 }): EpochCohortGenerationResult {
   const {
     catalog,
@@ -771,10 +808,20 @@ export function generateCohortsForBookingEpoch(params: {
   const initialEpoch = params.initialEpochMinute ?? asSimMinute(0);
   const rulesVersion = params.rulesVersion ?? RULES_VERSION;
   const minThresholdBig = BigInt(Math.max(0, Math.trunc(params.minOdWeeklyDemandThreshold ?? 0)));
+  const epochDurationMinutes = params.epochDurationMinutes ?? MINUTES_PER_WEEK;
 
-  if (bookingEpochMinute % MINUTES_PER_WEEK !== 0) {
+  if (
+    !Number.isSafeInteger(epochDurationMinutes) ||
+    epochDurationMinutes <= 0 ||
+    MINUTES_PER_WEEK % epochDurationMinutes !== 0
+  ) {
     throw new RangeError(
-      `bookingEpochMinute (${String(bookingEpochMinute)}) must be aligned to a UTC week boundary (${String(MINUTES_PER_WEEK)})`,
+      `epochDurationMinutes (${String(epochDurationMinutes)}) must be a positive divisor of ${String(MINUTES_PER_WEEK)}`,
+    );
+  }
+  if (bookingEpochMinute % epochDurationMinutes !== 0) {
+    throw new RangeError(
+      `bookingEpochMinute (${String(bookingEpochMinute)}) must be aligned to epochDurationMinutes (${String(epochDurationMinutes)})`,
     );
   }
   if (bookingEpochMinute < cohortGenerationWatermarkMinute) {
@@ -786,7 +833,11 @@ export function generateCohortsForBookingEpoch(params: {
   const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
   const A = catalog.airportCount;
   const sortedAirports = catalog.sortedAirports;
-  const getEpochPlan = createEpochPlanLookup(bookingEpochMinute, initialEpoch);
+  const getEpochPlan = createEpochPlanLookup(
+    bookingEpochMinute,
+    initialEpoch,
+    epochDurationMinutes,
+  );
 
   const cohorts: DemandCohort[] = [];
   let reachablePotentialDemand = 0n;
@@ -864,7 +915,7 @@ export function generateCohortsForBookingEpoch(params: {
 
     return {
       bookingEpochMinute,
-      nextWatermarkMinute: asSimMinute(bookingEpochMinute + MINUTES_PER_WEEK),
+      nextWatermarkMinute: asSimMinute(Number(bookingEpochMinute) + epochDurationMinutes),
       cohorts,
       totalPotentialDemand: scopedTotalPotential,
       reachablePotentialDemand,
@@ -970,6 +1021,7 @@ export function generateCohortsForBookingEpoch(params: {
   const totalPotentialDemand = staticDemand.computeEpochTotalPotentialDemand(
     bookingEpochMinute,
     initialEpoch,
+    epochDurationMinutes,
   );
   const unreachableDemand = totalPotentialDemand - reachablePotentialDemand;
   if (unreachableDemand < 0n) {
@@ -980,7 +1032,7 @@ export function generateCohortsForBookingEpoch(params: {
 
   return {
     bookingEpochMinute,
-    nextWatermarkMinute: asSimMinute(bookingEpochMinute + MINUTES_PER_WEEK),
+    nextWatermarkMinute: asSimMinute(Number(bookingEpochMinute) + epochDurationMinutes),
     cohorts,
     totalPotentialDemand,
     reachablePotentialDemand,
@@ -997,18 +1049,29 @@ export function generateCohortsForBookingEpochReference(params: {
   readonly cohortGenerationWatermarkMinute: SimMinute;
   readonly reachableOdPairKeys: ReadonlySet<string>;
   readonly initialEpochMinute?: SimMinute;
+  readonly epochDurationMinutes?: number;
 }): EpochCohortGenerationResult {
   const { catalog, bookingEpochMinute, cohortGenerationWatermarkMinute, reachableOdPairKeys } =
     params;
   const initialEpoch = params.initialEpochMinute ?? asSimMinute(0);
-  if (bookingEpochMinute % MINUTES_PER_WEEK !== 0 || bookingEpochMinute < cohortGenerationWatermarkMinute) {
+  const epochDurationMinutes = params.epochDurationMinutes ?? MINUTES_PER_WEEK;
+  if (
+    epochDurationMinutes <= 0 ||
+    MINUTES_PER_WEEK % epochDurationMinutes !== 0 ||
+    bookingEpochMinute % epochDurationMinutes !== 0 ||
+    bookingEpochMinute < cohortGenerationWatermarkMinute
+  ) {
     throw new RangeError('Invalid bookingEpochMinute');
   }
 
   const staticDemand = getStaticCatalogOdDemandTable(catalog);
   const A = catalog.airportCount;
   const sortedAirports = catalog.sortedAirports;
-  const getEpochPlan = createEpochPlanLookup(bookingEpochMinute, initialEpoch);
+  const getEpochPlan = createEpochPlanLookup(
+    bookingEpochMinute,
+    initialEpoch,
+    epochDurationMinutes,
+  );
 
   const cohorts: DemandCohort[] = [];
   let totalPotentialDemand = 0n;
@@ -1072,7 +1135,7 @@ export function generateCohortsForBookingEpochReference(params: {
 
   return {
     bookingEpochMinute,
-    nextWatermarkMinute: asSimMinute(bookingEpochMinute + MINUTES_PER_WEEK),
+    nextWatermarkMinute: asSimMinute(Number(bookingEpochMinute) + epochDurationMinutes),
     cohorts,
     totalPotentialDemand,
     reachablePotentialDemand,

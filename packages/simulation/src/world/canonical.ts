@@ -4,17 +4,21 @@ import {
   normalizeCabinFaresBigInt,
   normalizeCabinFaresNumber,
   type CabinClass4,
+  type PendingTailTransition,
+  type RotationTemplate,
   type ScheduleRevision,
 } from '@airline-tycoon/shared';
 import { canonicalJsonStringify, sha256Hex } from '../hash/index.js';
 import {
   getAirlineOperatingBaseIds,
   type AircraftScheduleState,
+  type AircraftState,
   type AirlineState,
   type BookingManifestState,
   type CommercialServiceState,
   type FlightLineState,
   type QueuedSimulationEvent,
+  type RollingSettledLegRecord,
   type ScheduledLegState,
   type ThroughServiceState,
   type WeeklyAirlineMetricsBucket,
@@ -38,8 +42,8 @@ function sortRecordByKey<T>(
   return sorted;
 }
 
-function canonicalizeRevision(revision: ScheduleRevision): ScheduleRevision {
-  const sortedRotations = [...revision.rotations]
+function canonicalizeRotations(rotations: readonly RotationTemplate[]): RotationTemplate[] {
+  return [...rotations]
     .sort((a, b) => compareCodepoint(a.rotationId, b.rotationId))
     .map((rot) => ({
       ...rot,
@@ -52,10 +56,74 @@ function canonicalizeRevision(revision: ScheduleRevision): ScheduleRevision {
           : {}),
       })),
     }));
+}
+
+function canonicalizeRevision(revision: ScheduleRevision): ScheduleRevision {
   return {
     revisionId: revision.revisionId,
     effectiveFromMinute: revision.effectiveFromMinute,
-    rotations: sortedRotations,
+    rotations: canonicalizeRotations(revision.rotations),
+  };
+}
+
+function canonicalizePendingTransition(pt: PendingTailTransition): Record<string, unknown> {
+  let action: Record<string, unknown>;
+  if (pt.action.kind === 'set_schedule') {
+    action = {
+      kind: 'set_schedule',
+      ...(pt.action.flightLineId !== undefined ? { flightLineId: pt.action.flightLineId } : {}),
+      rotations: canonicalizeRotations(pt.action.rotations),
+    };
+  } else if (pt.action.kind === 'unassign_and_followup') {
+    action = {
+      kind: 'unassign_and_followup',
+      ...(pt.action.cabinConfig !== undefined ? { cabinConfig: pt.action.cabinConfig } : {}),
+      ...(pt.action.rebaseToAirportId !== undefined
+        ? { rebaseToAirportId: pt.action.rebaseToAirportId }
+        : {}),
+      ...(pt.action.sellAircraft === true ? { sellAircraft: true } : {}),
+    };
+  } else {
+    const f = pt.action.followup;
+    const activeFollowup =
+      f !== undefined &&
+      (f.cabinConfig !== undefined || f.rebaseToAirportId !== undefined || f.sellAircraft === true)
+        ? f
+        : undefined;
+    action = {
+      kind: 'ferry_recall_to_base',
+      ...(pt.action.ferryHopAirportIds !== undefined && pt.action.ferryHopAirportIds.length > 0
+        ? { ferryHopAirportIds: [...pt.action.ferryHopAirportIds] }
+        : {}),
+      ...(activeFollowup !== undefined
+        ? {
+            followup: {
+              ...(activeFollowup.cabinConfig !== undefined
+                ? { cabinConfig: activeFollowup.cabinConfig }
+                : {}),
+              ...(activeFollowup.rebaseToAirportId !== undefined
+                ? { rebaseToAirportId: activeFollowup.rebaseToAirportId }
+                : {}),
+              ...(activeFollowup.sellAircraft === true ? { sellAircraft: true } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+  return {
+    trigger: pt.trigger,
+    queuedAtMinute: pt.queuedAtMinute,
+    action,
+  };
+}
+
+function canonicalizeAircraft(ac: AircraftState): unknown {
+  if (ac.pendingTransition === undefined) {
+    return ac;
+  }
+  return {
+    ...ac,
+    pendingTransition: canonicalizePendingTransition(ac.pendingTransition),
   };
 }
 
@@ -168,6 +236,7 @@ function canonicalizeOccurrence(occ: ScheduledLegState): Record<string, unknown>
     reservedSeats: occ.reservedSeats,
     ...(normalizedByCabin !== undefined ? { reservedSeatsByCabin: normalizedByCabin } : {}),
     frozen: occ.frozen,
+    ...(occ.isFerry === true ? { isFerry: true } : {}),
   };
 }
 
@@ -293,11 +362,42 @@ function canonicalizeWorldSettings(settings: WorldSettings): Record<string, unkn
   };
 }
 
+function canonicalizeRollingSettledLeg(rec: RollingSettledLegRecord): Record<string, unknown> {
+  return {
+    occurrenceId: rec.occurrenceId,
+    serviceId: rec.serviceId,
+    airlineId: rec.airlineId,
+    originId: rec.originId,
+    destinationId: rec.destinationId,
+    departureMinute: rec.departureMinute,
+    arrivalMinute: rec.arrivalMinute,
+    offeredSeats: rec.offeredSeats,
+    boardedPassengers: rec.boardedPassengers,
+    legRevenueCents: rec.legRevenueCents,
+    legOperatingCostCents: rec.legOperatingCostCents,
+    ...(rec.isFerry === true ? { isFerry: true } : {}),
+  };
+}
+
+function compareRollingSettledLegs(a: RollingSettledLegRecord, b: RollingSettledLegRecord): number {
+  if (a.arrivalMinute !== b.arrivalMinute) {
+    return a.arrivalMinute - b.arrivalMinute;
+  }
+  if (a.departureMinute !== b.departureMinute) {
+    return a.departureMinute - b.departureMinute;
+  }
+  return compareCodepoint(a.occurrenceId, b.occurrenceId);
+}
+
 /**
  * Strips non-authoritative operational metadata and normalizes all maps and entity arrays
  * into canonical deterministic ordering for hashing and checkpoint serialization.
  */
 export function canonicalizeWorldState(state: WorldState): Record<string, unknown> {
+  const rollingLegs =
+    state.rollingSettledLegs !== undefined && state.rollingSettledLegs.length > 0
+      ? state.rollingSettledLegs
+      : undefined;
   return {
     worldId: state.worldId,
     ownerId: state.ownerId,
@@ -314,7 +414,7 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
     settings: canonicalizeWorldSettings(state.settings),
     cohortGenerationWatermarkMinute: state.cohortGenerationWatermarkMinute,
     airlines: sortRecordByKey(state.airlines, canonicalizeAirline),
-    fleet: sortRecordByKey(state.fleet),
+    fleet: sortRecordByKey(state.fleet, canonicalizeAircraft),
     services: sortRecordByKey(state.services, canonicalizeService),
     throughServices: sortRecordByKey(state.throughServices, canonicalizeThroughService),
     schedules: sortRecordByKey(state.schedules, canonicalizeScheduleState),
@@ -329,6 +429,13 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
       : {}),
     ...(state.weekAccumulator !== undefined
       ? { weekAccumulator: canonicalizeWeekAccumulator(state.weekAccumulator) }
+      : {}),
+    ...(rollingLegs !== undefined
+      ? {
+          rollingSettledLegs: [...rollingLegs]
+            .sort(compareRollingSettledLegs)
+            .map(canonicalizeRollingSettledLeg),
+        }
       : {}),
     ...(state.pausedForBankruptcy !== undefined
       ? { pausedForBankruptcy: state.pausedForBankruptcy }

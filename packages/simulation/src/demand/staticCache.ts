@@ -604,6 +604,7 @@ export interface StaticCatalogOdDemandTable {
   computeEpochTotalPotentialDemand(
     bookingEpochMinute: SimMinute,
     initialEpochMinute: SimMinute,
+    epochDurationMinutes?: number,
   ): bigint;
 }
 
@@ -615,10 +616,11 @@ function buildSlotHitCountsForOffsetAndSegment(
   segment: PassengerSegment,
   bookingEpochMinute: SimMinute,
   initialEpochMinute: SimMinute,
+  epochDurationMinutes: number = MINUTES_PER_WEEK,
 ): { readonly slotHits: Int32Array; readonly coversAll84Once: boolean; readonly totalHits: number } {
   const bookingWeek = floorDiv(bookingEpochMinute, MINUTES_PER_WEEK);
   const minLocalWeek = bookingWeek - 1;
-  const maxLocalWeek = bookingWeek + 1;
+  const maxLocalWeek = epochDurationMinutes < MINUTES_PER_WEEK ? bookingWeek + 2 : bookingWeek + 1;
   const maxDisp = SEGMENT_COEFFICIENTS[segment].maxDisplacementMinutes;
   const slotHits = new Int32Array(WINDOWS_PER_WEEK * 2);
   let totalHits = 0;
@@ -633,7 +635,12 @@ function buildSlotHitCountsForOffsetAndSegment(
         if (utcAnchorNum < initialEpochMinute) {
           continue;
         }
-        const assignedEpoch = computeCohortBookingEpoch(utcAnchorNum, maxDisp, initialEpochMinute);
+        const assignedEpoch = computeCohortBookingEpoch(
+          utcAnchorNum,
+          maxDisp,
+          initialEpochMinute,
+          epochDurationMinutes,
+        );
         if (assignedEpoch !== bookingEpochMinute) {
           continue;
         }
@@ -905,16 +912,28 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
   const computeEpochTotalPotentialDemand = (
     bookingEpochMinute: SimMinute,
     initialEpochMinute: SimMinute,
+    epochDurationMinutes: number = MINUTES_PER_WEEK,
   ): bigint => {
     // O(1) fast-path for Week 1 (initial boundary epoch): shift-invariant for any week-aligned initialEpochMinute.
     if (
+      epochDurationMinutes === MINUTES_PER_WEEK &&
       bookingEpochMinute === initialEpochMinute &&
       Number(initialEpochMinute) % MINUTES_PER_WEEK === 0
     ) {
       return epoch0TotalPotentialDemand;
     }
 
-    const epochKey = `${String(bookingEpochMinute)}:${String(initialEpochMinute)}`;
+    const isSteadySubWeekWave =
+      epochDurationMinutes > 0 &&
+      epochDurationMinutes < MINUTES_PER_WEEK &&
+      MINUTES_PER_WEEK % epochDurationMinutes === 0 &&
+      Number(bookingEpochMinute) >= Number(initialEpochMinute) + MINUTES_PER_WEEK &&
+      Number(initialEpochMinute) % epochDurationMinutes === 0;
+    const waveMod =
+      ((Number(bookingEpochMinute) % MINUTES_PER_WEEK) + MINUTES_PER_WEEK) % MINUTES_PER_WEEK;
+    const epochKey = isSteadySubWeekWave
+      ? `steady:${String(epochDurationMinutes)}:${String(waveMod)}`
+      : `${String(bookingEpochMinute)}:${String(initialEpochMinute)}:${String(epochDurationMinutes)}`;
     const cachedEpochTotal = epochTotalCache.get(epochKey);
     if (cachedEpochTotal !== undefined) {
       return cachedEpochTotal;
@@ -929,18 +948,21 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
         'leisure',
         bookingEpochMinute,
         initialEpochMinute,
+        epochDurationMinutes,
       );
       const businessPlan = buildSlotHitCountsForOffsetAndSegment(
         off,
         'business',
         bookingEpochMinute,
         initialEpochMinute,
+        epochDurationMinutes,
       );
       const premiumPlan = buildSlotHitCountsForOffsetAndSegment(
         off,
         'premium',
         bookingEpochMinute,
         initialEpochMinute,
+        epochDurationMinutes,
       );
       if (
         !leisurePlan.coversAll84Once ||
@@ -976,7 +998,7 @@ export function registerPrebuiltStaticCatalogOdDemandTable(
     }
 
     const total = scanEpochTotalWithPeriodicTables(tablesByOffset);
-    if (epochTotalCache.size < 8) {
+    if (epochTotalCache.size < 64) {
       epochTotalCache.set(epochKey, total);
     }
     return total;

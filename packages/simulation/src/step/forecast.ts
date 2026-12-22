@@ -108,21 +108,27 @@ export function stripHiddenRivalPendingRevisions(
   const nextFleet: Record<string, (typeof state.fleet)[string]> = {};
   let fleetChanged = false;
   for (const [acId, ac] of Object.entries(state.fleet)) {
-    if (
-      ac.ownerAirlineId !== actorAirlineId &&
-      ac.lifecycle === 'retiring' &&
-      ac.retirementEffectiveMinute !== null &&
-      ac.retirementEffectiveMinute > simMin
-    ) {
-      fleetChanged = true;
-      nextFleet[acId] = {
-        ...ac,
-        lifecycle: 'active',
-        retirementEffectiveMinute: null,
-      };
-    } else {
-      nextFleet[acId] = ac;
+    if (ac.ownerAirlineId !== actorAirlineId) {
+      const stripRetirement =
+        ac.lifecycle === 'retiring' &&
+        ac.retirementEffectiveMinute !== null &&
+        ac.retirementEffectiveMinute > simMin;
+      const stripPendingTransition = ac.pendingTransition !== undefined;
+      if (stripRetirement || stripPendingTransition) {
+        fleetChanged = true;
+        const restAc = { ...ac };
+        Reflect.deleteProperty(restAc, 'pendingTransition');
+        nextFleet[acId] = stripRetirement
+          ? {
+              ...restAc,
+              lifecycle: 'active',
+              retirementEffectiveMinute: null,
+            }
+          : restAc;
+        continue;
+      }
     }
+    nextFleet[acId] = ac;
   }
 
   const nextServices: Record<string, (typeof state.services)[string]> = {};
@@ -195,6 +201,10 @@ export function stripHiddenRivalPendingRevisions(
   }
 
   const filteredQueue = state.eventQueue.filter((ev) => {
+    if (ev.kind === 'tail_transition') {
+      const acId = typeof ev.payload.aircraftId === 'string' ? ev.payload.aircraftId : '';
+      return state.fleet[acId]?.ownerAirlineId === actorAirlineId;
+    }
     if (ev.kind !== 'command_batch') {
       return true;
     }
@@ -204,6 +214,26 @@ export function stripHiddenRivalPendingRevisions(
   });
   const queueChanged = filteredQueue.length !== state.eventQueue.length;
   const metaChanged = state.operationalMeta !== undefined;
+  const existingRolling = state.rollingSettledLegs;
+  const nextRollingSettledLegs =
+    existingRolling !== undefined &&
+    existingRolling.some(
+      (rec) =>
+        rec.airlineId !== actorAirlineId &&
+        (rec.legRevenueCents !== 0n || rec.legOperatingCostCents !== 0n),
+    )
+      ? existingRolling.map((rec) =>
+          rec.airlineId !== actorAirlineId &&
+          (rec.legRevenueCents !== 0n || rec.legOperatingCostCents !== 0n)
+            ? {
+                ...rec,
+                legRevenueCents: 0n,
+                legOperatingCostCents: 0n,
+              }
+            : rec,
+        )
+      : existingRolling;
+  const rollingChanged = nextRollingSettledLegs !== existingRolling;
 
   if (
     !schedulesChanged &&
@@ -213,7 +243,8 @@ export function stripHiddenRivalPendingRevisions(
     !offersChanged &&
     !partnershipsChanged &&
     !queueChanged &&
-    !metaChanged
+    !metaChanged &&
+    !rollingChanged
   ) {
     return state;
   }
@@ -227,6 +258,7 @@ export function stripHiddenRivalPendingRevisions(
     ...(offersChanged ? { partnershipOffers: nextOffers } : {}),
     ...(partnershipsChanged ? { partnerships: nextPartnerships } : {}),
     ...(queueChanged ? { eventQueue: filteredQueue } : {}),
+    ...(rollingChanged ? { rollingSettledLegs: nextRollingSettledLegs } : {}),
   };
   delete nextState.operationalMeta;
   return nextState as unknown as WorldState;
@@ -701,6 +733,11 @@ export function forecastCommandBatch(params: {
           }
           break;
         case 'DeleteFlightLine':
+          break;
+        case 'CancelPendingTailTransition':
+        case 'RecallAircraftToBase':
+          referencedAircraftIds.add(cmd.aircraftId);
+          batchAcSet.add(cmd.aircraftId);
           break;
       }
     }

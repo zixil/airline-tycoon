@@ -25,12 +25,14 @@ import {
   type OccurrenceId,
   type OfferId,
   type PartnershipId,
+  type PendingTailTransition,
   type RevisionId,
   type RngStateSnapshot,
   type RotationId,
   type ScheduleRevision,
   type ServiceId,
   type SimMinute,
+  type TailOperationalState,
   type ThroughServiceId,
   type WorldClockMode,
   type WorldId,
@@ -169,6 +171,29 @@ export interface AircraftState {
   readonly ageWeeks?: number;
   readonly cabinConfig?: AircraftCabinConfig;
   readonly rebasedAtMinute?: SimMinute;
+  readonly pendingTransition?: PendingTailTransition;
+}
+
+/**
+ * Resolves the authoritative real-time operational state of an aircraft at `simMinute` (`ADR 0015 §4.1`).
+ */
+export function resolveTailOperationalState(
+  aircraft: Pick<
+    AircraftState,
+    'inFlightOccurrenceId' | 'currentAirportId' | 'maintenanceBaseId' | 'groundOccupancyUntilMinute'
+  >,
+  simMinute: SimMinute | number,
+): TailOperationalState {
+  if (aircraft.inFlightOccurrenceId !== undefined && aircraft.inFlightOccurrenceId !== null) {
+    return 'in_flight';
+  }
+  if (aircraft.currentAirportId !== aircraft.maintenanceBaseId) {
+    return 'turnaround_outstation';
+  }
+  if (Number(simMinute) < Number(aircraft.groundOccupancyUntilMinute)) {
+    return 'turnaround_at_base';
+  }
+  return 'idle_at_base';
 }
 
 export type ServiceLifecycle = 'active' | 'discontinuing' | 'discontinued';
@@ -228,6 +253,7 @@ export interface ScheduledLegState {
   readonly reservedSeats: number;
   readonly reservedSeatsByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
   readonly frozen: boolean;
+  readonly isFerry?: boolean;
 }
 
 export type ConnectionKind = 'through' | 'same-airline' | 'partner' | 'self-transfer';
@@ -283,7 +309,8 @@ export type QueuedEventKind =
   | 'command_batch'
   | 'revision_activation'
   | 'service_discontinuation'
-  | 'aircraft_retirement';
+  | 'aircraft_retirement'
+  | 'tail_transition';
 
 export interface QueuedSimulationEvent {
   readonly id: EventId;
@@ -336,6 +363,21 @@ export interface WorldOperationalMeta {
   readonly lastAiDecisionLogs?: readonly unknown[];
 }
 
+export interface RollingSettledLegRecord {
+  readonly occurrenceId: OccurrenceId;
+  readonly serviceId: ServiceId;
+  readonly airlineId: AirlineId;
+  readonly originId: AirportId;
+  readonly destinationId: AirportId;
+  readonly departureMinute: SimMinute;
+  readonly arrivalMinute: SimMinute;
+  readonly offeredSeats: number;
+  readonly boardedPassengers: number;
+  readonly legRevenueCents: bigint;
+  readonly legOperatingCostCents: bigint;
+  readonly isFerry?: boolean;
+}
+
 export interface WorldState {
   readonly worldId: WorldId;
   readonly ownerId: string;
@@ -364,6 +406,7 @@ export interface WorldState {
   readonly settledIds: readonly string[];
   readonly eventSequenceCounter?: number;
   readonly weekAccumulator?: WeeklyMetricsAccumulator;
+  readonly rollingSettledLegs?: readonly RollingSettledLegRecord[];
   readonly pausedForBankruptcy?: boolean;
   readonly operationalMeta?: WorldOperationalMeta;
 }

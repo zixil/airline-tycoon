@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { AircraftCabinConfigSchema, CabinFaresCentsSchema } from '../contracts/core.js';
+import {
+  AircraftCabinConfigSchema,
+  CabinFaresCentsSchema,
+  PendingTailTransitionTriggerSchema,
+} from '../contracts/core.js';
 import {
   AircraftIdSchema,
   AircraftTypeIdSchema,
@@ -45,6 +49,42 @@ export const RotationTemplateSchema = z.object({
 });
 
 export type RotationTemplate = z.infer<typeof RotationTemplateSchema>;
+export const CircularRotationInputSchema = RotationTemplateSchema;
+export type CircularRotationInput = RotationTemplate;
+
+export const PendingTailTransitionFollowupSchema = z.object({
+  cabinConfig: AircraftCabinConfigSchema.optional(),
+  rebaseToAirportId: AirportIdSchema.optional(),
+  sellAircraft: z.boolean().optional(),
+});
+export type PendingTailTransitionFollowup = z.infer<typeof PendingTailTransitionFollowupSchema>;
+
+export const PendingTailTransitionActionSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('set_schedule'),
+    flightLineId: FlightLineIdSchema.optional(),
+    rotations: z.array(CircularRotationInputSchema),
+  }),
+  z.object({
+    kind: z.literal('unassign_and_followup'),
+    cabinConfig: AircraftCabinConfigSchema.optional(),
+    rebaseToAirportId: AirportIdSchema.optional(),
+    sellAircraft: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal('ferry_recall_to_base'),
+    ferryHopAirportIds: z.array(AirportIdSchema).optional(),
+    followup: PendingTailTransitionFollowupSchema.optional(),
+  }),
+]);
+export type PendingTailTransitionAction = z.infer<typeof PendingTailTransitionActionSchema>;
+
+export const PendingTailTransitionSchema = z.object({
+  trigger: PendingTailTransitionTriggerSchema,
+  queuedAtMinute: z.number().int().min(0),
+  action: PendingTailTransitionActionSchema,
+});
+export type PendingTailTransition = z.infer<typeof PendingTailTransitionSchema>;
 
 export const ScheduleRevisionSchema = z.object({
   revisionId: RevisionIdSchema,
@@ -250,6 +290,15 @@ export const CommandSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('DeleteFlightLine'),
     flightLineId: FlightLineIdSchema,
+  }),
+  z.object({
+    kind: z.literal('CancelPendingTailTransition'),
+    aircraftId: AircraftIdSchema,
+  }),
+  z.object({
+    kind: z.literal('RecallAircraftToBase'),
+    aircraftId: AircraftIdSchema,
+    followup: PendingTailTransitionFollowupSchema.optional(),
   }),
 ]);
 

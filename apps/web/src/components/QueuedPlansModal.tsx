@@ -83,7 +83,9 @@ function resolveTargetWorkspaceForPlan(plan: PendingPlanSummaryView): AppScreenI
     kinds.has('SellAircraft') ||
     kinds.has('RetireAircraft') ||
     kinds.has('RebaseAircraft') ||
-    kinds.has('ReconfigureAircraftCabin')
+    kinds.has('ReconfigureAircraftCabin') ||
+    kinds.has('CancelPendingTailTransition') ||
+    kinds.has('RecallAircraftToBase')
   ) {
     return 'fleet';
   }
@@ -299,6 +301,12 @@ export function QueuedPlansModal({
         });
       case 'SetPartnerLimit':
         return t('common:queuedPlans.cmdSetPartnerLimit', { limit: cmd.maxPartnersPerAirline });
+      case 'CancelPendingTailTransition':
+        return t('common:queuedPlans.cmdCancelPendingTailTransition', {
+          aircraftId: cmd.aircraftId,
+        });
+      case 'RecallAircraftToBase':
+        return t('common:queuedPlans.cmdRecallAircraftToBase', { aircraftId: cmd.aircraftId });
     }
   };
 
