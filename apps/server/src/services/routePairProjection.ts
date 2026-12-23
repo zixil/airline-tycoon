@@ -1,4 +1,5 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_DAY,
   MINUTES_PER_WEEK,
   asAircraftId,
@@ -12,7 +13,10 @@ import {
   compareCodepoint,
   divRoundHalfAwayFromZero,
   floorDiv,
+  hasRealAircraftPhysics,
   normalizeGeographicPair,
+  resolveAircraftCabinConfig,
+  resolveEffectiveCabinClass4Capacities,
   resolveWorldClockMode,
   simMinuteToLocalParts,
   type AircraftId,
@@ -20,6 +24,10 @@ import {
   type AirlineId,
   type AirportId,
   type AirportSummaryResponse,
+  type CabinClass4,
+  type CabinClass4BigIntString,
+  type CabinClass4Counts,
+  type CabinClass4LoadFactorBps,
   type CabinFaresCentsString,
   type ListRoutePairsResponse,
   type OccurrenceId,
@@ -284,6 +292,70 @@ export function buildRoutePairsIndex(params: {
   };
 }
 
+function parseOptionalCabinBigIntStrings(raw: unknown): CabinClass4BigIntString | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<CabinClass4, string>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = obj[cls];
+    if (typeof val === 'string' && /^-?[0-9]+$/.test(val)) {
+      out[cls] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function parseOptionalCabinLoadFactorBps(raw: unknown): CabinClass4LoadFactorBps | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<CabinClass4, number | null>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = obj[cls];
+    if (val === null) {
+      out[cls] = null;
+      hasAny = true;
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      out[cls] = Math.max(0, Math.min(10_000, Math.round(val)));
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function serializeCabinBigIntStrings(
+  rec: Partial<Readonly<Record<CabinClass4, bigint>>> | undefined,
+): CabinClass4BigIntString | undefined {
+  if (!rec) return undefined;
+  const out: Partial<Record<CabinClass4, string>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = rec[cls];
+    if (val !== undefined) {
+      out[cls] = val.toString(10);
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function serializeCabinLoadFactorBps(
+  rec: Partial<Readonly<Record<CabinClass4, number | null>>> | undefined,
+): CabinClass4LoadFactorBps | undefined {
+  if (!rec) return undefined;
+  const out: Partial<Record<CabinClass4, number | null>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    if (cls in rec) {
+      out[cls] = rec[cls] ?? null;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 export function parseLatestTrafficByService(params: {
   readonly weeklyReports: readonly PersistedWeeklyReportRecord[];
   readonly actorAirlineId: AirlineId;
@@ -359,6 +431,11 @@ export function parseLatestTrafficByService(params: {
         continue;
       }
       const svcId = asServiceId(rec.serviceId);
+      const offeredSeatsByCabin = parseOptionalCabinBigIntStrings(rec.offeredSeatsByCabin);
+      const boardedPassengersByCabin = parseOptionalCabinBigIntStrings(
+        rec.boardedPassengersByCabin,
+      );
+      const loadFactorBpsByCabin = parseOptionalCabinLoadFactorBps(rec.loadFactorBpsByCabin);
       const entry: PublicServiceWeeklyTraffic = {
         serviceId: svcId,
         airlineId: asAirlineId(rec.airlineId),
@@ -368,6 +445,9 @@ export function parseLatestTrafficByService(params: {
         offeredSeats: rec.offeredSeats,
         boardedPassengers: rec.boardedPassengers,
         loadFactorBps: typeof rec.loadFactorBps === 'number' ? rec.loadFactorBps : null,
+        ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+        ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+        ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
       };
       publicTrafficByServiceId.set(svcId, entry);
 
@@ -375,16 +455,21 @@ export function parseLatestTrafficByService(params: {
         const revStr = typeof rec.legRevenueCents === 'string' ? rec.legRevenueCents : '0';
         const costStr =
           typeof rec.legOperatingCostCents === 'string' ? rec.legOperatingCostCents : '0';
+        const ownRevenueCentsByCabin = parseOptionalCabinBigIntStrings(
+          rec.ownRevenueCentsByCabin ?? rec.legRevenueCentsByCabin,
+        );
         const ownFin: OwnServiceWeeklyTraffic = {
           ...entry,
           legRevenueCents: revStr,
           legOperatingCostCents: costStr,
           legContributionCents: (BigInt(revStr) - BigInt(costStr)).toString(10),
+          ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
         };
         ownFinancialsByServiceId.set(svcId, {
           legRevenueCents: ownFin.legRevenueCents,
           legOperatingCostCents: ownFin.legOperatingCostCents,
           legContributionCents: ownFin.legContributionCents,
+          ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
         });
       }
     }
@@ -456,6 +541,9 @@ export function buildRolling7dTrafficByService(params: {
         continue;
       }
 
+      const offeredSeatsByCabin = serializeCabinBigIntStrings(item.offeredSeatsByCabin);
+      const boardedPassengersByCabin = serializeCabinBigIntStrings(item.boardedPassengersByCabin);
+      const loadFactorBpsByCabin = serializeCabinLoadFactorBps(item.loadFactorBpsByCabin);
       const publicEntry: PublicServiceWeeklyTraffic = {
         serviceId: item.serviceId,
         airlineId: item.airlineId,
@@ -465,14 +553,19 @@ export function buildRolling7dTrafficByService(params: {
         offeredSeats: item.offeredSeats.toString(10),
         boardedPassengers: item.boardedPassengers.toString(10),
         loadFactorBps: item.loadFactorBps,
+        ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+        ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+        ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
       };
       publicTrafficByServiceId.set(item.serviceId, publicEntry);
 
       if (isOwn) {
+        const ownRevenueCentsByCabin = serializeCabinBigIntStrings(item.legRevenueCentsByCabin);
         ownFinancialsByServiceId.set(item.serviceId, {
           legRevenueCents: item.legRevenueCents.toString(10),
           legOperatingCostCents: item.legOperatingCostCents.toString(10),
           legContributionCents: item.legContributionCents.toString(10),
+          ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
         });
       }
     }
@@ -739,6 +832,7 @@ export function buildRoutePairDetail(params: {
   const patternMap = new Map<string, PatternAccumulator>();
   const serviceFreqCount = new Map<ServiceId, number>();
   const serviceSeatCapacity = new Map<ServiceId, number>();
+  const serviceCabinSeats = new Map<ServiceId, Record<CabinClass4, number>>();
   const serviceAircraftTypes = new Map<ServiceId, Set<AircraftTypeId>>();
   const serviceEffectiveFrom = new Map<ServiceId, number>();
 
@@ -757,6 +851,7 @@ export function buildRoutePairDetail(params: {
       | 'frozen'
     >;
     readonly aircraftTypeId: AircraftTypeId;
+    readonly legCabinSeats?: Readonly<Record<CabinClass4, number>> | undefined;
     readonly source: 'committed' | 'queued';
     readonly ownAircraftId: AircraftId | null;
     readonly ownPlannedAircraft: RoutePairPlannedAircraftRef | null;
@@ -876,6 +971,16 @@ export function buildRoutePairDetail(params: {
       input.leg.serviceId,
       (serviceSeatCapacity.get(input.leg.serviceId) ?? 0) + input.leg.capacity,
     );
+    if (input.legCabinSeats) {
+      let cabinAcc = serviceCabinSeats.get(input.leg.serviceId);
+      if (!cabinAcc) {
+        cabinAcc = { economy: 0, premiumEconomy: 0, business: 0, first: 0 };
+        serviceCabinSeats.set(input.leg.serviceId, cabinAcc);
+      }
+      for (const cls of CABIN_CLASS4_ORDER) {
+        cabinAcc[cls] += input.legCabinSeats[cls];
+      }
+    }
     let typeSet = serviceAircraftTypes.get(input.leg.serviceId);
     if (!typeSet) {
       typeSet = new Set<AircraftTypeId>();
@@ -936,10 +1041,21 @@ export function buildRoutePairDetail(params: {
           : null;
 
       const svcCabinFares = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+      const acTypeForLeg = catalog.aircraftTypes.get(ac.typeId);
+      const legCabinSeats = acTypeForLeg
+        ? resolveEffectiveCabinClass4Capacities(
+            acTypeForLeg,
+            hasRealAircraftPhysics(acTypeForLeg)
+              ? resolveAircraftCabinConfig(acTypeForLeg, ac.cabinConfig)
+              : ac.cabinConfig,
+            leg.capacity,
+          )
+        : undefined;
 
       recordPatternOccurrence({
         leg,
         aircraftTypeId: ac.typeId,
+        legCabinSeats,
         source: 'committed',
         ownAircraftId: isOwn ? ac.id : null,
         ownPlannedAircraft: null,
@@ -1028,6 +1144,16 @@ export function buildRoutePairDetail(params: {
       if (isPairEndpoints(occ.originId, occ.destinationId) === null) continue;
       const svc = plannedServiceById.get(occ.serviceId);
       weeklyQueuedOwnFlights += 1;
+      const pfAcType = catalog.aircraftTypes.get(pf.typeId);
+      const pfLegCabinSeats = pfAcType
+        ? resolveEffectiveCabinClass4Capacities(
+            pfAcType,
+            hasRealAircraftPhysics(pfAcType)
+              ? resolveAircraftCabinConfig(pfAcType, pf.cabinConfig)
+              : pf.cabinConfig,
+            occ.capacity,
+          )
+        : undefined;
       recordPatternOccurrence({
         leg: {
           id: occ.id,
@@ -1042,6 +1168,7 @@ export function buildRoutePairDetail(params: {
           frozen: occ.frozen ?? false,
         },
         aircraftTypeId: pf.typeId,
+        legCabinSeats: pfLegCabinSeats,
         source: 'queued',
         ownAircraftId: null,
         ownPlannedAircraft: plannedRef,
@@ -1103,9 +1230,20 @@ export function buildRoutePairDetail(params: {
             ? sched.activeRevision.effectiveFromMinute
             : (sched?.pendingRevisions.find((r) => r.revisionId === leg.revisionId)
                 ?.effectiveFromMinute ?? nextBoundaryMinute);
+        const qAcType = catalog.aircraftTypes.get(ac.typeId);
+        const qLegCabinSeats = qAcType
+          ? resolveEffectiveCabinClass4Capacities(
+              qAcType,
+              hasRealAircraftPhysics(qAcType)
+                ? resolveAircraftCabinConfig(qAcType, ac.cabinConfig)
+                : ac.cabinConfig,
+              leg.capacity,
+            )
+          : undefined;
         recordPatternOccurrence({
           leg,
           aircraftTypeId: ac.typeId,
+          legCabinSeats: qLegCabinSeats,
           source: 'queued',
           ownAircraftId: ac.id,
           ownPlannedAircraft: null,
@@ -1135,6 +1273,15 @@ export function buildRoutePairDetail(params: {
     const relationship = resolveRelationship(svc.airlineId, actorAirlineId, activePartnerIds);
 
     const svcCabinFares = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+    const svcCabinSeatsAcc = serviceCabinSeats.get(svc.id);
+    const scheduledWeeklySeatsByCabin: CabinClass4Counts | undefined = svcCabinSeatsAcc
+      ? {
+          economy: svcCabinSeatsAcc.economy,
+          premiumEconomy: svcCabinSeatsAcc.premiumEconomy,
+          business: svcCabinSeatsAcc.business,
+          first: svcCabinSeatsAcc.first,
+        }
+      : undefined;
 
     serviceSummaries.push({
       serviceId: svc.id,
@@ -1151,6 +1298,7 @@ export function buildRoutePairDetail(params: {
       lifecycle: svc.lifecycle,
       weeklyFrequency: serviceFreqCount.get(svc.id) ?? 0,
       weeklySeatCapacity: serviceSeatCapacity.get(svc.id) ?? 0,
+      ...(scheduledWeeklySeatsByCabin !== undefined ? { scheduledWeeklySeatsByCabin } : {}),
       aircraftTypeIds: [...(serviceAircraftTypes.get(svc.id) ?? [])].sort(compareCodepoint),
       effectiveFromMinute: serviceEffectiveFrom.get(svc.id) ?? null,
       lastWeekTraffic: publicTrafficByServiceId.get(svc.id) ?? null,
@@ -1170,6 +1318,15 @@ export function buildRoutePairDetail(params: {
     if (!dir) continue;
     seenServiceIds.add(svc.id);
     const airlineName = projected.airlines[actorAirlineId]?.name ?? actorAirlineId;
+    const queuedCabinSeatsAcc = serviceCabinSeats.get(svc.id);
+    const queuedScheduledWeeklySeatsByCabin: CabinClass4Counts | undefined = queuedCabinSeatsAcc
+      ? {
+          economy: queuedCabinSeatsAcc.economy,
+          premiumEconomy: queuedCabinSeatsAcc.premiumEconomy,
+          business: queuedCabinSeatsAcc.business,
+          first: queuedCabinSeatsAcc.first,
+        }
+      : undefined;
     serviceSummaries.push({
       serviceId: svc.id,
       airlineId: actorAirlineId,
@@ -1185,6 +1342,9 @@ export function buildRoutePairDetail(params: {
       lifecycle: svc.lifecycle,
       weeklyFrequency: serviceFreqCount.get(svc.id) ?? 0,
       weeklySeatCapacity: serviceSeatCapacity.get(svc.id) ?? 0,
+      ...(queuedScheduledWeeklySeatsByCabin !== undefined
+        ? { scheduledWeeklySeatsByCabin: queuedScheduledWeeklySeatsByCabin }
+        : {}),
       aircraftTypeIds: [...(serviceAircraftTypes.get(svc.id) ?? [])].sort(compareCodepoint),
       effectiveFromMinute: serviceEffectiveFrom.get(svc.id) ?? nextBoundaryMinute,
       lastWeekTraffic: null,

@@ -974,6 +974,33 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         obj.isFerry === undefined
           ? undefined
           : asBool(obj.isFerry, `WorldState.rollingSettledLegs[${String(idx)}].isFerry`);
+      const offeredSeatsByCabin = parseOptionalReservedSeatsByCabin(
+        obj.offeredSeatsByCabin,
+        `WorldState.rollingSettledLegs[${String(idx)}].offeredSeatsByCabin`,
+      );
+      const boardedPassengersByCabin = parseOptionalReservedSeatsByCabin(
+        obj.boardedPassengersByCabin,
+        `WorldState.rollingSettledLegs[${String(idx)}].boardedPassengersByCabin`,
+      );
+      const rawRevByCabin = parseOptionalCabinFaresBigInt(
+        obj.legRevenueCentsByCabin,
+        `WorldState.rollingSettledLegs[${String(idx)}].legRevenueCentsByCabin`,
+      );
+      let legRevenueCentsByCabin: Partial<Record<CabinClass4, bigint>> | undefined;
+      if (rawRevByCabin) {
+        const filteredRev: Partial<Record<CabinClass4, bigint>> = {};
+        let revCount = 0;
+        for (const cls of CABIN_CLASS4_ORDER) {
+          const val = rawRevByCabin[cls];
+          if (val !== undefined && val > 0n) {
+            filteredRev[cls] = val;
+            revCount += 1;
+          }
+        }
+        if (revCount > 0) {
+          legRevenueCentsByCabin = filteredRev;
+        }
+      }
       return {
         occurrenceId: asOccurrenceId(
           asNonEmptyStr(
@@ -1022,6 +1049,9 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           obj.legOperatingCostCents,
           `WorldState.rollingSettledLegs[${String(idx)}].legOperatingCostCents`,
         ),
+        ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+        ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+        ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
         ...(isFerry === true ? { isFerry: true } : {}),
       };
     });

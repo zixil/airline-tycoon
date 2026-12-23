@@ -780,6 +780,7 @@
     "disabledExitLimit": "总座位数（{{seats}}）超过应急出口认证上限（{{max}}）。",
     "disabledFloorLength": "已用地板长度（{{used}} cm）超过客舱总长（{{max}} cm）。",
     "disabledMzfw": "满载无油重量（{{zfw}} kg）超过 MZFW（{{mzfw}} kg）。请减少座位或换用更轻座椅（MZFW 内最高 {{maxPax}} 人）。",
+    "disabledScheduledLegIncompatible": "新客舱构型过重，将导致当前排班航段 {{origin}} → {{dest}} 无法合法派飞。请减轻客舱配置或调整该航段登机上限。",
     "disabledUnchanged": "当前草稿与飞机现有客舱布局一致。",
     "disabledInsufficientCash": "可用现金不足以支付改装费用（需 {{required}}，当前 {{available}}）。",
     "pendingOrderNote": "客舱改装将在同一周内交付后立即执行，并优先于该批次中的计划时刻表分配。",
@@ -1743,6 +1744,7 @@
       "triggerBaseTouchdown": "返回基地 {{base}} 后",
       "triggerFerryAfterTouchdown": "落地 {{airport}} → 空机调回 {{base}}",
       "actionSetSchedule": "启用新排班（{{count}} 个班期）",
+      "actionReconfigureCabin": "客舱改装（保留排班）",
       "actionUnassign": "解除商业排班",
       "actionFerryRecall": "召回并空机调回基地 {{base}}",
       "followupCabinRefit": "客舱改装",
@@ -1758,11 +1760,12 @@
     "staging": {
       "appliesUponLandingAtAirport": "将在飞机落地 {{airport}} 完成过站后自动生效",
       "appliesUponNextOrBaseLanding": "将在飞机落地 {{airport}}（或返回基地 {{base}}）后自动生效",
-      "appliesUponReturnToBase": "将在飞机返回基地 {{base}} 后自动生效"
+      "appliesUponReturnToBase": "将在飞机返回基地 {{base}} 后自动生效",
+      "cabinRefitUponReturnToBase": "将在返回基地 {{base}} 后自动完成改装并保留当前排班"
     },
     "cabin": {
-      "stagedTimingHint": "飞机当前正在执飞或过站中，客舱改装将在返回基地并完成过站后自动执行。",
-      "immediateTimingHint": "飞机当前在基地待命，确认后客舱改装立即生效。",
+      "stagedTimingHint": "飞机当前正在飞行或停靠外站，客舱改装将在返回基地后自动执行，并完整保留现有排班。",
+      "immediateTimingHint": "飞机当前位于基地，确认后客舱改装立即生效（零停场）并保留当前排班。",
       "stageRefitAction": "排定返场后改装",
       "applyImmediateAction": "立即执行客舱改装"
     },
@@ -1810,5 +1813,25 @@
       "rolling7dTrafficInline": "近7日：{{boarded}} / {{offered}}（{{lf}}）",
       "odShareRolling7dTitle": "OD 市场份额（近7日）"
     }
+  },
+  "cabinBreakdown": {
+    "title": "四舱座位、客流与财务明细",
+    "nonOwnFinancialsRedacted": "对手及合作伙伴的票务收入与损益已脱敏",
+    "toggleRowAria": "展开或收起 {{flight}} 的四舱明细",
+    "periodRolling7d": "近7日",
+    "periodLastWeek": "上周",
+    "colCabinClass": "舱位等级",
+    "colFare": "票价",
+    "colScheduledSeats": "周计划座位数",
+    "colOfferedSeats": "投入座位数（{{period}}）",
+    "colPassengersLoad": "旅客与客座率（{{period}}）",
+    "colRevenuePnl": "收入与航班损益（{{period}}）",
+    "totalRow": "合计",
+    "avgShort": "均价",
+    "realizedAvgFareHint": "按实载旅客计算的综合平均票价",
+    "pnlRevenue": "总收入",
+    "pnlCost": "运行成本",
+    "pnlProfit": "利润",
+    "pnlMargin": "利润率"
   }
 }

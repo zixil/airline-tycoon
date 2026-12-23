@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  CABIN_CLASS4_ORDER,
   asAircraftTypeId,
   asWorldId,
   compareCodepoint,
@@ -8,6 +9,9 @@ import {
   type AircraftId,
   type AircraftTypeId,
   type AirlineId,
+  type CabinClass4,
+  type CabinClass4BigIntString,
+  type CabinClass4LoadFactorBps,
   type ClockState,
   type CommandBatch,
   type CompletedWeekReplaySnapshot,
@@ -216,6 +220,37 @@ export function formatRolling7dFinancialsView(
   };
 }
 
+function serializeCabinBigIntRecord(
+  rec: Partial<Readonly<Record<CabinClass4, bigint>>> | undefined,
+): CabinClass4BigIntString | undefined {
+  if (!rec) return undefined;
+  const out: Partial<Record<CabinClass4, string>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = rec[cls];
+    if (val !== undefined) {
+      out[cls] = val.toString(10);
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function serializeCabinLoadFactorRecord(
+  rec: Partial<Readonly<Record<CabinClass4, number | null>>> | undefined,
+): CabinClass4LoadFactorBps | undefined {
+  if (!rec) return undefined;
+  const out: Partial<Record<CabinClass4, number | null>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    if (cls in rec) {
+      out[cls] = rec[cls] ?? null;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 export function buildRolling7dReportViews(params: {
   readonly state: WorldState;
   readonly playerAirlineId: AirlineId;
@@ -233,19 +268,29 @@ export function buildRolling7dReportViews(params: {
   });
 
   const ownRaw = serviceReport.byAirline[playerAirlineId] ?? [];
-  const rolling7dServiceTraffic: OwnServiceWeeklyTraffic[] = ownRaw.map((item) => ({
-    serviceId: item.serviceId,
-    airlineId: item.airlineId,
-    originId: item.originId,
-    destinationId: item.destinationId,
-    departures: item.departures,
-    offeredSeats: item.offeredSeats.toString(10),
-    boardedPassengers: item.boardedPassengers.toString(10),
-    loadFactorBps: item.loadFactorBps,
-    legRevenueCents: item.legRevenueCents.toString(10),
-    legOperatingCostCents: item.legOperatingCostCents.toString(10),
-    legContributionCents: item.legContributionCents.toString(10),
-  }));
+  const rolling7dServiceTraffic: OwnServiceWeeklyTraffic[] = ownRaw.map((item) => {
+    const offeredSeatsByCabin = serializeCabinBigIntRecord(item.offeredSeatsByCabin);
+    const boardedPassengersByCabin = serializeCabinBigIntRecord(item.boardedPassengersByCabin);
+    const loadFactorBpsByCabin = serializeCabinLoadFactorRecord(item.loadFactorBpsByCabin);
+    const ownRevenueCentsByCabin = serializeCabinBigIntRecord(item.legRevenueCentsByCabin);
+    return {
+      serviceId: item.serviceId,
+      airlineId: item.airlineId,
+      originId: item.originId,
+      destinationId: item.destinationId,
+      departures: item.departures,
+      offeredSeats: item.offeredSeats.toString(10),
+      boardedPassengers: item.boardedPassengers.toString(10),
+      loadFactorBps: item.loadFactorBps,
+      ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+      ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+      ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
+      legRevenueCents: item.legRevenueCents.toString(10),
+      legOperatingCostCents: item.legOperatingCostCents.toString(10),
+      legContributionCents: item.legContributionCents.toString(10),
+      ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
+    };
+  });
 
   let totalBoardedAcrossAllAirlines = 0n;
   const boardedByAirline = new Map<AirlineId, bigint>();
@@ -292,16 +337,28 @@ export function buildRolling7dReportViews(params: {
           : null;
       const publicServiceTraffic: PublicServiceWeeklyTraffic[] | undefined =
         allowRivalHistoricalTraffic
-          ? items.map((item) => ({
-              serviceId: item.serviceId,
-              airlineId: item.airlineId,
-              originId: item.originId,
-              destinationId: item.destinationId,
-              departures: item.departures,
-              offeredSeats: item.offeredSeats.toString(10),
-              boardedPassengers: item.boardedPassengers.toString(10),
-              loadFactorBps: item.loadFactorBps,
-            }))
+          ? items.map((item) => {
+              const offeredSeatsByCabin = serializeCabinBigIntRecord(item.offeredSeatsByCabin);
+              const boardedPassengersByCabin = serializeCabinBigIntRecord(
+                item.boardedPassengersByCabin,
+              );
+              const loadFactorBpsByCabin = serializeCabinLoadFactorRecord(
+                item.loadFactorBpsByCabin,
+              );
+              return {
+                serviceId: item.serviceId,
+                airlineId: item.airlineId,
+                originId: item.originId,
+                destinationId: item.destinationId,
+                departures: item.departures,
+                offeredSeats: item.offeredSeats.toString(10),
+                boardedPassengers: item.boardedPassengers.toString(10),
+                loadFactorBps: item.loadFactorBps,
+                ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+                ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+                ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
+              };
+            })
           : undefined;
 
       return {

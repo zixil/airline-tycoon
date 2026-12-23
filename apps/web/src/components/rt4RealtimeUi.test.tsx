@@ -1129,5 +1129,54 @@ describe('RT-4 (ADR 0015): Realtime HUD Clock/Speed/Transitions, Space Guards, 6
       'Applies upon return to base HKG',
     );
     expect(screen.getByTestId<HTMLButtonElement>('cabin-submit-btn').disabled).toBe(false);
+
+    // RT-4b: `turnaround_at_base` applies immediately (no staging banner!) and keeps schedule intact
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          aircraft={{ ...airborneAc, inFlightOccurrenceId: null, currentAirportId: HKG.id }}
+          aircraftType={NB_REAL_TYPE}
+          availableCashCents="18500000000"
+          nextBoundaryMinute={490}
+          locale="en"
+          isSubmitting={false}
+          clockMode="realtime"
+          tailOperationalState="turnaround_at_base"
+          stagingNotice="Applies automatically upon return to base HKG while keeping the current schedule"
+          onClose={() => undefined}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByTestId('cabin-realtime-staging-banner')).toBeNull();
+    expect(screen.getByTestId<HTMLButtonElement>('cabin-submit-btn').disabled).toBe(false);
+
+    // RT-4b: Impossible scheduled leg distance blocks save with inline warning naming the leg!
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <CabinConfiguratorModal
+          aircraft={{ ...airborneAc, inFlightOccurrenceId: null, currentAirportId: HKG.id }}
+          aircraftType={NB_REAL_TYPE}
+          scheduledLegs={[
+            {
+              origin: HKG,
+              destination: TPE,
+              distanceMeters: 25_000_000, // far exceeds A320neo envelope
+              maxBoardedPassengers: null,
+            },
+          ]}
+          availableCashCents="18500000000"
+          nextBoundaryMinute={490}
+          locale="en"
+          isSubmitting={false}
+          clockMode="realtime"
+          tailOperationalState="idle_at_base"
+          onClose={() => undefined}
+          onSubmit={onSubmit}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId<HTMLButtonElement>('cabin-submit-btn').disabled).toBe(true);
+    expect(screen.getByTestId('cabin-submit-disabled-reason').textContent).toContain('HKG → TPE');
   });
 });

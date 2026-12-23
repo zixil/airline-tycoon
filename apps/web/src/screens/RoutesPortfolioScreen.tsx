@@ -1,16 +1,26 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   compareCodepoint,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  resolveEffectiveCabinClass4Capacities,
+  resolveEffectiveLegSeatCapacity,
   resolveWorldClockMode,
   type AircraftTypeFixture,
+  type CabinClass4,
+  type CabinClass4Counts,
   type CabinFaresCents,
   type CabinFaresCentsString,
   type FlightLineView,
+  type OwnServiceWeeklyTraffic,
   type PublicAirportView,
+  type PublicServiceWeeklyTraffic,
+  type RoutePairOwnFinancials,
   type RouteServiceView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   useAirportsQuery,
@@ -20,6 +30,7 @@ import {
   useRoutesQuery,
   useWorldFinanceQuery,
 } from '../api/index.js';
+import { FlightCabinBreakdownPanel } from '../components/FlightCabinBreakdownPanel.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
@@ -34,6 +45,7 @@ import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import {
   buildEffectiveTailSnapshots,
   computeFlightLineTimings,
+  deriveActiveCabinsFromScheduledSeats,
   deriveApexSafeThroughCandidates,
   formatCompactCabinFaresDisplay,
   formatDayOffsetBadge,
@@ -109,6 +121,9 @@ interface SingleLegFlightRow {
   readonly unassignedCount: number;
   readonly isQueuedOnly: boolean;
   readonly weeklySeatCapacity: number;
+  readonly scheduledWeeklySeatsByCabin?: CabinClass4Counts | undefined;
+  readonly lastWeekTraffic: PublicServiceWeeklyTraffic | null;
+  readonly ownLastWeekFinancials: RoutePairOwnFinancials | null;
   readonly lastWeekOfferedSeats: string | null;
   readonly lastWeekBoardedPassengers: string | null;
   readonly loadFactorBps: number | null;
@@ -147,6 +162,16 @@ export function RoutesPortfolioScreen({
   const [coverageFilter, setCoverageFilter] = useState<CycleCoverageFilter>('all');
   const [groupByFlightLine, setGroupByFlightLine] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<PortfolioSortKey>('flightLine');
+  const [expandedMyRouteKeys, setExpandedMyRouteKeys] = useState<Record<string, boolean>>({});
+  const [expandedAllRouteIds, setExpandedAllRouteIds] = useState<Record<string, boolean>>({});
+
+  const toggleMyRouteExpand = (rowKey: string) => {
+    setExpandedMyRouteKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  };
+
+  const toggleAllRouteExpand = (serviceId: string) => {
+    setExpandedAllRouteIds((prev) => ({ ...prev, [serviceId]: !prev[serviceId] }));
+  };
 
   const airportsQuery = useAirportsQuery(world.worldId, world.stateVersion);
   const fleetQuery = useFleetQuery(world.worldId, world.stateVersion);
@@ -279,29 +304,12 @@ export function RoutesPortfolioScreen({
     [reportsQuery.data?.weeklyReports],
   );
   const latestTrafficByServiceId = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        readonly offeredSeats: string;
-        readonly boardedPassengers: string;
-        readonly loadFactorBps: number | null;
-        readonly legRevenueCents: string;
-        readonly legOperatingCostCents: string;
-        readonly legContributionCents: string;
-      }
-    >();
+    const map = new Map<string, OwnServiceWeeklyTraffic>();
     const items = isRealtime
       ? (financeQuery.data?.rolling7dServiceTraffic ?? [])
       : latestTrafficSummary.items;
     for (const entry of items) {
-      map.set(entry.serviceId, {
-        offeredSeats: entry.offeredSeats,
-        boardedPassengers: entry.boardedPassengers,
-        loadFactorBps: entry.loadFactorBps,
-        legRevenueCents: entry.legRevenueCents,
-        legOperatingCostCents: entry.legOperatingCostCents,
-        legContributionCents: entry.legContributionCents,
-      });
+      map.set(entry.serviceId, entry);
     }
     return map;
   }, [financeQuery.data?.rolling7dServiceTraffic, isRealtime, latestTrafficSummary.items]);
@@ -350,14 +358,27 @@ export function RoutesPortfolioScreen({
       const expandedRuns = isFlightLineExpandedRuns(fl);
       const rowFreqMultiplier = expandedRuns ? 1 : repeatsPerDay;
 
+      const tailByKey = new Map(effectiveTails.map((tail) => [tail.tailKey, tail] as const));
+
       for (const leg of timings.legs) {
         const origAp = airportById.get(leg.originId);
         const destAp = airportById.get(leg.destinationId);
         const svcMeta = committedOwnServiceById.get(String(leg.serviceId));
         const effSvc = effectiveOwnServiceById.get(String(leg.serviceId));
         const traffic = latestTrafficByServiceId.get(String(leg.serviceId));
-        const svcTraffic = svcMeta?.lastWeekTraffic ?? null;
-        const ownFin = svcMeta?.ownLastWeekFinancials ?? null;
+        const svcTraffic = svcMeta?.lastWeekTraffic ?? traffic ?? null;
+        const ownFin: RoutePairOwnFinancials | null =
+          svcMeta?.ownLastWeekFinancials ??
+          (traffic
+            ? {
+                legRevenueCents: traffic.legRevenueCents,
+                legOperatingCostCents: traffic.legOperatingCostCents,
+                legContributionCents: traffic.legContributionCents,
+                ...(traffic.ownRevenueCentsByCabin !== undefined
+                  ? { ownRevenueCentsByCabin: traffic.ownRevenueCentsByCabin }
+                  : {}),
+              }
+            : null);
         const perFlightSeats =
           leg.maxBoardedPassengers !== null && acType
             ? Math.min(leg.maxBoardedPassengers, acType.economySeats)
@@ -367,9 +388,37 @@ export function RoutesPortfolioScreen({
           svcMeta?.weeklySeatCapacity !== undefined && svcMeta.weeklySeatCapacity > 0
             ? svcMeta.weeklySeatCapacity
             : projectedSeats;
-        const revCents = ownFin?.legRevenueCents ?? traffic?.legRevenueCents ?? null;
-        const costCents = ownFin?.legOperatingCostCents ?? traffic?.legOperatingCostCents ?? null;
-        const contribCents = ownFin?.legContributionCents ?? traffic?.legContributionCents ?? null;
+        let scheduledWeeklySeatsByCabin: CabinClass4Counts | undefined =
+          svcMeta?.scheduledWeeklySeatsByCabin ?? effSvc?.scheduledWeeklySeatsByCabin;
+        if (!scheduledWeeklySeatsByCabin && acType && assignedCount > 0) {
+          const acc: Record<CabinClass4, number> = {
+            economy: 0,
+            premiumEconomy: 0,
+            business: 0,
+            first: 0,
+          };
+          for (const day of fl.activeWeekdays) {
+            const owner = ownerByWeekday[day];
+            if (!owner) continue;
+            const ownerTail = tailByKey.get(owner.tailKey);
+            const effCfg = hasRealAircraftPhysics(acType)
+              ? resolveAircraftCabinConfig(acType, ownerTail?.cabinConfig)
+              : ownerTail?.cabinConfig;
+            const effCap = resolveEffectiveLegSeatCapacity(
+              acType,
+              effCfg,
+              leg.maxBoardedPassengers,
+            );
+            const caps = resolveEffectiveCabinClass4Capacities(acType, effCfg, effCap);
+            for (const cls of CABIN_CLASS4_ORDER) {
+              acc[cls] += caps[cls] * rowFreqMultiplier;
+            }
+          }
+          scheduledWeeklySeatsByCabin = acc;
+        }
+        const revCents = ownFin?.legRevenueCents ?? null;
+        const costCents = ownFin?.legOperatingCostCents ?? null;
+        const contribCents = ownFin?.legContributionCents ?? null;
         const profitMarginBps =
           revCents !== null && contribCents !== null
             ? computeProfitMarginBps(revCents, contribCents)
@@ -405,10 +454,12 @@ export function RoutesPortfolioScreen({
           unassignedCount,
           isQueuedOnly,
           weeklySeatCapacity,
-          lastWeekOfferedSeats: svcTraffic?.offeredSeats ?? traffic?.offeredSeats ?? null,
-          lastWeekBoardedPassengers:
-            svcTraffic?.boardedPassengers ?? traffic?.boardedPassengers ?? null,
-          loadFactorBps: svcTraffic?.loadFactorBps ?? traffic?.loadFactorBps ?? null,
+          ...(scheduledWeeklySeatsByCabin !== undefined ? { scheduledWeeklySeatsByCabin } : {}),
+          lastWeekTraffic: svcTraffic,
+          ownLastWeekFinancials: ownFin,
+          lastWeekOfferedSeats: svcTraffic?.offeredSeats ?? null,
+          lastWeekBoardedPassengers: svcTraffic?.boardedPassengers ?? null,
+          loadFactorBps: svcTraffic?.loadFactorBps ?? null,
           odMarketShareBps: svcMeta?.odMarketShareBps ?? null,
           capacityShareBps: svcMeta?.capacityShareBps ?? null,
           lastWeekRevenueCents: revCents,
@@ -428,6 +479,7 @@ export function RoutesPortfolioScreen({
     committedOwnServiceById,
     effectiveOwnServiceById,
     effectiveServicesBundle.services,
+    effectiveTails,
     latestTrafficByServiceId,
     ownershipByFlId,
   ]);
@@ -653,266 +705,317 @@ export function RoutesPortfolioScreen({
     const chainLabel = row.flightLine.stopAirportIds
       .map((id) => airportById.get(id)?.iataCode ?? String(id))
       .join('↔');
+    const isExpanded = Boolean(expandedMyRouteKeys[row.rowKey]);
+    const activeRowCabins = deriveActiveCabinsFromScheduledSeats(row.scheduledWeeklySeatsByCabin);
 
     return (
-      <tr
-        key={row.rowKey}
-        data-testid={`routes-leg-row-${row.serviceId}`}
-        className="border-b border-[var(--border-subtle)]/60 hover:bg-[var(--bg-surface-hover)]/45"
-      >
-        {/* Flight Number & Parent Flight Line */}
-        <td className="px-3 py-2.5 align-top">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-mono text-xs font-bold text-[var(--text-primary)]">
-              {row.flightNumber}
-            </span>
-            {row.runIndex !== null && (
-              <span
-                data-testid={`routes-run-badge-${row.serviceId}`}
-                className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
+      <Fragment key={row.rowKey}>
+        <tr
+          data-testid={`routes-leg-row-${row.serviceId}`}
+          aria-expanded={isExpanded}
+          onClick={() => {
+            toggleMyRouteExpand(row.rowKey);
+          }}
+          className={`cursor-pointer border-b border-[var(--border-subtle)]/60 hover:bg-[var(--bg-surface-hover)]/45 ${
+            isExpanded ? 'bg-[var(--bg-surface-hover)]/25' : ''
+          }`}
+        >
+          {/* Flight Number & Parent Flight Line */}
+          <td className="px-3 py-2.5 align-top">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid={`routes-leg-expand-${row.serviceId}`}
+                aria-expanded={isExpanded}
+                aria-label={t('cabinBreakdown.toggleRowAria', { flight: row.flightNumber })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleMyRouteExpand(row.rowKey);
+                }}
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
-                {t('flightLine.waveRunBadge', { n: row.runIndex + 1 })}
+                {isExpanded ? '▾' : '▸'}
+              </button>
+              <span className="font-mono text-xs font-bold text-[var(--text-primary)]">
+                {row.flightNumber}
               </span>
-            )}
-            {row.repeatsPerDay > 1 && (
-              <span
-                data-testid={`routes-repeats-badge-${row.serviceId}`}
-                className="rounded border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
-              >
-                {t('flightLine.repeatsBadgeShort', { count: row.repeatsPerDay })}
-              </span>
-            )}
-            {row.isQueuedOnly && (
-              <StatusBadge tone="info" label={t('routes.status.queued')} />
-            )}
-          </div>
-          <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
-            {row.flightLine.id} · {chainLabel}
-          </div>
-        </td>
-
-        {/* Origin -> Dest */}
-        <td className="px-3 py-2.5 align-top">
-          <div className="text-xs font-semibold text-[var(--text-primary)]">
-            {row.originIata} → {row.destinationIata}
-          </div>
-          <div className="text-[10px] text-[var(--text-secondary)]">
-            {row.originCity} → {row.destinationCity}
-          </div>
-        </td>
-
-        {/* Local Dep -> Arr (+d) */}
-        <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
-          <div>
-            {row.depTimeLabel} → {row.arrTimeLabel}
-          </div>
-          <div className="text-[10px] text-[var(--text-muted)]">
-            {formatDurationMinutes(row.blockMinutes)}
-            {row.extraFlightMinutes > 0 ? ` (+${String(row.extraFlightMinutes)}m)` : ''} ·{' '}
-            {row.flightLine.timeReference === 'utc' ? 'UTC' : row.baseIata}
-          </div>
-        </td>
-
-        {/* Aircraft Model */}
-        <td className="px-3 py-2.5 align-top text-xs text-[var(--text-secondary)]">
-          <div className="max-w-[140px] truncate font-medium text-[var(--text-primary)]">
-            {row.aircraftModelLabel}
-          </div>
-          <div className="text-[10px] text-[var(--text-muted)]">
-            {t('flightLine.baseBadge', { base: row.baseIata })}
-          </div>
-        </td>
-
-        {/* Fare & Pax Cap */}
-        <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
-          {(() => {
-            const fareDisplay = formatCompactCabinFaresDisplay(
-              row.fareCents,
-              row.cabinFaresCents,
-              locale,
-            );
-            const fareTooltip = fareDisplay.isMultiClass
-              ? fareDisplay.entries
-                  .map((e) => `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`)
-                  .join(' · ')
-              : undefined;
-            return (
-              <div
-                data-testid={`route-fare-${row.serviceId}`}
-                title={fareTooltip}
-                className={
-                  fareDisplay.isMultiClass
-                    ? 'flex flex-col gap-0.5 cursor-help'
-                    : undefined
-                }
-              >
-                {fareDisplay.isMultiClass ? (
-                  fareDisplay.entries.map((entry) => (
-                    <div
-                      key={entry.cabin}
-                      data-testid={`route-fare-${row.serviceId}-${entry.cabin}`}
-                      className="flex items-center gap-1.5 text-[11px] leading-tight whitespace-nowrap"
-                    >
-                      <span className="inline-block min-w-[2.2rem] font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
-                        {t(`cabin.shortLabels.${entry.cabin}`)}
-                      </span>
-                      <span>{entry.formatted}</span>
-                    </div>
-                  ))
-                ) : (
-                  <span>{fareDisplay.compactText}</span>
-                )}
-              </div>
-            );
-          })()}
-          {row.maxBoardedPassengers !== null && (
-            <div className="text-[10px] text-[#FDE68A]">
-              {t('flightLine.capShort', { pax: row.maxBoardedPassengers })}
+              {row.runIndex !== null && (
+                <span
+                  data-testid={`routes-run-badge-${row.serviceId}`}
+                  className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
+                >
+                  {t('flightLine.waveRunBadge', { n: row.runIndex + 1 })}
+                </span>
+              )}
+              {row.repeatsPerDay > 1 && (
+                <span
+                  data-testid={`routes-repeats-badge-${row.serviceId}`}
+                  className="rounded border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
+                >
+                  {t('flightLine.repeatsBadgeShort', { count: row.repeatsPerDay })}
+                </span>
+              )}
+              {row.isQueuedOnly && (
+                <StatusBadge tone="info" label={t('routes.status.queued')} />
+              )}
             </div>
-          )}
-        </td>
+            <div className="mt-0.5 pl-5 text-[10px] text-[var(--text-muted)]">
+              {row.flightLine.id} · {chainLabel}
+            </div>
+          </td>
 
-        {/* Mon..Sun 7-Cycle Tail-Assignment Strip */}
-        <td className="px-3 py-2.5 align-top">
-          <div
-            data-testid={`routes-cycle-strip-${row.serviceId}`}
-            className="flex flex-wrap items-center gap-1"
-          >
-            {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
-              const isActive = row.activeWeekdays.includes(dayIdx);
-              if (!isActive) {
-                return (
-                  <span
-                    key={dayKey}
-                    title={`${t(`schedule.weekdays.${dayKey}`)}: —`}
-                    className="inline-flex h-6 w-7 items-center justify-center rounded border border-[var(--border-subtle)]/35 bg-[var(--bg-canvas)]/30 text-[10px] text-[var(--text-muted)] opacity-45"
-                  >
-                    —
-                  </span>
-                );
-              }
-              const owner = row.ownerByWeekday[dayIdx] ?? null;
-              if (owner) {
+          {/* Origin -> Dest */}
+          <td className="px-3 py-2.5 align-top">
+            <div className="text-xs font-semibold text-[var(--text-primary)]">
+              {row.originIata} → {row.destinationIata}
+            </div>
+            <div className="text-[10px] text-[var(--text-secondary)]">
+              {row.originCity} → {row.destinationCity}
+            </div>
+          </td>
+
+          {/* Local Dep -> Arr (+d) */}
+          <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
+            <div>
+              {row.depTimeLabel} → {row.arrTimeLabel}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {formatDurationMinutes(row.blockMinutes)}
+              {row.extraFlightMinutes > 0 ? ` (+${String(row.extraFlightMinutes)}m)` : ''} ·{' '}
+              {row.flightLine.timeReference === 'utc' ? 'UTC' : row.baseIata}
+            </div>
+          </td>
+
+          {/* Aircraft Model */}
+          <td className="px-3 py-2.5 align-top text-xs text-[var(--text-secondary)]">
+            <div className="max-w-[140px] truncate font-medium text-[var(--text-primary)]">
+              {row.aircraftModelLabel}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {t('flightLine.baseBadge', { base: row.baseIata })}
+            </div>
+          </td>
+
+          {/* Fare & Pax Cap */}
+          <td className="px-3 py-2.5 align-top font-mono text-xs text-[var(--text-primary)]">
+            {(() => {
+              const fareDisplay = formatCompactCabinFaresDisplay(
+                row.fareCents,
+                row.cabinFaresCents,
+                locale,
+                activeRowCabins,
+              );
+              const fareTooltip = fareDisplay.isMultiClass
+                ? fareDisplay.entries
+                    .map((e) => `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`)
+                    .join(' · ')
+                : undefined;
+              return (
+                <div
+                  data-testid={`route-fare-${row.serviceId}`}
+                  title={fareTooltip}
+                  className={
+                    fareDisplay.isMultiClass
+                      ? 'flex flex-col gap-0.5 cursor-help'
+                      : undefined
+                  }
+                >
+                  {fareDisplay.isMultiClass ? (
+                    fareDisplay.entries.map((entry) => (
+                      <div
+                        key={entry.cabin}
+                        data-testid={`route-fare-${row.serviceId}-${entry.cabin}`}
+                        className="flex items-center gap-1.5 text-[11px] leading-tight whitespace-nowrap"
+                      >
+                        <span className="inline-block min-w-[2.2rem] font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
+                          {t(`cabin.shortLabels.${entry.cabin}`)}
+                        </span>
+                        <span>{entry.formatted}</span>
+                      </div>
+                    ))
+                  ) : (
+                    <span>{fareDisplay.compactText}</span>
+                  )}
+                </div>
+              );
+            })()}
+            {row.maxBoardedPassengers !== null && (
+              <div className="text-[10px] text-[#FDE68A]">
+                {t('flightLine.capShort', { pax: row.maxBoardedPassengers })}
+              </div>
+            )}
+          </td>
+
+          {/* Mon..Sun 7-Cycle Tail-Assignment Strip */}
+          <td className="px-3 py-2.5 align-top">
+            <div
+              data-testid={`routes-cycle-strip-${row.serviceId}`}
+              className="flex flex-wrap items-center gap-1"
+            >
+              {WEEKDAY_KEYS.map((dayKey, dayIdx) => {
+                const isActive = row.activeWeekdays.includes(dayIdx);
+                if (!isActive) {
+                  return (
+                    <span
+                      key={dayKey}
+                      title={`${t(`schedule.weekdays.${dayKey}`)}: —`}
+                      className="inline-flex h-6 w-7 items-center justify-center rounded border border-[var(--border-subtle)]/35 bg-[var(--bg-canvas)]/30 text-[10px] text-[var(--text-muted)] opacity-45"
+                    >
+                      —
+                    </span>
+                  );
+                }
+                const owner = row.ownerByWeekday[dayIdx] ?? null;
+                if (owner) {
+                  return (
+                    <button
+                      key={dayKey}
+                      type="button"
+                      title={`${t(`schedule.weekdays.${dayKey}`)}: ${owner.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openTailSchedule(owner.tailKey);
+                      }}
+                      className={`inline-flex h-6 min-w-[2.1rem] flex-col items-center justify-center rounded border px-1 text-[9px] font-semibold leading-tight transition hover:brightness-110 ${
+                        owner.kind === 'planned'
+                          ? 'border-dashed border-[#38BDF8] bg-[#0EA5E9]/20 text-[#BAE6FD]'
+                          : 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#BFDBFE]'
+                      }`}
+                    >
+                      <span>{t(`schedule.weekdays.${dayKey}`)}</span>
+                      <span className="max-w-[3.2rem] truncate text-[8px] opacity-85">
+                        {owner.label.replace(/^AC_/, '')}
+                      </span>
+                    </button>
+                  );
+                }
                 return (
                   <button
                     key={dayKey}
                     type="button"
-                    title={`${t(`schedule.weekdays.${dayKey}`)}: ${owner.label}`}
-                    onClick={() => { openTailSchedule(owner.tailKey); }}
-                    className={`inline-flex h-6 min-w-[2.1rem] flex-col items-center justify-center rounded border px-1 text-[9px] font-semibold leading-tight transition hover:brightness-110 ${
-                      owner.kind === 'planned'
-                        ? 'border-dashed border-[#38BDF8] bg-[#0EA5E9]/20 text-[#BAE6FD]'
-                        : 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#BFDBFE]'
-                    }`}
+                    title={`${t(`schedule.weekdays.${dayKey}`)}: ${t('flightLine.noPlaneShort')}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openFlightLineEditor({
+                        flightLineId: row.flightLine.id,
+                        initialStep: 4,
+                      });
+                    }}
+                    className="inline-flex h-6 w-7 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[9px] font-semibold leading-tight text-[#FDE68A] hover:bg-[#F59E0B]/20"
                   >
                     <span>{t(`schedule.weekdays.${dayKey}`)}</span>
-                    <span className="max-w-[3.2rem] truncate text-[8px] opacity-85">
-                      {owner.label.replace(/^AC_/, '')}
-                    </span>
+                    <span className="text-[8px]">○</span>
                   </button>
                 );
-              }
-              return (
-                <button
-                  key={dayKey}
-                  type="button"
-                  title={`${t(`schedule.weekdays.${dayKey}`)}: ${t('flightLine.noPlaneShort')}`}
-                  onClick={() => { openFlightLineEditor({
-                      flightLineId: row.flightLine.id,
-                      initialStep: 4,
-                    }); }
-                  }
-                  className="inline-flex h-6 w-7 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[9px] font-semibold leading-tight text-[#FDE68A] hover:bg-[#F59E0B]/20"
+              })}
+            </div>
+          </td>
+
+          {/* Capacity, Passenger Load & Market Share */}
+          <td
+            data-testid={`route-capacity-load-${row.serviceId}`}
+            className="px-3 py-2.5 align-top text-right font-mono text-xs tabular-nums"
+          >
+            <div className="text-[var(--text-primary)]">
+              {formatIntegerCount(row.weeklySeatCapacity, locale)}{' '}
+              <span className="text-[10px] text-[var(--text-muted)]">
+                {t('pairModal.seatsPerWeekShort')}
+              </span>
+            </div>
+            <div className="text-[10px] text-[var(--text-secondary)]">
+              {row.lastWeekBoardedPassengers !== null && row.loadFactorBps !== null
+                ? `${formatIntegerCount(row.lastWeekBoardedPassengers, locale)} · ${formatBpsPercent(row.loadFactorBps, locale)}`
+                : row.loadFactorBps !== null
+                  ? formatBpsPercent(row.loadFactorBps, locale)
+                  : '—'}
+            </div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {t('routes.shareShort')}:{' '}
+              {row.odMarketShareBps !== null
+                ? formatBpsPercent(row.odMarketShareBps, locale)
+                : row.capacityShareBps !== null
+                  ? formatBpsPercent(row.capacityShareBps, locale)
+                  : '—'}
+            </div>
+          </td>
+
+          {/* Own Financials: Income, Cost, Profit, Margin % */}
+          <td
+            data-testid={`route-financials-${row.serviceId}`}
+            className="px-3 py-2.5 align-top text-right font-mono text-xs tabular-nums"
+          >
+            {row.lastWeekRevenueCents !== null &&
+            row.lastWeekOperatingCostCents !== null &&
+            row.lastWeekContributionCents !== null ? (
+              <>
+                <div className="text-[10px] text-[var(--text-secondary)]">
+                  {t('pairModal.incomeShort')}{' '}
+                  <span className="text-[var(--text-primary)]">
+                    {formatDecimalCentsString(row.lastWeekRevenueCents, locale)}
+                  </span>{' '}
+                  · {t('pairModal.costShort')}{' '}
+                  {formatDecimalCentsString(row.lastWeekOperatingCostCents, locale)}
+                </div>
+                <div
+                  className={`text-xs font-semibold ${
+                    parseDecimalBigInt(row.lastWeekContributionCents) < 0n
+                      ? 'text-[#FCA5A5]'
+                      : 'text-[#6EE7B7]'
+                  }`}
                 >
-                  <span>{t(`schedule.weekdays.${dayKey}`)}</span>
-                  <span className="text-[8px]">○</span>
-                </button>
-              );
-            })}
-          </div>
-        </td>
+                  {formatDecimalCentsString(row.lastWeekContributionCents, locale)}
+                  <span className="ml-1 text-[10px] font-normal text-[var(--text-secondary)]">
+                    ({formatSignedMarginBps(row.lastWeekProfitMarginBps, locale)})
+                  </span>
+                </div>
+              </>
+            ) : (
+              <span className="text-[var(--text-muted)]">—</span>
+            )}
+          </td>
 
-        {/* Capacity, Passenger Load & Market Share */}
-        <td
-          data-testid={`route-capacity-load-${row.serviceId}`}
-          className="px-3 py-2.5 align-top text-right font-mono text-xs tabular-nums"
-        >
-          <div className="text-[var(--text-primary)]">
-            {formatIntegerCount(row.weeklySeatCapacity, locale)}{' '}
-            <span className="text-[10px] text-[var(--text-muted)]">
-              {t('pairModal.seatsPerWeekShort')}
-            </span>
-          </div>
-          <div className="text-[10px] text-[var(--text-secondary)]">
-            {row.lastWeekBoardedPassengers !== null && row.loadFactorBps !== null
-              ? `${formatIntegerCount(row.lastWeekBoardedPassengers, locale)} · ${formatBpsPercent(row.loadFactorBps, locale)}`
-              : row.loadFactorBps !== null
-                ? formatBpsPercent(row.loadFactorBps, locale)
-                : '—'}
-          </div>
-          <div className="text-[10px] text-[var(--text-muted)]">
-            {t('routes.shareShort')}:{' '}
-            {row.odMarketShareBps !== null
-              ? formatBpsPercent(row.odMarketShareBps, locale)
-              : row.capacityShareBps !== null
-                ? formatBpsPercent(row.capacityShareBps, locale)
-                : '—'}
-          </div>
-        </td>
-
-        {/* Own Financials: Income, Cost, Profit, Margin % */}
-        <td
-          data-testid={`route-financials-${row.serviceId}`}
-          className="px-3 py-2.5 align-top text-right font-mono text-xs tabular-nums"
-        >
-          {row.lastWeekRevenueCents !== null &&
-          row.lastWeekOperatingCostCents !== null &&
-          row.lastWeekContributionCents !== null ? (
-            <>
-              <div className="text-[10px] text-[var(--text-secondary)]">
-                {t('pairModal.incomeShort')}{' '}
-                <span className="text-[var(--text-primary)]">
-                  {formatDecimalCentsString(row.lastWeekRevenueCents, locale)}
-                </span>{' '}
-                · {t('pairModal.costShort')}{' '}
-                {formatDecimalCentsString(row.lastWeekOperatingCostCents, locale)}
-              </div>
-              <div
-                className={`text-xs font-semibold ${
-                  parseDecimalBigInt(row.lastWeekContributionCents) < 0n
-                    ? 'text-[#FCA5A5]'
-                    : 'text-[#6EE7B7]'
-                }`}
+          {/* Whole-Flight-Line Action (Single unified Edit CTA, click isolated) */}
+          <td className="px-3 py-2.5 align-top text-right">
+            <div className="flex flex-wrap justify-end gap-1.5">
+              <button
+                type="button"
+                data-testid={`route-edit-fl-${row.serviceId}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openFlightLineEditor({
+                    flightLineId: row.flightLine.id,
+                    initialStep: 1,
+                  });
+                }}
+                className="rounded-lg border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
               >
-                {formatDecimalCentsString(row.lastWeekContributionCents, locale)}
-                <span className="ml-1 text-[10px] font-normal text-[var(--text-secondary)]">
-                  ({formatSignedMarginBps(row.lastWeekProfitMarginBps, locale)})
-                </span>
-              </div>
-            </>
-          ) : (
-            <span className="text-[var(--text-muted)]">—</span>
-          )}
-        </td>
-
-        {/* Whole-Flight-Line Action (Single unified Edit CTA, P1-1.7) */}
-        <td className="px-3 py-2.5 align-top text-right">
-          <div className="flex flex-wrap justify-end gap-1.5">
-            <button
-              type="button"
-              data-testid={`route-edit-fl-${row.serviceId}`}
-              onClick={() => { openFlightLineEditor({
-                  flightLineId: row.flightLine.id,
-                  initialStep: 1,
-                }); }
-              }
-              className="rounded-lg border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:brightness-110"
-            >
-              {t('actions.edit')}
-            </button>
-          </div>
-        </td>
-      </tr>
+                {t('actions.edit')}
+              </button>
+            </div>
+          </td>
+        </tr>
+        {isExpanded && (
+          <tr
+            data-testid={`routes-leg-breakdown-row-${row.serviceId}`}
+            className="border-b border-[var(--border-subtle)]/60 bg-[var(--bg-surface)]/35"
+          >
+            <td colSpan={9} className="px-3 py-2.5">
+              <FlightCabinBreakdownPanel
+                serviceId={row.serviceId}
+                isRealtime={isRealtime}
+                isOwn
+                locale={locale}
+                fareCents={row.fareCents}
+                cabinFaresCents={row.cabinFaresCents}
+                scheduledWeeklySeatsTotal={row.weeklySeatCapacity}
+                scheduledWeeklySeatsByCabin={row.scheduledWeeklySeatsByCabin}
+                traffic={row.lastWeekTraffic}
+                ownFinancials={row.ownLastWeekFinancials}
+              />
+            </td>
+          </tr>
+        )}
+      </Fragment>
     );
   };
 
@@ -1087,153 +1190,200 @@ export function RoutesPortfolioScreen({
                       const marginBps = ownFin
                         ? computeProfitMarginBps(ownFin.legRevenueCents, ownFin.legContributionCents)
                         : null;
+                      const isExpanded = Boolean(expandedAllRouteIds[svc.id]);
+                      const activeAllCabins = deriveActiveCabinsFromScheduledSeats(
+                        svc.scheduledWeeklySeatsByCabin,
+                      );
                       return (
-                        <tr
-                          key={svc.id}
-                          data-testid={`routes-all-row-${svc.id}`}
-                          data-relationship={rel}
-                          className="hover:bg-[var(--bg-surface-hover)]/45"
-                        >
-                          <td className="px-3 py-2 align-top">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-semibold text-[var(--text-primary)]">
-                                {svc.airlineName ?? svc.airlineId}
-                              </span>
-                              <StatusBadge
-                                tone={
-                                  rel === 'own' ? 'success' : rel === 'partner' ? 'info' : 'neutral'
-                                }
-                                label={
-                                  rel === 'own'
-                                    ? t('map.relOwn')
-                                    : rel === 'partner'
-                                      ? t('map.relPartner')
-                                      : t('map.relRival')
-                                }
-                              />
-                            </div>
-                            <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                              {svc.id}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 align-top">
-                            <div className="font-mono font-semibold text-[var(--text-primary)]">
-                              {orig?.iataCode ?? svc.originId} → {dest?.iataCode ?? svc.destinationId}
-                            </div>
-                            <div className="text-[10px] text-[var(--text-secondary)]">
-                              {orig?.city ?? svc.originId} → {dest?.city ?? svc.destinationId}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
-                            {svc.weeklyFrequency ?? 0}×/wk
-                          </td>
-                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
-                            {(() => {
-                              const fd = formatCompactCabinFaresDisplay(
-                                svc.fareCents,
-                                svc.cabinFaresCents,
-                                locale,
-                              );
-                              const tip = fd.isMultiClass
-                                ? fd.entries
-                                    .map(
-                                      (e) => `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`,
-                                    )
-                                    .join(' · ')
-                                : undefined;
-                              return (
-                                <div
-                                  title={tip}
-                                  className={
-                                    fd.isMultiClass
-                                      ? 'flex flex-col items-end gap-0.5 cursor-help'
-                                      : undefined
-                                  }
-                                >
-                                  {fd.isMultiClass ? (
-                                    fd.entries.map((entry) => (
-                                      <div
-                                        key={entry.cabin}
-                                        className="flex items-center gap-1.5 text-[11px] leading-tight whitespace-nowrap"
-                                      >
-                                        <span className="font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
-                                          {t(`cabin.shortLabels.${entry.cabin}`)}
-                                        </span>
-                                        <span>{entry.formatted}</span>
-                                      </div>
-                                    ))
-                                  ) : (
-                                    <span>{fd.compactText}</span>
-                                  )}
-                                </div>
-                              );
-                            })()}
-                          </td>
-                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums">
-                            <div className="text-[var(--text-primary)]">
-                              {formatIntegerCount(svc.weeklySeatCapacity ?? 0, locale)}{' '}
-                              <span className="text-[10px] text-[var(--text-muted)]">
-                                {t('pairModal.seatsPerWeekShort')}
-                              </span>
-                            </div>
-                            <div className="text-[10px] text-[var(--text-muted)]">
-                              {svc.capacityShareBps !== null && svc.capacityShareBps !== undefined
-                                ? formatBpsPercent(svc.capacityShareBps, locale)
-                                : '—'}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-secondary)]">
-                            {svc.lastWeekTraffic ? (
-                              <>
-                                <div className="text-[var(--text-primary)]">
-                                  {formatIntegerCount(svc.lastWeekTraffic.boardedPassengers, locale)} /{' '}
-                                  {formatIntegerCount(svc.lastWeekTraffic.offeredSeats, locale)}
-                                </div>
-                                <div className="text-[10px]">
-                                  {formatBpsPercent(svc.lastWeekTraffic.loadFactorBps, locale)}
-                                </div>
-                              </>
-                            ) : (
-                              '—'
-                            )}
-                          </td>
-                          <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
-                            {svc.odMarketShareBps !== null && svc.odMarketShareBps !== undefined
-                              ? formatBpsPercent(svc.odMarketShareBps, locale)
-                              : '—'}
-                          </td>
-                          <td
-                            data-testid={`routes-all-financials-${svc.id}`}
-                            className="px-3 py-2 align-top text-right font-mono tabular-nums"
+                        <Fragment key={svc.id}>
+                          <tr
+                            data-testid={`routes-all-row-${svc.id}`}
+                            data-relationship={rel}
+                            aria-expanded={isExpanded}
+                            onClick={() => {
+                              toggleAllRouteExpand(svc.id);
+                            }}
+                            className={`cursor-pointer hover:bg-[var(--bg-surface-hover)]/45 ${
+                              isExpanded ? 'bg-[var(--bg-surface-hover)]/25' : ''
+                            }`}
                           >
-                            {isOwn && ownFin ? (
-                              <>
-                                <div className="text-[10px] text-[var(--text-secondary)]">
-                                  {t('pairModal.incomeShort')}{' '}
-                                  <span className="text-[var(--text-primary)]">
-                                    {formatDecimalCentsString(ownFin.legRevenueCents, locale)}
-                                  </span>{' '}
-                                  · {t('pairModal.costShort')}{' '}
-                                  {formatDecimalCentsString(ownFin.legOperatingCostCents, locale)}
-                                </div>
-                                <div
-                                  className={`font-semibold ${
-                                    parseDecimalBigInt(ownFin.legContributionCents) < 0n
-                                      ? 'text-[#FCA5A5]'
-                                      : 'text-[#6EE7B7]'
-                                  }`}
+                            <td className="px-3 py-2 align-top">
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`routes-all-expand-${svc.id}`}
+                                  aria-expanded={isExpanded}
+                                  aria-label={t('cabinBreakdown.toggleRowAria', { flight: svc.id })}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleAllRouteExpand(svc.id);
+                                  }}
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                                 >
-                                  {formatDecimalCentsString(ownFin.legContributionCents, locale)}{' '}
-                                  <span className="text-[10px] font-normal text-[var(--text-secondary)]">
-                                    ({formatSignedMarginBps(marginBps, locale)})
-                                  </span>
-                                </div>
-                              </>
-                            ) : (
-                              <span className="text-[var(--text-muted)]">—</span>
-                            )}
-                          </td>
-                        </tr>
+                                  {isExpanded ? '▾' : '▸'}
+                                </button>
+                                <span className="font-semibold text-[var(--text-primary)]">
+                                  {svc.airlineName ?? svc.airlineId}
+                                </span>
+                                <StatusBadge
+                                  tone={
+                                    rel === 'own' ? 'success' : rel === 'partner' ? 'info' : 'neutral'
+                                  }
+                                  label={
+                                    rel === 'own'
+                                      ? t('map.relOwn')
+                                      : rel === 'partner'
+                                        ? t('map.relPartner')
+                                        : t('map.relRival')
+                                  }
+                                />
+                              </div>
+                              <div className="pl-5 font-mono text-[10px] text-[var(--text-muted)]">
+                                {svc.id}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 align-top">
+                              <div className="font-mono font-semibold text-[var(--text-primary)]">
+                                {orig?.iataCode ?? svc.originId} → {dest?.iataCode ?? svc.destinationId}
+                              </div>
+                              <div className="text-[10px] text-[var(--text-secondary)]">
+                                {orig?.city ?? svc.originId} → {dest?.city ?? svc.destinationId}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
+                              {svc.weeklyFrequency ?? 0}×/wk
+                            </td>
+                            <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
+                              {(() => {
+                                const fd = formatCompactCabinFaresDisplay(
+                                  svc.fareCents,
+                                  svc.cabinFaresCents,
+                                  locale,
+                                  activeAllCabins,
+                                );
+                                const tip = fd.isMultiClass
+                                  ? fd.entries
+                                      .map(
+                                        (e) =>
+                                          `${t(`cabin.commercialClasses.${e.cabin}`)}: ${e.formatted}`,
+                                      )
+                                      .join(' · ')
+                                  : undefined;
+                                return (
+                                  <div
+                                    title={tip}
+                                    className={
+                                      fd.isMultiClass
+                                        ? 'flex flex-col items-end gap-0.5 cursor-help'
+                                        : undefined
+                                    }
+                                  >
+                                    {fd.isMultiClass ? (
+                                      fd.entries.map((entry) => (
+                                        <div
+                                          key={entry.cabin}
+                                          className="flex items-center gap-1.5 text-[11px] leading-tight whitespace-nowrap"
+                                        >
+                                          <span className="font-sans text-[9px] font-semibold text-[var(--text-secondary)]">
+                                            {t(`cabin.shortLabels.${entry.cabin}`)}
+                                          </span>
+                                          <span>{entry.formatted}</span>
+                                        </div>
+                                      ))
+                                    ) : (
+                                      <span>{fd.compactText}</span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
+                            </td>
+                            <td className="px-3 py-2 align-top text-right font-mono tabular-nums">
+                              <div className="text-[var(--text-primary)]">
+                                {formatIntegerCount(svc.weeklySeatCapacity ?? 0, locale)}{' '}
+                                <span className="text-[10px] text-[var(--text-muted)]">
+                                  {t('pairModal.seatsPerWeekShort')}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                {svc.capacityShareBps !== null && svc.capacityShareBps !== undefined
+                                  ? formatBpsPercent(svc.capacityShareBps, locale)
+                                  : '—'}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                              {svc.lastWeekTraffic ? (
+                                <>
+                                  <div className="text-[var(--text-primary)]">
+                                    {formatIntegerCount(svc.lastWeekTraffic.boardedPassengers, locale)} /{' '}
+                                    {formatIntegerCount(svc.lastWeekTraffic.offeredSeats, locale)}
+                                  </div>
+                                  <div className="text-[10px]">
+                                    {formatBpsPercent(svc.lastWeekTraffic.loadFactorBps, locale)}
+                                  </div>
+                                </>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="px-3 py-2 align-top text-right font-mono tabular-nums text-[var(--text-primary)]">
+                              {svc.odMarketShareBps !== null && svc.odMarketShareBps !== undefined
+                                ? formatBpsPercent(svc.odMarketShareBps, locale)
+                                : '—'}
+                            </td>
+                            <td
+                              data-testid={`routes-all-financials-${svc.id}`}
+                              className="px-3 py-2 align-top text-right font-mono tabular-nums"
+                            >
+                              {isOwn && ownFin ? (
+                                <>
+                                  <div className="text-[10px] text-[var(--text-secondary)]">
+                                    {t('pairModal.incomeShort')}{' '}
+                                    <span className="text-[var(--text-primary)]">
+                                      {formatDecimalCentsString(ownFin.legRevenueCents, locale)}
+                                    </span>{' '}
+                                    · {t('pairModal.costShort')}{' '}
+                                    {formatDecimalCentsString(ownFin.legOperatingCostCents, locale)}
+                                  </div>
+                                  <div
+                                    className={`font-semibold ${
+                                      parseDecimalBigInt(ownFin.legContributionCents) < 0n
+                                        ? 'text-[#FCA5A5]'
+                                        : 'text-[#6EE7B7]'
+                                    }`}
+                                  >
+                                    {formatDecimalCentsString(ownFin.legContributionCents, locale)}{' '}
+                                    <span className="text-[10px] font-normal text-[var(--text-secondary)]">
+                                      ({formatSignedMarginBps(marginBps, locale)})
+                                    </span>
+                                  </div>
+                                </>
+                              ) : (
+                                <span className="text-[var(--text-muted)]">—</span>
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr
+                              data-testid={`routes-all-breakdown-row-${svc.id}`}
+                              className="bg-[var(--bg-surface)]/35"
+                            >
+                              <td colSpan={8} className="px-3 py-2.5">
+                                <FlightCabinBreakdownPanel
+                                  serviceId={svc.id}
+                                  isRealtime={isRealtime}
+                                  isOwn={isOwn}
+                                  locale={locale}
+                                  fareCents={svc.fareCents}
+                                  cabinFaresCents={svc.cabinFaresCents}
+                                  scheduledWeeklySeatsTotal={svc.weeklySeatCapacity ?? 0}
+                                  scheduledWeeklySeatsByCabin={svc.scheduledWeeklySeatsByCabin}
+                                  traffic={svc.lastWeekTraffic ?? null}
+                                  ownFinancials={ownFin}
+                                />
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>

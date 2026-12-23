@@ -1266,4 +1266,158 @@ describe('RT-3 Authoritative Real-Time Server Clock, Actor-Isolated SSE & Coales
     },
     45_000,
   );
+
+  it(
+    'RT-4b: exposes scheduledWeeklySeatsByCabin, settled per-cabin traffic, and own-only ownRevenueCentsByCabin across GET /routes and GET /route-pairs/:a/:b',
+    async () => {
+      const mvpCatalog = loadCatalogFixture(resolveMvp100CatalogFixturePath());
+      const boot = await bootServerPersistence({
+        config: {
+          driver: 'pglite',
+          pgliteDataDir: makeTempDir('airline-tycoon-rt4b-projections-'),
+        },
+      });
+      const app = buildServerApp({
+        persistence: boot.persistence,
+        shadowVault: boot.shadowVault,
+        defaultCatalog: mvpCatalog,
+      });
+      try {
+        const homeAirport =
+          mvpCatalog.bundle.airports.find((a) => a.id === 'APT_WST') ?? mvpCatalog.bundle.airports[0];
+        const destAirport =
+          mvpCatalog.bundle.airports.find((a) => a.id === 'APT_PAC') ?? mvpCatalog.bundle.airports[1];
+        if (!homeAirport || !destAirport) {
+          throw new Error('Missing test airports in MVP-100 fixture');
+        }
+
+        const createRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/worlds',
+          payload: {
+            seed: 'rt4b-cabin-projections-seed',
+            name: 'RT-4b Cabin Projections World',
+            airlineName: 'Cabin Ops Air',
+            homeAirportId: homeAirport.id,
+            difficulty: 'easy',
+            startingCashCents: '50000000000',
+            clockMode: 'realtime',
+          },
+        });
+        expect(createRes.statusCode, createRes.body).toBe(201);
+        const created = WorldSummaryResponseSchema.parse(createRes.json());
+        const worldId = created.worldId;
+
+        // Buy an aircraft and set up a daily shuttle with full 4-cabin fares
+        const batch = buildDailyShuttleBatch({
+          worldId,
+          batchId: 'rt4b-shuttle-batch',
+          expectedVersion: 0,
+          baseId: homeAirport.id,
+          destId: destAirport.id,
+          aircraftTypeId: 'AC_TP_78',
+          batchRef: 'rt4b-tp',
+          flId: 'FL_RT4B_1',
+          svcOutId: 'SVC_RT4B_OUT',
+          svcInId: 'SVC_RT4B_IN',
+          departureMinuteOfDay: 120,
+        });
+        const cmdRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/commands`,
+          payload: { batch },
+        });
+        expect(cmdRes.statusCode, cmdRes.body).toBe(202);
+
+        // Verify scheduledWeeklySeatsByCabin is already populated even before first flight lands
+        const routesBefore = ListRoutesResponseSchema.parse(
+          (await app.inject({ method: 'GET', url: `/api/v1/worlds/${worldId}/routes?scope=own` })).json(),
+        );
+        const ownOutBefore = routesBefore.services.find((s) => s.id === 'SVC_RT4B_OUT');
+        expect(ownOutBefore?.weeklySeatCapacity).toBeGreaterThan(0);
+        expect(ownOutBefore?.scheduledWeeklySeatsByCabin?.economy).toBe(
+          ownOutBefore?.weeklySeatCapacity,
+        );
+
+        // Run at 32x until both player and at least one rival settle commercial flights
+        await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/clock`,
+          payload: { paused: false, speed: 32 },
+        });
+        await waitForCondition(async () => {
+          const allRoutes = ListRoutesResponseSchema.parse(
+            (
+              await app.inject({
+                method: 'GET',
+                url: `/api/v1/worlds/${worldId}/routes?scope=all&pageSize=200`,
+              })
+            ).json(),
+          );
+          const ownSettled = allRoutes.services.some(
+            (s) => s.id === 'SVC_RT4B_OUT' && s.lastWeekTraffic !== null && s.lastWeekTraffic !== undefined,
+          );
+          const rivalSettled = allRoutes.services.some(
+            (s) =>
+              s.relationship === 'rival' &&
+              s.lastWeekTraffic !== null &&
+              s.lastWeekTraffic !== undefined,
+          );
+          return ownSettled && rivalSettled;
+        }, 25_000);
+
+        await app.inject({
+          method: 'POST',
+          url: `/api/v1/worlds/${worldId}/clock`,
+          payload: { paused: true },
+        });
+
+        // 1. Check GET /routes?scope=all: own service has per-cabin offered/boarded + ownRevenueCentsByCabin;
+        //    rival service has public per-cabin seats/traffic, while ownLastWeekFinancials is strictly null!
+        const allRoutesAfter = ListRoutesResponseSchema.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/v1/worlds/${worldId}/routes?scope=all&pageSize=200`,
+            })
+          ).json(),
+        );
+        const ownOutAfter = allRoutesAfter.services.find((s) => s.id === 'SVC_RT4B_OUT');
+        expect(ownOutAfter?.lastWeekTraffic?.offeredSeatsByCabin?.economy).toBeDefined();
+        expect(
+          BigInt(ownOutAfter?.lastWeekTraffic?.offeredSeatsByCabin?.economy ?? '0'),
+        ).toBeGreaterThan(0n);
+        expect(ownOutAfter?.ownLastWeekFinancials?.ownRevenueCentsByCabin?.economy).toBeDefined();
+        expect(
+          BigInt(ownOutAfter?.ownLastWeekFinancials?.ownRevenueCentsByCabin?.economy ?? '0'),
+        ).toBeGreaterThan(0n);
+
+        const settledRival = allRoutesAfter.services.find(
+          (s) => s.relationship === 'rival' && s.lastWeekTraffic != null,
+        );
+        expect(settledRival).toBeDefined();
+        expect(settledRival?.lastWeekTraffic?.offeredSeatsByCabin?.economy).toBeDefined();
+        expect(settledRival?.ownLastWeekFinancials).toBeNull();
+
+        // 2. Check GET /route-pairs/:a/:b exposes scheduledWeeklySeatsByCabin + per-cabin traffic + ownRevenueCentsByCabin
+        const pairRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/worlds/${worldId}/route-pairs/${homeAirport.id}/${destAirport.id}`,
+        });
+        expect(pairRes.statusCode, pairRes.body).toBe(200);
+        const pairJson = RoutePairDetailResponseSchema.parse(pairRes.json());
+        const pairOwnOut = pairJson.services.find((s) => s.serviceId === 'SVC_RT4B_OUT');
+        expect(pairOwnOut?.scheduledWeeklySeatsByCabin?.economy).toBeGreaterThan(0);
+        expect(BigInt(pairOwnOut?.lastWeekTraffic?.offeredSeatsByCabin?.economy ?? '0')).toBeGreaterThan(0n);
+        expect(BigInt(pairOwnOut?.ownLastWeekFinancials?.ownRevenueCentsByCabin?.economy ?? '0')).toBeGreaterThan(0n);
+        for (const rivalSvc of pairJson.services.filter((s) => s.relationship !== 'own')) {
+          expect(rivalSvc.ownLastWeekFinancials).toBeNull();
+        }
+      } finally {
+        await app.close();
+        await boot.persistence.close();
+      }
+    },
+    45_000,
+  );
 });

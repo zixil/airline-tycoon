@@ -9,6 +9,7 @@ import {
   asCommandId,
   asFlightLineId,
   asOccurrenceId,
+  asRevisionId,
   asRotationId,
   asServiceId,
   asWorldId,
@@ -1395,9 +1396,11 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       screen.getByTestId('fl-single-page-body').contains(screen.getByTestId('fl-docked-gantt-region')),
     ).toBe(false);
 
-    // 2. P1-1.7a: Zero timezone subtitle elements under Dep/Arr; Input Timezone toggle still switches clock inputs cleanly
+    // 2. RT-4c: Same-timezone base/TPE legs (UTC+08:00) have 0 subtitles, while cross-timezone JFK legs (Leg 1 Arr) show compact offset-free HKG clock subtitle
     expect(screen.queryByTestId('fl-leg-dep-sub-0')).toBeNull();
-    expect(screen.queryByTestId('fl-leg-arr-sub-1')).toBeNull();
+    expect(screen.queryByTestId('fl-leg-arr-sub-0')).toBeNull();
+    expect(screen.getByTestId('fl-leg-arr-sub-1').textContent).toContain('HKG ');
+    expect(screen.getByTestId('fl-leg-arr-sub-1').textContent).not.toContain('UTC+');
     expect(screen.queryByTestId('fl-leg-dep-local-0')).toBeNull();
     expect(screen.queryByTestId('fl-leg-dep-ref-0')).toBeNull();
     // Switching input timezone toggle between Airport Local and Ref Axis changes input value on JFK arrival
@@ -2733,8 +2736,12 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     fireEvent.click(screen.getByTestId(`fl-model-card-${NB_TYPE.id}`));
 
     await waitFor(() => {
+      // RT-4b: All 4 commercial cabin fare inputs remain editable in a compact 2×2 grid even on Economy-only aircraft
       expect(screen.getByTestId('fl-leg-fare-0')).toBeTruthy();
-      expect(screen.queryByTestId('fl-leg-cabin-fares-0')).toBeNull();
+      expect(screen.getByTestId('fl-leg-cabin-fares-0')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-fare-0-premiumEconomy')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-fare-0-business')).toBeTruthy();
+      expect(screen.getByTestId('fl-leg-fare-0-first')).toBeTruthy();
       expect(screen.getByTestId<HTMLButtonElement>('fl-repeats-inc').disabled).toBe(false);
     });
 
@@ -3404,5 +3411,637 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       ),
     ).toBe(true);
     expect(submittedCmds.filter((c) => c.command.kind === 'CancelService')).toHaveLength(10);
+  });
+
+  it('RT-4b: always edits all 4 cabin prices in a 2×2 grid on FlightLineEditorModal, and expands 4-cabin + Total breakdown in SinglePairModal My Flights & RoutesPortfolioScreen with rival redaction', async () => {
+    const flId = asFlightLineId('FL_01');
+    const svcOut = asServiceId('SVC_FL01_HKG_JFK');
+    const svcIn = asServiceId('SVC_FL01_JFK_HKG');
+    const rivalSvcId = asServiceId('SVC_RIVAL_HKG_JFK');
+
+    const ownCabinFares = {
+      economy: '65000',
+      premiumEconomy: '115000',
+      business: '240000',
+      first: '420000',
+    };
+    const ownScheduledByCabin = {
+      economy: 1200,
+      premiumEconomy: 180,
+      business: 140,
+      first: 0,
+    };
+    const ownTraffic = {
+      serviceId: svcOut,
+      airlineId: WORLD.playerAirlineId,
+      originId: HKG.id,
+      destinationId: JFK.id,
+      departures: 7,
+      offeredSeats: '1520',
+      boardedPassengers: '1290',
+      loadFactorBps: 8487,
+      offeredSeatsByCabin: { economy: '1200', premiumEconomy: '180', business: '140', first: '0' },
+      boardedPassengersByCabin: { economy: '1040', premiumEconomy: '140', business: '110', first: '0' },
+      loadFactorBpsByCabin: { economy: 8667, premiumEconomy: 7778, business: 7857, first: null },
+    };
+    const ownFin = {
+      legRevenueCents: '110100000',
+      legOperatingCostCents: '72000000',
+      legContributionCents: '38100000',
+      ownRevenueCentsByCabin: {
+        economy: '67600000',
+        premiumEconomy: '16100000',
+        business: '26400000',
+        first: '0',
+      },
+    };
+    const rivalTraffic = {
+      serviceId: rivalSvcId,
+      airlineId: asAirlineId('AIR_RIVAL'),
+      originId: HKG.id,
+      destinationId: JFK.id,
+      departures: 7,
+      offeredSeats: '1400',
+      boardedPassengers: '1050',
+      loadFactorBps: 7500,
+      offeredSeatsByCabin: { economy: '1120', premiumEconomy: '0', business: '280', first: '0' },
+      boardedPassengersByCabin: { economy: '840', premiumEconomy: '0', business: '210', first: '0' },
+      loadFactorBpsByCabin: { economy: 7500, premiumEconomy: null, business: 7500, first: null },
+    };
+
+    const flTemplate: FlightLineView = {
+      id: flId,
+      airlineId: WORLD.playerAirlineId,
+      flightNumberPrefix: 'PA100',
+      legFlightNumbers: ['PA101', 'PA102'],
+      baseId: HKG.id,
+      stopAirportIds: [HKG.id, JFK.id],
+      aircraftTypeId: WB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [90, 90],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [svcOut, svcIn],
+      throughDraftFares: [],
+    };
+
+    mockBaseApis({
+      flightLines: [flTemplate],
+      services: [
+        {
+          id: svcOut,
+          airlineId: WORLD.playerAirlineId,
+          airlineName: WORLD.player.name,
+          relationship: 'own',
+          originId: HKG.id,
+          destinationId: JFK.id,
+          fareCents: '65000',
+          cabinFaresCents: ownCabinFares,
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1520,
+          scheduledWeeklySeatsByCabin: ownScheduledByCabin,
+          lastWeekTraffic: ownTraffic,
+          ownLastWeekFinancials: ownFin,
+        },
+        {
+          id: svcIn,
+          airlineId: WORLD.playerAirlineId,
+          airlineName: WORLD.player.name,
+          relationship: 'own',
+          originId: JFK.id,
+          destinationId: HKG.id,
+          fareCents: '65000',
+          cabinFaresCents: ownCabinFares,
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1520,
+          scheduledWeeklySeatsByCabin: ownScheduledByCabin,
+        },
+      ],
+    });
+
+    vi.spyOn(apiClient, 'listRoutes').mockImplementation((_wId, query) => {
+      if (query?.scope === 'all') {
+        return Promise.resolve({
+          stateVersion: WORLD.stateVersion,
+          scope: 'all',
+          total: 2,
+          page: 1,
+          pageSize: 200,
+          services: [
+            {
+              id: svcOut,
+              airlineId: WORLD.playerAirlineId,
+              airlineName: WORLD.player.name,
+              relationship: 'own',
+              originId: HKG.id,
+              destinationId: JFK.id,
+              fareCents: '65000',
+              cabinFaresCents: ownCabinFares,
+              lifecycle: 'active',
+              discontinueEffectiveMinute: null,
+              weeklyFrequency: 7,
+              weeklySeatCapacity: 1520,
+              scheduledWeeklySeatsByCabin: ownScheduledByCabin,
+              lastWeekTraffic: ownTraffic,
+              ownLastWeekFinancials: ownFin,
+            },
+            {
+              id: rivalSvcId,
+              airlineId: asAirlineId('AIR_RIVAL'),
+              airlineName: 'Rival Air',
+              relationship: 'rival',
+              originId: HKG.id,
+              destinationId: JFK.id,
+              fareCents: '70000',
+              cabinFaresCents: { economy: '70000', business: '250000' },
+              lifecycle: 'active',
+              discontinueEffectiveMinute: null,
+              weeklyFrequency: 7,
+              weeklySeatCapacity: 1400,
+              scheduledWeeklySeatsByCabin: {
+                economy: 1120,
+                premiumEconomy: 0,
+                business: 280,
+                first: 0,
+              },
+              lastWeekTraffic: rivalTraffic,
+              ownLastWeekFinancials: null,
+            },
+          ],
+          throughServices: [],
+          occurrences: [],
+        });
+      }
+      return Promise.resolve({
+        stateVersion: WORLD.stateVersion,
+        scope: 'own',
+        total: 2,
+        page: 1,
+        pageSize: 200,
+        services: [
+          {
+            id: svcOut,
+            airlineId: WORLD.playerAirlineId,
+            airlineName: WORLD.player.name,
+            relationship: 'own',
+            originId: HKG.id,
+            destinationId: JFK.id,
+            fareCents: '65000',
+            cabinFaresCents: ownCabinFares,
+            lifecycle: 'active',
+            discontinueEffectiveMinute: null,
+            weeklyFrequency: 7,
+            weeklySeatCapacity: 1520,
+            scheduledWeeklySeatsByCabin: ownScheduledByCabin,
+            lastWeekTraffic: ownTraffic,
+            ownLastWeekFinancials: ownFin,
+          },
+          {
+            id: svcIn,
+            airlineId: WORLD.playerAirlineId,
+            airlineName: WORLD.player.name,
+            relationship: 'own',
+            originId: JFK.id,
+            destinationId: HKG.id,
+            fareCents: '65000',
+            cabinFaresCents: ownCabinFares,
+            lifecycle: 'active',
+            discontinueEffectiveMinute: null,
+            weeklyFrequency: 7,
+            weeklySeatCapacity: 1520,
+            scheduledWeeklySeatsByCabin: ownScheduledByCabin,
+          },
+        ],
+        throughServices: [],
+        occurrences: [],
+        flightLines: [flTemplate],
+      });
+    });
+
+    vi.spyOn(apiClient, 'getRoutePairDetail').mockResolvedValue({
+      stateVersion: WORLD.stateVersion,
+      planQueueRevision: 0,
+      simMinute: WORLD.simMinute,
+      nextBoundaryMinute: 10_080,
+      pairKey: `${HKG.id}|${JFK.id}`,
+      airportAId: HKG.id,
+      airportBId: JFK.id,
+      distanceMeters: 12_970_000,
+      airportA: HKG,
+      airportB: JFK,
+      demandAtoB: {
+        originId: HKG.id,
+        destinationId: JFK.id,
+        originUtcOffsetMinutes: 480,
+        weeklyPotentialDemand: '4000',
+        hourly: Array.from({ length: 24 }, (_, h) => ({
+          localHour: h,
+          leisureDemand: '100',
+          businessDemand: '40',
+          premiumDemand: '20',
+          totalDemand: '160',
+        })),
+      },
+      demandBtoA: {
+        originId: JFK.id,
+        destinationId: HKG.id,
+        originUtcOffsetMinutes: -300,
+        weeklyPotentialDemand: '4000',
+        hourly: Array.from({ length: 24 }, (_, h) => ({
+          localHour: h,
+          leisureDemand: '100',
+          businessDemand: '40',
+          premiumDemand: '20',
+          totalDemand: '160',
+        })),
+      },
+      marketShare: { latestWeekIndex: 0, aToB: [], bToA: [] },
+      totals: {
+        airlineCount: 1,
+        ownAirlineActive: true,
+        partnerAirlineCount: 0,
+        rivalAirlineCount: 0,
+        weeklyCommittedFlights: 14,
+        weeklyQueuedOwnFlights: 0,
+      },
+      services: [
+        {
+          serviceId: svcOut,
+          airlineId: WORLD.playerAirlineId,
+          airlineName: WORLD.player.name,
+          relationship: 'own',
+          direction: 'A_TO_B',
+          originId: HKG.id,
+          destinationId: JFK.id,
+          throughServiceIds: [],
+          fareCents: '65000',
+          cabinFaresCents: ownCabinFares,
+          maxBoardedPassengers: null,
+          lifecycle: 'active',
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1520,
+          scheduledWeeklySeatsByCabin: ownScheduledByCabin,
+          aircraftTypeIds: [WB_TYPE.id],
+          effectiveFromMinute: 0,
+          lastWeekTraffic: ownTraffic,
+          discontinueEffectiveMinute: null,
+          isQueuedOnly: false,
+          queuedChanges: [],
+          ownLastWeekFinancials: ownFin,
+        },
+      ],
+      patterns: [],
+    });
+
+    // 1. SinglePairModal -> My Flights: collapsed shows active cabins (no First since 0 seats);
+    //    clicking the row expands all 4 cabins + Total P&L, while clicking Edit opens FlightLineEditorModal directly!
+    const openEditorSpy = vi.spyOn(useAppStore.getState(), 'openFlightLineEditor');
+    const { qc, i18n } = await makeTestWrapper();
+    const { unmount: unmountPair } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <SinglePairModal
+            open
+            airportAId={HKG.id}
+            airportBId={JFK.id}
+            initialTab="own"
+            world={WORLD}
+            locale="en"
+            onClose={() => undefined}
+            onOpenCreateService={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`pair-own-flight-row-${svcOut}`)).toBeTruthy();
+    });
+    // Collapsed row shows Econ, Prem, Biz (active cabins) and hides 0-seat First for scannability
+    expect(screen.getByTestId(`pair-own-fare-${svcOut}-economy`)).toBeTruthy();
+    expect(screen.getByTestId(`pair-own-fare-${svcOut}-business`)).toBeTruthy();
+    expect(screen.queryByTestId(`pair-own-fare-${svcOut}-first`)).toBeNull();
+    expect(screen.queryByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeNull();
+
+    // Clicking Edit does NOT toggle row expansion and opens FlightLineEditorModal directly
+    fireEvent.click(screen.getByTestId(`pair-own-edit-${svcOut}`));
+    expect(openEditorSpy).toHaveBeenCalledWith(expect.objectContaining({ flightLineId: flId }));
+    expect(screen.queryByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeNull();
+
+    // Clicking the flight row expands the 5-row (4 cabins + Total) breakdown panel
+    fireEvent.click(screen.getByTestId(`pair-own-flight-row-${svcOut}`));
+    expect(screen.getByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-economy`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-premiumEconomy`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-business`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-first`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-total`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-rev-${svcOut}-business`).textContent).toContain('$264,000');
+    expect(screen.getByTestId(`cabin-breakdown-pnl-${svcOut}`).textContent).toContain('$381,000');
+    unmountPair();
+
+    // 2. RoutesPortfolioScreen: click-to-expand in BOTH My Routes AND All Routes (with strict rival redaction to —)
+    const { qc: qcRoutes, i18n: i18nRoutes } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qcRoutes}>
+        <I18nextProvider i18n={i18nRoutes}>
+          <RoutesPortfolioScreen world={WORLD} locale="en" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`routes-leg-row-${svcOut}`)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId(`routes-leg-row-${svcOut}`));
+    expect(screen.getByTestId(`routes-leg-breakdown-row-${svcOut}`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-rev-${svcOut}-economy`).textContent).toContain('$676,000');
+
+    // Switch to All Routes and expand rival row -> public per-cabin seats/traffic visible, all money redacted to —!
+    fireEvent.click(screen.getByTestId('routes-scope-all'));
+    await waitFor(() => {
+      expect(screen.getByTestId(`routes-all-row-${rivalSvcId}`)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId(`routes-all-row-${rivalSvcId}`));
+    expect(screen.getByTestId(`routes-all-breakdown-row-${rivalSvcId}`)).toBeTruthy();
+    expect(screen.getByTestId(`cabin-breakdown-row-${rivalSvcId}-business`).textContent).toContain('280');
+    expect(screen.getByTestId(`cabin-breakdown-rev-${rivalSvcId}-economy`).textContent.trim()).toBe('—');
+    expect(screen.getByTestId(`cabin-breakdown-rev-${rivalSvcId}-total`).textContent.trim()).toBe('—');
+    expect(screen.getByTestId(`cabin-breakdown-pnl-${rivalSvcId}`).textContent).not.toContain('$');
+  });
+
+  it('RT-4c: PKX<->ICN FlightLineEditorModal restores offset-free cross-timezone subtitles and keeps Axis (PKX <-> UTC) 100% display-invariant without false overlap on AC_0009', async () => {
+    const pkxAp: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_PKX'),
+      iataCode: 'PKX',
+      icaoCode: 'ZBAD',
+      name: 'Beijing Daxing Intl',
+      city: 'Beijing',
+      country: 'CN',
+      latitudeMicrodeg: 39_509_800,
+      longitudeMicrodeg: 116_410_500,
+      utcOffsetMinutes: 480,
+    };
+    const icnAp: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_ICN'),
+      iataCode: 'ICN',
+      icaoCode: 'RKSI',
+      name: 'Incheon Intl',
+      city: 'Seoul',
+      country: 'KR',
+      latitudeMicrodeg: 37_469_100,
+      longitudeMicrodeg: 126_450_500,
+      utcOffsetMinutes: 540,
+    };
+    const urcAp: PublicAirportView = {
+      ...HKG,
+      id: asAirportId('APT_URC'),
+      iataCode: 'URC',
+      icaoCode: 'ZWWW',
+      name: 'Urumqi Diwopu Intl',
+      city: 'Urumqi',
+      country: 'CN',
+      latitudeMicrodeg: 43_907_100,
+      longitudeMicrodeg: 87_474_200,
+      utcOffsetMinutes: 480,
+    };
+    const realtimeWorld: WorldSummaryResponse = {
+      ...WORLD,
+      simMinute: 4_320,
+      settings: { ...WORLD.settings, clockMode: 'realtime' },
+      player: {
+        ...WORLD.player,
+        homeAirportId: pkxAp.id,
+        operatingBaseIds: [pkxAp.id],
+      },
+    };
+    const svcPa401 = asServiceId('SVC_PA401');
+    const svcPa402 = asServiceId('SVC_PA402');
+    const svcUrcOut = asServiceId('SVC_URC_OUT');
+    const svcUrcIn = asServiceId('SVC_URC_IN');
+    const ac9Id = asAircraftId('AC_0009');
+    const flPa400: FlightLineView = {
+      id: asFlightLineId('FL_04'),
+      airlineId: WORLD.playerAirlineId,
+      flightNumberPrefix: 'PA400',
+      legFlightNumbers: ['PA401', 'PA402'],
+      baseId: pkxAp.id,
+      stopAirportIds: [pkxAp.id, icnAp.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 1280, // 21:20 PKX = 13:20 UTC
+      legDwellMinutes: [40, 40],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [svcPa401, svcPa402],
+      throughDraftFares: [],
+    };
+    const flUrc: FlightLineView = {
+      id: asFlightLineId('FL_05'),
+      airlineId: WORLD.playerAirlineId,
+      flightNumberPrefix: 'PA500',
+      legFlightNumbers: ['PA501', 'PA502'],
+      baseId: pkxAp.id,
+      stopAirportIds: [pkxAp.id, urcAp.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 320, // 05:20 PKX = 21:20 UTC (would collide if PA400 were mis-interpreted as 21:20 UTC!)
+      legDwellMinutes: [45, 45],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [svcUrcOut, svcUrcIn],
+      throughDraftFares: [],
+    };
+    const ac9Rotations = [
+      ...Array.from({ length: 7 }, (_, d) => ({
+        rotationId: asRotationId(`ROT_FL_04_D${String(d + 1)}`),
+        aircraft: { aircraftId: ac9Id } as const,
+        departureMinuteOfWeek: ((d * 1440 + 1280 - 480) % 10080 + 10080) % 10080, // 13:20 UTC
+        legs: [
+          { legId: 'L1', serviceId: svcPa401, dwellAfterArrivalMinutes: 40 },
+          { legId: 'L2', serviceId: svcPa402, dwellAfterArrivalMinutes: 40 },
+        ],
+      })),
+      ...Array.from({ length: 7 }, (_, d) => ({
+        rotationId: asRotationId(`ROT_FL_05_D${String(d + 1)}`),
+        aircraft: { aircraftId: ac9Id } as const,
+        departureMinuteOfWeek: ((d * 1440 + 320 - 480) % 10080 + 10080) % 10080, // 21:20 UTC
+        legs: [
+          { legId: 'L1', serviceId: svcUrcOut, dwellAfterArrivalMinutes: 45 },
+          { legId: 'L2', serviceId: svcUrcIn, dwellAfterArrivalMinutes: 45 },
+        ],
+      })),
+    ];
+
+    const forecastPayloads: unknown[] = [];
+    mockBaseApis({
+      airports: [pkxAp, icnAp, urcAp],
+      fleet: [
+        {
+          ...COMMITTED_AC1,
+          id: ac9Id,
+          typeId: NB_TYPE.id,
+          ownerAirlineId: WORLD.playerAirlineId,
+          maintenanceBaseId: pkxAp.id,
+          currentAirportId: pkxAp.id,
+          lifecycle: 'active',
+          purchasedAtMinute: 0,
+          purchasePriceCents: NB_TYPE.purchasePriceCents,
+          accumulatedDepreciationCents: '0',
+          groundOccupancyUntilMinute: 4_000,
+          retirementEffectiveMinute: null,
+          operationalState: 'idle_at_base',
+          activeRevision: {
+            revisionId: asRevisionId('REV_AC9_LIVE'),
+            effectiveFromMinute: 0,
+            rotations: ac9Rotations,
+          },
+          pendingRevisions: [],
+          earliestUnfrozenTransitionMinute: 4_320,
+        },
+      ],
+      services: [
+        {
+          id: svcPa401,
+          airlineId: WORLD.playerAirlineId,
+          originId: pkxAp.id,
+          destinationId: icnAp.id,
+          fareCents: '21000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1260,
+          relationship: 'own',
+        },
+        {
+          id: svcPa402,
+          airlineId: WORLD.playerAirlineId,
+          originId: icnAp.id,
+          destinationId: pkxAp.id,
+          fareCents: '21000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1260,
+          relationship: 'own',
+        },
+        {
+          id: svcUrcOut,
+          airlineId: WORLD.playerAirlineId,
+          originId: pkxAp.id,
+          destinationId: urcAp.id,
+          fareCents: '28000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1260,
+          relationship: 'own',
+        },
+        {
+          id: svcUrcIn,
+          airlineId: WORLD.playerAirlineId,
+          originId: urcAp.id,
+          destinationId: pkxAp.id,
+          fareCents: '28000',
+          lifecycle: 'active',
+          discontinueEffectiveMinute: null,
+          weeklyFrequency: 7,
+          weeklySeatCapacity: 1260,
+          relationship: 'own',
+        },
+      ],
+      flightLines: [flPa400, flUrc],
+    });
+    vi.spyOn(apiClient, 'forecastBatch').mockImplementation((_worldId, payload) => {
+      forecastPayloads.push(payload);
+      return Promise.resolve({
+        stateVersion: 1,
+        nextBoundaryMinute: 4_320,
+        isEstimate: true,
+        valid: true,
+        conflicts: [],
+        earliestSafeTransitions: [],
+        occurrences: [],
+        totals: {
+          estimatedPassengers: 2100,
+          estimatedRevenueCents: '44100000',
+          estimatedOperatingCostCents: '21000000',
+          estimatedContributionCents: '23100000',
+        },
+        local24hDemandCurves: [],
+        airportSlotCurves: [],
+      });
+    });
+
+    const { qc, i18n } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <FlightLineEditorModal
+            open
+            world={realtimeWorld}
+            airports={[pkxAp, icnAp, urcAp]}
+            locale="en"
+            target={{ flightLineId: flPa400.id }}
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLInputElement>('fl-leg-dep-0').value).toBe('21:20');
+    });
+
+    // 1. Axis = PKX (UTC+08:00), Edit = Airport Local:
+    //    PA401 Dep (PKX) has NO subtitle; PA401 Arr (ICN) shows `PKX <time>` with zero `UTC+` text
+    expect(screen.queryByTestId('fl-leg-dep-sub-0')).toBeNull();
+    const arrInputPkxAxis = screen.getByTestId<HTMLInputElement>('fl-leg-arr-0').value;
+    const arrSubPkxAxis = screen.getByTestId('fl-leg-arr-sub-0').textContent;
+    expect(arrSubPkxAxis).toMatch(/^PKX \d{2}:\d{2}/);
+    expect(arrSubPkxAxis).not.toContain('UTC+');
+
+    // Capture Mon Gantt PA401 bar left position under PKX axis (`21:20` = 1280/1440 ≈ 88.9%)
+    const findMonPa401Bar = (): HTMLElement => {
+      const monRow = screen.getByTestId('fl-main-gantt-day-0');
+      const bars = monRow.querySelectorAll<HTMLElement>('[data-testid="fl-main-gantt-bar-assigned"]');
+      const matched = [...bars].find((el) => el.textContent.includes('PA401'));
+      if (!matched) {
+        throw new Error('Expected PA401 bar on Mon Gantt row');
+      }
+      return matched;
+    };
+    const barMonPkx = findMonPa401Bar();
+    const leftPctPkx = parseFloat(barMonPkx.style.left);
+    expect(leftPctPkx).toBeCloseTo((1280 / 1440) * 100, 1); // 21:20 PKX
+
+    // 2. Toggle Axis -> UTC: MUST be a 100% pure display transform!
+    fireEvent.click(screen.getByTestId('fl-time-ref-utc'));
+
+    // PA401 Dep stays `21:20` (NEVER `05:20`!), now with `UTC 13:20` subtitle; PA401 Arr stays identical with `UTC ... · PKX ...` subtitle
+    expect(screen.getByTestId<HTMLInputElement>('fl-leg-dep-0').value).toBe('21:20');
+    expect(screen.queryByTestId('fl-leg-dep-day-0')).toBeNull();
+    expect(screen.getByTestId('fl-leg-dep-sub-0').textContent).toBe('UTC 13:20');
+    expect(screen.getByTestId<HTMLInputElement>('fl-leg-arr-0').value).toBe(arrInputPkxAxis);
+    expect(screen.getByTestId('fl-leg-arr-sub-0').textContent).toMatch(/^UTC \d{2}:\d{2} · PKX \d{2}:\d{2}/);
+
+    // MainGanttWithGhost bar shifts cleanly by -8h from 21:20 PKX (~88.9%) to 13:20 UTC (800/1440 ≈ 55.6%)
+    // with ZERO overlap conflict against AC_0009's 05:20 PKX (21:20 UTC) PKX<->URC rotation!
+    const barMonUtc = findMonPa401Bar();
+    const leftPctUtc = parseFloat(barMonUtc.style.left);
+    expect(leftPctUtc).toBeCloseTo((800 / 1440) * 100, 1);
+    expect(screen.queryByTestId('fl-main-gantt-bar-conflict')).toBeNull();
+    expect(screen.queryByText(/overlaps/i)).toBeNull();
+
+    // 3. Toggle Edit -> Ref Axis while Axis = UTC: PA401 Dep shows `13:20` with `PKX 21:20` subtitle
+    fireEvent.click(screen.getByTestId('fl-input-tz-ref'));
+    expect(screen.getByTestId<HTMLInputElement>('fl-leg-dep-0').value).toBe('13:20');
+    expect(screen.getByTestId('fl-leg-dep-sub-0').textContent).toBe('PKX 21:20');
+    expect(screen.getByTestId('fl-leg-arr-sub-0').textContent).toBe(`ICN ${arrInputPkxAxis}`);
   });
 });

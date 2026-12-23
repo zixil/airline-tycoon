@@ -7,6 +7,7 @@
   "RANGE_EXCEEDED": "机型航程不足以执飞所选航线。",
   "SLOT_LIMIT": "机场 {{airportCode}} 的时刻容量已达上限。",
   "AIRCRAFT_BUSY": "飞机 {{aircraftId}} 存在已锁定航班或当前不可用。",
+  "ROTATION_RING_OVERLAP": "飞机 {{aircraftId}} 存在时间重叠的排班轮转。",
   "WORLD_BUSY": "世界 {{worldId}} 已有正在执行的模拟任务。",
   "MAINTENANCE_WINDOW": "时刻表在维修基地缺少连续 420 分钟的维护窗口。",
   "SCHEDULE_TRANSITION": "时刻表修订与已冻结航班或衔接连续性冲突。",
@@ -21,5 +22,6 @@
   "SAME_OPERATING_BASE": "飞机 {{aircraftId}} 已驻场于 {{airportCode}} 运营基地。",
   "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "飞机 {{aircraftId}} 仍有生效或待生效排班，请先清空排班后再执行转场。",
   "HIGH_PLATEAU_UNCERTIFIED": "{{aircraftModel}} 未取得高高原适航认证，无法执飞高高原机场 {{airportCode}}（标高 {{elevationMeters}} 米 ≥ 2,438 米）。",
+  "CABIN_REFIT_BREAKS_SCHEDULED_LEG": "客舱构型导致飞机 {{aircraftId}} 的排班航段 {{originCode}} → {{destinationCode}} 无法合法派飞。",
   "INTERNAL_ERROR": "服务器发生未预期的错误。"
 }

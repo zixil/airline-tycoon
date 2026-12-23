@@ -1,14 +1,17 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   asEventId,
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  resolveEffectiveCabinClass4Capacities,
   resolveWorldClockMode,
   type AircraftId,
   type AirlineId,
   type AirportId,
   type BatchId,
+  type CabinClass4,
   type CommandBatch,
   type CommandId,
   type CompletedWeekReplayFlight,
@@ -159,6 +162,10 @@ export interface ServiceWeeklyTrafficSummary {
   readonly loadFactorBps: number | null;
   readonly legRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
+  readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly loadFactorBpsByCabin?: Partial<Readonly<Record<CabinClass4, number | null>>>;
+  readonly legRevenueCentsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
 }
 
 export interface WeekServiceTrafficReport {
@@ -606,6 +613,8 @@ function handleArrivalEvent(params: {
   // Gather locked per-leg revenue and update per-booking settlement markers & completion counts in O(k).
   let totalLegRevenueCents = 0n;
   let verifiedBoardedFromManifests = 0;
+  const boardedByCabinMutable: Partial<Record<CabinClass4, number>> = {};
+  const revenueByCabinMutable: Partial<Record<CabinClass4, bigint>> = {};
 
   interface CompletedTripAttribution {
     readonly nestOwnerAirlineId: AirlineId;
@@ -636,6 +645,9 @@ function handleArrivalEvent(params: {
       );
     }
     totalLegRevenueCents += lockedShareCents;
+    const cabin: CabinClass4 = manifest.itinerary.cabinClass ?? 'economy';
+    boardedByCabinMutable[cabin] = (boardedByCabinMutable[cabin] ?? 0) + manifest.passengerCount;
+    revenueByCabinMutable[cabin] = (revenueByCabinMutable[cabin] ?? 0n) + lockedShareCents;
 
     const nextSettledLegs = [...manifest.settledLegOccurrenceIds, occ.id];
     const allLegsSettled = manifest.itinerary.legOccurrenceIds.every((id) =>
@@ -749,6 +761,42 @@ function handleArrivalEvent(params: {
   const groundOccupancyUntilMinute = asSimMinute(occ.arrivalMinute + requiredDwell);
 
   if (workingRollingSettledLegs) {
+    let offeredSeatsByCabin: Partial<Record<CabinClass4, number>> | undefined;
+    let boardedPassengersByCabin: Partial<Record<CabinClass4, number>> | undefined;
+    let legRevenueCentsByCabin: Partial<Record<CabinClass4, bigint>> | undefined;
+    if (occ.isFerry !== true && occ.capacity > 0) {
+      const effCaps = resolveEffectiveCabinClass4Capacities(
+        aircraftType,
+        aircraft.cabinConfig,
+        occ.capacity,
+      );
+      const offOut: Partial<Record<CabinClass4, number>> = {};
+      const brdOut: Partial<Record<CabinClass4, number>> = {};
+      const revOut: Partial<Record<CabinClass4, bigint>> = {};
+      let hasOff = false;
+      let hasBrd = false;
+      let hasRev = false;
+      for (const cls of CABIN_CLASS4_ORDER) {
+        if (effCaps[cls] > 0) {
+          offOut[cls] = effCaps[cls];
+          hasOff = true;
+        }
+        const brd = boardedByCabinMutable[cls] ?? 0;
+        if (brd > 0) {
+          brdOut[cls] = brd;
+          hasBrd = true;
+        }
+        const rev = revenueByCabinMutable[cls] ?? 0n;
+        if (rev > 0n) {
+          revOut[cls] = rev;
+          hasRev = true;
+        }
+      }
+      if (hasOff) offeredSeatsByCabin = offOut;
+      if (hasBrd) boardedPassengersByCabin = brdOut;
+      if (hasRev) legRevenueCentsByCabin = revOut;
+    }
+
     workingRollingSettledLegs.push({
       occurrenceId: occ.id,
       serviceId: occ.serviceId,
@@ -761,6 +809,9 @@ function handleArrivalEvent(params: {
       boardedPassengers: occ.reservedSeats,
       legRevenueCents: totalLegRevenueCents,
       legOperatingCostCents: costBreakdown.totalOperatingCostCents,
+      ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+      ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+      ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
       ...(occ.isFerry === true ? { isFerry: true } : {}),
     });
   }
@@ -1189,10 +1240,13 @@ function extractWeekServiceTrafficReport(params: {
 }): WeekServiceTrafficReport {
   const { state, catalog, economicConfig, weekIndex, settledSet } = params;
   const settledRevenueByOccId = new Map<string, bigint>();
+  const settledBoardedByOccCabin = new Map<string, Partial<Record<CabinClass4, bigint>>>();
+  const settledRevenueByOccCabin = new Map<string, Partial<Record<CabinClass4, bigint>>>();
 
   for (const bookingId of Object.keys(state.bookings).sort(compareCodepoint)) {
     const manifest = state.bookings[bookingId];
     if (!manifest) continue;
+    const cabin: CabinClass4 = manifest.itinerary.cabinClass ?? 'economy';
     for (let legIdx = 0; legIdx < manifest.itinerary.legOccurrenceIds.length; legIdx += 1) {
       const occId = manifest.itinerary.legOccurrenceIds[legIdx];
       if (!occId || !manifest.settledLegOccurrenceIds.includes(occId)) {
@@ -1200,6 +1254,18 @@ function extractWeekServiceTrafficReport(params: {
       }
       const share = manifest.legRevenueCents[legIdx] ?? 0n;
       settledRevenueByOccId.set(occId, (settledRevenueByOccId.get(occId) ?? 0n) + share);
+      let brdMap = settledBoardedByOccCabin.get(occId);
+      if (!brdMap) {
+        brdMap = {};
+        settledBoardedByOccCabin.set(occId, brdMap);
+      }
+      brdMap[cabin] = (brdMap[cabin] ?? 0n) + BigInt(manifest.passengerCount);
+      let revMap = settledRevenueByOccCabin.get(occId);
+      if (!revMap) {
+        revMap = {};
+        settledRevenueByOccCabin.set(occId, revMap);
+      }
+      revMap[cabin] = (revMap[cabin] ?? 0n) + share;
     }
   }
 
@@ -1213,6 +1279,9 @@ function extractWeekServiceTrafficReport(params: {
     boardedPassengers: bigint;
     legRevenueCents: bigint;
     legOperatingCostCents: bigint;
+    readonly offeredSeatsByCabin: Record<CabinClass4, bigint>;
+    readonly boardedPassengersByCabin: Record<CabinClass4, bigint>;
+    readonly legRevenueCentsByCabin: Record<CabinClass4, bigint>;
   }
 
   const byAirlineService = new Map<string, Map<string, MutableServiceAgg>>();
@@ -1269,6 +1338,9 @@ function extractWeekServiceTrafficReport(params: {
         boardedPassengers: 0n,
         legRevenueCents: 0n,
         legOperatingCostCents: 0n,
+        offeredSeatsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+        boardedPassengersByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+        legRevenueCentsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
       };
       airlineMap.set(occ.serviceId, agg);
     }
@@ -1278,6 +1350,20 @@ function extractWeekServiceTrafficReport(params: {
     agg.boardedPassengers += BigInt(occ.reservedSeats);
     agg.legRevenueCents += settledRevenueByOccId.get(occ.id) ?? 0n;
     agg.legOperatingCostCents += costBreakdown.totalOperatingCostCents;
+    if (occ.isFerry !== true && occ.capacity > 0) {
+      const occCaps = resolveEffectiveCabinClass4Capacities(
+        aircraftType,
+        aircraft.cabinConfig,
+        occ.capacity,
+      );
+      const occBrd = settledBoardedByOccCabin.get(occ.id);
+      const occRev = settledRevenueByOccCabin.get(occ.id);
+      for (const cls of CABIN_CLASS4_ORDER) {
+        agg.offeredSeatsByCabin[cls] += BigInt(occCaps[cls]);
+        agg.boardedPassengersByCabin[cls] += occBrd?.[cls] ?? 0n;
+        agg.legRevenueCentsByCabin[cls] += occRev?.[cls] ?? 0n;
+      }
+    }
   }
 
   const byAirline: Record<string, readonly ServiceWeeklyTrafficSummary[]> = {};
@@ -1295,6 +1381,20 @@ function extractWeekServiceTrafficReport(params: {
         agg.offeredSeats === 0n
           ? null
           : Number(divRoundHalfAwayFromZero(agg.boardedPassengers * 10_000n, agg.offeredSeats));
+      const offeredSeatsByCabin: Partial<Record<CabinClass4, bigint>> = {};
+      const boardedPassengersByCabin: Partial<Record<CabinClass4, bigint>> = {};
+      const loadFactorBpsByCabin: Partial<Record<CabinClass4, number | null>> = {};
+      const legRevenueCentsByCabin: Partial<Record<CabinClass4, bigint>> = {};
+      for (const cls of CABIN_CLASS4_ORDER) {
+        const off = agg.offeredSeatsByCabin[cls];
+        const brd = agg.boardedPassengersByCabin[cls];
+        const rev = agg.legRevenueCentsByCabin[cls];
+        offeredSeatsByCabin[cls] = off;
+        boardedPassengersByCabin[cls] = brd;
+        loadFactorBpsByCabin[cls] =
+          off === 0n ? null : Number(divRoundHalfAwayFromZero(brd * 10_000n, off));
+        legRevenueCentsByCabin[cls] = rev;
+      }
       items.push({
         serviceId: agg.serviceId,
         airlineId: agg.airlineId,
@@ -1306,6 +1406,10 @@ function extractWeekServiceTrafficReport(params: {
         loadFactorBps,
         legRevenueCents: agg.legRevenueCents,
         legOperatingCostCents: agg.legOperatingCostCents,
+        offeredSeatsByCabin,
+        boardedPassengersByCabin,
+        loadFactorBpsByCabin,
+        legRevenueCentsByCabin,
       });
     }
     byAirline[airlineId] = items;

@@ -1,4 +1,5 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_DAY,
   MINUTES_PER_WEEK,
   asAircraftTypeId,
@@ -64,6 +65,7 @@ import {
   evaluateTailForFlightLine,
   formatDayOffsetBadge,
   formatDurationMinutes,
+  formatFlightLineLegTimeSubtitle,
   formatTailConflictOneLine,
   formatUtcOffsetLabel,
   getScheduledMinTurnaroundMinutes,
@@ -357,6 +359,8 @@ export function FlightLineEditorModal({
   const [modelSearch, setModelSearch] = useState('');
   const [modelChangeNotice, setModelChangeNotice] = useState<string | null>(null);
   const [timeReference, setTimeReference] = useState<FlightLineTimeReference>('base_local');
+  // Pure display & Gantt viewing axis (`Base Local | UTC`): toggling never mutates physical UTC instants or schedule anchor (`RT-4c`).
+  const [axisTimeReference, setAxisTimeReference] = useState<FlightLineTimeReference>('base_local');
   const [inputTimeMode, setInputTimeMode] = useState<FlightLineInputTimeMode>('airport_local');
   const [departureMinute, setDepartureMinute] = useState<number>(480); // 08:00
   const [activeWeekdays, setActiveWeekdays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
@@ -417,6 +421,7 @@ export function FlightLineEditorModal({
       setStopSlots([...editingFlightLine.stopAirportIds]);
       setAircraftTypeId(editingFlightLine.aircraftTypeId);
       setTimeReference(editingFlightLine.timeReference);
+      setAxisTimeReference(editingFlightLine.timeReference);
       setInputTimeMode('airport_local');
       setDepartureMinute(editingFlightLine.departureMinute);
       setActiveWeekdays([...editingFlightLine.activeWeekdays]);
@@ -521,6 +526,7 @@ export function FlightLineEditorModal({
       setLegExtraFlightMinutes(Array.from({ length: legCount }, () => 0));
       setRepeatsPerDay(1);
       setTimeReference('base_local');
+      setAxisTimeReference('base_local');
       setInputTimeMode('airport_local');
       setDepartureMinute(480);
       setActiveWeekdays([...ALL_WEEKDAYS]);
@@ -631,7 +637,7 @@ export function FlightLineEditorModal({
   );
   const baseAirport = useMemo(() => airportById.get(baseId), [airportById, baseId]);
   const baseUtcOffsetMinutes = baseAirport?.utcOffsetMinutes ?? 0;
-  const displayOffsetMinutes = timeReference === 'base_local' ? baseUtcOffsetMinutes : 0;
+  const displayOffsetMinutes = axisTimeReference === 'base_local' ? baseUtcOffsetMinutes : 0;
   const nextBoundaryMinute = isRealtime
     ? world.simMinute
     : (planProjectionQuery.data?.nextBoundaryMinute ??
@@ -687,6 +693,7 @@ export function FlightLineEditorModal({
         aircraftType: selectedAircraftType,
         airportById,
         timeReference,
+        axisTimeReference,
         departureMinute,
         legDwellMinutes: normalizedDwells,
         legExtraFlightMinutes: normalizedExtraInput,
@@ -703,6 +710,7 @@ export function FlightLineEditorModal({
       airportById,
       allocatedIds.legFlightNumbers,
       allocatedIds.legServiceIds,
+      axisTimeReference,
       departureMinute,
       draftRepeatsCount,
       effectiveServicesBundle.services,
@@ -856,6 +864,9 @@ export function FlightLineEditorModal({
       ...(effectiveRepeatsPerDay > 1 ? { repeatsPerDay: effectiveRepeatsPerDay } : {}),
       activeWeekdays: sortedDays,
       legServiceIds: allocatedIds.legServiceIds.slice(0, effectiveLegCount),
+      ...(timings.legs[0]?.activeCabinFaresCents !== undefined
+        ? { cabinFaresCents: timings.legs[0].activeCabinFaresCents }
+        : {}),
       throughDraftFares: throughOffers
         .filter((o) => o.detourValid)
         .map((o) => ({
@@ -1441,6 +1452,7 @@ export function FlightLineEditorModal({
       targetMinuteOfDay: nextMinuteOfDay,
       inputTimeMode,
       timeReference,
+      axisTimeReference,
       baseUtcOffsetMinutes,
       departureMinute,
       legDwellMinutes: normalizedDwells,
@@ -1841,7 +1853,7 @@ export function FlightLineEditorModal({
     .map((id) => airportById.get(id)?.iataCode ?? String(id))
     .join(' ↔ ');
   const refAxisFullLabel =
-    timeReference === 'utc'
+    axisTimeReference === 'utc'
       ? 'UTC'
       : `${baseAirport?.iataCode ?? String(baseId)} (${formatUtcOffsetLabel(baseUtcOffsetMinutes)})`;
 
@@ -2395,11 +2407,10 @@ export function FlightLineEditorModal({
                           type="button"
                           data-testid="fl-time-ref-local"
                           onClick={() => {
-                            markDirty();
-                            setTimeReference('base_local');
+                            setAxisTimeReference('base_local');
                           }}
                           className={`rounded px-1.5 py-0.5 font-medium ${
-                            timeReference === 'base_local'
+                            axisTimeReference === 'base_local'
                               ? 'bg-[var(--accent)] text-white'
                               : 'text-[var(--text-secondary)]'
                           }`}
@@ -2411,11 +2422,10 @@ export function FlightLineEditorModal({
                           type="button"
                           data-testid="fl-time-ref-utc"
                           onClick={() => {
-                            markDirty();
-                            setTimeReference('utc');
+                            setAxisTimeReference('utc');
                           }}
                           className={`rounded px-1.5 py-0.5 font-medium ${
-                            timeReference === 'utc'
+                            axisTimeReference === 'utc'
                               ? 'bg-[var(--accent)] text-white'
                               : 'text-[var(--text-secondary)]'
                           }`}
@@ -2621,13 +2631,13 @@ export function FlightLineEditorModal({
                 >
                   <table className="w-full table-fixed text-left text-[11px]">
                     <colgroup>
-                      <col className="w-[68px]" />
-                      <col className="w-[96px]" />
-                      <col className="w-[106px]" />
-                      <col className="w-[116px]" />
-                      <col className="w-[88px]" />
-                      <col className="w-[188px]" />
-                      <col className="w-[90px]" />
+                      <col className="w-[64px]" />
+                      <col className="w-[92px]" />
+                      <col className="w-[102px]" />
+                      <col className="w-[110px]" />
+                      <col className="w-[84px]" />
+                      <col className="w-[216px]" />
+                      <col className="w-[84px]" />
                     </colgroup>
                     <thead className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[10px] text-[var(--text-muted)]">
                       <tr>
@@ -2687,6 +2697,39 @@ export function FlightLineEditorModal({
                             ? leg.arrLocalDayOffset
                             : leg.arrRefDayOffset,
                         );
+                        const baseIata = baseAirport?.iataCode ?? String(baseId);
+                        const depSubtitle = formatFlightLineLegTimeSubtitle({
+                          airportIata: leg.originIata,
+                          airportUtcOffsetMinutes: leg.originUtcOffsetMinutes,
+                          isBaseAirport: leg.originId === baseId,
+                          baseIata,
+                          baseUtcOffsetMinutes,
+                          localMinuteOfDay: leg.depLocalMinuteOfDay,
+                          localDayOffset: leg.depLocalDayOffset,
+                          baseMinuteOfDay: leg.depBaseMinuteOfDay,
+                          baseDayOffset: leg.depBaseDayOffset,
+                          utcMinuteOfDay: leg.depUtcMinuteOfDay,
+                          utcDayOffset: leg.depUtcDayOffset,
+                          axisTimeReference,
+                          inputTimeMode,
+                          timeFormat,
+                        });
+                        const arrSubtitle = formatFlightLineLegTimeSubtitle({
+                          airportIata: leg.destinationIata,
+                          airportUtcOffsetMinutes: leg.destinationUtcOffsetMinutes,
+                          isBaseAirport: leg.destinationId === baseId,
+                          baseIata,
+                          baseUtcOffsetMinutes,
+                          localMinuteOfDay: leg.arrLocalMinuteOfDay,
+                          localDayOffset: leg.arrLocalDayOffset,
+                          baseMinuteOfDay: leg.arrBaseMinuteOfDay,
+                          baseDayOffset: leg.arrBaseDayOffset,
+                          utcMinuteOfDay: leg.arrUtcMinuteOfDay,
+                          utcDayOffset: leg.arrUtcDayOffset,
+                          axisTimeReference,
+                          inputTimeMode,
+                          timeFormat,
+                        });
                         const stretchedDeltaMinutes = Math.max(
                           0,
                           leg.extraFlightMinutes - leg.minExtraFlightMinutes,
@@ -2744,7 +2787,7 @@ export function FlightLineEditorModal({
                                   {Math.round(leg.distanceMeters / 1000).toLocaleString()}km
                                 </div>
                               </td>
-                              <td className="px-1.5 py-1.5 align-top">
+                              <td className="overflow-hidden px-1.5 py-1.5 align-top">
                                 <div className="flex items-center gap-0.5">
                                   <TimeStepInput
                                     testId={`fl-leg-dep-${String(leg.legIndex)}`}
@@ -2764,8 +2807,17 @@ export function FlightLineEditorModal({
                                     </span>
                                   )}
                                 </div>
+                                {depSubtitle && (
+                                  <div
+                                    data-testid={`fl-leg-dep-sub-${String(leg.legIndex)}`}
+                                    title={depSubtitle}
+                                    className="mt-0.5 whitespace-normal font-mono text-[9px] leading-tight text-[var(--text-muted)] tabular-nums"
+                                  >
+                                    {depSubtitle}
+                                  </div>
+                                )}
                               </td>
-                              <td className="px-1.5 py-1.5 align-top">
+                              <td className="overflow-hidden px-1.5 py-1.5 align-top">
                                 <div className="flex flex-wrap items-center gap-0.5">
                                   <TimeStepInput
                                     testId={`fl-leg-arr-${String(leg.legIndex)}`}
@@ -2805,6 +2857,15 @@ export function FlightLineEditorModal({
                                     </span>
                                   )}
                                 </div>
+                                {arrSubtitle && (
+                                  <div
+                                    data-testid={`fl-leg-arr-sub-${String(leg.legIndex)}`}
+                                    title={arrSubtitle}
+                                    className="mt-0.5 whitespace-normal font-mono text-[9px] leading-tight text-[var(--text-muted)] tabular-nums"
+                                  >
+                                    {arrSubtitle}
+                                  </div>
+                                )}
                               </td>
                               <td className="px-1.5 py-1.5 align-top">
                                 <div className="flex items-center gap-0.5">
@@ -2829,76 +2890,50 @@ export function FlightLineEditorModal({
                                 data-testid={`fl-leg-fare-cell-${String(leg.legIndex)}`}
                                 className="overflow-hidden px-1.5 py-1.5 align-top"
                               >
-                                {activeCabins.length === 1 && activeCabins[0] === 'economy' ? (
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-0.5">
-                                      <span className="text-[var(--text-muted)]">$</span>
-                                      <input
-                                        type="number"
-                                        min={1}
-                                        step={5}
-                                        data-testid={`fl-leg-fare-${String(leg.legIndex)}`}
-                                        data-cabin-class="economy"
-                                        value={leg.cabinFareDollars.economy}
-                                        onChange={(e) => {
-                                          markDirty();
-                                          const val = e.target.value;
-                                          setLegOverrides((prev) => ({
-                                            ...prev,
-                                            [leg.legIndex]: {
-                                              ...prev[leg.legIndex],
-                                              fareDollars: val,
-                                              cabinFareDollars: {
-                                                ...prev[leg.legIndex]?.cabinFareDollars,
-                                                economy: val,
-                                              },
-                                            },
-                                          }));
-                                        }}
-                                        className="w-14 shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
-                                      />
-                                    </div>
-                                    <div className="mt-0.5 truncate text-[9px] text-[var(--text-muted)]">
-                                      {t('common:flightLine.refFareHint', {
-                                        fare: formatUsdCents(
-                                          BigInt(leg.cabinReferenceFaresCents.economy),
-                                          locale,
-                                        ),
-                                      })}
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div
-                                    data-testid={`fl-leg-cabin-fares-${String(leg.legIndex)}`}
-                                    className="grid min-w-0 grid-cols-1 gap-1"
-                                  >
-                                    {activeCabins.map((cabin: CabinClass4) => {
-                                      const primaryCabin: CabinClass4 = activeCabins.includes(
-                                        'economy',
-                                      )
-                                        ? 'economy'
-                                        : (activeCabins[0] ?? 'economy');
-                                      const isPrimary = cabin === primaryCabin;
-                                      const inputTestId = isPrimary
+                                {/* RT-4b: Always allow editing all 4 commercial cabin fares in a compact 2×2 grid */}
+                                <div
+                                  data-testid={`fl-leg-cabin-fares-${String(leg.legIndex)}`}
+                                  className="grid min-w-0 grid-cols-2 gap-1"
+                                >
+                                  {CABIN_CLASS4_ORDER.map((cabin: CabinClass4) => {
+                                    const inputTestId =
+                                      cabin === 'economy'
                                         ? `fl-leg-fare-${String(leg.legIndex)}`
                                         : `fl-leg-fare-${String(leg.legIndex)}-${cabin}`;
-                                      const refWholeDollars = Math.max(
-                                        1,
-                                        Math.round(leg.cabinReferenceFaresCents[cabin] / 100),
-                                      );
-                                      const refHintText = t('common:flightLine.refFareHint', {
-                                        fare: `$${formatIntegerCount(refWholeDollars, locale)}`,
-                                      });
-                                      return (
-                                        <div
-                                          key={cabin}
-                                          data-testid={`fl-leg-cabin-row-${String(leg.legIndex)}-${cabin}`}
-                                          className="flex min-w-0 items-center gap-1"
-                                        >
-                                          <span className="w-8 shrink-0 truncate text-[9px] font-semibold text-[var(--text-secondary)]">
+                                    const refTooltip = t('common:flightLine.refFareHint', {
+                                      fare: formatUsdCents(
+                                        BigInt(leg.cabinReferenceFaresCents[cabin]),
+                                        locale,
+                                      ),
+                                    });
+                                    const refWholeDollars = Math.max(
+                                      1,
+                                      Math.round(leg.cabinReferenceFaresCents[cabin] / 100),
+                                    );
+                                    const isConfiguredOnAssigned = activeCabins.includes(cabin);
+                                    return (
+                                      <div
+                                        key={cabin}
+                                        data-testid={`fl-leg-cabin-row-${String(leg.legIndex)}-${cabin}`}
+                                        title={`${t(`common:cabin.commercialClasses.${cabin}`)} · ${refTooltip}`}
+                                        className={`flex min-w-0 flex-col rounded border px-1 py-0.5 ${
+                                          isConfiguredOnAssigned
+                                            ? 'border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/60'
+                                            : 'border-[var(--border-subtle)]/40 bg-[var(--bg-canvas)]/30 opacity-85'
+                                        }`}
+                                      >
+                                        <div className="flex items-center justify-between gap-0.5 text-[8px] leading-none">
+                                          <span className="truncate font-semibold text-[var(--text-secondary)]">
                                             {t(`common:cabin.shortLabels.${cabin}`)}
                                           </span>
-                                          <span className="shrink-0 text-[var(--text-muted)]">$</span>
+                                          <span className="shrink-0 font-mono text-[var(--text-muted)] tabular-nums">
+                                            ${formatIntegerCount(refWholeDollars, locale)}
+                                          </span>
+                                        </div>
+                                        <div className="mt-0.5 flex min-w-0 items-center gap-0.5">
+                                          <span className="shrink-0 text-[9px] text-[var(--text-muted)]">
+                                            $
+                                          </span>
                                           <input
                                             type="number"
                                             min={1}
@@ -2924,24 +2959,13 @@ export function FlightLineEditorModal({
                                                 },
                                               }));
                                             }}
-                                            className="w-[52px] shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-primary)]"
+                                            className="w-full min-w-0 rounded border border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)] px-1 py-0.5 font-mono text-[10px] leading-tight text-[var(--text-primary)]"
                                           />
-                                          <span
-                                            title={t('common:flightLine.refFareHint', {
-                                              fare: formatUsdCents(
-                                                BigInt(leg.cabinReferenceFaresCents[cabin]),
-                                                locale,
-                                              ),
-                                            })}
-                                            className="min-w-0 flex-1 truncate text-[9px] text-[var(--text-muted)]"
-                                          >
-                                            {refHintText}
-                                          </span>
                                         </div>
-                                      );
-                                    })}
-                                  </div>
-                                )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
                               </td>
                               <td
                                 data-testid={`fl-leg-cap-cell-${String(leg.legIndex)}`}
@@ -3315,7 +3339,7 @@ export function FlightLineEditorModal({
                                   dayFeas.conflict,
                                   t,
                                   baseUtcOffsetMinutes,
-                                  timeReference,
+                                  axisTimeReference,
                                 ),
                               });
                             }
@@ -3457,7 +3481,7 @@ export function FlightLineEditorModal({
                                           feas.conflict,
                                           t,
                                           baseUtcOffsetMinutes,
-                                          timeReference,
+                                          axisTimeReference,
                                         )
                                       : undefined;
 

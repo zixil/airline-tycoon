@@ -691,15 +691,18 @@ export function projectWorldStateForActor(params: {
 
   const nextRollingSettledLegs =
     duePromoted.rollingSettledLegs !== undefined && duePromoted.rollingSettledLegs.length > 0
-      ? duePromoted.rollingSettledLegs.map((rec) =>
-          rec.airlineId === actorAirlineId
-            ? rec
-            : {
-                ...rec,
-                legRevenueCents: 0n,
-                legOperatingCostCents: 0n,
-              },
-        )
+      ? duePromoted.rollingSettledLegs.map((rec) => {
+          if (rec.airlineId === actorAirlineId) {
+            return rec;
+          }
+          const redacted = {
+            ...rec,
+            legRevenueCents: 0n,
+            legOperatingCostCents: 0n,
+          };
+          Reflect.deleteProperty(redacted, 'legRevenueCentsByCabin');
+          return redacted;
+        })
       : undefined;
 
   const preliminaryState: WorldState = {

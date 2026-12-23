@@ -17,6 +17,7 @@ import {
   hasRealAircraftPhysics,
   isAircraftHighPlateauUncertifiedForAirport,
   resolveAircraftCabinConfig,
+  resolveEffectiveCabinClass4Capacities,
   resolveEffectiveLegSeatCapacity,
   type AircraftCabinConfig,
   type AircraftId,
@@ -53,6 +54,7 @@ import {
 import {
   computeLegBlockMinutes,
   validateAirportAircraftCompatibility,
+  validatePhysicalLegFeasibility,
   type ValidationResult,
 } from './feasibility.js';
 import {
@@ -1462,6 +1464,547 @@ export function executeTailFollowupAtBase(params: {
 }
 
 /**
+ * Validates that a proposed `cabinConfig` does not render any unique `(originId, destinationId)`
+ * leg in `aircraft`'s active schedule physically impossible to dispatch under `computeAllowedFlightEnvelope`
+ * (`ADR 0014` / `ADR 0015` schedule-preserving cabin refits).
+ */
+export function validateCabinConfigAgainstScheduledLegs(params: {
+  readonly state: WorldState;
+  readonly aircraft: AircraftState;
+  readonly aircraftType: AircraftTypeFixture;
+  readonly cabinConfig: AircraftCabinConfig;
+  readonly catalog: CatalogIndex;
+}): ValidationResult<undefined> {
+  const { state, aircraft, aircraftType, cabinConfig, catalog } = params;
+  if (!hasRealAircraftPhysics(aircraftType)) {
+    return { ok: true, value: undefined };
+  }
+  const activeRev = state.schedules[aircraft.id]?.activeRevision;
+  if (!activeRev || activeRev.rotations.length === 0) {
+    return { ok: true, value: undefined };
+  }
+
+  const nextConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+  const uniqueLegs = new Map<
+    string,
+    {
+      readonly originId: AirportId;
+      readonly destinationId: AirportId;
+      readonly maxBoardedPassengers: number | null;
+    }
+  >();
+
+  for (const rot of activeRev.rotations) {
+    for (const leg of rot.legs) {
+      const svc = state.services[leg.serviceId];
+      if (!svc) continue;
+      const cap = svc.maxBoardedPassengers ?? null;
+      const key = `${svc.originId}|${svc.destinationId}|${cap === null ? 'none' : String(cap)}`;
+      if (!uniqueLegs.has(key)) {
+        uniqueLegs.set(key, {
+          originId: svc.originId,
+          destinationId: svc.destinationId,
+          maxBoardedPassengers: cap,
+        });
+      }
+    }
+  }
+
+  for (const key of [...uniqueLegs.keys()].sort(compareCodepoint)) {
+    const legSpec = uniqueLegs.get(key);
+    if (!legSpec) continue;
+    const feas = validatePhysicalLegFeasibility({
+      catalog,
+      originId: legSpec.originId,
+      destinationId: legSpec.destinationId,
+      aircraftType,
+      cabinConfig: nextConfig,
+      maxBoardedPassengers: legSpec.maxBoardedPassengers,
+    });
+    if (!feas.ok) {
+      const origAp = catalog.airports.get(legSpec.originId);
+      const destAp = catalog.airports.get(legSpec.destinationId);
+      const originCode = origAp?.iataCode ?? String(legSpec.originId);
+      const destinationCode = destAp?.iataCode ?? String(legSpec.destinationId);
+      return {
+        ok: false,
+        error: {
+          code: feas.error.code,
+          message: `Cabin configuration makes scheduled leg ${originCode}->${destinationCode} impossible to dispatch on "${aircraft.id}": ${feas.error.message}`,
+          details: {
+            ...(feas.error.details ?? {}),
+            reason: 'CABIN_REFIT_BREAKS_SCHEDULED_LEG',
+            aircraftId: aircraft.id,
+            originId: legSpec.originId,
+            destinationId: legSpec.destinationId,
+            originCode,
+            destinationCode,
+          },
+          params: {
+            aircraftId: aircraft.id,
+            originCode,
+            destinationCode,
+          },
+        },
+      };
+    }
+  }
+
+  return { ok: true, value: undefined };
+}
+
+function normalizePositiveCabinMap(
+  raw: Partial<Readonly<Record<CabinClass4, number>>> | undefined,
+): Partial<Record<CabinClass4, number>> | undefined {
+  if (!raw) return undefined;
+  const out: Partial<Record<CabinClass4, number>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const v = raw[cls];
+    if (v !== undefined && v > 0) {
+      out[cls] = v;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+/**
+ * Reconciles already-materialized unflown future occurrences of `aircraftId` in place after a
+ * schedule-preserving cabin refit (`ADR 0015 RT-4b`): updates effective total and per-cabin seat
+ * capacities while retaining existing bookings up to each cabin's new seat count (trimming/releasing
+ * only excess seats cleanly across connecting itineraries when a cabin shrinks).
+ */
+export function reconcileAircraftOccurrencesAfterCabinRefit(params: {
+  readonly state: WorldState;
+  readonly aircraftId: AircraftId;
+  readonly aircraftType: AircraftTypeFixture;
+  readonly nextConfig: AircraftCabinConfig;
+  readonly fromMinute: SimMinute;
+}): {
+  readonly state: WorldState;
+  readonly updatedOccurrenceIds: readonly OccurrenceId[];
+  readonly trimmedBookingIds: readonly BookingId[];
+  readonly cancelledBookingIds: readonly BookingId[];
+} {
+  const { state, aircraftId, aircraftType, nextConfig, fromMinute } = params;
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft) {
+    return {
+      state,
+      updatedOccurrenceIds: [],
+      trimmedBookingIds: [],
+      cancelledBookingIds: [],
+    };
+  }
+
+  const settledSet = new Set<string>(state.settledIds);
+  const fromMinNum = Number(fromMinute);
+
+  const airborneOccIds = new Set<string>();
+  for (const ac of Object.values(state.fleet)) {
+    if (ac.inFlightOccurrenceId) {
+      airborneOccIds.add(ac.inFlightOccurrenceId);
+    }
+  }
+
+  const targetOccurrences = Object.values(state.occurrences)
+    .filter(
+      (occ) =>
+        occ.aircraftId === aircraftId &&
+        occ.isFerry !== true &&
+        occ.id !== aircraft.inFlightOccurrenceId &&
+        !settledSet.has(`leg-settle:${occ.id}`) &&
+        Number(occ.departureMinute) >= fromMinNum,
+    )
+    .sort(compareOccurrences);
+
+  if (targetOccurrences.length === 0) {
+    return {
+      state,
+      updatedOccurrenceIds: [],
+      trimmedBookingIds: [],
+      cancelledBookingIds: [],
+    };
+  }
+
+  const nextOccurrences: Record<string, ScheduledLegState> = { ...state.occurrences };
+  const nextBookings: Record<string, BookingManifestState> = { ...state.bookings };
+  const updatedOccurrenceIds: OccurrenceId[] = [];
+  const trimmedBookingIds: BookingId[] = [];
+  const cancelledBookingIds: BookingId[] = [];
+
+  const decrementOccurrenceSeats = (occId: OccurrenceId, cabin: CabinClass4, seats: number): void => {
+    const cur = nextOccurrences[occId];
+    if (!cur || seats <= 0) return;
+    const nextReserved = Math.max(0, cur.reservedSeats - seats);
+    if (cur.reservedSeatsByCabin) {
+      const nextByCabin: Partial<Record<CabinClass4, number>> = { ...cur.reservedSeatsByCabin };
+      const prevCabin = nextByCabin[cabin] ?? 0;
+      const updatedCabin = Math.max(0, prevCabin - seats);
+      if (updatedCabin > 0) {
+        nextByCabin[cabin] = updatedCabin;
+      } else {
+        Reflect.deleteProperty(nextByCabin, cabin);
+      }
+      const norm = normalizePositiveCabinMap(nextByCabin);
+      const updatedOcc: ScheduledLegState = {
+        ...cur,
+        reservedSeats: nextReserved,
+      };
+      if (norm !== undefined) {
+        nextOccurrences[occId] = { ...updatedOcc, reservedSeatsByCabin: norm };
+      } else {
+        const clean = { ...updatedOcc };
+        Reflect.deleteProperty(clean, 'reservedSeatsByCabin');
+        nextOccurrences[occId] = clean;
+      }
+    } else {
+      nextOccurrences[occId] = {
+        ...cur,
+        reservedSeats: nextReserved,
+      };
+    }
+  };
+
+  for (const origOcc of targetOccurrences) {
+    const curOcc = nextOccurrences[origOcc.id];
+    if (!curOcc) continue;
+    const svc = state.services[curOcc.serviceId];
+    const newCapacity = resolveEffectiveLegSeatCapacity(
+      aircraftType,
+      nextConfig,
+      svc?.maxBoardedPassengers,
+    );
+    const newCabinCaps = resolveEffectiveCabinClass4Capacities(
+      aircraftType,
+      nextConfig,
+      newCapacity,
+    );
+
+    if (curOcc.capacity !== newCapacity) {
+      nextOccurrences[curOcc.id] = {
+        ...curOcc,
+        capacity: newCapacity,
+      };
+      updatedOccurrenceIds.push(curOcc.id);
+    }
+
+    const sortedTouchingIds = Object.keys(nextBookings)
+      .filter((bid) => nextBookings[bid]?.itinerary.legOccurrenceIds.includes(curOcc.id))
+      .sort(compareCodepoint);
+
+    for (const cabin of CABIN_CLASS4_ORDER) {
+      const capForCabin = newCabinCaps[cabin];
+      let bookedInCabin = 0;
+      const cabinManifestIds: string[] = [];
+      for (const bid of sortedTouchingIds) {
+        const m = nextBookings[bid];
+        if (!m) continue;
+        const mCabin: CabinClass4 = m.itinerary.cabinClass ?? 'economy';
+        if (mCabin === cabin) {
+          bookedInCabin += m.passengerCount;
+          cabinManifestIds.push(bid);
+        }
+      }
+
+      let excess = bookedInCabin - capForCabin;
+      if (excess <= 0) continue;
+
+      // Pass 1: trim unstarted bookings (`settledLegOccurrenceIds.length === 0` and no airborne leg).
+      for (const bid of cabinManifestIds) {
+        if (excess <= 0) break;
+        const manifest = nextBookings[bid];
+        if (!manifest) continue;
+        const hasLockedEarlierLeg =
+          manifest.settledLegOccurrenceIds.length > 0 ||
+          manifest.itinerary.legOccurrenceIds.some((id) => airborneOccIds.has(id));
+        if (hasLockedEarlierLeg) continue;
+
+        const drop = Math.min(excess, manifest.passengerCount);
+        for (const legOccId of manifest.itinerary.legOccurrenceIds) {
+          decrementOccurrenceSeats(legOccId, cabin, drop);
+        }
+
+        if (drop >= manifest.passengerCount) {
+          Reflect.deleteProperty(nextBookings, bid);
+          cancelledBookingIds.push(manifest.id);
+        } else {
+          const origPax = BigInt(manifest.passengerCount);
+          const nextPaxNum = manifest.passengerCount - drop;
+          const nextPax = BigInt(nextPaxNum);
+          const nextTotalRev = manifest.itinerary.totalFareCents * nextPax;
+          const nextLegRevs: bigint[] = [];
+          let allocated = 0n;
+          for (let i = 0; i < manifest.legRevenueCents.length; i += 1) {
+            if (i === manifest.legRevenueCents.length - 1) {
+              nextLegRevs.push(nextTotalRev - allocated);
+            } else {
+              const origLegRev = manifest.legRevenueCents[i] ?? 0n;
+              const share = (origLegRev * nextPax) / origPax;
+              nextLegRevs.push(share);
+              allocated += share;
+            }
+          }
+          nextBookings[bid] = {
+            ...manifest,
+            passengerCount: nextPaxNum,
+            legRevenueCents: nextLegRevs,
+          };
+          trimmedBookingIds.push(manifest.id);
+        }
+        excess -= drop;
+      }
+
+      // Pass 2: if excess remains from in-transit connecting bookings, truncate before `curOcc.id`.
+      for (const bid of cabinManifestIds) {
+        if (excess <= 0) break;
+        const manifest = nextBookings[bid];
+        if (!manifest) continue;
+        const legIdx = manifest.itinerary.legOccurrenceIds.indexOf(curOcc.id);
+        if (legIdx <= 0) continue;
+
+        for (let i = legIdx; i < manifest.itinerary.legOccurrenceIds.length; i += 1) {
+          const dropOccId = manifest.itinerary.legOccurrenceIds[i];
+          if (dropOccId) {
+            decrementOccurrenceSeats(dropOccId, cabin, manifest.passengerCount);
+          }
+        }
+
+        const retainedLegIds = manifest.itinerary.legOccurrenceIds.slice(0, legIdx);
+        const retainedConnections = manifest.itinerary.connectionKinds.slice(0, legIdx - 1);
+        const retainedLegRevs = manifest.legRevenueCents.slice(0, legIdx);
+        const retainedSettled = manifest.settledLegOccurrenceIds.filter((id) =>
+          retainedLegIds.includes(id),
+        );
+        const allRetainedSettled = retainedLegIds.every((id) => retainedSettled.includes(id));
+        const nextStatus = allRetainedSettled ? 'completed' : 'inTransit';
+        const lastRetainedOccId = retainedLegIds[retainedLegIds.length - 1];
+        const lastRetainedOcc = lastRetainedOccId ? nextOccurrences[lastRetainedOccId] : undefined;
+        const nextArrivalMinute = lastRetainedOcc
+          ? lastRetainedOcc.arrivalMinute
+          : manifest.itinerary.arrivalMinute;
+
+        let revSum = 0n;
+        for (const r of retainedLegRevs) revSum += r;
+        const paxBig = BigInt(manifest.passengerCount);
+        const qFare = revSum / paxBig;
+        const remPax = Number(revSum % paxBig);
+
+        trimmedBookingIds.push(manifest.id);
+
+        if (remPax === 0) {
+          nextBookings[bid] = {
+            ...manifest,
+            itinerary: {
+              ...manifest.itinerary,
+              legOccurrenceIds: retainedLegIds,
+              connectionKinds: retainedConnections,
+              totalFareCents: qFare,
+              arrivalMinute: nextArrivalMinute,
+            },
+            legRevenueCents: retainedLegRevs,
+            settledLegOccurrenceIds: retainedSettled,
+            status: nextStatus,
+          };
+        } else {
+          const paxLow = manifest.passengerCount - remPax;
+          const allocateSplitLegRevs = (subPax: number, targetTotal: bigint): bigint[] => {
+            if (retainedLegRevs.length === 1) return [targetTotal];
+            const out: bigint[] = [];
+            let alloc = 0n;
+            for (let idx = 0; idx < retainedLegRevs.length; idx += 1) {
+              if (idx === retainedLegRevs.length - 1) {
+                out.push(targetTotal - alloc);
+              } else {
+                const origLegRev = retainedLegRevs[idx] ?? 0n;
+                const share = revSum > 0n ? (origLegRev * BigInt(subPax)) / paxBig : 0n;
+                out.push(share);
+                alloc += share;
+              }
+            }
+            return out;
+          };
+
+          const lowTotal = qFare * BigInt(paxLow);
+          const lowLegRevs = allocateSplitLegRevs(paxLow, lowTotal);
+          const highTotal = revSum - lowTotal;
+          const highLegRevs = retainedLegRevs.map((orig, idx) => orig - (lowLegRevs[idx] ?? 0n));
+
+          if (paxLow > 0) {
+            nextBookings[bid] = {
+              ...manifest,
+              passengerCount: paxLow,
+              itinerary: {
+                ...manifest.itinerary,
+                legOccurrenceIds: retainedLegIds,
+                connectionKinds: retainedConnections,
+                totalFareCents: qFare,
+                arrivalMinute: nextArrivalMinute,
+              },
+              legRevenueCents: lowLegRevs,
+              settledLegOccurrenceIds: retainedSettled,
+              status: nextStatus,
+            };
+          }
+
+          let remBookingId = asBookingId(`${manifest.id}:refit`);
+          let suffix = 2;
+          while (nextBookings[remBookingId] !== undefined || state.bookings[remBookingId] !== undefined) {
+            remBookingId = asBookingId(`${manifest.id}:refit${String(suffix)}`);
+            suffix += 1;
+          }
+          const targetId = paxLow > 0 ? remBookingId : manifest.id;
+          nextBookings[targetId] = {
+            ...manifest,
+            id: targetId,
+            passengerCount: remPax,
+            itinerary: {
+              ...manifest.itinerary,
+              legOccurrenceIds: retainedLegIds,
+              connectionKinds: retainedConnections,
+              totalFareCents: highTotal / BigInt(remPax),
+              arrivalMinute: nextArrivalMinute,
+            },
+            legRevenueCents: highLegRevs,
+            settledLegOccurrenceIds: retainedSettled,
+            status: nextStatus,
+          };
+        }
+
+        excess -= manifest.passengerCount;
+      }
+    }
+  }
+
+  return {
+    state: {
+      ...state,
+      occurrences: nextOccurrences,
+      bookings: nextBookings,
+    },
+    updatedOccurrenceIds,
+    trimmedBookingIds,
+    cancelledBookingIds,
+  };
+}
+
+/**
+ * Applies a staged schedule-preserving `reconfigure_cabin` transition once `aircraftId` has
+ * returned to `maintenanceBaseId` and completed ground turnaround (`ADR 0015 RT-4b`).
+ * Keeps `aircraft.schedule` intact and reconciles unflown future occurrences in place.
+ */
+export function executeSchedulePreservingCabinRefitAtBase(params: {
+  readonly state: WorldState;
+  readonly aircraftId: AircraftId;
+  readonly atMinute: SimMinute;
+  readonly catalog: CatalogIndex;
+  readonly cabinConfig: AircraftCabinConfig;
+  readonly settlementTag: string;
+}): {
+  readonly state: WorldState;
+  readonly ledgerEntries: readonly SimulationLedgerEntry[];
+} {
+  const { state, aircraftId, atMinute, catalog, cabinConfig, settlementTag } = params;
+  const aircraft = state.fleet[aircraftId];
+  if (!aircraft || aircraft.lifecycle !== 'active') {
+    return { state, ledgerEntries: [] };
+  }
+  const airline = state.airlines[aircraft.ownerAirlineId];
+  const aircraftType = catalog.aircraftTypes.get(aircraft.typeId);
+  if (!airline || !aircraftType || !hasRealAircraftPhysics(aircraftType)) {
+    return { state, ledgerEntries: [] };
+  }
+
+  const cleanAircraftBase = { ...aircraft };
+  Reflect.deleteProperty(cleanAircraftBase, 'pendingTransition');
+
+  let updatedAircraft: AircraftState = cleanAircraftBase;
+  let updatedAirline = airline;
+  let updatedSettledIds = state.settledIds;
+  const ledgerEntries: SimulationLedgerEntry[] = [];
+  let appliedNextConfig: AircraftCabinConfig | null = null;
+
+  const prevConfig = resolveAircraftCabinConfig(aircraftType, aircraft.cabinConfig);
+  const nextConfig = resolveAircraftCabinConfig(aircraftType, cabinConfig);
+  const baseAirport = catalog.airports.get(aircraft.maintenanceBaseId);
+  const baseCompatErr = baseAirport
+    ? validateAirportAircraftCompatibility(baseAirport, aircraftType, nextConfig)
+    : null;
+  const schedCheck = validateCabinConfigAgainstScheduledLegs({
+    state,
+    aircraft,
+    aircraftType,
+    cabinConfig: nextConfig,
+    catalog,
+  });
+
+  if (
+    baseCompatErr === null &&
+    schedCheck.ok &&
+    !areCabinConfigsEqual(aircraftType, prevConfig, nextConfig)
+  ) {
+    const refitCostCents = computeCabinRefitCostCents(prevConfig, nextConfig, aircraftType);
+    const settlementId = `cabin-refit:${aircraftId}:${settlementTag}`;
+    const posted = postCabinRefitExpense({
+      airlineId: updatedAirline.id,
+      balances: updatedAirline.ledger,
+      refitCostCents,
+      settlementId,
+      settledIds: new Set(updatedSettledIds),
+    });
+    if (posted.ok) {
+      updatedAirline = {
+        ...updatedAirline,
+        ledger: posted.balances,
+      };
+      updatedAircraft = {
+        ...updatedAircraft,
+        cabinConfig: nextConfig,
+      };
+      ledgerEntries.push(...posted.entries);
+      if (!posted.skippedDuplicate && refitCostCents > 0n) {
+        updatedSettledIds = [...updatedSettledIds, settlementId];
+      }
+      appliedNextConfig = nextConfig;
+    }
+  }
+
+  const cleanedQueue = state.eventQueue.filter(
+    (ev) => !(ev.kind === 'tail_transition' && ev.payload.aircraftId === aircraftId),
+  );
+
+  let nextState: WorldState = {
+    ...state,
+    airlines: {
+      ...state.airlines,
+      [updatedAirline.id]: updatedAirline,
+    },
+    fleet: {
+      ...state.fleet,
+      [aircraftId]: updatedAircraft,
+    },
+    settledIds: updatedSettledIds,
+    eventQueue: cleanedQueue,
+  };
+
+  if (appliedNextConfig !== null) {
+    nextState = reconcileAircraftOccurrencesAfterCabinRefit({
+      state: nextState,
+      aircraftId,
+      aircraftType,
+      nextConfig: appliedNextConfig,
+      fromMinute: atMinute,
+    }).state;
+  }
+
+  return {
+    state: nextState,
+    ledgerEntries,
+  };
+}
+
+/**
  * Executes an armed `aircraft.pendingTransition` at `atMinute` (`priority 20`, immediately after
  * post-landing `turnaroundMinutes` completes).
  */
@@ -1540,6 +2083,32 @@ export function executePendingTailTransitionAtGround(params: {
     return {
       state,
       ledgerEntries: [],
+      newDepartureEvents: [],
+      nextEventSequence: seq,
+    };
+  }
+
+  if (pt.action.kind === 'reconfigure_cabin') {
+    if (aircraft.currentAirportId !== aircraft.maintenanceBaseId) {
+      // Wait until the active rotation returns the aircraft to `maintenanceBaseId`.
+      return {
+        state,
+        ledgerEntries: [],
+        newDepartureEvents: [],
+        nextEventSequence: seq,
+      };
+    }
+    const res = executeSchedulePreservingCabinRefitAtBase({
+      state,
+      aircraftId,
+      atMinute,
+      catalog,
+      cabinConfig: pt.action.cabinConfig,
+      settlementTag: `pt:${String(pt.queuedAtMinute)}:${String(atMinute)}`,
+    });
+    return {
+      state: res.state,
+      ledgerEntries: res.ledgerEntries,
       newDepartureEvents: [],
       nextEventSequence: seq,
     };

@@ -780,6 +780,7 @@
     "disabledExitLimit": "Total seats ({{seats}}) exceed certified exit limit ({{max}}).",
     "disabledFloorLength": "Floor length used ({{used}} cm) exceeds cabin length ({{max}} cm).",
     "disabledMzfw": "Full-load ZFW ({{zfw}} kg) exceeds MZFW ({{mzfw}} kg). Reduce seats or switch to lighter seating (max {{maxPax}} pax within MZFW).",
+    "disabledScheduledLegIncompatible": "Heavier cabin weight makes scheduled leg {{origin}} → {{dest}} impossible to dispatch. Reduce cabin weight or adjust the leg's boarding cap.",
     "disabledUnchanged": "Cabin configuration matches the aircraft's current layout.",
     "disabledInsufficientCash": "Insufficient cash for cabin refit (need {{required}}, available {{available}}).",
     "pendingOrderNote": "Refit executes immediately after aircraft delivery and before any planned schedule assignment in the same weekly turn.",
@@ -1743,6 +1744,7 @@
       "triggerBaseTouchdown": "upon return to base {{base}}",
       "triggerFerryAfterTouchdown": "lands at {{airport}} → ferry to {{base}}",
       "actionSetSchedule": "Activate updated schedule ({{count}} cycle(s))",
+      "actionReconfigureCabin": "Cabin refit (keeps schedule)",
       "actionUnassign": "Unassign commercial schedule",
       "actionFerryRecall": "Recall & ferry to base {{base}}",
       "followupCabinRefit": "Cabin refit",
@@ -1758,11 +1760,12 @@
     "staging": {
       "appliesUponLandingAtAirport": "Applies automatically upon landing at {{airport}}",
       "appliesUponNextOrBaseLanding": "Applies automatically upon landing at {{airport}} (or upon return to base {{base}})",
-      "appliesUponReturnToBase": "Applies upon return to base {{base}}"
+      "appliesUponReturnToBase": "Applies upon return to base {{base}}",
+      "cabinRefitUponReturnToBase": "Applies automatically upon return to base {{base}} while keeping the current schedule"
     },
     "cabin": {
-      "stagedTimingHint": "Aircraft is currently away or in turnaround; cabin refit will execute automatically upon return to base.",
-      "immediateTimingHint": "Aircraft is idle at base; cabin refit applies immediately upon confirmation.",
+      "stagedTimingHint": "Aircraft is currently airborne or at an outstation; cabin refit will apply automatically upon return to base while keeping the current schedule.",
+      "immediateTimingHint": "Aircraft is at base; cabin refit applies immediately (0 downtime) while keeping the current schedule.",
       "stageRefitAction": "Stage Refit on Base Return",
       "applyImmediateAction": "Apply Cabin Refit"
     },
@@ -1810,5 +1813,25 @@
       "rolling7dTrafficInline": "Rolling 7d: {{boarded}} / {{offered}} ({{lf}})",
       "odShareRolling7dTitle": "OD Market Share (Rolling 7d)"
     }
+  },
+  "cabinBreakdown": {
+    "title": "Per-Cabin Seat, Passenger & Financial Breakdown",
+    "nonOwnFinancialsRedacted": "Competitor / partner revenue and P&L are redacted",
+    "toggleRowAria": "Toggle 4-cabin breakdown for {{flight}}",
+    "periodRolling7d": "Rolling 7d",
+    "periodLastWeek": "Last Wk",
+    "colCabinClass": "Cabin Class",
+    "colFare": "Fare",
+    "colScheduledSeats": "Scheduled Seats / wk",
+    "colOfferedSeats": "Offered Seats ({{period}})",
+    "colPassengersLoad": "Passengers & LF% ({{period}})",
+    "colRevenuePnl": "Revenue & P&L ({{period}})",
+    "totalRow": "Total",
+    "avgShort": "avg",
+    "realizedAvgFareHint": "Realized average ticket fare across boarded passengers",
+    "pnlRevenue": "Total Revenue",
+    "pnlCost": "Operating Cost",
+    "pnlProfit": "Profit",
+    "pnlMargin": "Profit Margin"
   }
 }

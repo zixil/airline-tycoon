@@ -213,6 +213,8 @@ export function describePendingTailTransition(
       count > 0
         ? t('realtime.transitions.actionSetSchedule', { count })
         : t('realtime.transitions.actionUnassign');
+  } else if (pt.action.kind === 'reconfigure_cabin') {
+    actionSummary = t('realtime.transitions.actionReconfigureCabin');
   } else if (pt.action.kind === 'ferry_recall_to_base') {
     const followupText = summarizeFollowup(t, pt.action.followup, iataByAirportId);
     actionSummary = followupText
@@ -278,7 +280,7 @@ export function describePostLandingStagingNotice(
   t: TFunction<'common'>,
   tail: TailLiveStateLike,
   iataByAirportId: ReadonlyMap<string, string>,
-  mode: 'schedule' | 'base_return',
+  mode: 'schedule' | 'base_return' | 'cabin_refit',
 ): string {
   const baseCode = iataByAirportId.get(tail.maintenanceBaseId) ?? tail.maintenanceBaseId;
   const landingCode = tail.inFlightOccurrence
@@ -294,6 +296,10 @@ export function describePostLandingStagingNotice(
       airport: landingCode,
       base: baseCode,
     });
+  }
+
+  if (mode === 'cabin_refit') {
+    return t('realtime.staging.cabinRefitUponReturnToBase', { base: baseCode });
   }
 
   return t('realtime.staging.appliesUponReturnToBase', { base: baseCode });

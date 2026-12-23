@@ -32,6 +32,9 @@ import {
   AircraftTypeFixtureSchema,
   AirportFixtureObjectSchema,
   BatchStatusSchema,
+  CabinClass4BigIntStringSchema,
+  CabinClass4CountsSchema,
+  CabinClass4LoadFactorBpsSchema,
   CabinFaresCentsStringSchema,
   ErrorCodeSchema,
   JobStatusSchema,
@@ -330,6 +333,9 @@ export const PublicServiceWeeklyTrafficSchema = z.object({
   offeredSeats: DecimalBigIntStringSchema,
   boardedPassengers: DecimalBigIntStringSchema,
   loadFactorBps: z.number().int().min(0).max(10_000).nullable(),
+  offeredSeatsByCabin: CabinClass4BigIntStringSchema.optional(),
+  boardedPassengersByCabin: CabinClass4BigIntStringSchema.optional(),
+  loadFactorBpsByCabin: CabinClass4LoadFactorBpsSchema.optional(),
 });
 export type PublicServiceWeeklyTraffic = z.infer<typeof PublicServiceWeeklyTrafficSchema>;
 
@@ -337,6 +343,8 @@ export const OwnServiceWeeklyTrafficSchema = PublicServiceWeeklyTrafficSchema.ex
   legRevenueCents: DecimalBigIntStringSchema,
   legOperatingCostCents: DecimalBigIntStringSchema,
   legContributionCents: DecimalBigIntStringSchema,
+  /** Strictly own-only per-cabin settled ticket revenue; omitted on non-own records. */
+  ownRevenueCentsByCabin: CabinClass4BigIntStringSchema.optional(),
 });
 export type OwnServiceWeeklyTraffic = z.infer<typeof OwnServiceWeeklyTrafficSchema>;
 
@@ -344,6 +352,8 @@ export const RoutePairOwnFinancialsSchema = z.object({
   legRevenueCents: DecimalBigIntStringSchema,
   legOperatingCostCents: DecimalBigIntStringSchema,
   legContributionCents: DecimalBigIntStringSchema,
+  /** Strictly own-only per-cabin settled ticket revenue; omitted on non-own records. */
+  ownRevenueCentsByCabin: CabinClass4BigIntStringSchema.optional(),
 });
 export type RoutePairOwnFinancials = z.infer<typeof RoutePairOwnFinancialsSchema>;
 
@@ -393,6 +403,7 @@ export const RouteServiceViewSchema = z.object({
   discontinueEffectiveMinute: z.number().int().min(0).nullable(),
   weeklyFrequency: z.number().int().min(0).optional(),
   weeklySeatCapacity: z.number().int().min(0).optional(),
+  scheduledWeeklySeatsByCabin: CabinClass4CountsSchema.optional(),
   lastWeekTraffic: PublicServiceWeeklyTrafficSchema.nullable().optional(),
   odMarketShareBps: z.number().int().min(0).max(10_000).nullable().optional(),
   capacityShareBps: z.number().int().min(0).max(10_000).nullable().optional(),
@@ -1249,6 +1260,7 @@ export const RoutePairServiceSummarySchema = z.object({
   lifecycle: ServiceLifecycleSchema,
   weeklyFrequency: z.number().int().min(0),
   weeklySeatCapacity: z.number().int().min(0).optional(),
+  scheduledWeeklySeatsByCabin: CabinClass4CountsSchema.optional(),
   aircraftTypeIds: z.array(AircraftTypeIdSchema),
   effectiveFromMinute: z.number().int().min(0).nullable(),
   lastWeekTraffic: PublicServiceWeeklyTrafficSchema.nullable(),

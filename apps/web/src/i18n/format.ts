@@ -430,6 +430,19 @@ export function translateApiError(
   }
 
   const reason = typeof details.reason === 'string' ? details.reason : undefined;
+  if (reason === 'ROTATION_RING_OVERLAP') {
+    if (!merged.aircraftId) merged.aircraftId = '—';
+    return t('errors:ROTATION_RING_OVERLAP', { ...merged, defaultValue: error.message });
+  }
+  if (reason === 'CABIN_REFIT_BREAKS_SCHEDULED_LEG') {
+    const originCode = pickParamString(details, params, ['originCode', 'originId']) ?? '—';
+    const destinationCode =
+      pickParamString(details, params, ['destinationCode', 'destinationId']) ?? '—';
+    merged.originCode = originCode;
+    merged.destinationCode = destinationCode;
+    if (!merged.aircraftId) merged.aircraftId = '—';
+    return t('errors:CABIN_REFIT_BREAKS_SCHEDULED_LEG', { ...merged, defaultValue: error.message });
+  }
   if (reason === 'HIGH_PLATEAU_UNCERTIFIED') {
     if (!merged.airportCode) merged.airportCode = '—';
     if (!merged.aircraftModel) merged.aircraftModel = '—';

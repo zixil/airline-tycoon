@@ -7,6 +7,7 @@
   "RANGE_EXCEEDED": "Aircraft range is insufficient for the selected route.",
   "SLOT_LIMIT": "Airport slot capacity limit reached at {{airportCode}}.",
   "AIRCRAFT_BUSY": "Aircraft {{aircraftId}} has committed operations or is unavailable.",
+  "ROTATION_RING_OVERLAP": "Aircraft {{aircraftId}} has overlapping scheduled rotations.",
   "WORLD_BUSY": "World {{worldId}} already has an active simulation job.",
   "MAINTENANCE_WINDOW": "Schedule lacks a contiguous 420-minute maintenance window at base.",
   "SCHEDULE_TRANSITION": "Schedule revision conflicts with frozen commitments or transition continuity.",
@@ -21,5 +22,6 @@
   "SAME_OPERATING_BASE": "Aircraft {{aircraftId}} is already stationed at operating base {{airportCode}}.",
   "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "Aircraft {{aircraftId}} has active scheduled rotations. Unassign its schedule before rebasing.",
   "HIGH_PLATEAU_UNCERTIFIED": "{{aircraftModel}} is not High-Plateau certified for {{airportCode}} ({{elevationMeters}} m ≥ 2,438 m).",
+  "CABIN_REFIT_BREAKS_SCHEDULED_LEG": "Cabin configuration makes scheduled leg {{originCode}} → {{destinationCode}} impossible to dispatch on {{aircraftId}}.",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  CABIN_CLASS4_ORDER,
   CompletedWeekReplaySnapshotSchema,
   MINUTES_PER_WEEK,
   asAirlineId,
@@ -15,6 +16,7 @@ import {
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveEffectiveCabinClass4Capacities,
   resolveEffectiveLegSeatCapacity,
   resolveWorldClockMode,
   type AdvanceWorldRequest,
@@ -25,6 +27,10 @@ import {
   type AmendCommandBatchRequest,
   type AmendCommandBatchResponse,
   type BatchId,
+  type CabinClass4,
+  type CabinClass4BigIntString,
+  type CabinClass4Counts,
+  type CabinClass4LoadFactorBps,
   type CancelCommandBatchRequest,
   type CancelCommandBatchResponse,
   type CatalogBundle,
@@ -206,6 +212,39 @@ export function resolveMarketIntelAccess(
   };
 }
 
+function parseOptionalCabinStrings(raw: unknown): CabinClass4BigIntString | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<CabinClass4, string>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = obj[cls];
+    if (typeof val === 'string' && /^-?[0-9]+$/.test(val)) {
+      out[cls] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function parseOptionalCabinLoadBps(raw: unknown): CabinClass4LoadFactorBps | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<CabinClass4, number | null>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = obj[cls];
+    if (val === null) {
+      out[cls] = null;
+      hasAny = true;
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      out[cls] = Math.max(0, Math.min(10_000, Math.round(val)));
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 function parsePublicServiceTrafficList(raw: unknown): PublicServiceWeeklyTraffic[] | undefined {
   if (!Array.isArray(raw)) {
     return undefined;
@@ -225,6 +264,9 @@ function parsePublicServiceTrafficList(raw: unknown): PublicServiceWeeklyTraffic
     ) {
       continue;
     }
+    const offeredSeatsByCabin = parseOptionalCabinStrings(rec.offeredSeatsByCabin);
+    const boardedPassengersByCabin = parseOptionalCabinStrings(rec.boardedPassengersByCabin);
+    const loadFactorBpsByCabin = parseOptionalCabinLoadBps(rec.loadFactorBpsByCabin);
     items.push({
       serviceId: asServiceId(rec.serviceId),
       airlineId: asAirlineId(rec.airlineId),
@@ -234,6 +276,9 @@ function parsePublicServiceTrafficList(raw: unknown): PublicServiceWeeklyTraffic
       offeredSeats: rec.offeredSeats,
       boardedPassengers: rec.boardedPassengers,
       loadFactorBps: typeof rec.loadFactorBps === 'number' ? rec.loadFactorBps : null,
+      ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+      ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+      ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
     });
   }
   return items;
@@ -261,6 +306,12 @@ function parseOwnServiceTrafficList(raw: unknown): OwnServiceWeeklyTraffic[] | u
     const revStr = typeof rec.legRevenueCents === 'string' ? rec.legRevenueCents : '0';
     const costStr = typeof rec.legOperatingCostCents === 'string' ? rec.legOperatingCostCents : '0';
     const contribStr = (BigInt(revStr) - BigInt(costStr)).toString(10);
+    const offeredSeatsByCabin = parseOptionalCabinStrings(rec.offeredSeatsByCabin);
+    const boardedPassengersByCabin = parseOptionalCabinStrings(rec.boardedPassengersByCabin);
+    const loadFactorBpsByCabin = parseOptionalCabinLoadBps(rec.loadFactorBpsByCabin);
+    const ownRevenueCentsByCabin = parseOptionalCabinStrings(
+      rec.ownRevenueCentsByCabin ?? rec.legRevenueCentsByCabin,
+    );
     items.push({
       serviceId: asServiceId(rec.serviceId),
       airlineId: asAirlineId(rec.airlineId),
@@ -270,9 +321,13 @@ function parseOwnServiceTrafficList(raw: unknown): OwnServiceWeeklyTraffic[] | u
       offeredSeats: rec.offeredSeats,
       boardedPassengers: rec.boardedPassengers,
       loadFactorBps: typeof rec.loadFactorBps === 'number' ? rec.loadFactorBps : null,
+      ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+      ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+      ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
       legRevenueCents: revStr,
       legOperatingCostCents: costStr,
       legContributionCents: contribStr,
+      ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
     });
   }
   return items;
@@ -1866,6 +1921,7 @@ export class WorldService {
     const occurrencesView: PublicScheduledLegView[] = [];
     const freqByServiceId = new Map<string, number>();
     const seatsByServiceId = new Map<string, number>();
+    const cabinSeatsByServiceId = new Map<string, Record<CabinClass4, number>>();
     const corridorSeatsByOd = new Map<string, number>();
 
     // Compute total scheduled weekly seat capacity across ALL carriers for each directed OD in `pagedOdKeys`
@@ -1980,6 +2036,12 @@ export class WorldService {
         committedBeforeMinute: fromMin,
       });
 
+      const acType = catalog.aircraftTypes.get(ac.typeId);
+      const effectiveCabin =
+        acType && hasRealAircraftPhysics(acType)
+          ? resolveAircraftCabinConfig(acType, ac.cabinConfig)
+          : ac.cabinConfig;
+
       for (const leg of legs) {
         if (!isOwn && leg.isFerry === true) continue;
         if (!pagedServiceIds.has(leg.serviceId)) continue;
@@ -1989,6 +2051,21 @@ export class WorldService {
             leg.serviceId,
             (seatsByServiceId.get(leg.serviceId) ?? 0) + leg.capacity,
           );
+          if (acType) {
+            const legCaps = resolveEffectiveCabinClass4Capacities(
+              acType,
+              effectiveCabin,
+              leg.capacity,
+            );
+            let cabinAcc = cabinSeatsByServiceId.get(leg.serviceId);
+            if (!cabinAcc) {
+              cabinAcc = { economy: 0, premiumEconomy: 0, business: 0, first: 0 };
+              cabinSeatsByServiceId.set(leg.serviceId, cabinAcc);
+            }
+            for (const cls of CABIN_CLASS4_ORDER) {
+              cabinAcc[cls] += legCaps[cls];
+            }
+          }
         }
         occurrencesView.push({
           id: leg.id,
@@ -2038,6 +2115,15 @@ export class WorldService {
       const odMarketShareBps = odShareMap ? (odShareMap.get(svc.airlineId) ?? 0) : null;
 
       const svcCabinFaresStr = cabinFaresBigIntToStringRecord(svc.cabinFaresCents);
+      const cabinSeatsAcc = cabinSeatsByServiceId.get(svc.id);
+      const scheduledWeeklySeatsByCabin: CabinClass4Counts | undefined = cabinSeatsAcc
+        ? {
+            economy: cabinSeatsAcc.economy,
+            premiumEconomy: cabinSeatsAcc.premiumEconomy,
+            business: cabinSeatsAcc.business,
+            first: cabinSeatsAcc.first,
+          }
+        : undefined;
 
       return {
         id: svc.id,
@@ -2069,6 +2155,7 @@ export class WorldService {
               : null,
         weeklyFrequency,
         weeklySeatCapacity,
+        ...(scheduledWeeklySeatsByCabin !== undefined ? { scheduledWeeklySeatsByCabin } : {}),
         lastWeekTraffic: publicTrafficByServiceId.get(svc.id) ?? null,
         odMarketShareBps,
         capacityShareBps,

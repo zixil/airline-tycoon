@@ -2,10 +2,14 @@ import {
   MINUTES_PER_DAY,
   MINUTES_PER_WEEK,
   allocateLargestRemainder,
+  asRevisionId,
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
   floorMod,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  resolveWorldClockMode,
   type AircraftId,
   type AirlineId,
   type AirportId,
@@ -25,10 +29,13 @@ import {
   getStaticCatalogOdDemandTable,
 } from '../demand/index.js';
 import {
+  REALTIME_MATERIALIZATION_HORIZON_MINUTES,
   applyCommandBatch,
+  applyRealtimeCommandBatch,
   computeEarliestUnfrozenTransitionMinute,
   getOrderedAircraftRevisions,
   materializeAircraftOccurrences,
+  type BatchExecutionResult,
   type DomainValidationError,
 } from '../fleet/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
@@ -220,18 +227,27 @@ export function stripHiddenRivalPendingRevisions(
     existingRolling.some(
       (rec) =>
         rec.airlineId !== actorAirlineId &&
-        (rec.legRevenueCents !== 0n || rec.legOperatingCostCents !== 0n),
+        (rec.legRevenueCents !== 0n ||
+          rec.legOperatingCostCents !== 0n ||
+          rec.legRevenueCentsByCabin !== undefined),
     )
-      ? existingRolling.map((rec) =>
-          rec.airlineId !== actorAirlineId &&
-          (rec.legRevenueCents !== 0n || rec.legOperatingCostCents !== 0n)
-            ? {
-                ...rec,
-                legRevenueCents: 0n,
-                legOperatingCostCents: 0n,
-              }
-            : rec,
-        )
+      ? existingRolling.map((rec) => {
+          if (
+            rec.airlineId !== actorAirlineId &&
+            (rec.legRevenueCents !== 0n ||
+              rec.legOperatingCostCents !== 0n ||
+              rec.legRevenueCentsByCabin !== undefined)
+          ) {
+            const redacted = {
+              ...rec,
+              legRevenueCents: 0n,
+              legOperatingCostCents: 0n,
+            };
+            Reflect.deleteProperty(redacted, 'legRevenueCentsByCabin');
+            return redacted;
+          }
+          return rec;
+        })
       : existingRolling;
   const rollingChanged = nextRollingSettledLegs !== existingRolling;
 
@@ -552,6 +568,7 @@ export function forecastCommandBatch(params: {
     amendBatches,
   } = params;
 
+  const isRealtime = resolveWorldClockMode(state.settings) === 'realtime';
   const pendingList = ownPendingBatches ?? [];
   const pendingIdSet = new Set<string>(pendingList.map((b) => b.id));
 
@@ -809,11 +826,12 @@ export function forecastCommandBatch(params: {
   } | null = null;
 
   for (const step of replaySteps) {
+    const currentWorkingState: WorldState = workingState;
     if (step.isPreviewTarget) {
       const batchAcIds = referencedAircraftByBatchId.get(step.batch.id);
       if (batchAcIds) {
         for (const acId of [...batchAcIds].sort(compareCodepoint)) {
-          recordSafeTransitionForAircraft(workingState, acId);
+          recordSafeTransitionForAircraft(currentWorkingState, acId);
         }
       }
     }
@@ -822,16 +840,22 @@ export function forecastCommandBatch(params: {
       id: step.batch.id,
       commands: step.batch.commands.map((env) => ({
         ...env,
-        expectedVersion: workingState?.currentVersion ?? baseState.currentVersion,
+        expectedVersion: currentWorkingState.currentVersion,
       })),
     };
-    const stepRes = applyCommandBatch({
-      state: workingState,
-      batch: normalizedStepBatch,
-      catalog,
-      nextBoundaryMinute,
-      materializeOccurrences: true,
-    });
+    const stepRes: BatchExecutionResult = isRealtime
+      ? applyRealtimeCommandBatch({
+          state: currentWorkingState,
+          batch: normalizedStepBatch,
+          catalog,
+        })
+      : applyCommandBatch({
+          state: currentWorkingState,
+          batch: normalizedStepBatch,
+          catalog,
+          nextBoundaryMinute,
+          materializeOccurrences: true,
+        });
 
     if (!stepRes.ok) {
       if (step.isPreviewTarget) {
@@ -857,7 +881,7 @@ export function forecastCommandBatch(params: {
 
     if (step.isPreviewTarget) {
       for (const acId of Object.keys(stepRes.state.fleet)) {
-        if (!workingState.fleet[acId]) {
+        if (!currentWorkingState.fleet[acId]) {
           newlyBoughtAircraftIds.add(acId as AircraftId);
         }
       }
@@ -922,11 +946,130 @@ export function forecastCommandBatch(params: {
     }
   }
 
-  const forecastEpochMinute = asSimMinute(
-    earliestProposedRevisionMinute !== null && earliestProposedRevisionMinute > Number(nextBoundaryMinute)
-      ? Math.floor(earliestProposedRevisionMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK
-      : Number(nextBoundaryMinute),
-  );
+  const forecastEpochMinute = (() => {
+    if (isRealtime) {
+      const realtimeWatermark = Math.max(
+        Number(state.clock.simMinute),
+        Number(state.cohortGenerationWatermarkMinute),
+      );
+      if (realtimeWatermark === 0) {
+        return asSimMinute(0);
+      }
+      return asSimMinute(
+        Math.ceil(
+          (realtimeWatermark + REALTIME_MATERIALIZATION_HORIZON_MINUTES) / MINUTES_PER_WEEK,
+        ) * MINUTES_PER_WEEK,
+      );
+    }
+    return asSimMinute(
+      earliestProposedRevisionMinute !== null &&
+        earliestProposedRevisionMinute > Number(nextBoundaryMinute)
+        ? Math.floor(earliestProposedRevisionMinute / MINUTES_PER_WEEK) * MINUTES_PER_WEEK
+        : Number(nextBoundaryMinute),
+    );
+  })();
+
+  // In real-time mode, project any staged `PendingTailTransition` on touched tails into an isolated
+  // shadow evaluation state at `forecastEpochMinute` so slot curves & weekly demand/revenue estimates
+  // evaluate the proposed schedule/cabin even while the aircraft is currently airborne or at an outstation.
+  const shadowPostQueueState: WorldState | null = (() => {
+    if (!isRealtime || postQueueState === null) {
+      return postQueueState;
+    }
+    const candidateTails = new Set<AircraftId>([
+      ...referencedAircraftIds,
+      ...newlyBoughtAircraftIds,
+    ]);
+    let changed = false;
+    const nextFleet: Record<string, (typeof postQueueState.fleet)[string]> = {
+      ...postQueueState.fleet,
+    };
+    const nextSchedules: Record<string, (typeof postQueueState.schedules)[string]> = {
+      ...postQueueState.schedules,
+    };
+    const resetOccAircraftIds = new Set<AircraftId>();
+
+    for (const acId of [...candidateTails].sort(compareCodepoint)) {
+      const ac = postQueueState.fleet[acId];
+      const pt = ac?.pendingTransition;
+      if (!ac || !pt || ac.lifecycle === 'sold') {
+        continue;
+      }
+      const acType = catalog.aircraftTypes.get(ac.typeId);
+      const cleanAc = { ...ac };
+      Reflect.deleteProperty(cleanAc, 'pendingTransition');
+
+      if (pt.action.kind === 'set_schedule') {
+        changed = true;
+        resetOccAircraftIds.add(acId);
+        nextFleet[acId] = {
+          ...cleanAc,
+          currentAirportId: ac.maintenanceBaseId,
+          groundOccupancyUntilMinute: forecastEpochMinute,
+          inFlightOccurrenceId: null,
+        };
+        nextSchedules[acId] = {
+          aircraftId: acId,
+          activeRevision: {
+            revisionId: asRevisionId(`rev:forecast:${acId}:${String(forecastEpochMinute)}`),
+            effectiveFromMinute: Number(forecastEpochMinute),
+            rotations: [...pt.action.rotations],
+          },
+          pendingRevisions: [],
+        };
+      } else if (pt.action.kind === 'reconfigure_cabin') {
+        changed = true;
+        nextFleet[acId] = {
+          ...cleanAc,
+          ...(acType && hasRealAircraftPhysics(acType)
+            ? { cabinConfig: resolveAircraftCabinConfig(acType, pt.action.cabinConfig) }
+            : {}),
+        };
+      } else {
+        changed = true;
+        resetOccAircraftIds.add(acId);
+        const followup =
+          pt.action.kind === 'unassign_and_followup' ? pt.action : pt.action.followup;
+        const targetBase = followup?.rebaseToAirportId ?? ac.maintenanceBaseId;
+        nextFleet[acId] = {
+          ...cleanAc,
+          maintenanceBaseId: targetBase,
+          currentAirportId: targetBase,
+          groundOccupancyUntilMinute: forecastEpochMinute,
+          inFlightOccurrenceId: null,
+          ...(followup?.cabinConfig && acType && hasRealAircraftPhysics(acType)
+            ? { cabinConfig: resolveAircraftCabinConfig(acType, followup.cabinConfig) }
+            : {}),
+          ...(followup?.sellAircraft ? { lifecycle: 'sold' as const } : {}),
+        };
+        nextSchedules[acId] = {
+          aircraftId: acId,
+          activeRevision: null,
+          pendingRevisions: [],
+        };
+      }
+    }
+
+    if (!changed) {
+      return postQueueState;
+    }
+
+    const nextOccurrences =
+      resetOccAircraftIds.size > 0
+        ? Object.fromEntries(
+            Object.entries(postQueueState.occurrences).filter(
+              ([, occ]) => !resetOccAircraftIds.has(occ.aircraftId),
+            ),
+          )
+        : postQueueState.occurrences;
+
+    return {
+      ...postQueueState,
+      fleet: nextFleet,
+      schedules: nextSchedules,
+      occurrences: nextOccurrences,
+    };
+  })();
 
   // Compute global 24h airport slot occupancy/capacity curves.
   // When replacing existing batch(es), baseline ring movements include unamended queued plans without the old replaced batch(es).
@@ -960,9 +1103,9 @@ export function forecastCommandBatch(params: {
     horizonStartMinute: forecastEpochMinute,
   });
   const proposedMovementsByAirport =
-    postQueueState !== null
+    shadowPostQueueState !== null
       ? collectAirportRingMovements({
-          state: postQueueState,
+          state: shadowPostQueueState,
           catalog,
           airportIds: touchedAirportIds,
           horizonStartMinute: forecastEpochMinute,
@@ -1041,12 +1184,13 @@ export function forecastCommandBatch(params: {
   }
 
   // 4. Valid batch(es): run isolated booking allocation at forecastEpochMinute to estimate per-occurrence load & contribution.
+  const evalState = shadowPostQueueState ?? postQueueState;
   const candidateForAlloc: WorldState = {
-    ...postQueueState,
+    ...evalState,
     cohortGenerationWatermarkMinute:
-      postQueueState.cohortGenerationWatermarkMinute > forecastEpochMinute
+      evalState.cohortGenerationWatermarkMinute > forecastEpochMinute
         ? forecastEpochMinute
-        : postQueueState.cohortGenerationWatermarkMinute,
+        : evalState.cohortGenerationWatermarkMinute,
   };
 
   const alloc = allocateBookingEpoch({

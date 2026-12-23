@@ -35,6 +35,7 @@ import {
   createCatalogIndex,
   createInitialWorldState,
   deserializeWorldStateFromJson,
+  forecastCommandBatch,
   generateCohortsForBookingEpoch,
   getStaticCatalogOdDemandTable,
   projectWorldStateForActor,
@@ -882,7 +883,7 @@ describe('ADR 0015 RT-2 — Real-Time Simulation Domain Core', () => {
     if (!stageFirst.ok) return;
     state = stageFirst.state;
 
-    // Latest-wins: ReconfigureAircraftCabin overwrites the earlier pending RebaseAircraft!
+    // Latest-wins: ReconfigureAircraftCabin overwrites the earlier pending RebaseAircraft with a schedule-preserving `reconfigure_cabin` transition!
     const stageLatest = applyRealtimeCommandBatch({
       state,
       catalog: CATALOG,
@@ -897,7 +898,8 @@ describe('ADR 0015 RT-2 — Real-Time Simulation Domain Core', () => {
     expect(stageLatest.ok).toBe(true);
     if (!stageLatest.ok) return;
     state = stageLatest.state;
-    expect(state.fleet[nbId]?.pendingTransition?.action.kind).toBe('unassign_and_followup');
+    expect(state.fleet[nbId]?.pendingTransition?.trigger).toBe('base_touchdown');
+    expect(state.fleet[nbId]?.pendingTransition?.action.kind).toBe('reconfigure_cabin');
 
     // Advance until propTail is airborne on leg P2 (MID -> FAR) AND nbTail has landed at BAS + finished 45m turnaround
     for (;;) {
@@ -942,7 +944,8 @@ describe('ADR 0015 RT-2 — Real-Time Simulation Domain Core', () => {
     }
 
     expect(sawFerryOccurrence).toBe(true);
-    // Both tails settled cleanly back at BAS (`idle_at_base`) with latest-wins refit applied on nbTail!
+    // Both tails settled cleanly: nbTail keeps its scheduled rotation after latest-wins schedule-preserving refit,
+    // while propTail returned to BAS (`idle_at_base`) via 2-hop positioning ferry!
     expect(state.fleet[nbId]?.maintenanceBaseId).toBe(APT_BASE);
     expect(state.fleet[nbId]?.cabinConfig).toEqual({
       sections: [
@@ -950,6 +953,7 @@ describe('ADR 0015 RT-2 — Real-Time Simulation Domain Core', () => {
         { seatClassId: 'regional_business', seats: 20, abreast: 5 },
       ],
     });
+    expect(state.schedules[nbId]?.activeRevision?.rotations.length).toBe(1);
     expect(state.fleet[nbId]?.pendingTransition).toBeUndefined();
     expect(resolveTailOperationalState(mustBeDefined(state.fleet[propId]), state.clock.simMinute)).toBe(
       'idle_at_base',
@@ -1349,5 +1353,474 @@ describe('ADR 0015 RT-2 — Real-Time Simulation Domain Core', () => {
     expect(canonicalWeekly).not.toContain('rollingSettledLegs');
     expect(canonicalWeekly).not.toContain('isFerry');
     expect(TICK_MINUTES).toBe(5);
+  });
+
+  it('RT-4b: preserves 7/7 schedules on ReconfigureAircraftCabin (immediate at base + airborne base_touchdown), reconciles shrunk-cabin bookings, and tracks own-only per-cabin settled metrics', () => {
+    let state = makeRealtimeWorld(50_000_000_000n);
+    const svcOut = asServiceId('SVC_RT4B_OUT');
+    const svcIn = asServiceId('SVC_RT4B_IN');
+    const rivalOut = asServiceId('SVC_RT4B_RIVAL_OUT');
+    const rivalIn = asServiceId('SVC_RT4B_RIVAL_IN');
+
+    // Player starts with 2-class narrowbody (138 Econ + 20 Biz) and full 4-cabin fares on a 7/7 daily schedule
+    const initialCabin: AircraftCabinConfig = {
+      sections: [
+        { seatClassId: 'standard_economy', seats: 138, abreast: 6 },
+        { seatClassId: 'regional_business', seats: 20, abreast: 5 },
+      ],
+    };
+    const pSetup = applyRealtimeCommandBatch({
+      state,
+      catalog: CATALOG,
+      batch: makeBatch(state, PLAYER, [
+        { kind: 'BuyAircraft', ref: 'p1', typeId: REAL_NB_TYPE.id, baseId: APT_BASE },
+        { kind: 'ReconfigureAircraftCabin', aircraft: { batchRef: 'p1' }, cabinConfig: initialCabin },
+        {
+          kind: 'UpsertService',
+          serviceId: svcOut,
+          originId: APT_BASE,
+          destinationId: APT_MID,
+          fareCents: 18_000,
+          cabinFaresCents: {
+            economy: 18_000,
+            premiumEconomy: 30_000,
+            business: 56_000,
+            first: 95_000,
+          },
+        },
+        {
+          kind: 'UpsertService',
+          serviceId: svcIn,
+          originId: APT_MID,
+          destinationId: APT_BASE,
+          fareCents: 18_000,
+          cabinFaresCents: {
+            economy: 18_000,
+            premiumEconomy: 30_000,
+            business: 56_000,
+            first: 95_000,
+          },
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'p1' },
+          revision: {
+            revisionId: asRevisionId('REV_RT4B_P1'),
+            effectiveFromMinute: 0,
+            rotations: Array.from({ length: 7 }, (_, d) => ({
+              rotationId: asRotationId(`ROT_RT4B_P_D${String(d + 1)}`),
+              aircraft: { batchRef: 'p1' } as const,
+              departureMinuteOfWeek: d * 1_440 + 180,
+              legs: [
+                { legId: 'L1', serviceId: svcOut, dwellAfterArrivalMinutes: 45 },
+                { legId: 'L2', serviceId: svcIn, dwellAfterArrivalMinutes: 45 },
+              ],
+            })),
+          },
+        },
+      ]),
+    });
+    expect(pSetup.ok).toBe(true);
+    if (!pSetup.ok) return;
+    state = pSetup.state;
+    const pAcId = mustBeDefined(pSetup.resolvedAircraftRefs['p1']);
+
+    // Rival operates competing multi-cabin service on the same corridor (anchored at RIVAL_A's home base APT_MID)
+    const rSetup = applyRealtimeCommandBatch({
+      state,
+      catalog: CATALOG,
+      batch: makeBatch(state, RIVAL_A, [
+        { kind: 'BuyAircraft', ref: 'r1', typeId: REAL_NB_TYPE.id, baseId: APT_MID },
+        { kind: 'ReconfigureAircraftCabin', aircraft: { batchRef: 'r1' }, cabinConfig: initialCabin },
+        {
+          kind: 'UpsertService',
+          serviceId: rivalOut,
+          originId: APT_MID,
+          destinationId: APT_BASE,
+          fareCents: 18_000,
+          cabinFaresCents: { economy: 18_000, business: 54_000 },
+        },
+        {
+          kind: 'UpsertService',
+          serviceId: rivalIn,
+          originId: APT_BASE,
+          destinationId: APT_MID,
+          fareCents: 18_000,
+          cabinFaresCents: { economy: 18_000, business: 54_000 },
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'r1' },
+          revision: {
+            revisionId: asRevisionId('REV_RT4B_R1'),
+            effectiveFromMinute: 0,
+            rotations: Array.from({ length: 7 }, (_, d) => ({
+              rotationId: asRotationId(`ROT_RT4B_R_D${String(d + 1)}`),
+              aircraft: { batchRef: 'r1' } as const,
+              departureMinuteOfWeek: d * 1_440 + 210,
+              legs: [
+                { legId: 'L1', serviceId: rivalOut, dwellAfterArrivalMinutes: 45 },
+                { legId: 'L2', serviceId: rivalIn, dwellAfterArrivalMinutes: 45 },
+              ],
+            })),
+          },
+        },
+      ]),
+    });
+    expect(rSetup.ok).toBe(true);
+    if (!rSetup.ok) return;
+    state = rSetup.state;
+
+    // 1. Advance 1 tick so wave 0 books Economy + Business seats on unflown occurrences while pAcId is still idle_at_base (dep=180)
+    state = advanceRealtimeTicks({ state, catalog: CATALOG, tickCount: 1 }).state;
+    assertWorldStateInvariants(state, CATALOG);
+    const bookedFutureOcc = Object.values(state.occurrences).find(
+      (o) => o.aircraftId === pAcId && o.departureMinute >= state.clock.simMinute && o.reservedSeats > 0,
+    );
+    expect(bookedFutureOcc).toBeDefined();
+
+    // 2. Schedule-preserving immediate refit at base (`idle_at_base`) shrinking Business from 20 -> 8 and adding Premium Economy
+    const shrunkBizCabin: AircraftCabinConfig = {
+      sections: [
+        { seatClassId: 'standard_economy', seats: 120 },
+        { seatClassId: 'premium_economy', seats: 24 },
+        { seatClassId: 'regional_business', seats: 8 },
+      ],
+    };
+    const immRefit = applyRealtimeCommandBatch({
+      state,
+      catalog: CATALOG,
+      batch: makeBatch(state, PLAYER, [
+        { kind: 'ReconfigureAircraftCabin', aircraft: { aircraftId: pAcId }, cabinConfig: shrunkBizCabin },
+      ]),
+    });
+    expect(immRefit.ok, immRefit.ok ? undefined : JSON.stringify(immRefit.error)).toBe(true);
+    if (!immRefit.ok) return;
+    state = immRefit.state;
+    assertWorldStateInvariants(state, CATALOG);
+    // All 7/7 rotations remain assigned & cabin updated immediately with 0 pendingTransition!
+    expect(state.schedules[pAcId]?.activeRevision?.rotations.length).toBe(7);
+    expect(state.fleet[pAcId]?.pendingTransition).toBeUndefined();
+    expect(
+      state.fleet[pAcId]?.cabinConfig?.sections.map((s) => ({
+        seatClassId: s.seatClassId,
+        seats: s.seats,
+      })),
+    ).toEqual(shrunkBizCabin.sections);
+    // Reconciled unflown occurrences reflect the new total capacity (152) and capped Business seats (<= 8)
+    for (const occ of Object.values(state.occurrences)) {
+      if (occ.aircraftId === pAcId && occ.departureMinute >= state.clock.simMinute) {
+        expect(occ.capacity).toBe(152);
+        expect(occ.reservedSeatsByCabin?.business ?? 0).toBeLessThanOrEqual(8);
+        expect(occ.reservedSeats).toBeLessThanOrEqual(152);
+      }
+    }
+
+    // 3. Advance until pAcId is airborne (`in_flight`), then stage a schedule-preserving `base_touchdown` cabin refit
+    while (!state.fleet[pAcId]?.inFlightOccurrenceId) {
+      state = advanceRealtimeTicks({ state, catalog: CATALOG, tickCount: 1 }).state;
+    }
+    const airborneRefitCabin: AircraftCabinConfig = {
+      sections: [
+        { seatClassId: 'standard_economy', seats: 108 },
+        { seatClassId: 'premium_economy', seats: 24 },
+        { seatClassId: 'regional_business', seats: 16 },
+      ],
+    };
+    const stageAirborneRefit = applyRealtimeCommandBatch({
+      state,
+      catalog: CATALOG,
+      batch: makeBatch(state, PLAYER, [
+        {
+          kind: 'ReconfigureAircraftCabin',
+          aircraft: { aircraftId: pAcId },
+          cabinConfig: airborneRefitCabin,
+        },
+      ]),
+    });
+    expect(
+      stageAirborneRefit.ok,
+      stageAirborneRefit.ok ? undefined : JSON.stringify(stageAirborneRefit.error),
+    ).toBe(true);
+    if (!stageAirborneRefit.ok) return;
+    state = stageAirborneRefit.state;
+    expect(state.fleet[pAcId]?.pendingTransition?.trigger).toBe('base_touchdown');
+    expect(state.fleet[pAcId]?.pendingTransition?.action.kind).toBe('reconfigure_cabin');
+
+    // Advance 3 days so both airlines settle multiple multi-cabin flights AND pAcId lands at base and executes the staged refit
+    for (let i = 0; i < 600; i += 1) {
+      state = advanceRealtimeTicks({ state, catalog: CATALOG, tickCount: 1 }).state;
+      if (i % 100 === 0) {
+        assertWorldStateInvariants(state, CATALOG);
+      }
+    }
+    assertWorldStateInvariants(state, CATALOG);
+    expect(state.fleet[pAcId]?.pendingTransition).toBeUndefined();
+    expect(
+      state.fleet[pAcId]?.cabinConfig?.sections.map((s) => ({
+        seatClassId: s.seatClassId,
+        seats: s.seats,
+      })),
+    ).toEqual(airborneRefitCabin.sections);
+    // Schedule stayed intact (still 7/7 rotations!) after returning to base and applying cabin refit
+    expect(state.schedules[pAcId]?.activeRevision?.rotations.length).toBe(7);
+
+    // 4. Verify per-cabin settled metrics on Rolling7dServiceTraffic & strict rival revenue redaction
+    const rolling = computeRolling7dServiceTraffic({ state, actorAirlineId: PLAYER });
+    const ownSvc = rolling.byAirline[PLAYER]?.find((s) => s.serviceId === svcOut);
+    const rivalSvc = rolling.byAirline[RIVAL_A]?.find((s) => s.serviceId === rivalOut);
+    expect(ownSvc).toBeDefined();
+    expect(rivalSvc).toBeDefined();
+    expect(ownSvc?.offeredSeatsByCabin?.economy ?? 0n).toBeGreaterThan(0n);
+    expect(ownSvc?.offeredSeatsByCabin?.business ?? 0n).toBeGreaterThan(0n);
+    expect(ownSvc?.boardedPassengersByCabin?.economy ?? 0n).toBeGreaterThan(0n);
+    expect(ownSvc?.legRevenueCentsByCabin?.economy ?? 0n).toBeGreaterThan(0n);
+    // Rival has public per-cabin seats & boarded counts, but strictly NO `legRevenueCentsByCabin`!
+    expect(rivalSvc?.offeredSeatsByCabin?.economy ?? 0n).toBeGreaterThan(0n);
+    expect(rivalSvc?.legRevenueCentsByCabin).toBeUndefined();
+
+    // Public projection also strips `legRevenueCentsByCabin` on rival `rollingSettledLegs`
+    const projected = projectWorldStateForActor({
+      state,
+      actorAirlineId: PLAYER,
+      catalog: CATALOG,
+    });
+    expect(
+      projected.rollingSettledLegs
+        ?.filter((r) => r.airlineId === RIVAL_A)
+        .every((r) => r.legRevenueCentsByCabin === undefined),
+    ).toBe(true);
+
+    // Serde round-trip preserves per-cabin settled fields and world hash bit-identically
+    const hashBefore = computeWorldStateHash(state);
+    const restored = deserializeWorldStateFromJson(serializeWorldStateToJson(state));
+    expect(computeWorldStateHash(restored)).toBe(hashBefore);
+  });
+
+  it('RT-4c: realtime forecastCommandBatch and applyRealtimeCommandBatch succeed on assigned tails with materialized 72h bookings across idle_at_base, turnaround_at_base, and in_flight', () => {
+    let state = makeRealtimeWorld(50_000_000_000n);
+    const svcPa401 = asServiceId('SVC_PA401');
+    const svcPa402 = asServiceId('SVC_PA402');
+    const svcUrcOut = asServiceId('SVC_URC_OUT');
+    const svcUrcIn = asServiceId('SVC_URC_IN');
+
+    // Buy one aircraft flying TWO non-overlapping daily routes (PA400 at 06:00 UTC + URC at 16:00 UTC)
+    const setupRes = applyRealtimeCommandBatch({
+      state,
+      catalog: CATALOG,
+      batch: makeBatch(state, PLAYER, [
+        { kind: 'BuyAircraft', ref: 'ac9', typeId: REAL_NB_TYPE.id, baseId: APT_BASE },
+        {
+          kind: 'UpsertService',
+          serviceId: svcPa401,
+          originId: APT_BASE,
+          destinationId: APT_MID,
+          fareCents: 22_000,
+          cabinFaresCents: { economy: 22_000, premiumEconomy: 34_000, business: 62_000, first: 99_000 },
+        },
+        {
+          kind: 'UpsertService',
+          serviceId: svcPa402,
+          originId: APT_MID,
+          destinationId: APT_BASE,
+          fareCents: 22_000,
+          cabinFaresCents: { economy: 22_000, premiumEconomy: 34_000, business: 62_000, first: 99_000 },
+        },
+        {
+          kind: 'UpsertService',
+          serviceId: svcUrcOut,
+          originId: APT_BASE,
+          destinationId: APT_FAR,
+          fareCents: 26_000,
+          cabinFaresCents: { economy: 26_000, premiumEconomy: 40_000, business: 72_000, first: 115_000 },
+        },
+        {
+          kind: 'UpsertService',
+          serviceId: svcUrcIn,
+          originId: APT_FAR,
+          destinationId: APT_BASE,
+          fareCents: 26_000,
+          cabinFaresCents: { economy: 26_000, premiumEconomy: 40_000, business: 72_000, first: 115_000 },
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { batchRef: 'ac9' },
+          revision: {
+            revisionId: asRevisionId('REV_AC9_INIT'),
+            effectiveFromMinute: 0,
+            rotations: [
+              ...Array.from({ length: 7 }, (_, d) => ({
+                rotationId: asRotationId(`ROT_PA400_D${String(d + 1)}`),
+                aircraft: { batchRef: 'ac9' } as const,
+                departureMinuteOfWeek: d * 1_440 + 180,
+                legs: [
+                  { legId: 'L1', serviceId: svcPa401, dwellAfterArrivalMinutes: 45 },
+                  { legId: 'L2', serviceId: svcPa402, dwellAfterArrivalMinutes: 45 },
+                ],
+              })),
+              ...Array.from({ length: 7 }, (_, d) => ({
+                rotationId: asRotationId(`ROT_URC_D${String(d + 1)}`),
+                aircraft: { batchRef: 'ac9' } as const,
+                departureMinuteOfWeek: d * 1_440 + 840,
+                legs: [
+                  { legId: 'L1', serviceId: svcUrcOut, dwellAfterArrivalMinutes: 45 },
+                  { legId: 'L2', serviceId: svcUrcIn, dwellAfterArrivalMinutes: 45 },
+                ],
+              })),
+            ],
+          },
+        },
+      ]),
+    });
+    expect(setupRes.ok, setupRes.ok ? undefined : JSON.stringify(setupRes.error)).toBe(true);
+    if (!setupRes.ok) return;
+    state = setupRes.state;
+    const ac9Id = mustBeDefined(setupRes.resolvedAircraftRefs['ac9']);
+
+    const makeEditBatch = (st: WorldState, revSuffix: string, pa400DepMinOfDay: number) =>
+      makeBatch(st, PLAYER, [
+        {
+          kind: 'UpsertService',
+          serviceId: svcPa401,
+          originId: APT_BASE,
+          destinationId: APT_MID,
+          fareCents: 23_000,
+          cabinFaresCents: { economy: 23_000, premiumEconomy: 35_000, business: 64_000, first: 102_000 },
+        },
+        {
+          kind: 'SetAircraftSchedule',
+          aircraft: { aircraftId: ac9Id },
+          revision: {
+            revisionId: asRevisionId(`REV_AC9_${revSuffix}`),
+            effectiveFromMinute: Number(st.clock.simMinute),
+            rotations: [
+              ...Array.from({ length: 7 }, (_, d) => ({
+                rotationId: asRotationId(`ROT_PA400_D${String(d + 1)}`),
+                aircraft: { aircraftId: ac9Id } as const,
+                departureMinuteOfWeek: d * 1_440 + pa400DepMinOfDay,
+                legs: [
+                  { legId: 'L1', serviceId: svcPa401, dwellAfterArrivalMinutes: 45 },
+                  { legId: 'L2', serviceId: svcPa402, dwellAfterArrivalMinutes: 45 },
+                ],
+              })),
+              ...Array.from({ length: 7 }, (_, d) => ({
+                rotationId: asRotationId(`ROT_URC_D${String(d + 1)}`),
+                aircraft: { aircraftId: ac9Id } as const,
+                departureMinuteOfWeek: d * 1_440 + 840,
+                legs: [
+                  { legId: 'L1', serviceId: svcUrcOut, dwellAfterArrivalMinutes: 45 },
+                  { legId: 'L2', serviceId: svcUrcIn, dwellAfterArrivalMinutes: 45 },
+                ],
+              })),
+            ],
+          },
+        },
+      ]);
+
+    // 1. Advance until ac9 has completed its first PA400 round-trip AND is `idle_at_base` with materialized 72h bookings
+    for (let i = 0; i < 200; i += 1) {
+      state = advanceRealtimeTicks({ state, catalog: CATALOG, tickCount: 1 }).state;
+      const ac = mustBeDefined(state.fleet[ac9Id]);
+      if (
+        Number(state.clock.simMinute) > 500 &&
+        resolveTailOperationalState(ac, state.clock.simMinute) === 'idle_at_base'
+      ) {
+        break;
+      }
+    }
+    expect(resolveTailOperationalState(mustBeDefined(state.fleet[ac9Id]), state.clock.simMinute)).toBe(
+      'idle_at_base',
+    );
+    expect(
+      Object.values(state.occurrences).some(
+        (o) => o.aircraftId === ac9Id && o.departureMinute >= state.clock.simMinute && o.reservedSeats > 0,
+      ),
+    ).toBe(true);
+
+    // Forecast & live apply while `idle_at_base` at non-zero simMinute -> MUST succeed with 0 AIRCRAFT_BUSY errors!
+    const idleEditBatch = makeEditBatch(state, 'IDLE_EDIT', 210);
+    const fcIdle = forecastCommandBatch({
+      state,
+      catalog: CATALOG,
+      airlineId: PLAYER,
+      batch: idleEditBatch,
+      nextBoundaryMinute: state.clock.simMinute,
+      ownPendingBatches: [],
+    });
+    expect(fcIdle.valid, JSON.stringify(fcIdle.conflicts)).toBe(true);
+    expect(fcIdle.conflicts).toEqual([]);
+    expect(fcIdle.totals.estimatedPassengers).toBeGreaterThan(0);
+    expect(BigInt(fcIdle.totals.estimatedRevenueCents)).toBeGreaterThan(0n);
+
+    const applyIdle = applyRealtimeCommandBatch({ state, catalog: CATALOG, batch: idleEditBatch });
+    expect(applyIdle.ok, applyIdle.ok ? undefined : JSON.stringify(applyIdle.error)).toBe(true);
+    if (!applyIdle.ok) return;
+    state = applyIdle.state;
+    assertWorldStateInvariants(state, CATALOG);
+
+    // 2. Advance until ac9 is `in_flight`, then run forecastCommandBatch + applyRealtimeCommandBatch
+    for (let i = 0; i < 200; i += 1) {
+      state = advanceRealtimeTicks({ state, catalog: CATALOG, tickCount: 1 }).state;
+      if (resolveTailOperationalState(mustBeDefined(state.fleet[ac9Id]), state.clock.simMinute) === 'in_flight') {
+        break;
+      }
+    }
+    expect(resolveTailOperationalState(mustBeDefined(state.fleet[ac9Id]), state.clock.simMinute)).toBe(
+      'in_flight',
+    );
+
+    const airborneEditBatch = makeEditBatch(state, 'AIRBORNE_EDIT', 240);
+    const fcAirborne = forecastCommandBatch({
+      state,
+      catalog: CATALOG,
+      airlineId: PLAYER,
+      batch: airborneEditBatch,
+      nextBoundaryMinute: state.clock.simMinute,
+      ownPendingBatches: [],
+    });
+    expect(fcAirborne.valid, JSON.stringify(fcAirborne.conflicts)).toBe(true);
+    expect(fcAirborne.conflicts).toEqual([]);
+    expect(fcAirborne.totals.estimatedPassengers).toBeGreaterThan(0);
+    expect(BigInt(fcAirborne.totals.estimatedRevenueCents)).toBeGreaterThan(0n);
+
+    const applyAirborne = applyRealtimeCommandBatch({
+      state,
+      catalog: CATALOG,
+      batch: airborneEditBatch,
+    });
+    expect(applyAirborne.ok, applyAirborne.ok ? undefined : JSON.stringify(applyAirborne.error)).toBe(
+      true,
+    );
+    if (!applyAirborne.ok) return;
+    state = applyAirborne.state;
+    expect(state.fleet[ac9Id]?.pendingTransition?.action.kind).toBe('set_schedule');
+    assertWorldStateInvariants(state, CATALOG);
+
+    // 3. Advance until ac9 lands at base (`turnaround_at_base`) and verify forecast still succeeds cleanly
+    for (let i = 0; i < 200; i += 1) {
+      state = advanceRealtimeTicks({ state, catalog: CATALOG, tickCount: 1 }).state;
+      if (
+        resolveTailOperationalState(mustBeDefined(state.fleet[ac9Id]), state.clock.simMinute) ===
+        'turnaround_at_base'
+      ) {
+        break;
+      }
+    }
+    if (
+      resolveTailOperationalState(mustBeDefined(state.fleet[ac9Id]), state.clock.simMinute) ===
+      'turnaround_at_base'
+    ) {
+      const turnaroundBatch = makeEditBatch(state, 'TURNAROUND_EDIT', 255);
+      const fcTurn = forecastCommandBatch({
+        state,
+        catalog: CATALOG,
+        airlineId: PLAYER,
+        batch: turnaroundBatch,
+        nextBoundaryMinute: state.clock.simMinute,
+        ownPendingBatches: [],
+      });
+      expect(fcTurn.valid, JSON.stringify(fcTurn.conflicts)).toBe(true);
+      expect(fcTurn.conflicts).toEqual([]);
+    }
   });
 });

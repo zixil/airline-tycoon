@@ -183,6 +183,33 @@ export type CabinFaresCentsString = z.infer<typeof CabinFaresCentsStringSchema>;
 
 export type CabinFaresBigIntCents = Partial<Readonly<Record<CabinClass4, bigint>>>;
 
+export const CabinClass4CountsSchema = z.object({
+  economy: z.number().int().min(0).optional(),
+  premiumEconomy: z.number().int().min(0).optional(),
+  business: z.number().int().min(0).optional(),
+  first: z.number().int().min(0).optional(),
+});
+export type CabinClass4Counts = z.infer<typeof CabinClass4CountsSchema>;
+
+export const CabinClass4BigIntStringSchema = z.object({
+  economy: z.string().regex(/^-?[0-9]+$/).optional(),
+  premiumEconomy: z.string().regex(/^-?[0-9]+$/).optional(),
+  business: z.string().regex(/^-?[0-9]+$/).optional(),
+  first: z.string().regex(/^-?[0-9]+$/).optional(),
+});
+export type CabinClass4BigIntString = z.infer<typeof CabinClass4BigIntStringSchema>;
+
+export const CabinClass4LoadFactorBpsSchema = z.object({
+  economy: z.number().int().min(0).max(10_000).nullable().optional(),
+  premiumEconomy: z.number().int().min(0).max(10_000).nullable().optional(),
+  business: z.number().int().min(0).max(10_000).nullable().optional(),
+  first: z.number().int().min(0).max(10_000).nullable().optional(),
+});
+export type CabinClass4LoadFactorBps = z.infer<typeof CabinClass4LoadFactorBpsSchema>;
+
+export type CabinClass4BigIntRecord = Partial<Readonly<Record<CabinClass4, bigint>>>;
+export type CabinClass4NumberRecord = Partial<Readonly<Record<CabinClass4, number>>>;
+
 export const DefaultCabinLayoutSchema = z.object({
   slimline_economy: z.number().int().min(0),
   standard_economy: z.number().int().min(0),

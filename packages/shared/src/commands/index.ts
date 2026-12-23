@@ -66,6 +66,10 @@ export const PendingTailTransitionActionSchema = z.discriminatedUnion('kind', [
     rotations: z.array(CircularRotationInputSchema),
   }),
   z.object({
+    kind: z.literal('reconfigure_cabin'),
+    cabinConfig: AircraftCabinConfigSchema,
+  }),
+  z.object({
     kind: z.literal('unassign_and_followup'),
     cabinConfig: AircraftCabinConfigSchema.optional(),
     rebaseToAirportId: AirportIdSchema.optional(),

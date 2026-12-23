@@ -375,6 +375,9 @@ export interface RollingSettledLegRecord {
   readonly boardedPassengers: number;
   readonly legRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
+  readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
+  readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
+  readonly legRevenueCentsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
   readonly isFerry?: boolean;
 }
 

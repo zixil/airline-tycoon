@@ -11,11 +11,13 @@ import {
   computeMaxSeatsAbreastForClass,
   getValidAbreastOptionsForClass,
   resolveAircraftCabinConfig,
+  resolveEffectiveLegSeatCapacity,
   type AircraftCabinConfig,
   type CabinClass4,
   type CabinLayoutSection,
   type OwnAircraftView,
   type PlannedAircraftView,
+  type PublicAirportView,
   type RealPhysicsAircraftType,
   type SeatClassId,
   type TailOperationalState,
@@ -39,6 +41,13 @@ import {
 import { GameDialog } from './GameDialog.js';
 import { StatusBadge } from './UiPrimitives.js';
 
+export interface CabinScheduledLegCheckInput {
+  readonly origin: PublicAirportView;
+  readonly destination: PublicAirportView;
+  readonly distanceMeters: number;
+  readonly maxBoardedPassengers: number | null;
+}
+
 export interface CabinConfiguratorModalProps {
   /** Committed owned aircraft (mutually exclusive with `plannedAircraft` / `draftPurchaseLabel`). */
   readonly aircraft?: OwnAircraftView;
@@ -48,6 +57,8 @@ export interface CabinConfiguratorModalProps {
   readonly draftPurchaseLabel?: string;
   readonly initialCabinConfig?: AircraftCabinConfig | null;
   readonly aircraftType: RealPhysicsAircraftType;
+  /** Unique active scheduled legs on `aircraft` validated against heavier cabin OEW/envelope (`RT-4b`). */
+  readonly scheduledLegs?: readonly CabinScheduledLegCheckInput[] | undefined;
   /**
    * Available cash before this edit:
    * - For committed aircraft: `world.player.cashCents` (or projected remaining cash).
@@ -209,6 +220,7 @@ export function CabinConfiguratorModal({
   draftPurchaseLabel,
   initialCabinConfig,
   aircraftType,
+  scheduledLegs,
   availableCashCents,
   nextBoundaryMinute,
   locale,
@@ -227,8 +239,7 @@ export function CabinConfiguratorModal({
     isRealtime &&
     !plannedAircraft &&
     !draftPurchaseLabel &&
-    tailOperationalState !== undefined &&
-    tailOperationalState !== 'idle_at_base';
+    (tailOperationalState === 'in_flight' || tailOperationalState === 'turnaround_outstation');
 
   const isPendingMode = plannedAircraft !== undefined || draftPurchaseLabel !== undefined;
   const targetLabel =
@@ -340,6 +351,33 @@ export function CabinConfiguratorModal({
     );
   }, [aircraft, nextBoundaryMinute]);
 
+  const incompatibleScheduledLeg = useMemo(() => {
+    if (!isRealtime || !scheduledLegs || scheduledLegs.length === 0 || !stats.valid) {
+      return null;
+    }
+    for (const leg of scheduledLegs) {
+      const cappedPax = resolveEffectiveLegSeatCapacity(
+        aircraftType,
+        draftConfig,
+        leg.maxBoardedPassengers,
+      );
+      if (cappedPax <= 0) {
+        return leg;
+      }
+      const legStats = computeConfiguredCabinStats(aircraftType, draftConfig.sections, cappedPax);
+      const env = computeAllowedFlightEnvelope(
+        aircraftType,
+        legStats.zeroFuelWeightKg,
+        leg.origin,
+        leg.destination,
+      );
+      if (!env.allowed || leg.distanceMeters > env.maxAllowedDistanceMeters) {
+        return leg;
+      }
+    }
+    return null;
+  }, [aircraftType, draftConfig, isRealtime, scheduledLegs, stats.valid]);
+
   const disabledReason = useMemo((): string | null => {
     if (aircraft) {
       if (aircraft.lifecycle !== 'active' || aircraft.retirementEffectiveMinute !== null) {
@@ -382,6 +420,12 @@ export function CabinConfiguratorModal({
         maxPax: formatIntegerCount(maxPaxWithinMzfw, locale),
       });
     }
+    if (incompatibleScheduledLeg) {
+      return t('cabin.disabledScheduledLegIncompatible', {
+        origin: incompatibleScheduledLeg.origin.iataCode,
+        dest: incompatibleScheduledLeg.destination.iataCode,
+      });
+    }
     if (refitCostCents > effectiveCashCentsBig) {
       return t('cabin.disabledInsufficientCash', {
         required: formatDecimalCentsString(refitCostCents, locale),
@@ -397,6 +441,7 @@ export function CabinConfiguratorModal({
     effectiveCashCentsBig,
     hasAssignedSchedule,
     hasOutstandingCommitments,
+    incompatibleScheduledLeg,
     isRealtime,
     locale,
     maxPaxWithinMzfw,

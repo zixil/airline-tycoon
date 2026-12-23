@@ -2,6 +2,7 @@ import type {
   GetReportsResponse,
   OwnAircraftView,
   OwnLedgerEntryView,
+  OwnServiceWeeklyTraffic,
   WorldSummaryResponse,
 } from '@airline-tycoon/shared';
 import { parseDecimalBigInt } from '../i18n/format.js';
@@ -132,18 +133,7 @@ export function computeProfitWeekOverWeekDelta(
   };
 }
 
-export interface ServiceLastWeekContribution {
-  readonly serviceId: string;
-  readonly originId: string;
-  readonly destinationId: string;
-  readonly departures: number;
-  readonly offeredSeats: string;
-  readonly boardedPassengers: string;
-  readonly loadFactorBps: number | null;
-  readonly legRevenueCents: string;
-  readonly legOperatingCostCents: string;
-  readonly legContributionCents: string;
-}
+export type ServiceLastWeekContribution = OwnServiceWeeklyTraffic;
 
 /**
  * Returns own last completed week's settled per-service contribution records from `weeklyReports`.

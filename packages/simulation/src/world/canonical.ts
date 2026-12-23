@@ -74,6 +74,11 @@ function canonicalizePendingTransition(pt: PendingTailTransition): Record<string
       ...(pt.action.flightLineId !== undefined ? { flightLineId: pt.action.flightLineId } : {}),
       rotations: canonicalizeRotations(pt.action.rotations),
     };
+  } else if (pt.action.kind === 'reconfigure_cabin') {
+    action = {
+      kind: 'reconfigure_cabin',
+      cabinConfig: pt.action.cabinConfig,
+    };
   } else if (pt.action.kind === 'unassign_and_followup') {
     action = {
       kind: 'unassign_and_followup',
@@ -362,7 +367,42 @@ function canonicalizeWorldSettings(settings: WorldSettings): Record<string, unkn
   };
 }
 
+function canonicalizePositiveCabinNumbers(
+  rec: Partial<Readonly<Record<CabinClass4, number>>> | undefined,
+): Partial<Record<CabinClass4, number>> | undefined {
+  if (!rec) return undefined;
+  const out: Partial<Record<CabinClass4, number>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = rec[cls];
+    if (val !== undefined && val > 0) {
+      out[cls] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function canonicalizePositiveCabinBigInts(
+  rec: Partial<Readonly<Record<CabinClass4, bigint>>> | undefined,
+): Partial<Record<CabinClass4, bigint>> | undefined {
+  if (!rec) return undefined;
+  const out: Partial<Record<CabinClass4, bigint>> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = rec[cls];
+    if (val !== undefined && val > 0n) {
+      out[cls] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 function canonicalizeRollingSettledLeg(rec: RollingSettledLegRecord): Record<string, unknown> {
+  const offeredByCabin = canonicalizePositiveCabinNumbers(rec.offeredSeatsByCabin);
+  const boardedByCabin = canonicalizePositiveCabinNumbers(rec.boardedPassengersByCabin);
+  const revenueByCabin = canonicalizePositiveCabinBigInts(rec.legRevenueCentsByCabin);
   return {
     occurrenceId: rec.occurrenceId,
     serviceId: rec.serviceId,
@@ -375,6 +415,9 @@ function canonicalizeRollingSettledLeg(rec: RollingSettledLegRecord): Record<str
     boardedPassengers: rec.boardedPassengers,
     legRevenueCents: rec.legRevenueCents,
     legOperatingCostCents: rec.legOperatingCostCents,
+    ...(offeredByCabin !== undefined ? { offeredSeatsByCabin: offeredByCabin } : {}),
+    ...(boardedByCabin !== undefined ? { boardedPassengersByCabin: boardedByCabin } : {}),
+    ...(revenueByCabin !== undefined ? { legRevenueCentsByCabin: revenueByCabin } : {}),
     ...(rec.isFerry === true ? { isFerry: true } : {}),
   };
 }

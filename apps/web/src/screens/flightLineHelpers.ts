@@ -26,6 +26,7 @@ import {
   type AirportId,
   type BatchId,
   type CabinClass4,
+  type CabinClass4Counts,
   type CabinFaresCents,
   type CabinFaresCentsString,
   type FlightLineId,
@@ -334,17 +335,36 @@ export interface CompactCabinFaresDisplay {
 }
 
 /**
+ * Derives currently active (`scheduledSeats > 0`) commercial cabins from `scheduledWeeklySeatsByCabin`
+ * for scannable collapsed-row fare display (`RT-4b`); returns `undefined` when unassigned (`total === 0`)
+ * so collapsed unassigned rows can show all configured cabins.
+ */
+export function deriveActiveCabinsFromScheduledSeats(
+  scheduledWeeklySeatsByCabin: CabinClass4Counts | undefined,
+): readonly CabinClass4[] | undefined {
+  if (!scheduledWeeklySeatsByCabin) return undefined;
+  const active = CABIN_CLASS4_ORDER.filter((c) => (scheduledWeeklySeatsByCabin[c] ?? 0) > 0);
+  return active.length > 0 ? active : undefined;
+}
+
+/**
  * Formats 1-class (`$176`) vs multi-class (`$176 / $490`) cabin fares consistently across
- * `RoutesPortfolioScreen` and `SinglePairModal` (P1-1.7).
+ * `RoutesPortfolioScreen` and `SinglePairModal` (P1-1.7 / RT-4b).
+ * When `filterCabins` is provided and non-empty, restricts displayed entries to those active cabins
+ * so collapsed rows remain scannable even when all 4 cabin fares are stored on the flight.
  */
 export function formatCompactCabinFaresDisplay(
   fareCents: string | number,
   cabinFaresCents: CabinFaresCentsString | CabinFaresCents | undefined,
   locale: SupportedLocale,
+  filterCabins?: readonly CabinClass4[],
 ): CompactCabinFaresDisplay {
+  const allowedSet =
+    filterCabins && filterCabins.length > 0 ? new Set<CabinClass4>(filterCabins) : null;
   const entries: CompactCabinFareEntry[] = [];
   if (cabinFaresCents) {
     for (const cabin of CABIN_CLASS4_ORDER) {
+      if (allowedSet && !allowedSet.has(cabin)) continue;
       const raw = cabinFaresCents[cabin];
       if (raw !== undefined) {
         const str = typeof raw === 'number' ? String(Math.round(raw)) : raw;
@@ -456,9 +476,25 @@ export interface ComputedFlightLineLeg {
   readonly arrRefMinuteOfDay: number;
   /** Reference Axis arrival day offset relative to cycle start day. */
   readonly arrRefDayOffset: number;
-  /** Departure minute-of-day (0..1439) in Origin Local Time (or UTC when timeReference==='utc'). */
+  /** Stop 1 (Base) local departure minute-of-day (0..1439). */
+  readonly depBaseMinuteOfDay: number;
+  /** Stop 1 (Base) local departure day offset relative to cycle start day. */
+  readonly depBaseDayOffset: number;
+  /** Stop 1 (Base) local arrival minute-of-day (0..1439). */
+  readonly arrBaseMinuteOfDay: number;
+  /** Stop 1 (Base) local arrival day offset relative to cycle start day. */
+  readonly arrBaseDayOffset: number;
+  /** UTC departure minute-of-day (0..1439). */
+  readonly depUtcMinuteOfDay: number;
+  /** UTC departure day offset relative to cycle start day. */
+  readonly depUtcDayOffset: number;
+  /** UTC arrival minute-of-day (0..1439). */
+  readonly arrUtcMinuteOfDay: number;
+  /** UTC arrival day offset relative to cycle start day. */
+  readonly arrUtcDayOffset: number;
+  /** Departure minute-of-day (0..1439) in Origin Local Time (or UTC when axisTimeReference==='utc'). */
   readonly depDisplayMinuteOfDay: number;
-  /** Arrival minute-of-day (0..1439) in Destination Local Time (or UTC when timeReference==='utc'). */
+  /** Arrival minute-of-day (0..1439) in Destination Local Time (or UTC when axisTimeReference==='utc'). */
   readonly arrDisplayMinuteOfDay: number;
   /** Day shift of departure relative to cycle start day in Base Local/UTC reference. */
   readonly depDayOffset: number;
@@ -511,7 +547,10 @@ export function computeFlightLineTimings(params: {
   readonly stopAirportIds: readonly AirportId[];
   readonly aircraftType: AircraftTypeFixture | null;
   readonly airportById: ReadonlyMap<string, PublicAirportView>;
+  /** Canonical schedule anchor timezone for `departureMinute` (fixed on the Flight Line template). */
   readonly timeReference: FlightLineTimeReference;
+  /** Optional pure display/Gantt Reference Axis (`'base_local' | 'utc'`); defaults to `timeReference`. */
+  readonly axisTimeReference?: FlightLineTimeReference | undefined;
   readonly departureMinute: number;
   readonly legDwellMinutes: readonly number[];
   readonly legExtraFlightMinutes?: readonly number[] | undefined;
@@ -552,7 +591,11 @@ export function computeFlightLineTimings(params: {
   }
 
   const baseAirport = params.airportById.get(params.stopAirportIds[0] ?? '');
-  const refOffset = params.timeReference === 'base_local' ? (baseAirport?.utcOffsetMinutes ?? 0) : 0;
+  const baseOffset = baseAirport?.utcOffsetMinutes ?? 0;
+  const anchorOffset = params.timeReference === 'base_local' ? baseOffset : 0;
+  const effectiveAxisRef: FlightLineTimeReference =
+    params.axisTimeReference ?? params.timeReference;
+  const axisOffset = effectiveAxisRef === 'base_local' ? baseOffset : 0;
 
   let cursor = 0;
   let totalBlockMinutes = 0;
@@ -627,17 +670,14 @@ export function computeFlightLineTimings(params: {
       }
     }
 
-    const isMultiOrNonEconomy =
-      activeCabins.length > 1 || (activeCabins.length === 1 && activeCabins[0] !== 'economy');
-    const activeCabinFaresObj: Partial<Record<CabinClass4, number>> = {};
-    if (isMultiOrNonEconomy) {
-      for (const cabin of activeCabins) {
-        activeCabinFaresObj[cabin] = cabinFaresCentsMutable[cabin];
-      }
-    }
-    const activeCabinFaresCents = isMultiOrNonEconomy
-      ? normalizeCabinFaresNumber(activeCabinFaresObj)
-      : undefined;
+    // RT-4b: Always persist full 4-class `cabinFaresCents` on player flights regardless of
+    // currently assigned cabin layouts, initialized/backfilled from `computeCabinReferenceFares`.
+    const activeCabinFaresCents = normalizeCabinFaresNumber({
+      economy: cabinFaresCentsMutable.economy,
+      premiumEconomy: cabinFaresCentsMutable.premiumEconomy,
+      business: cabinFaresCentsMutable.business,
+      first: cabinFaresCentsMutable.first,
+    });
 
     const primaryCabin: CabinClass4 = activeCabins.includes('economy')
       ? 'economy'
@@ -669,16 +709,22 @@ export function computeFlightLineTimings(params: {
 
     const depOffsetMinutes = cursor;
     const arrOffsetMinutes = cursor + block;
-    const depRefTotalMin = effectiveDepartureMinute + depOffsetMinutes;
-    const arrRefTotalMin = effectiveDepartureMinute + arrOffsetMinutes;
+    // Physical UTC instants derive strictly from the Flight Line's fixed anchor (`timeReference`),
+    // so toggling the display Reference Axis (`axisTimeReference`) never shifts any leg in UTC.
+    const depAnchorTotalMin = effectiveDepartureMinute + depOffsetMinutes;
+    const arrAnchorTotalMin = effectiveDepartureMinute + arrOffsetMinutes;
 
-    const depUtcTotalMin = depRefTotalMin - refOffset;
-    const arrUtcTotalMin = arrRefTotalMin - refOffset;
-    const originUtcOffsetMinutes = origin?.utcOffsetMinutes ?? refOffset;
-    const destinationUtcOffsetMinutes = dest?.utcOffsetMinutes ?? refOffset;
+    const depUtcTotalMin = depAnchorTotalMin - anchorOffset;
+    const arrUtcTotalMin = arrAnchorTotalMin - anchorOffset;
+    const originUtcOffsetMinutes = origin?.utcOffsetMinutes ?? baseOffset;
+    const destinationUtcOffsetMinutes = dest?.utcOffsetMinutes ?? baseOffset;
 
     const depLocalTotalMin = depUtcTotalMin + originUtcOffsetMinutes;
     const arrLocalTotalMin = arrUtcTotalMin + destinationUtcOffsetMinutes;
+    const depBaseTotalMin = depUtcTotalMin + baseOffset;
+    const arrBaseTotalMin = arrUtcTotalMin + baseOffset;
+    const depRefTotalMin = depUtcTotalMin + axisOffset;
+    const arrRefTotalMin = arrUtcTotalMin + axisOffset;
 
     const depLocalMinuteOfDay = floorMod(depLocalTotalMin, MINUTES_PER_DAY);
     const depLocalDayOffset = floorDiv(depLocalTotalMin, MINUTES_PER_DAY);
@@ -690,10 +736,20 @@ export function computeFlightLineTimings(params: {
     const arrRefMinuteOfDay = floorMod(arrRefTotalMin, MINUTES_PER_DAY);
     const arrRefDayOffset = floorDiv(arrRefTotalMin, MINUTES_PER_DAY);
 
+    const depBaseMinuteOfDay = floorMod(depBaseTotalMin, MINUTES_PER_DAY);
+    const depBaseDayOffset = floorDiv(depBaseTotalMin, MINUTES_PER_DAY);
+    const arrBaseMinuteOfDay = floorMod(arrBaseTotalMin, MINUTES_PER_DAY);
+    const arrBaseDayOffset = floorDiv(arrBaseTotalMin, MINUTES_PER_DAY);
+
+    const depUtcMinuteOfDay = floorMod(depUtcTotalMin, MINUTES_PER_DAY);
+    const depUtcDayOffset = floorDiv(depUtcTotalMin, MINUTES_PER_DAY);
+    const arrUtcMinuteOfDay = floorMod(arrUtcTotalMin, MINUTES_PER_DAY);
+    const arrUtcDayOffset = floorDiv(arrUtcTotalMin, MINUTES_PER_DAY);
+
     const depDisplayMinuteOfDay =
-      params.timeReference === 'base_local' ? depLocalMinuteOfDay : depRefMinuteOfDay;
+      effectiveAxisRef === 'base_local' ? depLocalMinuteOfDay : depRefMinuteOfDay;
     const arrDisplayMinuteOfDay =
-      params.timeReference === 'base_local' ? arrLocalMinuteOfDay : arrRefMinuteOfDay;
+      effectiveAxisRef === 'base_local' ? arrLocalMinuteOfDay : arrRefMinuteOfDay;
     const depDayOffset = depRefDayOffset;
     const arrDayOffset = arrRefDayOffset;
 
@@ -733,6 +789,14 @@ export function computeFlightLineTimings(params: {
       depRefDayOffset,
       arrRefMinuteOfDay,
       arrRefDayOffset,
+      depBaseMinuteOfDay,
+      depBaseDayOffset,
+      arrBaseMinuteOfDay,
+      arrBaseDayOffset,
+      depUtcMinuteOfDay,
+      depUtcDayOffset,
+      arrUtcMinuteOfDay,
+      arrUtcDayOffset,
       depDisplayMinuteOfDay,
       arrDisplayMinuteOfDay,
       depDayOffset,
@@ -838,7 +902,10 @@ export function applyFlightLineLegDepEdit(params: {
   readonly legIndex: number;
   readonly targetMinuteOfDay: number;
   readonly inputTimeMode: FlightLineInputTimeMode;
+  /** Canonical schedule anchor timezone for `departureMinute`. */
   readonly timeReference: FlightLineTimeReference;
+  /** Optional display Reference Axis (`'base_local' | 'utc'`); defaults to `timeReference`. */
+  readonly axisTimeReference?: FlightLineTimeReference | undefined;
   readonly baseUtcOffsetMinutes: number;
   readonly departureMinute: number;
   readonly legDwellMinutes: readonly number[];
@@ -855,6 +922,7 @@ export function applyFlightLineLegDepEdit(params: {
     targetMinuteOfDay,
     inputTimeMode,
     timeReference,
+    axisTimeReference,
     baseUtcOffsetMinutes,
     departureMinute,
     legDwellMinutes,
@@ -873,11 +941,15 @@ export function applyFlightLineLegDepEdit(params: {
   const nextDwells = [...legDwellMinutes];
 
   if (legIndex === 0) {
-    let nextDeparture = safeTarget;
-    if (inputTimeMode === 'airport_local' && timeReference === 'utc') {
-      // Origin of Leg 1 is baseId, so base local -> UTC = target - baseUtcOffsetMinutes
-      nextDeparture = floorMod(safeTarget - baseUtcOffsetMinutes, MINUTES_PER_DAY);
-    }
+    const effectiveAxisRef: FlightLineTimeReference = axisTimeReference ?? timeReference;
+    const anchorOffset = timeReference === 'base_local' ? baseUtcOffsetMinutes : 0;
+    const axisOffset = effectiveAxisRef === 'base_local' ? baseUtcOffsetMinutes : 0;
+    let nextDeparture =
+      inputTimeMode === 'airport_local'
+        ? // Origin of Leg 1 is Stop 1 (`baseId`), so `safeTarget` is Base Local -> convert to anchor.
+          floorMod(safeTarget - baseUtcOffsetMinutes + anchorOffset, MINUTES_PER_DAY)
+        : // `safeTarget` is in the active display Reference Axis -> convert to anchor.
+          floorMod(safeTarget - axisOffset + anchorOffset, MINUTES_PER_DAY);
     if (snapToFiveMinuteGrid) {
       nextDeparture = ceilToFiveMinutes(nextDeparture) % MINUTES_PER_DAY;
     }
@@ -2674,36 +2746,52 @@ export function formatUtcOffsetLabel(offsetMinutes: number): string {
 }
 
 /**
- * Formats the concise single-line subtitle under a Flight Line leg `Dep` or `Arr` time input.
- * Never repeats the input's own clock value:
- * - `airport_local` edit mode: `<IATA> UTC±HH:MM`, appending ` · <RefAxis> <RefTime>` only when
- *   the airport's UTC offset differs from the active Reference Axis offset.
- * - `reference` edit mode: `<IATA> <AirportLocalTime> (UTC±HH:MM)` when offsets differ,
- *   or `<IATA> UTC±HH:MM` when identical.
+ * Formats the compact cross-timezone subtitle beneath a Flight Line leg `Dep` or `Arr` input (`RT-4c`).
+ * Returns `null` whenever the airport's UTC offset matches the active Reference Axis offset
+ * (keeping same-timezone legs clean with zero subtitles and never printing verbose `UTC±HH:MM` offsets):
+ * - `Edit = Airport Local` & `Axis = Base Local`: `<BaseIATA> <BaseLocalTime>` (e.g. `PKX 22:50`).
+ * - `Edit = Airport Local` & `Axis = UTC`: `UTC <UtcTime>` on base airport (e.g. `UTC 13:20`),
+ *   or `UTC <UtcTime> · <BaseIATA> <BaseLocalTime>` on non-base airports when `baseOffset !== 0`
+ *   (e.g. `UTC 14:50 · PKX 22:50`).
+ * - `Edit = Ref Axis`: `<AirportIATA> <AirportLocalTime>` (e.g. `ICN 23:50`, `PKX 21:20`).
  */
 export function formatFlightLineLegTimeSubtitle(params: {
   readonly airportIata: string;
   readonly airportUtcOffsetMinutes: number;
+  readonly isBaseAirport: boolean;
+  readonly baseIata: string;
+  readonly baseUtcOffsetMinutes: number;
   readonly localMinuteOfDay: number;
   readonly localDayOffset: number;
-  readonly refAxisShortLabel: string;
-  readonly refUtcOffsetMinutes: number;
-  readonly refMinuteOfDay: number;
-  readonly refDayOffset: number;
+  readonly baseMinuteOfDay: number;
+  readonly baseDayOffset: number;
+  readonly utcMinuteOfDay: number;
+  readonly utcDayOffset: number;
+  readonly axisTimeReference: FlightLineTimeReference;
   readonly inputTimeMode: FlightLineInputTimeMode;
   readonly timeFormat: TimeDisplayFormat;
-}): string {
-  const offsetLabel = formatUtcOffsetLabel(params.airportUtcOffsetMinutes);
-  const differsFromRef = params.airportUtcOffsetMinutes !== params.refUtcOffsetMinutes;
-  if (!differsFromRef) {
-    return `${params.airportIata} ${offsetLabel}`;
+}): string | null {
+  const axisOffset =
+    params.axisTimeReference === 'base_local' ? params.baseUtcOffsetMinutes : 0;
+  if (params.airportUtcOffsetMinutes === axisOffset) {
+    return null;
   }
+
+  const fmt = (minuteOfDay: number, dayOffset: number): string =>
+    `${formatClockTimeOfDay(minuteOfDay, params.timeFormat)}${formatDayOffsetBadge(dayOffset)}`;
+
   if (params.inputTimeMode === 'airport_local') {
-    const refClock = `${formatClockTimeOfDay(params.refMinuteOfDay, params.timeFormat)}${formatDayOffsetBadge(params.refDayOffset)}`;
-    return `${params.airportIata} ${offsetLabel} · ${params.refAxisShortLabel} ${refClock}`;
+    if (params.axisTimeReference === 'base_local') {
+      return `${params.baseIata} ${fmt(params.baseMinuteOfDay, params.baseDayOffset)}`;
+    }
+    const utcPart = `UTC ${fmt(params.utcMinuteOfDay, params.utcDayOffset)}`;
+    if (params.isBaseAirport || params.baseUtcOffsetMinutes === 0) {
+      return utcPart;
+    }
+    return `${utcPart} · ${params.baseIata} ${fmt(params.baseMinuteOfDay, params.baseDayOffset)}`;
   }
-  const localClock = `${formatClockTimeOfDay(params.localMinuteOfDay, params.timeFormat)}${formatDayOffsetBadge(params.localDayOffset)}`;
-  return `${params.airportIata} ${localClock} (${offsetLabel})`;
+
+  return `${params.airportIata} ${fmt(params.localMinuteOfDay, params.localDayOffset)}`;
 }
 
 export function toFlightLineTemplate(view: FlightLineView): FlightLineTemplate {

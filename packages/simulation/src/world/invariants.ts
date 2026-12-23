@@ -384,13 +384,21 @@ export function validateWorldStateInvariants(params: {
           `Aircraft "${aircraft.id}" pendingTransition has invalid queuedAtMinute`,
         );
       }
+      const pendingCabinConfig =
+        pt.action.kind === 'reconfigure_cabin'
+          ? pt.action.cabinConfig
+          : pt.action.kind === 'unassign_and_followup'
+            ? pt.action.cabinConfig
+            : pt.action.kind === 'ferry_recall_to_base'
+              ? pt.action.followup?.cabinConfig
+              : undefined;
       const followup =
         pt.action.kind === 'unassign_and_followup'
           ? pt.action
           : pt.action.kind === 'ferry_recall_to_base'
             ? pt.action.followup
             : undefined;
-      if (followup?.cabinConfig !== undefined) {
+      if (pendingCabinConfig !== undefined) {
         if (!hasRealAircraftPhysics(aircraftType)) {
           return fail(
             'FLEET_AND_LOCATION_CONTINUITY',
@@ -399,7 +407,7 @@ export function validateWorldStateInvariants(params: {
         }
         const pendingCabinStats = computeConfiguredCabinStats(
           aircraftType,
-          followup.cabinConfig.sections,
+          pendingCabinConfig.sections,
         );
         if (!pendingCabinStats.valid) {
           return fail(

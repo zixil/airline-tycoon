@@ -3242,11 +3242,14 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         expect(ganttBox.y + ganttBox.height).toBeLessThanOrEqual(720);
       }
 
-      // P1-1.7a: Verify zero timezone subtitle elements under Dep/Arr and zero Fare -> Boarding Cap bounding-box overlap at 1280x720
+      // RT-4c: Verify 0 subtitles on base-timezone legs (Leg 0 Dep & Leg 7 Arr), compact offset-free base clock subtitle on cross-timezone Leg 1 Arr, and zero Fare -> Boarding Cap bounding-box overlap at 1280x720
       await expect(page.getByTestId('fl-leg-dep-local-0')).toHaveCount(0);
       await expect(page.getByTestId('fl-leg-dep-ref-0')).toHaveCount(0);
       await expect(page.getByTestId('fl-leg-dep-sub-0')).toHaveCount(0);
-      await expect(page.getByTestId('fl-leg-arr-sub-1')).toHaveCount(0);
+      await expect(page.getByTestId('fl-leg-arr-sub-7')).toHaveCount(0);
+      await expect(page.getByTestId('fl-leg-arr-sub-1')).toBeVisible();
+      await expect(page.getByTestId('fl-leg-arr-sub-1')).toContainText('WST ');
+      await expect(page.getByTestId('fl-leg-arr-sub-1')).not.toContainText('UTC');
       const fareCellBox = await page.getByTestId('fl-leg-fare-cell-0').boundingBox();
       const capCellBox = await page.getByTestId('fl-leg-cap-cell-0').boundingBox();
       const fareInputBox = await page.getByTestId('fl-leg-fare-0').boundingBox();
@@ -3647,6 +3650,39 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('finance-rolling-7d-revenue')).not.toContainText('$0.00');
       await expect(page.getByTestId('ledger-ticket-revenue')).toContainText('$');
       await expect(page.getByTestId('ledger-ticket-revenue')).not.toContainText('$0.00');
+
+      // RT-4b: Verify click-to-expand 4-cabin + Total breakdown in RoutesPortfolioScreen AND 1280x720 2x2 4-cabin Fare/Cap non-overlap in FlightLineEditorModal
+      await page.getByTestId('nav-routes').click();
+      const firstLegRow = page.locator('[data-testid^="routes-leg-row-"]').first();
+      await expect(firstLegRow).toBeVisible();
+      await firstLegRow.click();
+      const firstBreakdown = page.locator('[data-testid^="flight-cabin-breakdown-"]').first();
+      await expect(firstBreakdown).toBeVisible();
+      await expect(firstBreakdown).toContainText('Economy');
+      await expect(firstBreakdown).toContainText('First');
+      await expect(firstBreakdown).toContainText('Total');
+
+      // Clicking isolated Edit opens FlightLineEditorModal directly; verify 2x2 4-cabin grid never overlaps Boarding Cap at 1280x720
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await firstLegRow.locator('button[data-testid^="route-edit-fl-"]').click();
+      await expect(page.getByTestId('flight-line-editor-modal')).toBeVisible();
+      await expect(page.getByTestId('fl-leg-fare-0')).toBeVisible();
+      await expect(page.getByTestId('fl-leg-fare-0-premiumEconomy')).toBeVisible();
+      await expect(page.getByTestId('fl-leg-fare-0-business')).toBeVisible();
+      await expect(page.getByTestId('fl-leg-fare-0-first')).toBeVisible();
+      const fareCellBox = await page.getByTestId('fl-leg-fare-cell-0').boundingBox();
+      const capCellBox = await page.getByTestId('fl-leg-cap-cell-0').boundingBox();
+      const firstInputBox = await page.getByTestId('fl-leg-fare-0-first').boundingBox();
+      expect(fareCellBox && capCellBox && firstInputBox).toBeTruthy();
+      if (fareCellBox && capCellBox && firstInputBox) {
+        expect(fareCellBox.x + fareCellBox.width).toBeLessThanOrEqual(capCellBox.x + 1);
+        expect(firstInputBox.x + firstInputBox.width).toBeLessThanOrEqual(
+          fareCellBox.x + fareCellBox.width + 1,
+        );
+      }
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
+      await page.setViewportSize({ width: 1440, height: 900 });
 
       // 4. Stage PendingTailTransition on airborne tail, verify HUD `Transitions (1)` + Cancel, bilingual zh-CN, and auto-execution on landing
       await page.getByTestId('nav-fleet').click();

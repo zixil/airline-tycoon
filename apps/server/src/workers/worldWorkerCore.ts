@@ -1,7 +1,9 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   compareCodepoint,
   type AircraftId,
+  type CabinClass4,
   type CommandBatch,
   type CommandId,
   type CompletedWeekReplaySnapshot,
@@ -99,6 +101,50 @@ function createEmptyRealtimeDirtyBuffer(): RealtimeDirtyBuffer {
   };
 }
 
+function serializeWeeklyTrafficCabinBigInts(
+  rec: Partial<Readonly<Record<CabinClass4, bigint>>> | undefined,
+): Record<string, string> | undefined {
+  if (!rec) return undefined;
+  const out: Record<string, string> = {};
+  let hasAny = false;
+  for (const cls of CABIN_CLASS4_ORDER) {
+    const val = rec[cls];
+    if (val !== undefined) {
+      out[cls] = val.toString(10);
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function serializeWeeklyTrafficItem(
+  item: NonNullable<WeekServiceTrafficReport['byAirline'][string]>[number],
+): Record<string, unknown> {
+  const offeredSeatsByCabin = serializeWeeklyTrafficCabinBigInts(item.offeredSeatsByCabin);
+  const boardedPassengersByCabin = serializeWeeklyTrafficCabinBigInts(
+    item.boardedPassengersByCabin,
+  );
+  const legRevenueCentsByCabin = serializeWeeklyTrafficCabinBigInts(item.legRevenueCentsByCabin);
+  return {
+    serviceId: item.serviceId,
+    airlineId: item.airlineId,
+    originId: item.originId,
+    destinationId: item.destinationId,
+    departures: item.departures,
+    offeredSeats: item.offeredSeats.toString(10),
+    boardedPassengers: item.boardedPassengers.toString(10),
+    loadFactorBps: item.loadFactorBps,
+    legRevenueCents: item.legRevenueCents.toString(10),
+    legOperatingCostCents: item.legOperatingCostCents.toString(10),
+    ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+    ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+    ...(item.loadFactorBpsByCabin !== undefined
+      ? { loadFactorBpsByCabin: item.loadFactorBpsByCabin }
+      : {}),
+    ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
+  };
+}
+
 function buildWeeklyReportDeltas(
   weekReports: readonly WeekReport[],
   weeklyServiceTraffic: readonly WeekServiceTrafficReport[] | undefined,
@@ -120,18 +166,7 @@ function buildWeeklyReportDeltas(
       >;
       const serviceTraffic = weekTrafficByAirline?.[airlineId];
       if (serviceTraffic !== undefined) {
-        metricsJson.serviceTraffic = serviceTraffic.map((item) => ({
-          serviceId: item.serviceId,
-          airlineId: item.airlineId,
-          originId: item.originId,
-          destinationId: item.destinationId,
-          departures: item.departures,
-          offeredSeats: item.offeredSeats.toString(10),
-          boardedPassengers: item.boardedPassengers.toString(10),
-          loadFactorBps: item.loadFactorBps,
-          legRevenueCents: item.legRevenueCents.toString(10),
-          legOperatingCostCents: item.legOperatingCostCents.toString(10),
-        }));
+        metricsJson.serviceTraffic = serviceTraffic.map(serializeWeeklyTrafficItem);
       }
       out.push({
         week: wr.weekIndex,
@@ -706,18 +741,7 @@ export class WorldComputeWorkerEngine {
               >;
               const serviceTraffic = weekTrafficByAirline?.[airlineId];
               if (serviceTraffic !== undefined) {
-                metricsJson.serviceTraffic = serviceTraffic.map((item) => ({
-                  serviceId: item.serviceId,
-                  airlineId: item.airlineId,
-                  originId: item.originId,
-                  destinationId: item.destinationId,
-                  departures: item.departures,
-                  offeredSeats: item.offeredSeats.toString(10),
-                  boardedPassengers: item.boardedPassengers.toString(10),
-                  loadFactorBps: item.loadFactorBps,
-                  legRevenueCents: item.legRevenueCents.toString(10),
-                  legOperatingCostCents: item.legOperatingCostCents.toString(10),
-                }));
+                metricsJson.serviceTraffic = serviceTraffic.map(serializeWeeklyTrafficItem);
               }
               weeklyReports.push({
                 week: wr.weekIndex,

@@ -1,10 +1,12 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
   type AirlineId,
   type AirportId,
+  type CabinClass4,
   type ServiceId,
   type SimMinute,
 } from '@airline-tycoon/shared';
@@ -22,6 +24,11 @@ export interface Rolling7dServiceTrafficSummary {
   readonly legRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly legContributionCents: bigint;
+  readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly loadFactorBpsByCabin?: Partial<Readonly<Record<CabinClass4, number | null>>>;
+  /** Strictly actor-only when `actorAirlineId` is provided; omitted on non-actor summaries. */
+  readonly legRevenueCentsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
 }
 
 export interface Rolling7dReport {
@@ -39,6 +46,11 @@ export interface Rolling7dCorridorCarrierMetrics {
   readonly legRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly legContributionCents: bigint;
+  readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly loadFactorBpsByCabin?: Partial<Readonly<Record<CabinClass4, number | null>>>;
+  /** Strictly actor-only when `actorAirlineId` is provided; omitted on non-actor summaries. */
+  readonly legRevenueCentsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
 }
 
 export interface Rolling7dAirlineFinancialSummary {
@@ -105,6 +117,10 @@ export function computeRolling7dServiceTraffic(params: {
     boardedPassengers: bigint;
     legRevenueCents: bigint;
     legOperatingCostCents: bigint;
+    hasCabinData: boolean;
+    readonly offeredSeatsByCabin: Record<CabinClass4, bigint>;
+    readonly boardedPassengersByCabin: Record<CabinClass4, bigint>;
+    readonly legRevenueCentsByCabin: Record<CabinClass4, bigint>;
   }
 
   const byAirlineService = new Map<string, Map<string, MutableServiceAgg>>();
@@ -130,15 +146,43 @@ export function computeRolling7dServiceTraffic(params: {
         boardedPassengers: 0n,
         legRevenueCents: 0n,
         legOperatingCostCents: 0n,
+        hasCabinData: false,
+        offeredSeatsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+        boardedPassengersByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+        legRevenueCentsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
       };
       airlineMap.set(rec.serviceId, agg);
     }
     agg.departures += 1;
     agg.offeredSeats += BigInt(rec.offeredSeats);
     agg.boardedPassengers += BigInt(rec.boardedPassengers);
-    if (actorAirlineId === undefined || rec.airlineId === actorAirlineId) {
+    const isOwnOrUnscoped = actorAirlineId === undefined || rec.airlineId === actorAirlineId;
+    if (isOwnOrUnscoped) {
       agg.legRevenueCents += rec.legRevenueCents;
       agg.legOperatingCostCents += rec.legOperatingCostCents;
+    }
+    if (
+      rec.offeredSeatsByCabin !== undefined ||
+      rec.boardedPassengersByCabin !== undefined ||
+      rec.legRevenueCentsByCabin !== undefined
+    ) {
+      agg.hasCabinData = true;
+      for (const cls of CABIN_CLASS4_ORDER) {
+        const off = rec.offeredSeatsByCabin?.[cls];
+        if (off !== undefined && off > 0) {
+          agg.offeredSeatsByCabin[cls] += BigInt(off);
+        }
+        const brd = rec.boardedPassengersByCabin?.[cls];
+        if (brd !== undefined && brd > 0) {
+          agg.boardedPassengersByCabin[cls] += BigInt(brd);
+        }
+        if (isOwnOrUnscoped) {
+          const rev = rec.legRevenueCentsByCabin?.[cls];
+          if (rev !== undefined && rev > 0n) {
+            agg.legRevenueCentsByCabin[cls] += rev;
+          }
+        }
+      }
     }
   }
 
@@ -157,6 +201,30 @@ export function computeRolling7dServiceTraffic(params: {
         agg.offeredSeats === 0n
           ? null
           : Number(divRoundHalfAwayFromZero(agg.boardedPassengers * 10_000n, agg.offeredSeats));
+      const isOwnOrUnscoped = actorAirlineId === undefined || agg.airlineId === actorAirlineId;
+      let offeredSeatsByCabin: Partial<Record<CabinClass4, bigint>> | undefined;
+      let boardedPassengersByCabin: Partial<Record<CabinClass4, bigint>> | undefined;
+      let loadFactorBpsByCabin: Partial<Record<CabinClass4, number | null>> | undefined;
+      let legRevenueCentsByCabin: Partial<Record<CabinClass4, bigint>> | undefined;
+      if (agg.hasCabinData) {
+        offeredSeatsByCabin = {};
+        boardedPassengersByCabin = {};
+        loadFactorBpsByCabin = {};
+        if (isOwnOrUnscoped) {
+          legRevenueCentsByCabin = {};
+        }
+        for (const cls of CABIN_CLASS4_ORDER) {
+          const off = agg.offeredSeatsByCabin[cls];
+          const brd = agg.boardedPassengersByCabin[cls];
+          offeredSeatsByCabin[cls] = off;
+          boardedPassengersByCabin[cls] = brd;
+          loadFactorBpsByCabin[cls] =
+            off === 0n ? null : Number(divRoundHalfAwayFromZero(brd * 10_000n, off));
+          if (legRevenueCentsByCabin) {
+            legRevenueCentsByCabin[cls] = agg.legRevenueCentsByCabin[cls];
+          }
+        }
+      }
       items.push({
         serviceId: agg.serviceId,
         airlineId: agg.airlineId,
@@ -169,6 +237,10 @@ export function computeRolling7dServiceTraffic(params: {
         legRevenueCents: agg.legRevenueCents,
         legOperatingCostCents: agg.legOperatingCostCents,
         legContributionCents: agg.legRevenueCents - agg.legOperatingCostCents,
+        ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+        ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+        ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
+        ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
       });
     }
     byAirline[airlineId] = items;

@@ -40,7 +40,10 @@ import {
 import { isAirportOperationalForBase } from '../components/airportSearch.js';
 import { AirfieldElevationIcon } from '../components/AirfieldElevationIcon.js';
 import { AviationGlyphSvg, AviationStatusIcon } from '../components/AviationStatusIcon.js';
-import { CabinConfiguratorModal } from '../components/CabinConfiguratorModal.js';
+import {
+  CabinConfiguratorModal,
+  type CabinScheduledLegCheckInput,
+} from '../components/CabinConfiguratorModal.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
@@ -2646,6 +2649,34 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
         <CabinConfiguratorModal
           aircraft={configuringAircraft}
           aircraftType={configuringAircraftType}
+          scheduledLegs={(() => {
+            if (!isRealtime || !configuringAircraft.activeRevision) return undefined;
+            const serviceById = new Map(
+              (routesQuery.data?.services ?? []).map((s) => [String(s.id), s] as const),
+            );
+            const seen = new Set<string>();
+            const legs: CabinScheduledLegCheckInput[] = [];
+            for (const rot of configuringAircraft.activeRevision.rotations) {
+              for (const leg of rot.legs) {
+                const svc = serviceById.get(String(leg.serviceId));
+                if (!svc) continue;
+                const orig = airportById.get(svc.originId);
+                const dest = airportById.get(svc.destinationId);
+                if (!orig || !dest) continue;
+                const cap = svc.maxBoardedPassengers ?? null;
+                const key = `${svc.originId}|${svc.destinationId}|${cap === null ? 'none' : String(cap)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                legs.push({
+                  origin: orig,
+                  destination: dest,
+                  distanceMeters: estimateDistanceMeters(orig, dest),
+                  maxBoardedPassengers: cap,
+                });
+              }
+            }
+            return legs;
+          })()}
           availableCashCents={
             isRealtime
               ? (liveCashCents ?? world.player.cashCents)
@@ -2687,7 +2718,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
               inFlightOccurrence: configuringAircraft.inFlightOccurrence,
             },
             iataByAirportId,
-            'base_return',
+            'cabin_refit',
           )}
           serverError={cabinServerError}
           suspendedForMapPick={suspendedForMapPick}

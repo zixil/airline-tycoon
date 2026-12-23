@@ -871,85 +871,250 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
     expect(parseClockTimeInput('2:12 pm', '12h', 'AM')).toBe(855); // 14:15
   });
 
-  it('P1-1.6g: formats 2-line leg Dep/Arr subtitles without repeating the input clock value', () => {
-    // 1. Same timezone (JFK UTC-05:00 vs Ref Axis JFK UTC-05:00): never repeat 08:00 in either mode
+  it('RT-4c: formats offset-free cross-timezone Dep/Arr subtitles (omitting same-timezone legs) and preserves Axis/Edit invariance', () => {
+    // 1. Same timezone (PKX UTC+08:00 <-> PVG UTC+08:00 under Axis = PKX): 0 subtitles
     expect(
       formatFlightLineLegTimeSubtitle({
-        airportIata: 'JFK',
-        airportUtcOffsetMinutes: -300,
-        localMinuteOfDay: 480,
+        airportIata: 'PKX',
+        airportUtcOffsetMinutes: 480,
+        isBaseAirport: true,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1280,
         localDayOffset: 0,
-        refAxisShortLabel: 'JFK',
-        refUtcOffsetMinutes: -300,
-        refMinuteOfDay: 480,
-        refDayOffset: 0,
+        baseMinuteOfDay: 1280,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 800,
+        utcDayOffset: 0,
+        axisTimeReference: 'base_local',
         inputTimeMode: 'airport_local',
         timeFormat: '24h',
       }),
-    ).toBe('JFK UTC-05:00');
+    ).toBeNull();
     expect(
       formatFlightLineLegTimeSubtitle({
-        airportIata: 'JFK',
-        airportUtcOffsetMinutes: -300,
-        localMinuteOfDay: 480,
+        airportIata: 'PVG',
+        airportUtcOffsetMinutes: 480,
+        isBaseAirport: false,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1390,
         localDayOffset: 0,
-        refAxisShortLabel: 'JFK',
-        refUtcOffsetMinutes: -300,
-        refMinuteOfDay: 480,
-        refDayOffset: 0,
-        inputTimeMode: 'reference',
-        timeFormat: '24h',
-      }),
-    ).toBe('JFK UTC-05:00');
-
-    // 2. Cross-timezone (DUB UTC+00:00 vs Ref Axis JFK UTC-05:00):
-    // - Edit = Airport Local -> shows DUB UTC+00:00 · JFK 14:25 (never repeats 19:25)
-    expect(
-      formatFlightLineLegTimeSubtitle({
-        airportIata: 'DUB',
-        airportUtcOffsetMinutes: 0,
-        localMinuteOfDay: 1165,
-        localDayOffset: 0,
-        refAxisShortLabel: 'JFK',
-        refUtcOffsetMinutes: -300,
-        refMinuteOfDay: 865,
-        refDayOffset: 0,
+        baseMinuteOfDay: 1390,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 910,
+        utcDayOffset: 0,
+        axisTimeReference: 'base_local',
         inputTimeMode: 'airport_local',
         timeFormat: '24h',
       }),
-    ).toBe('DUB UTC+00:00 · JFK 14:25');
+    ).toBeNull();
 
-    // - Edit = Ref Axis -> shows DUB 19:25 (UTC+00:00) (never repeats 14:25)
+    // 2. Cross-timezone PA401 PKX (UTC+08:00) -> ICN (UTC+09:00), 1h 30m, dep 21:20 PKX (13:20 UTC), arr 23:50 ICN (22:50 PKX, 14:50 UTC)
+    // - Edit = Airport Local, Axis = PKX: Arr at ICN shows `PKX 22:50` (zero `UTC+08:00`/`UTC+09:00` text)
     expect(
       formatFlightLineLegTimeSubtitle({
-        airportIata: 'DUB',
-        airportUtcOffsetMinutes: 0,
-        localMinuteOfDay: 1165,
+        airportIata: 'ICN',
+        airportUtcOffsetMinutes: 540,
+        isBaseAirport: false,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1430,
         localDayOffset: 0,
-        refAxisShortLabel: 'JFK',
-        refUtcOffsetMinutes: -300,
-        refMinuteOfDay: 865,
-        refDayOffset: 0,
+        baseMinuteOfDay: 1370,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 890,
+        utcDayOffset: 0,
+        axisTimeReference: 'base_local',
+        inputTimeMode: 'airport_local',
+        timeFormat: '24h',
+      }),
+    ).toBe('PKX 22:50');
+
+    // - Edit = Airport Local, Axis = UTC: Dep at PKX shows `UTC 13:20`; Arr at ICN shows `UTC 14:50 · PKX 22:50`
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'PKX',
+        airportUtcOffsetMinutes: 480,
+        isBaseAirport: true,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1280,
+        localDayOffset: 0,
+        baseMinuteOfDay: 1280,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 800,
+        utcDayOffset: 0,
+        axisTimeReference: 'utc',
+        inputTimeMode: 'airport_local',
+        timeFormat: '24h',
+      }),
+    ).toBe('UTC 13:20');
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'ICN',
+        airportUtcOffsetMinutes: 540,
+        isBaseAirport: false,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1430,
+        localDayOffset: 0,
+        baseMinuteOfDay: 1370,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 890,
+        utcDayOffset: 0,
+        axisTimeReference: 'utc',
+        inputTimeMode: 'airport_local',
+        timeFormat: '24h',
+      }),
+    ).toBe('UTC 14:50 · PKX 22:50');
+
+    // - Edit = Ref Axis: shows `<AirportIATA> <AirportLocalTime>` (no UTC offset strings)
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'ICN',
+        airportUtcOffsetMinutes: 540,
+        isBaseAirport: false,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1430,
+        localDayOffset: 0,
+        baseMinuteOfDay: 1370,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 890,
+        utcDayOffset: 0,
+        axisTimeReference: 'base_local',
         inputTimeMode: 'reference',
         timeFormat: '24h',
       }),
-    ).toBe('DUB 19:25 (UTC+00:00)');
+    ).toBe('ICN 23:50');
+    expect(
+      formatFlightLineLegTimeSubtitle({
+        airportIata: 'PKX',
+        airportUtcOffsetMinutes: 480,
+        isBaseAirport: true,
+        baseIata: 'PKX',
+        baseUtcOffsetMinutes: 480,
+        localMinuteOfDay: 1280,
+        localDayOffset: 0,
+        baseMinuteOfDay: 1280,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 800,
+        utcDayOffset: 0,
+        axisTimeReference: 'utc',
+        inputTimeMode: 'reference',
+        timeFormat: '24h',
+      }),
+    ).toBe('PKX 21:20');
 
     // 3. 12h format + day rollover (+1)
     expect(
       formatFlightLineLegTimeSubtitle({
         airportIata: 'HKG',
         airportUtcOffsetMinutes: 480,
+        isBaseAirport: false,
+        baseIata: 'JFK',
+        baseUtcOffsetMinutes: -300,
         localMinuteOfDay: 150,
         localDayOffset: 1,
-        refAxisShortLabel: 'JFK',
-        refUtcOffsetMinutes: -300,
-        refMinuteOfDay: 810,
-        refDayOffset: 0,
+        baseMinuteOfDay: 810,
+        baseDayOffset: 0,
+        utcMinuteOfDay: 1110,
+        utcDayOffset: 0,
+        axisTimeReference: 'base_local',
         inputTimeMode: 'reference',
         timeFormat: '12h',
       }),
-    ).toBe('HKG 2:30 AM+1 (UTC+08:00)');
+    ).toBe('HKG 2:30 AM+1');
+
+    // 4. Axis invariance on computeFlightLineTimings & applyFlightLineLegDepEdit (PKX +08:00 <-> ICN +09:00)
+    const pkxAp: PublicAirportView = {
+      ...PEK,
+      id: asAirportId('APT_PKX'),
+      iataCode: 'PKX',
+      utcOffsetMinutes: 480,
+      latitudeMicrodeg: 39_509_800,
+      longitudeMicrodeg: 116_410_500,
+    };
+    const icnAp: PublicAirportView = {
+      ...PEK,
+      id: asAirportId('APT_ICN'),
+      iataCode: 'ICN',
+      utcOffsetMinutes: 540,
+      latitudeMicrodeg: 37_469_100,
+      longitudeMicrodeg: 126_450_500,
+    };
+    const apMap = new Map<string, PublicAirportView>([
+      [pkxAp.id, pkxAp],
+      [icnAp.id, icnAp],
+    ]);
+    const baseTimings = computeFlightLineTimings({
+      stopAirportIds: [pkxAp.id, icnAp.id],
+      aircraftType: NB_TYPE,
+      airportById: apMap,
+      timeReference: 'base_local',
+      axisTimeReference: 'base_local',
+      departureMinute: 1280, // 21:20 PKX = 13:20 UTC
+      legDwellMinutes: [40, 40],
+      legFlightNumbers: ['PA401', 'PA402'],
+      legServiceIds: ['SVC_PA401', 'SVC_PA402'],
+      existingServices: [],
+      snapToFiveMinuteGrid: true,
+    });
+    const utcAxisTimings = computeFlightLineTimings({
+      stopAirportIds: [pkxAp.id, icnAp.id],
+      aircraftType: NB_TYPE,
+      airportById: apMap,
+      timeReference: 'base_local',
+      axisTimeReference: 'utc',
+      departureMinute: 1280, // 21:20 PKX = 13:20 UTC
+      legDwellMinutes: [40, 40],
+      legFlightNumbers: ['PA401', 'PA402'],
+      legServiceIds: ['SVC_PA401', 'SVC_PA402'],
+      existingServices: [],
+      snapToFiveMinuteGrid: true,
+    });
+    // Physical Airport Local & UTC clocks are 100% invariant when switching Axis Base Local <-> UTC!
+    expect(baseTimings.legs[0]?.depLocalMinuteOfDay).toBe(1280);
+    expect(utcAxisTimings.legs[0]?.depLocalMinuteOfDay).toBe(1280);
+    expect(utcAxisTimings.legs[0]?.depLocalDayOffset).toBe(0);
+    expect(utcAxisTimings.legs[0]?.arrLocalMinuteOfDay).toBe(baseTimings.legs[0]?.arrLocalMinuteOfDay);
+    expect(utcAxisTimings.legs[0]?.depUtcMinuteOfDay).toBe(800); // 13:20 UTC
+    expect(baseTimings.legs[0]?.depRefMinuteOfDay).toBe(1280); // 21:20 PKX
+    expect(utcAxisTimings.legs[0]?.depRefMinuteOfDay).toBe(800); // 13:20 UTC
+
+    // Editing Leg 0 Dep while Axis = UTC converts back accurately to base_local anchor
+    const editLocalUnderUtc = applyFlightLineLegDepEdit({
+      legIndex: 0,
+      targetMinuteOfDay: 1320, // 22:00 PKX (Airport Local)
+      inputTimeMode: 'airport_local',
+      timeReference: 'base_local',
+      axisTimeReference: 'utc',
+      baseUtcOffsetMinutes: 480,
+      departureMinute: 1280,
+      legDwellMinutes: [40, 40],
+      legs: utcAxisTimings.legs,
+      minTurnaroundMinutes: 40,
+      cascadeDwells: true,
+      snapToFiveMinuteGrid: true,
+    });
+    expect(editLocalUnderUtc.departureMinute).toBe(1320); // 22:00 PKX
+
+    const editRefUnderUtc = applyFlightLineLegDepEdit({
+      legIndex: 0,
+      targetMinuteOfDay: 840, // 14:00 UTC (Ref Axis) -> 22:00 PKX
+      inputTimeMode: 'reference',
+      timeReference: 'base_local',
+      axisTimeReference: 'utc',
+      baseUtcOffsetMinutes: 480,
+      departureMinute: 1280,
+      legDwellMinutes: [40, 40],
+      legs: utcAxisTimings.legs,
+      minTurnaroundMinutes: 40,
+      cascadeDwells: true,
+      snapToFiveMinuteGrid: true,
+    });
+    expect(editRefUnderUtc.departureMinute).toBe(1320); // 22:00 PKX
   });
 
   it('P1-1.7: resolves active cabins by priority (assigned -> Stop 1 compatible -> catalog default), formats multi-cabin fares, auto-sums through cabin fares, and materializes R daily repeats', () => {
@@ -1111,14 +1276,15 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
       existingThroughServices: [],
       airportById: AIRPORT_BY_ID,
     });
-    expect(throughMulti[0]?.cabinFaresCents).toEqual({
-      economy: 36_000,
-      business: 100_000,
-    });
-    expect(throughMulti[1]?.cabinFaresCents).toEqual({
-      economy: 38_000,
-      business: 104_000,
-    });
+    expect(throughMulti[0]?.cabinFaresCents?.economy).toBe(36_000);
+    expect(throughMulti[0]?.cabinFaresCents?.business).toBe(100_000);
+    // RT-4b: all 4 commercial cabin fares are always initialized/backfilled and summed on ThroughServices
+    expect(throughMulti[0]?.cabinFaresCents?.premiumEconomy).toBeGreaterThan(36_000);
+    expect(throughMulti[0]?.cabinFaresCents?.first).toBeGreaterThan(100_000);
+    expect(throughMulti[1]?.cabinFaresCents?.economy).toBe(38_000);
+    expect(throughMulti[1]?.cabinFaresCents?.business).toBe(104_000);
+    expect(throughMulti[1]?.cabinFaresCents?.premiumEconomy).toBeGreaterThan(38_000);
+    expect(throughMulti[1]?.cabinFaresCents?.first).toBeGreaterThan(104_000);
   });
 
   it('P1-1.7a: expands repeatsPerDay=2 into 4 independently editable legs with distinct flight numbers, ServiceIds, per-run ThroughServices, and exact rotation slicing', () => {
