@@ -1407,7 +1407,7 @@ function SinglePairModalInner({
                                   </span>
                                   {row.runIndex !== null && (
                                     <span className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]">
-                                      {t('common:flightLine.waveRunLabel', {
+                                      {t('common:flightLine.waveRunBadge', {
                                         n: row.runIndex + 1,
                                       })}
                                     </span>

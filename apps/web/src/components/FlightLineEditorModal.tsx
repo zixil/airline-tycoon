@@ -67,6 +67,7 @@ import {
   formatTailConflictOneLine,
   formatUtcOffsetLabel,
   getScheduledMinTurnaroundMinutes,
+  parseFlightLineRotationId,
   resolveFlightLineActiveCabins,
   resolveFlightLineCycleAssignments,
   synthesizeLegacyFlightLines,
@@ -809,8 +810,10 @@ export function FlightLineEditorModal({
 
   const flightLineLabelByRotationId = useMemo(() => {
     const map = new Map<string, string>();
+    const byId = new Map<string, string>();
     for (const fl of allEffectiveFlightLines) {
       const label = `${fl.flightNumberPrefix} (${fl.id})`;
+      byId.set(String(fl.id), label);
       const R = Math.max(1, fl.repeatsPerDay ?? 1);
       for (let d = 0; d < 7; d += 1) {
         map.set(`ROT_${String(fl.id)}_D${String(d + 1)}`, label);
@@ -819,8 +822,19 @@ export function FlightLineEditorModal({
         }
       }
     }
+    for (const tail of effectiveTails) {
+      for (const rot of tail.rotations) {
+        const rotId = String(rot.rotationId);
+        if (map.has(rotId)) continue;
+        const parsed = parseFlightLineRotationId(rotId);
+        const ownerLabel = parsed ? byId.get(parsed.flightLineId) : undefined;
+        if (ownerLabel) {
+          map.set(rotId, ownerLabel);
+        }
+      }
+    }
     return map;
-  }, [allEffectiveFlightLines]);
+  }, [allEffectiveFlightLines, effectiveTails]);
 
   const draftFlightLineTemplate: FlightLineTemplate | null = useMemo(() => {
     if (!stop1Valid || !selectedAircraftType || activeWeekdays.length === 0) return null;
@@ -1633,7 +1647,7 @@ export function FlightLineEditorModal({
     const delPlan = compileDeleteFlightLineSubmissionPlan({
       flightLine: editingFlightLine,
       isPersisted: isEditingPersisted,
-      otherFlightLines: allEffectiveFlightLines,
+      otherFlightLines: persistedFlightLines,
       allTails: effectiveTails,
       pendingPlans: isRealtime ? [] : pendingPlans,
       existingThroughServices: effectiveServicesBundle.throughServices,
@@ -2694,7 +2708,7 @@ export function FlightLineEditorModal({
                                   className="px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)]"
                                 >
                                   <span className="rounded border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-primary)]">
-                                    {t('common:flightLine.waveRunLabel', { n: leg.runIndex + 1 })}
+                                    {t('common:flightLine.waveRunBadge', { n: leg.runIndex + 1 })}
                                   </span>
                                   {runWave && (
                                     <span className="ml-2 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">

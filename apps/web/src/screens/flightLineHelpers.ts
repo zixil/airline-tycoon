@@ -1340,32 +1340,89 @@ export function rotationMatchesFlightLineCycle(params: {
   return rotation.departureMinuteOfWeek === expectedUtc;
 }
 
+const FLIGHT_LINE_ROTATION_ID_RE = /^ROT_(.+)_D([1-7])(?:_R([1-9]\d*))?$/;
+
+export interface ParsedFlightLineRotationId {
+  readonly flightLineId: string;
+  readonly weekdayIndex: number;
+  readonly runIndex: number;
+}
+
+export function parseFlightLineRotationId(
+  rotationId: string,
+): ParsedFlightLineRotationId | null {
+  const match = FLIGHT_LINE_ROTATION_ID_RE.exec(rotationId);
+  if (!match?.[1] || !match[2]) {
+    return null;
+  }
+  const dayNum = Number(match[2]);
+  const runNum = match[3] ? Number(match[3]) : 1;
+  if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > 7) {
+    return null;
+  }
+  if (!Number.isInteger(runNum) || runNum < 1) {
+    return null;
+  }
+  return {
+    flightLineId: match[1],
+    weekdayIndex: dayNum - 1,
+    runIndex: runNum - 1,
+  };
+}
+
 export function rotationBelongsToFlightLine(params: {
   readonly rotation: RotationTemplate;
   readonly flightLine: {
     readonly id: FlightLineId;
     readonly legServiceIds: readonly ReturnType<typeof asServiceId>[];
+    readonly stopAirportIds?: readonly AirportId[] | undefined;
     readonly repeatsPerDay?: number | undefined;
   };
+  readonly claimDisjointServices?: boolean | undefined;
 }): boolean {
-  const prefix = `ROT_${String(params.flightLine.id)}_D`;
-  if (String(params.rotation.rotationId).startsWith(prefix)) {
+  const parsedRot = parseFlightLineRotationId(String(params.rotation.rotationId));
+  if (parsedRot?.flightLineId === String(params.flightLine.id)) {
     return true;
   }
   const allSvcs = params.flightLine.legServiceIds;
-  const repeats = Math.max(1, Math.trunc(params.flightLine.repeatsPerDay ?? 1));
-  const perRun =
-    repeats > 1 && allSvcs.length % repeats === 0 ? allSvcs.length / repeats : allSvcs.length;
-  if (params.rotation.legs.length !== perRun) {
+  if (allSvcs.length === 0 || params.rotation.legs.length === 0) {
     return false;
   }
-  const runCount = Math.max(1, Math.floor(allSvcs.length / perRun));
-  for (let r = 0; r < runCount; r += 1) {
-    const start = r * perRun;
-    if (params.rotation.legs.every((leg, idx) => leg.serviceId === allSvcs[start + idx])) {
+
+  const candidateWidths = new Set<number>();
+  if (params.flightLine.stopAirportIds && params.flightLine.stopAirportIds.length >= 2) {
+    const stopPerRun = 2 * (params.flightLine.stopAirportIds.length - 1);
+    if (stopPerRun > 0 && allSvcs.length % stopPerRun === 0) {
+      candidateWidths.add(stopPerRun);
+    }
+  }
+  const repeats = Math.max(1, Math.trunc(params.flightLine.repeatsPerDay ?? 1));
+  if (repeats > 1 && allSvcs.length % repeats === 0) {
+    candidateWidths.add(allSvcs.length / repeats);
+  }
+  candidateWidths.add(allSvcs.length);
+  if (params.rotation.legs.length >= 2 && allSvcs.length % params.rotation.legs.length === 0) {
+    candidateWidths.add(params.rotation.legs.length);
+  }
+
+  if (candidateWidths.has(params.rotation.legs.length)) {
+    const perRun = params.rotation.legs.length;
+    const runCount = Math.max(1, Math.floor(allSvcs.length / perRun));
+    for (let r = 0; r < runCount; r += 1) {
+      const start = r * perRun;
+      if (params.rotation.legs.every((leg, idx) => leg.serviceId === allSvcs[start + idx])) {
+        return true;
+      }
+    }
+  }
+
+  if (params.claimDisjointServices !== false) {
+    const ownedServiceSet = new Set<string>(allSvcs.map(String));
+    if (params.rotation.legs.some((leg) => ownedServiceSet.has(String(leg.serviceId)))) {
       return true;
     }
   }
+
   return false;
 }
 
@@ -1391,16 +1448,21 @@ export function resolveFlightLineCycleAssignments(params: {
       const expectedRotId = String(buildFlightLineCycleRotationId(fl.id, day));
 
       for (const tail of params.tails) {
-        const matchRot = tail.rotations.find(
-          (rot) =>
-            String(rot.rotationId) === expectedRotId ||
-            rotationMatchesFlightLineCycle({
-              rotation: rot,
-              flightLine: fl,
-              weekdayIndex: day,
-              baseUtcOffsetMinutes: baseOffset,
-            }),
-        );
+        const matchRot =
+          tail.rotations.find(
+            (rot) =>
+              String(rot.rotationId) === expectedRotId ||
+              rotationMatchesFlightLineCycle({
+                rotation: rot,
+                flightLine: fl,
+                weekdayIndex: day,
+                baseUtcOffsetMinutes: baseOffset,
+              }),
+          ) ??
+          tail.rotations.find((rot) => {
+            const parsed = parseFlightLineRotationId(String(rot.rotationId));
+            return parsed !== null && parsed.flightLineId === String(fl.id) && parsed.weekdayIndex === day;
+          });
         if (matchRot) {
           matchedOwner = {
             tailKey: tail.tailKey,
@@ -1450,6 +1512,12 @@ export function synthesizeLegacyFlightLines(params: {
   const coveredServiceChains = new Set<string>(
     params.persistedFlightLines.map((fl) => fl.legServiceIds.join('|')),
   );
+  const claimedServiceIds = new Set<string>();
+  for (const fl of params.persistedFlightLines) {
+    for (const sid of fl.legServiceIds) {
+      claimedServiceIds.add(String(sid));
+    }
+  }
   const serviceById = new Map<string, RouteServiceView>();
   for (const svc of params.ownServices) {
     serviceById.set(svc.id, svc);
@@ -1474,7 +1542,15 @@ export function synthesizeLegacyFlightLines(params: {
     const baseOffset = params.airportById.get(tail.baseId)?.utcOffsetMinutes ?? 0;
     for (const rot of tail.rotations) {
       if (rot.legs.length < 2 || rot.legs.length % 2 !== 0) continue;
+      if (
+        params.persistedFlightLines.some((fl) =>
+          rotationBelongsToFlightLine({ rotation: rot, flightLine: fl }),
+        )
+      ) {
+        continue;
+      }
       const legSvcIds = rot.legs.map((l) => l.serviceId);
+      if (legSvcIds.some((sid) => claimedServiceIds.has(String(sid)))) continue;
       const chainKey = legSvcIds.join('|');
       if (coveredServiceChains.has(chainKey)) continue;
 

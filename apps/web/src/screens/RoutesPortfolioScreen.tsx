@@ -671,7 +671,7 @@ export function RoutesPortfolioScreen({
                 data-testid={`routes-run-badge-${row.serviceId}`}
                 className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-1 py-0.5 font-mono text-[9px] font-semibold text-[var(--text-primary)]"
               >
-                {t('flightLine.waveRunLabel', { n: row.runIndex + 1 })}
+                {t('flightLine.waveRunBadge', { n: row.runIndex + 1 })}
               </span>
             )}
             {row.repeatsPerDay > 1 && (

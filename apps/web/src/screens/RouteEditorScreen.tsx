@@ -69,6 +69,7 @@ import {
   formatDurationMinutes,
   formatTailConflictOneLine,
   formatUtcOffsetLabel,
+  parseFlightLineRotationId,
   resolveFlightLineCycleAssignments,
   rotationBelongsToFlightLine,
   synthesizeLegacyFlightLines,
@@ -405,8 +406,10 @@ export function RouteEditorScreen({
 
   const flightLineLabelByRotationId = useMemo(() => {
     const map = new Map<string, string>();
+    const byId = new Map<string, string>();
     for (const fl of allFlightLines) {
       const label = `${fl.flightNumberPrefix} (${fl.id})`;
+      byId.set(String(fl.id), label);
       const R = Math.max(1, fl.repeatsPerDay ?? 1);
       for (let d = 0; d < 7; d += 1) {
         map.set(`ROT_${String(fl.id)}_D${String(d + 1)}`, label);
@@ -415,8 +418,19 @@ export function RouteEditorScreen({
         }
       }
     }
+    for (const tail of workingTails) {
+      for (const rot of tail.rotations) {
+        const rotId = String(rot.rotationId);
+        if (map.has(rotId)) continue;
+        const parsed = parseFlightLineRotationId(rotId);
+        const ownerLabel = parsed ? byId.get(parsed.flightLineId) : undefined;
+        if (ownerLabel) {
+          map.set(rotId, ownerLabel);
+        }
+      }
+    }
     return map;
-  }, [allFlightLines]);
+  }, [allFlightLines, workingTails]);
 
   const selectedAircraftType = selectedTail
     ? (aircraftTypeById.get(selectedTail.typeId) ?? null)
@@ -629,11 +643,18 @@ export function RouteEditorScreen({
       timeReference: fl.timeReference,
       baseUtcOffsetMinutes: baseOffset,
     });
-    const matchesDay = (rot: RotationTemplate): boolean =>
-      String(rot.rotationId) === expectedRotId ||
-      String(rot.rotationId).startsWith(expectedDayPrefix) ||
-      (rotationBelongsToFlightLine({ rotation: rot, flightLine: fl }) &&
-        rot.departureMinuteOfWeek === depUtc);
+    const matchesDay = (rot: RotationTemplate): boolean => {
+      const parsed = parseFlightLineRotationId(String(rot.rotationId));
+      if (parsed) {
+        return parsed.flightLineId === String(fl.id) && parsed.weekdayIndex === day;
+      }
+      return (
+        String(rot.rotationId) === expectedRotId ||
+        String(rot.rotationId).startsWith(expectedDayPrefix) ||
+        (rotationBelongsToFlightLine({ rotation: rot, flightLine: fl }) &&
+          rot.departureMinuteOfWeek === depUtc)
+      );
+    };
 
     const existsHere = selectedTail.rotations.some(matchesDay);
     if (existsHere) {

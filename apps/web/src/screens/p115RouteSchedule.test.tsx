@@ -42,6 +42,11 @@ import { TimeStepInput } from '../components/TimeStepInput.js';
 import { createWebI18n } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import type { MainGanttGhostBar } from './flightLineHelpers.js';
+import {
+  buildFlightLineDayRotations,
+  computeFlightLineCycleUtcDeparture,
+  computeFlightLineTimings,
+} from './flightLineHelpers.js';
 import { FleetScreen } from './FleetScreen.js';
 import { RouteEditorScreen } from './RouteEditorScreen.js';
 import { RoutesPortfolioScreen } from './RoutesPortfolioScreen.js';
@@ -3082,5 +3087,322 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
       );
     });
     expect(screen.getByTestId('tail-schedule-workspace').textContent).not.toContain('420');
+  });
+
+  it('RT-4a: 5x/day (10-leg, 35-rotation) Flight Line renders 10 clean PA101..PA110 rows (0 phantom PA910/PA911 rows, colon-free Run badges), opens PA100 on Run 3 Edit, and deletes all 10 services', async () => {
+    const rtWorld: WorldSummaryResponse = {
+      ...WORLD,
+      settings: {
+        ...WORLD.settings,
+        clockMode: 'realtime',
+      },
+    };
+    const flId = asFlightLineId('FL_01');
+    const legFlightNumbers = [
+      'PA101',
+      'PA102',
+      'PA103',
+      'PA104',
+      'PA105',
+      'PA106',
+      'PA107',
+      'PA108',
+      'PA109',
+      'PA110',
+    ];
+    const legServiceIds = Array.from({ length: 10 }, (_, idx) => {
+      const runTag = Math.floor(idx / 2) > 0 ? `_R${String(Math.floor(idx / 2) + 1)}` : '';
+      const dir = idx % 2 === 0 ? 'HKG_TPE' : 'TPE_HKG';
+      return asServiceId(`SVC_FL01${runTag}_${dir}`);
+    });
+    const dwells = Array.from({ length: 10 }, () => 45);
+    const airportMap = new Map<string, PublicAirportView>([
+      [HKG.id, HKG],
+      [TPE.id, TPE],
+    ]);
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [HKG.id, TPE.id],
+      aircraftType: NB_TYPE,
+      airportById: airportMap,
+      timeReference: 'base_local',
+      departureMinute: 240, // 04:00
+      legDwellMinutes: dwells,
+      legFlightNumbers,
+      legServiceIds,
+      existingServices: [],
+      repeatsPerDay: 5,
+      snapToFiveMinuteGrid: true,
+    });
+
+    const fl5x: FlightLineView = {
+      id: flId,
+      airlineId: rtWorld.playerAirlineId,
+      flightNumberPrefix: 'PA100',
+      legFlightNumbers,
+      baseId: HKG.id,
+      stopAirportIds: [HKG.id, TPE.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 240,
+      legDwellMinutes: dwells,
+      repeatsPerDay: 5,
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds,
+      throughDraftFares: [],
+    };
+
+    const ac4Id = asAircraftId('AC_0004');
+    const rotations35 = [0, 1, 2, 3, 4, 5, 6].flatMap((day) =>
+      buildFlightLineDayRotations({
+        flightLineId: flId,
+        weekdayIndex: day,
+        aircraftRef: { aircraftId: ac4Id },
+        firstDepartureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
+          weekdayIndex: day,
+          departureMinute: 240,
+          timeReference: 'base_local',
+          baseUtcOffsetMinutes: HKG.utcOffsetMinutes,
+        }),
+        singleCycleMinutes: timings.firstRunCycleMinutes,
+        repeatsPerDay: 5,
+        runStartOffsetsMinutes: timings.runStartOffsetsMinutes,
+        legsPerRun: timings.legsPerRun,
+        legServiceIds,
+        legDwellMinutes: dwells,
+      }),
+    );
+    expect(rotations35).toHaveLength(35);
+
+    const ac4: OwnAircraftView = {
+      ...COMMITTED_AC1,
+      id: ac4Id,
+      typeId: NB_TYPE.id,
+      maintenanceBaseId: HKG.id,
+      currentAirportId: HKG.id,
+      operationalState: 'idle_at_base',
+      activeRevision: {
+        revisionId: 'rev-5x' as NonNullable<OwnAircraftView['activeRevision']>['revisionId'],
+        effectiveFromMinute: 0,
+        rotations: [...rotations35],
+      },
+    };
+
+    const services10: RouteServiceView[] = timings.legs.map((leg) => ({
+      id: leg.serviceId,
+      airlineId: rtWorld.playerAirlineId,
+      originId: leg.originId,
+      destinationId: leg.destinationId,
+      fareCents: String(leg.fareCents),
+      lifecycle: 'active',
+      discontinueEffectiveMinute: null,
+    }));
+
+    mockBaseApis({
+      fleet: [ac4],
+      flightLines: [fl5x],
+      services: services10,
+    });
+    vi.spyOn(apiClient, 'getWorldFinance').mockResolvedValue({
+      stateVersion: 1,
+      airlineId: rtWorld.playerAirlineId,
+      simMinute: rtWorld.simMinute,
+      clockMode: 'realtime',
+      currentLedger: {
+        cash: '25000000000',
+        aircraft_assets: '14000000000',
+        accumulated_depreciation: '0',
+        debt: '0',
+        equity: '39000000000',
+        ticket_revenue: '0',
+        operating_expenses: '0',
+        depreciation_expense: '0',
+        interest_expense: '0',
+      },
+      ledgerEntries: [],
+      rolling7dServiceTraffic: [],
+      weeklyReports: [],
+      rivalPublicReports: [],
+    });
+
+    const emptyHourly = Array.from({ length: 24 }, (_, localHour) => ({
+      localHour,
+      totalDemand: '0',
+      businessDemand: '0',
+      leisureDemand: '0',
+      premiumDemand: '0',
+    }));
+    vi.spyOn(apiClient, 'getRoutePairDetail').mockResolvedValue({
+      stateVersion: 1,
+      planQueueRevision: 2,
+      simMinute: rtWorld.simMinute,
+      nextBoundaryMinute: rtWorld.simMinute,
+      pairKey: `${HKG.id}__${TPE.id}`,
+      airportAId: HKG.id,
+      airportBId: TPE.id,
+      airportA: HKG,
+      airportB: TPE,
+      distanceMeters: 806_000,
+      demandAtoB: {
+        originId: HKG.id,
+        destinationId: TPE.id,
+        originUtcOffsetMinutes: HKG.utcOffsetMinutes,
+        weeklyPotentialDemand: '1200',
+        hourly: emptyHourly,
+      },
+      demandBtoA: {
+        originId: TPE.id,
+        destinationId: HKG.id,
+        originUtcOffsetMinutes: TPE.utcOffsetMinutes,
+        weeklyPotentialDemand: '1200',
+        hourly: emptyHourly,
+      },
+      marketShare: { latestWeekIndex: 0, aToB: [], bToA: [] },
+      totals: {
+        airlineCount: 1,
+        ownAirlineActive: true,
+        partnerAirlineCount: 0,
+        rivalAirlineCount: 0,
+        weeklyCommittedFlights: 70,
+        weeklyQueuedOwnFlights: 0,
+      },
+      services: timings.legs.map((leg, idx) => ({
+        serviceId: leg.serviceId,
+        airlineId: rtWorld.playerAirlineId,
+        airlineName: rtWorld.player.name,
+        relationship: 'own' as const,
+        direction: idx % 2 === 0 ? ('A_TO_B' as const) : ('B_TO_A' as const),
+        originId: leg.originId,
+        destinationId: leg.destinationId,
+        throughServiceIds: [],
+        fareCents: String(leg.fareCents),
+        maxBoardedPassengers: null,
+        lifecycle: 'active' as const,
+        weeklyFrequency: 7,
+        aircraftTypeIds: [NB_TYPE.id],
+        effectiveFromMinute: null,
+        lastWeekTraffic: null,
+        discontinueEffectiveMinute: null,
+        isQueuedOnly: false,
+        queuedChanges: [],
+        ownLastWeekFinancials: null,
+      })),
+      patterns: [],
+    });
+
+    // 1. SinglePairModal (`My Flights`) shows strictly 10 rows (PA101..PA110), 0 PA910/PA911 rows, and colon-free Run 1..5 pills
+    const { qc, i18n } = await makeTestWrapper();
+    const { unmount: unmountPair } = render(
+      <QueryClientProvider client={qc}>
+        <I18nextProvider i18n={i18n}>
+          <SinglePairModal
+            open
+            airportAId={HKG.id}
+            airportBId={TPE.id}
+            world={rtWorld}
+            locale="en"
+            onClose={() => undefined}
+            onOpenCreateService={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('pair-tab-own').textContent).toContain('(10)');
+    });
+    fireEvent.click(screen.getByTestId('pair-tab-own'));
+    const run3OutboundSvcId = String(legServiceIds[4]); // PA105 (Run 3)
+    await waitFor(() => {
+      expect(screen.getByTestId(`pair-own-flight-row-${run3OutboundSvcId}`)).toBeTruthy();
+    });
+
+    const pairTableText = screen.getByTestId('pair-own-flights-table').textContent;
+    for (const fn of legFlightNumbers) {
+      expect(pairTableText).toContain(fn);
+    }
+    expect(pairTableText).not.toContain('910');
+    expect(pairTableText).not.toContain('911');
+    expect(pairTableText).not.toContain('921');
+    expect(pairTableText).toContain('Run 1');
+    expect(pairTableText).toContain('Run 3');
+    expect(pairTableText).toContain('Run 5');
+    expect(pairTableText).not.toContain('Run 1:');
+    expect(pairTableText).not.toContain('Run 3:');
+
+    // 2. Clicking Edit on Run 3 (PA105) opens parent explicit Flight Line PA100 (FL_01)
+    fireEvent.click(screen.getByTestId(`pair-own-edit-${run3OutboundSvcId}`));
+    expect(useAppStore.getState().flightLineEditorTarget?.flightLineId).toBe(flId);
+    unmountPair();
+
+    // 3. RoutesPortfolioScreen shows strictly 1 Flight Line (10 legs), colon-free Run badges in en & zh-CN, and opens FL_01 on Run 3 Edit
+    const { qc: qcRoutes, i18n: i18nRoutes } = await makeTestWrapper();
+    const { unmount: unmountRoutes } = render(
+      <QueryClientProvider client={qcRoutes}>
+        <I18nextProvider i18n={i18nRoutes}>
+          <RoutesPortfolioScreen world={rtWorld} locale="en" />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId(`routes-run-badge-${run3OutboundSvcId}`).textContent).toBe('Run 3');
+    });
+    expect(screen.getByTestId('routes-portfolio-screen').textContent).not.toContain('911');
+    await i18nRoutes.changeLanguage('zh-CN');
+    await waitFor(() => {
+      expect(screen.getByTestId(`routes-run-badge-${run3OutboundSvcId}`).textContent).toBe('第 3 班');
+    });
+    unmountRoutes();
+
+    // 4. FlightLineEditorModal Delete Flight Line on PA100 deletes FL_01 and cancels all 10 services
+    const submitSpy = vi.spyOn(apiClient, 'submitCommandBatch').mockResolvedValue({
+      stateVersion: 2,
+      batchId: asBatchId('batch-del-5x'),
+      status: 'APPLIED',
+      expectedVersion: 1,
+      deduplicated: false,
+      simMinute: rtWorld.simMinute,
+      appliedImmediately: true,
+    });
+
+    const { qc: qcDel, i18n: i18nDel } = await makeTestWrapper();
+    render(
+      <QueryClientProvider client={qcDel}>
+        <I18nextProvider i18n={i18nDel}>
+          <FlightLineEditorModal
+            open
+            target={{ flightLineId: flId }}
+            world={rtWorld}
+            airports={[HKG, TPE, JFK]}
+            locale="en"
+            suspendedForMapPick={false}
+            onClose={() => undefined}
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-delete-btn')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('fl-delete-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('fl-confirm-delete-btn')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('fl-confirm-delete-btn'));
+
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+    });
+    const firstArgPayload = submitSpy.mock.calls[0]?.[1];
+    const submittedCmds =
+      firstArgPayload && 'batch' in firstArgPayload
+        ? firstArgPayload.batch.commands
+        : (firstArgPayload?.commands ?? []);
+    expect(
+      submittedCmds.some(
+        (c) => c.command.kind === 'DeleteFlightLine' && c.command.flightLineId === flId,
+      ),
+    ).toBe(true);
+    expect(submittedCmds.filter((c) => c.command.kind === 'CancelService')).toHaveLength(10);
   });
 });

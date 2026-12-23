@@ -19,7 +19,9 @@ import {
   type CommandBatch,
 } from '@airline-tycoon/shared';
 import {
+  advanceRealtimeTicks,
   applyCommandBatch,
+  applyRealtimeCommandBatch,
   computeLegBlockMinutes,
   computeLegOperatingCost,
   computeWorldStateHash,
@@ -987,5 +989,385 @@ describe('Flight Line commands, canonicalization, invariants, and isolation (ADR
     if (!expOver24h.ok) {
       expect(expOver24h.error.details?.reason).toBe('REPEATS_PER_DAY_EXCEEDS_CYCLE_LIMIT');
     }
+  });
+
+  it('RT-4a: 5x/day (10-leg, 35-rotation) DeleteFlightLine cleans up all 5 daily runs, voids unflown occurrences, discontinues all 10 services, and triggers ferry_after_touchdown when airborne', () => {
+    const rtInitial = createInitialWorldState({
+      worldId: WORLD_ID,
+      ownerId: 'local-player',
+      name: 'RT-4a 5x Flight Line World',
+      catalogId: CATALOG_ID,
+      catalogVersion: '1.0.0-p116',
+      seed: '4040',
+      clockMode: 'realtime',
+      airlines: [
+        { id: PLAYER, name: 'Player Air', isHuman: true, homeAirportId: asAirportId('APT_BASE') },
+        { id: RIVAL, name: 'Rival Air', isHuman: false, homeAirportId: asAirportId('APT_FAR') },
+      ],
+    }).state;
+
+    const nb = catalog.aircraftTypes.get(asAircraftTypeId('AC_NB'));
+    expect(nb).toBeDefined();
+    if (!nb) return;
+    const legBlock = computeLegBlockMinutes(
+      catalog.getPairDistanceMeters(asAirportId('APT_BASE'), asAirportId('APT_MID')),
+      nb.cruiseKmh,
+    );
+    const singleRunMinutes = 2 * (legBlock + 45);
+    expect(singleRunMinutes * 5).toBeLessThanOrEqual(1440);
+
+    const legServiceIds = Array.from({ length: 10 }, (_, idx) =>
+      asServiceId(`SVC_5X_L${String(idx + 1)}`),
+    );
+    const legFlightNumbers = Array.from({ length: 10 }, (_, idx) => `PA${String(101 + idx)}`);
+    const legDwellMinutes = Array.from({ length: 10 }, () => 45);
+    const flId = asFlightLineId('FL_5X');
+
+    // Build 5 x 7 = 35 weekly rotations (ROT_FL_5X_D1..D7 and ROT_FL_5X_D1_R2.._R5)
+    const rotations35 = [0, 1, 2, 3, 4, 5, 6].flatMap((day) =>
+      Array.from({ length: 5 }, (_, r) => ({
+        rotationId: asRotationId(
+          r === 0 ? `ROT_FL_5X_D${String(day + 1)}` : `ROT_FL_5X_D${String(day + 1)}_R${String(r + 1)}`,
+        ),
+        aircraft: { batchRef: 'tail-5x' } as const,
+        departureMinuteOfWeek: day * 1440 + 60 + r * singleRunMinutes,
+        legs: [
+          {
+            legId: `L${String(r * 2 + 1)}`,
+            serviceId: legServiceIds[r * 2] ?? asServiceId('SVC_5X_L1'),
+            dwellAfterArrivalMinutes: 45,
+          },
+          {
+            legId: `L${String(r * 2 + 2)}`,
+            serviceId: legServiceIds[r * 2 + 1] ?? asServiceId('SVC_5X_L2'),
+            dwellAfterArrivalMinutes: 45,
+          },
+        ],
+      })),
+    );
+    expect(rotations35).toHaveLength(35);
+
+    const setupRes = applyRealtimeCommandBatch({
+      state: rtInitial,
+      catalog,
+      batch: {
+        id: asBatchId('BAT_5X_SETUP'),
+        commands: [
+          {
+            id: asCommandId('CMD_5X_BUY'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: rtInitial.currentVersion,
+            command: {
+              kind: 'BuyAircraft',
+              ref: 'tail-5x',
+              typeId: asAircraftTypeId('AC_NB'),
+              baseId: asAirportId('APT_BASE'),
+            },
+          },
+          ...legServiceIds.map((svcId, idx) => ({
+            id: asCommandId(`CMD_5X_SVC_${String(idx + 1)}`),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: rtInitial.currentVersion,
+            command: {
+              kind: 'UpsertService' as const,
+              serviceId: svcId,
+              originId: idx % 2 === 0 ? asAirportId('APT_BASE') : asAirportId('APT_MID'),
+              destinationId: idx % 2 === 0 ? asAirportId('APT_MID') : asAirportId('APT_BASE'),
+              fareCents: 18_000,
+            },
+          })),
+          {
+            id: asCommandId('CMD_5X_FL'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: rtInitial.currentVersion,
+            command: {
+              kind: 'UpsertFlightLine',
+              flightLine: {
+                id: flId,
+                flightNumberPrefix: 'PA100',
+                legFlightNumbers,
+                baseId: asAirportId('APT_BASE'),
+                stopAirportIds: [asAirportId('APT_BASE'), asAirportId('APT_MID')],
+                aircraftTypeId: asAircraftTypeId('AC_NB'),
+                timeReference: 'utc',
+                departureMinute: 60,
+                legDwellMinutes,
+                repeatsPerDay: 5,
+                activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+                legServiceIds,
+                throughDraftFares: [],
+              },
+            },
+          },
+          {
+            id: asCommandId('CMD_5X_SCHED'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: rtInitial.currentVersion,
+            command: {
+              kind: 'SetAircraftSchedule',
+              aircraft: { batchRef: 'tail-5x' },
+              revision: {
+                revisionId: asRevisionId('REV_5X_1'),
+                effectiveFromMinute: 0,
+                rotations: rotations35,
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(setupRes.ok).toBe(true);
+    if (!setupRes.ok) return;
+
+    const acId = setupRes.resolvedAircraftRefs['tail-5x'];
+    expect(acId).toBeDefined();
+    if (!acId) return;
+    expect(setupRes.state.schedules[acId]?.activeRevision?.rotations).toHaveLength(35);
+    expect(Object.keys(setupRes.state.occurrences).length).toBeGreaterThanOrEqual(20);
+
+    // 1. Deleting FL_5X while idle_at_base removes all 35 rotations, voids all unflown occurrences, and discontinues all 10 services
+    const idleDelRes = applyRealtimeCommandBatch({
+      state: setupRes.state,
+      catalog,
+      batch: {
+        id: asBatchId('BAT_5X_DEL_IDLE'),
+        commands: [
+          {
+            id: asCommandId('CMD_5X_DEL_FL_IDLE'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: setupRes.state.currentVersion,
+            command: { kind: 'DeleteFlightLine', flightLineId: flId },
+          },
+          ...legServiceIds.map((svcId, idx) => ({
+            id: asCommandId(`CMD_5X_CSVC_IDLE_${String(idx + 1)}`),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: setupRes.state.currentVersion,
+            command: {
+              kind: 'CancelService' as const,
+              serviceId: svcId,
+              effectiveFromMinute: Number(setupRes.state.clock.simMinute),
+            },
+          })),
+        ],
+      },
+    });
+    expect(idleDelRes.ok).toBe(true);
+    if (!idleDelRes.ok) return;
+    expect(idleDelRes.state.airlines[PLAYER]?.flightLines).toBeUndefined();
+    expect(idleDelRes.state.schedules[acId]?.activeRevision).toBeNull();
+    expect(Object.values(idleDelRes.state.occurrences).filter((o) => o.aircraftId === acId)).toHaveLength(0);
+    for (const svcId of legServiceIds) {
+      expect(idleDelRes.state.services[svcId]?.discontinueEffectiveMinute).toBe(0);
+    }
+    expect(validateWorldStateInvariants({ state: idleDelRes.state, catalog }).ok).toBe(true);
+
+    // 2. Deleting FL_5X while airborne outbound on Run 1 (minute 75, BAS -> MID) voids Runs 2..5 + future days and triggers ferry_after_touchdown back to APT_BASE
+    const airborneState = advanceRealtimeTicks({
+      state: setupRes.state,
+      catalog,
+      tickCount: 15, // 15 * 5m = 75m (Run 1 departed at 60m)
+    }).state;
+    expect(airborneState.fleet[acId]?.inFlightOccurrenceId).toBeTruthy();
+
+    const airborneDelRes = applyRealtimeCommandBatch({
+      state: airborneState,
+      catalog,
+      batch: {
+        id: asBatchId('BAT_5X_DEL_AIR'),
+        commands: [
+          {
+            id: asCommandId('CMD_5X_DEL_FL_AIR'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: airborneState.currentVersion,
+            command: { kind: 'DeleteFlightLine', flightLineId: flId },
+          },
+          ...legServiceIds.map((svcId, idx) => ({
+            id: asCommandId(`CMD_5X_CSVC_AIR_${String(idx + 1)}`),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: airborneState.currentVersion,
+            command: {
+              kind: 'CancelService' as const,
+              serviceId: svcId,
+              effectiveFromMinute: Number(airborneState.clock.simMinute),
+            },
+          })),
+        ],
+      },
+    });
+    expect(airborneDelRes.ok).toBe(true);
+    if (!airborneDelRes.ok) return;
+    expect(airborneDelRes.state.fleet[acId]?.pendingTransition?.trigger).toBe(
+      'ferry_after_touchdown',
+    );
+    expect(airborneDelRes.state.schedules[acId]?.activeRevision?.rotations).toEqual([]);
+    expect(validateWorldStateInvariants({ state: airborneDelRes.state, catalog }).ok).toBe(true);
+
+    // Advance past landing at APT_MID + turnaround + positioning ferry return to APT_BASE
+    let returnedState = airborneDelRes.state;
+    let sawFerry = false;
+    for (let t = 0; t < 120; t += 1) {
+      returnedState = advanceRealtimeTicks({
+        state: returnedState,
+        catalog,
+        tickCount: 1,
+      }).state;
+      if (Object.values(returnedState.occurrences).some((o) => o.aircraftId === acId && o.isFerry)) {
+        sawFerry = true;
+      }
+      expect(validateWorldStateInvariants({ state: returnedState, catalog }).ok).toBe(true);
+    }
+    expect(sawFerry).toBe(true);
+    expect(returnedState.fleet[acId]?.currentAirportId).toBe('APT_BASE');
+    expect(returnedState.fleet[acId]?.inFlightOccurrenceId ?? null).toBeNull();
+    expect(returnedState.fleet[acId]?.pendingTransition).toBeUndefined();
+    expect(returnedState.schedules[acId]?.activeRevision).toBeNull();
+    expect(validateWorldStateInvariants({ state: returnedState, catalog }).ok).toBe(true);
+
+    // 3. Weekly mode 5x/day (6/7 days = 30 rotations preserving >= 420m base maintenance):
+    //    SetAircraftSchedule([]) + DeleteFlightLine + 10 CancelService removes all 30 rotations cleanly
+    const weeklyInitial = makeWorld();
+    const rotations30Weekly = rotations35.filter((r) => !String(r.rotationId).includes('_D7'));
+    expect(rotations30Weekly).toHaveLength(30);
+    const weeklySetup = applyCommandBatch({
+      state: weeklyInitial,
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+      batch: {
+        id: asBatchId('BAT_5X_WEEKLY_SETUP'),
+        commands: [
+          {
+            id: asCommandId('CMD_W5X_BUY'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklyInitial.currentVersion,
+            command: {
+              kind: 'BuyAircraft',
+              ref: 'tail-w5x',
+              typeId: asAircraftTypeId('AC_NB'),
+              baseId: asAirportId('APT_BASE'),
+            },
+          },
+          ...legServiceIds.map((svcId, idx) => ({
+            id: asCommandId(`CMD_W5X_SVC_${String(idx + 1)}`),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklyInitial.currentVersion,
+            command: {
+              kind: 'UpsertService' as const,
+              serviceId: svcId,
+              originId: idx % 2 === 0 ? asAirportId('APT_BASE') : asAirportId('APT_MID'),
+              destinationId: idx % 2 === 0 ? asAirportId('APT_MID') : asAirportId('APT_BASE'),
+              fareCents: 18_000,
+            },
+          })),
+          {
+            id: asCommandId('CMD_W5X_FL'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklyInitial.currentVersion,
+            command: {
+              kind: 'UpsertFlightLine',
+              flightLine: {
+                id: flId,
+                flightNumberPrefix: 'PA100',
+                legFlightNumbers,
+                baseId: asAirportId('APT_BASE'),
+                stopAirportIds: [asAirportId('APT_BASE'), asAirportId('APT_MID')],
+                aircraftTypeId: asAircraftTypeId('AC_NB'),
+                timeReference: 'utc',
+                departureMinute: 60,
+                legDwellMinutes,
+                repeatsPerDay: 5,
+                activeWeekdays: [0, 1, 2, 3, 4, 5],
+                legServiceIds,
+                throughDraftFares: [],
+              },
+            },
+          },
+          {
+            id: asCommandId('CMD_W5X_SCHED'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklyInitial.currentVersion,
+            command: {
+              kind: 'SetAircraftSchedule',
+              aircraft: { batchRef: 'tail-w5x' },
+              revision: {
+                revisionId: asRevisionId('REV_W5X_1'),
+                effectiveFromMinute: 0,
+                rotations: rotations30Weekly.map((rot) => ({
+                  ...rot,
+                  aircraft: { batchRef: 'tail-w5x' },
+                })),
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(weeklySetup.ok).toBe(true);
+    if (!weeklySetup.ok) return;
+    const weeklyAcId = weeklySetup.resolvedAircraftRefs['tail-w5x'];
+    expect(weeklyAcId).toBeDefined();
+    if (!weeklyAcId) return;
+
+    const weeklyDel = applyCommandBatch({
+      state: weeklySetup.state,
+      catalog,
+      nextBoundaryMinute: asSimMinute(0),
+      batch: {
+        id: asBatchId('BAT_5X_WEEKLY_DEL'),
+        commands: [
+          {
+            id: asCommandId('CMD_W5X_CLEAR_SCHED'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklySetup.state.currentVersion,
+            command: {
+              kind: 'SetAircraftSchedule',
+              aircraft: { aircraftId: weeklyAcId },
+              revision: {
+                revisionId: asRevisionId('REV_W5X_CLEAR'),
+                effectiveFromMinute: 0,
+                rotations: [],
+              },
+            },
+          },
+          {
+            id: asCommandId('CMD_W5X_DEL_FL'),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklySetup.state.currentVersion,
+            command: { kind: 'DeleteFlightLine', flightLineId: flId },
+          },
+          ...legServiceIds.map((svcId, idx) => ({
+            id: asCommandId(`CMD_W5X_CSVC_${String(idx + 1)}`),
+            worldId: WORLD_ID,
+            airlineId: PLAYER,
+            expectedVersion: weeklySetup.state.currentVersion,
+            command: {
+              kind: 'CancelService' as const,
+              serviceId: svcId,
+              effectiveFromMinute: 0,
+            },
+          })),
+        ],
+      },
+    });
+    expect(weeklyDel.ok).toBe(true);
+    if (!weeklyDel.ok) return;
+    expect(weeklyDel.state.airlines[PLAYER]?.flightLines).toBeUndefined();
+    const pendingRevs = weeklyDel.state.schedules[weeklyAcId]?.pendingRevisions ?? [];
+    expect(pendingRevs[pendingRevs.length - 1]?.rotations).toEqual([]);
+    expect(Object.values(weeklyDel.state.occurrences).filter((o) => o.aircraftId === weeklyAcId)).toHaveLength(0);
+    expect(validateWorldStateInvariants({ state: weeklyDel.state, catalog }).ok).toBe(true);
   });
 });

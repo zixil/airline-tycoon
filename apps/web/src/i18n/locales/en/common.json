@@ -1574,6 +1574,7 @@
     "repeatsIncrementAria": "Increase daily repeats",
     "repeatsHeaderSummary": "{{repeats}}×/day · {{weekly}}/wk",
     "repeatsBadgeShort": "{{count}}×/d",
+    "waveRunBadge": "Run {{n}}",
     "waveRunLabel": "Run {{n}}:",
     "repeatsAutoClampedNotice": "Daily repeats automatically adjusted to {{max}}× to stay within 24h.",
     "colDep": "Dep",

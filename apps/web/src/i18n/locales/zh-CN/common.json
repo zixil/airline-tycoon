@@ -1574,6 +1574,7 @@
     "repeatsIncrementAria": "增加每日班次",
     "repeatsHeaderSummary": "每日 {{repeats}} 班 · 每周 {{weekly}} 班",
     "repeatsBadgeShort": "{{count}}×/日",
+    "waveRunBadge": "第 {{n}} 班",
     "waveRunLabel": "第 {{n}} 班:",
     "repeatsAutoClampedNotice": "因周期变长，每日班次已自动调整为 {{max}}× 以控制在 24 小时内。",
     "colDep": "起飞",

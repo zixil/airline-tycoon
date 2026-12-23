@@ -3937,32 +3937,32 @@ export function applyDeleteFlightLine(params: {
 
   if (catalog && resolveWorldClockMode(workingState.settings) === 'realtime') {
     const atMinute = params.nextBoundaryMinute ?? workingState.clock.simMinute;
-    const rotationListMatchesLine = (
-      rotations: readonly { readonly legs: readonly { readonly serviceId: string }[] }[],
+    const parseRotFlightLineId = (rotationId: string): string | null => {
+      const match = /^ROT_(.+)_D[1-7](?:_R[1-9]\d*)?$/.exec(rotationId);
+      return match?.[1] ?? null;
+    };
+    const rotationMatchesLineServices = (
+      rot: { readonly legs: readonly { readonly serviceId: string }[] },
       line: FlightLineState,
     ): boolean => {
-      if (rotations.length === 0) return false;
+      if (rot.legs.length === 0 || line.legServiceIds.length === 0) return false;
       const expected = line.legServiceIds;
-      if (expected.length === 0) return false;
-      return rotations.every((rot) => {
-        if (rot.legs.length === 0) return false;
-        if (rot.legs.length === expected.length) {
-          return rot.legs.every((leg, idx) => leg.serviceId === expected[idx]);
-        }
-        if (expected.length % rot.legs.length === 0) {
-          for (let start = 0; start < expected.length; start += rot.legs.length) {
-            let runMatch = true;
-            for (let i = 0; i < rot.legs.length; i += 1) {
-              if (rot.legs[i]?.serviceId !== expected[start + i]) {
-                runMatch = false;
-                break;
-              }
+      if (rot.legs.length === expected.length) {
+        return rot.legs.every((leg, idx) => leg.serviceId === expected[idx]);
+      }
+      if (expected.length % rot.legs.length === 0) {
+        for (let start = 0; start < expected.length; start += rot.legs.length) {
+          let runMatch = true;
+          for (let i = 0; i < rot.legs.length; i += 1) {
+            if (rot.legs[i]?.serviceId !== expected[start + i]) {
+              runMatch = false;
+              break;
             }
-            if (runMatch) return true;
           }
+          if (runMatch) return true;
         }
-        return false;
-      });
+      }
+      return false;
     };
 
     const remainingSameSpecLines = remainingKeys
@@ -3982,6 +3982,20 @@ export function applyDeleteFlightLine(params: {
         uniqueDeletedServices.delete(sId);
       }
     }
+
+    const rotationBelongsToDeletedLine = (rot: RotationTemplate): boolean => {
+      const parsedFlId = parseRotFlightLineId(String(rot.rotationId));
+      if (parsedFlId !== null) {
+        return parsedFlId === String(flightLineId);
+      }
+      if (rot.legs.some((leg) => uniqueDeletedServices.has(leg.serviceId))) {
+        return true;
+      }
+      return (
+        rotationMatchesLineServices(rot, deletedLine) &&
+        !remainingSameSpecLines.some((rem) => rotationMatchesLineServices(rot, rem))
+      );
+    };
 
     const extractExistingFollowup = (
       pt: PendingTailTransition | undefined,
@@ -4016,23 +4030,38 @@ export function applyDeleteFlightLine(params: {
       }
 
       const pendingAction = ac.pendingTransition?.action;
+      if (
+        pendingAction?.kind === 'set_schedule' &&
+        pendingAction.flightLineId !== flightLineId &&
+        pendingAction.rotations.length > 0 &&
+        !pendingAction.rotations.some(rotationBelongsToDeletedLine)
+      ) {
+        // An earlier SetAircraftSchedule in this batch (or user action) already staged a clean replacement schedule.
+        continue;
+      }
+
+      const pendingKeptRotations =
+        pendingAction?.kind === 'set_schedule' && pendingAction.flightLineId !== flightLineId
+          ? pendingAction.rotations.filter((rot) => !rotationBelongsToDeletedLine(rot))
+          : [];
       const pendingTargetsDeletedLine =
         pendingAction?.kind === 'set_schedule' &&
         (pendingAction.flightLineId === flightLineId ||
-          (ac.typeId === deletedLine.aircraftTypeId &&
-            ac.maintenanceBaseId === deletedLine.baseId &&
-            rotationListMatchesLine(pendingAction.rotations, deletedLine) &&
-            !remainingSameSpecLines.some((rem) =>
-              rotationListMatchesLine(pendingAction.rotations, rem),
-            )));
+          pendingKeptRotations.length < pendingAction.rotations.length);
 
       const sched = workingState.schedules[ac.id];
       const activeRotations = sched?.activeRevision?.rotations ?? [];
-      const activeMatchesDeleted =
-        ac.typeId === deletedLine.aircraftTypeId &&
-        ac.maintenanceBaseId === deletedLine.baseId &&
-        rotationListMatchesLine(activeRotations, deletedLine) &&
-        !remainingSameSpecLines.some((rem) => rotationListMatchesLine(activeRotations, rem));
+      const specCompatible =
+        ac.typeId === deletedLine.aircraftTypeId && ac.maintenanceBaseId === deletedLine.baseId;
+      const keptActiveRotations = activeRotations.filter(
+        (rot) =>
+          !(
+            parseRotFlightLineId(String(rot.rotationId)) === String(flightLineId) ||
+            (specCompatible && rotationBelongsToDeletedLine(rot))
+          ),
+      );
+      const removedAnyActive = keptActiveRotations.length < activeRotations.length;
+      const allActiveRemoved = activeRotations.length > 0 && keptActiveRotations.length === 0;
 
       const inFlightOcc =
         ac.inFlightOccurrenceId !== undefined && ac.inFlightOccurrenceId !== null
@@ -4040,35 +4069,110 @@ export function applyDeleteFlightLine(params: {
           : undefined;
       const orphanAirborneMatchesDeleted =
         activeRotations.length === 0 &&
-        ac.typeId === deletedLine.aircraftTypeId &&
-        ac.maintenanceBaseId === deletedLine.baseId &&
+        specCompatible &&
         Boolean(inFlightOcc && !inFlightOcc.isFerry && uniqueDeletedServices.has(inFlightOcc.serviceId));
 
-      if (activeMatchesDeleted || orphanAirborneMatchesDeleted) {
-        const preservedFollowup = extractExistingFollowup(ac.pendingTransition);
-        const recallRes = triggerAircraftRecallOrUnassignToBase({
-          state: workingState,
-          aircraftId: ac.id,
-          atMinute,
-          catalog,
-          preferredStopChain: deletedLine.stopAirportIds,
-          followup: preservedFollowup,
-          nextEventSequence: seq,
-        });
-        workingState = recallRes.state;
-        seq = recallRes.nextEventSequence;
-        ledgerEntries.push(...recallRes.ledgerEntries);
-        stagedEvents.push(...recallRes.stagedEvents);
-        touchedAircraftIds.push(ac.id);
-      } else if (pendingTargetsDeletedLine) {
-        const cancelRes = applyCancelPendingTailTransition({
+      if (allActiveRemoved || orphanAirborneMatchesDeleted) {
+        if (pendingTargetsDeletedLine && pendingKeptRotations.length > 0) {
+          seq += 1;
+          const stripPendingRes = applySetAircraftSchedule({
+            state: workingState,
+            airlineId,
+            aircraftRef: { aircraftId: ac.id },
+            revision: {
+              revisionId: asRevisionId(`rev:delfl:${ac.id}:${String(atMinute)}:${String(seq)}`),
+              effectiveFromMinute: Number(atMinute),
+              rotations: pendingKeptRotations,
+            },
+            nextBoundaryMinute: atMinute,
+            catalog,
+            batchRefs: new Map(),
+            nextEventSequence: seq,
+          });
+          if (!stripPendingRes.ok) {
+            return stripPendingRes;
+          }
+          workingState = stripPendingRes.value.state;
+          if (stripPendingRes.value.event) {
+            stagedEvents.push(stripPendingRes.value.event);
+          }
+          touchedAircraftIds.push(ac.id);
+        } else {
+          const preservedFollowup = extractExistingFollowup(ac.pendingTransition);
+          const recallRes = triggerAircraftRecallOrUnassignToBase({
+            state: workingState,
+            aircraftId: ac.id,
+            atMinute,
+            catalog,
+            preferredStopChain: deletedLine.stopAirportIds,
+            followup: preservedFollowup,
+            nextEventSequence: seq,
+          });
+          workingState = recallRes.state;
+          seq = recallRes.nextEventSequence;
+          ledgerEntries.push(...recallRes.ledgerEntries);
+          stagedEvents.push(...recallRes.stagedEvents);
+          touchedAircraftIds.push(ac.id);
+        }
+      } else if (removedAnyActive) {
+        seq += 1;
+        const stripRes = applySetAircraftSchedule({
           state: workingState,
           airlineId,
-          aircraftId: ac.id,
+          aircraftRef: { aircraftId: ac.id },
+          revision: {
+            revisionId: asRevisionId(`rev:delfl:${ac.id}:${String(atMinute)}:${String(seq)}`),
+            effectiveFromMinute: Number(atMinute),
+            rotations: keptActiveRotations,
+          },
+          nextBoundaryMinute: atMinute,
+          catalog,
+          batchRefs: new Map(),
+          nextEventSequence: seq,
         });
-        if (cancelRes.ok) {
-          workingState = cancelRes.value.state;
+        if (!stripRes.ok) {
+          return stripRes;
+        }
+        workingState = stripRes.value.state;
+        if (stripRes.value.event) {
+          stagedEvents.push(stripRes.value.event);
+        }
+        touchedAircraftIds.push(ac.id);
+      } else if (pendingTargetsDeletedLine) {
+        if (pendingKeptRotations.length > 0) {
+          seq += 1;
+          const stripPendingRes = applySetAircraftSchedule({
+            state: workingState,
+            airlineId,
+            aircraftRef: { aircraftId: ac.id },
+            revision: {
+              revisionId: asRevisionId(`rev:delfl:${ac.id}:${String(atMinute)}:${String(seq)}`),
+              effectiveFromMinute: Number(atMinute),
+              rotations: pendingKeptRotations,
+            },
+            nextBoundaryMinute: atMinute,
+            catalog,
+            batchRefs: new Map(),
+            nextEventSequence: seq,
+          });
+          if (!stripPendingRes.ok) {
+            return stripPendingRes;
+          }
+          workingState = stripPendingRes.value.state;
+          if (stripPendingRes.value.event) {
+            stagedEvents.push(stripPendingRes.value.event);
+          }
           touchedAircraftIds.push(ac.id);
+        } else {
+          const cancelRes = applyCancelPendingTailTransition({
+            state: workingState,
+            airlineId,
+            aircraftId: ac.id,
+          });
+          if (cancelRes.ok) {
+            workingState = cancelRes.value.state;
+            touchedAircraftIds.push(ac.id);
+          }
         }
       }
     }

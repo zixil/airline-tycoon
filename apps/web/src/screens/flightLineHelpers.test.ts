@@ -44,8 +44,11 @@ import {
   formatFlightLineLegTimeSubtitle,
   getScheduledMinTurnaroundMinutes,
   packGanttRowSubLanes,
+  parseFlightLineRotationId,
   resolveFlightLineActiveCabins,
   resolveFlightLineCycleAssignments,
+  rotationBelongsToFlightLine,
+  synthesizeLegacyFlightLines,
   type EffectiveTailSnapshot,
 } from './flightLineHelpers.js';
 import {
@@ -1403,5 +1406,212 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
     });
     expect(realtimeGhosts.some((g) => g.kind === 'ghost_flight')).toBe(true);
     expect(realtimeGhosts.some((g) => g.kind === 'ghost_maintenance')).toBe(false);
+  });
+
+  it('RT-4a: claims all 5x/day (10-leg, 35-rotation) multi-run rotations without synthesizing 900-series lines, recovers partial-run ownership, and strips all 35 rotations + 10 services on delete', () => {
+    const ids = allocateFlightLineIdentifiers({
+      existingFlightLines: [],
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      repeatsPerDay: 5,
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    expect(ids.flightLineId).toBe('FL_01');
+    expect(ids.flightNumberPrefix).toBe('PA100');
+    expect(ids.legFlightNumbers).toEqual([
+      'PA101',
+      'PA102',
+      'PA103',
+      'PA104',
+      'PA105',
+      'PA106',
+      'PA107',
+      'PA108',
+      'PA109',
+      'PA110',
+    ]);
+    expect(ids.legServiceIds).toHaveLength(10);
+
+    const dwells = Array.from({ length: 10 }, () => 45);
+    const timings = computeFlightLineTimings({
+      stopAirportIds: [PEK.id, SHA.id],
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      timeReference: 'base_local',
+      departureMinute: 240, // 04:00
+      legDwellMinutes: dwells,
+      legFlightNumbers: ids.legFlightNumbers,
+      legServiceIds: ids.legServiceIds,
+      existingServices: [],
+      repeatsPerDay: 5,
+      snapToFiveMinuteGrid: true,
+    });
+    expect(timings.legs).toHaveLength(10);
+
+    const fl5x: FlightLineView = {
+      id: ids.flightLineId,
+      airlineId: AIRLINE_ID,
+      flightNumberPrefix: ids.flightNumberPrefix,
+      legFlightNumbers: [...ids.legFlightNumbers],
+      baseId: PEK.id,
+      stopAirportIds: [PEK.id, SHA.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 240,
+      legDwellMinutes: dwells,
+      repeatsPerDay: 5,
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [...ids.legServiceIds],
+      throughDraftFares: [],
+    };
+
+    const ownServices: RouteServiceView[] = timings.legs.map((leg) => ({
+      id: leg.serviceId,
+      airlineId: AIRLINE_ID,
+      originId: leg.originId,
+      destinationId: leg.destinationId,
+      fareCents: String(leg.fareCents),
+      lifecycle: 'active',
+      discontinueEffectiveMinute: null,
+    }));
+
+    const ac4Id = asAircraftId('AC_0004');
+    const all35Rotations = [0, 1, 2, 3, 4, 5, 6].flatMap((day) =>
+      buildFlightLineDayRotations({
+        flightLineId: fl5x.id,
+        weekdayIndex: day,
+        aircraftRef: { aircraftId: ac4Id },
+        firstDepartureMinuteOfWeek: computeFlightLineCycleUtcDeparture({
+          weekdayIndex: day,
+          departureMinute: fl5x.departureMinute,
+          timeReference: fl5x.timeReference,
+          baseUtcOffsetMinutes: PEK.utcOffsetMinutes,
+        }),
+        singleCycleMinutes: timings.firstRunCycleMinutes,
+        repeatsPerDay: 5,
+        runStartOffsetsMinutes: timings.runStartOffsetsMinutes,
+        legsPerRun: timings.legsPerRun,
+        legServiceIds: fl5x.legServiceIds,
+        legDwellMinutes: fl5x.legDwellMinutes,
+      }),
+    );
+    expect(all35Rotations).toHaveLength(35);
+
+    expect(parseFlightLineRotationId('ROT_FL_01_D1')).toEqual({
+      flightLineId: 'FL_01',
+      weekdayIndex: 0,
+      runIndex: 0,
+    });
+    expect(parseFlightLineRotationId('ROT_FL_01_D7_R5')).toEqual({
+      flightLineId: 'FL_01',
+      weekdayIndex: 6,
+      runIndex: 4,
+    });
+    for (const rot of all35Rotations) {
+      expect(rotationBelongsToFlightLine({ rotation: rot, flightLine: fl5x })).toBe(true);
+    }
+
+    const tailAc4 = makeTail({
+      aircraftId: ac4Id,
+      typeId: NB_TYPE.id,
+      baseId: PEK.id,
+      rotations: all35Rotations,
+    });
+
+    // 1. synthesizeLegacyFlightLines produces strictly 1 Flight Line (PA100) and 0 synthetic PA910.. lines
+    const synthesized = synthesizeLegacyFlightLines({
+      persistedFlightLines: [fl5x],
+      tails: [tailAc4],
+      ownServices,
+      airportById: AIRPORT_BY_ID,
+      airlineId: AIRLINE_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    expect(synthesized).toHaveLength(1);
+    expect(synthesized[0]?.id).toBe('FL_01');
+    expect(synthesized.some((line) => String(line.id).startsWith('FL_LEG_'))).toBe(false);
+
+    // 2. Even if Run 1 on Monday was missing (partial transition / historical schedule), 0 synthetic lines
+    //    are created and cycle ownership still resolves 7/7 to AC_0004
+    const partialTail = makeTail({
+      aircraftId: ac4Id,
+      typeId: NB_TYPE.id,
+      baseId: PEK.id,
+      rotations: all35Rotations.filter((rot) => String(rot.rotationId) !== 'ROT_FL_01_D1'),
+    });
+    const partialSynthesized = synthesizeLegacyFlightLines({
+      persistedFlightLines: [fl5x],
+      tails: [partialTail],
+      ownServices,
+      airportById: AIRPORT_BY_ID,
+      airlineId: AIRLINE_ID,
+      airlineName: 'Pacific Horizon',
+    });
+    expect(partialSynthesized).toHaveLength(1);
+    const partialOwnership = resolveFlightLineCycleAssignments({
+      flightLines: [fl5x],
+      tails: [partialTail],
+      airportById: AIRPORT_BY_ID,
+    });
+    expect(partialOwnership.get(fl5x.id)?.assignedCount).toBe(7);
+
+    // 3. Candidate tail ghost layer excludes all 35 rotations even when caller omits repeatsPerDay
+    const serviceMap = new Map<string, RouteServiceView>(ownServices.map((s) => [String(s.id), s]));
+    const selfExcludedGhosts = buildCandidateTailGhostLayer({
+      tail: tailAc4,
+      excludeFlightLineId: fl5x.id,
+      excludeLegServiceIds: fl5x.legServiceIds,
+      aircraftType: NB_TYPE,
+      airportById: AIRPORT_BY_ID,
+      serviceById: serviceMap,
+      displayOffsetMinutes: PEK.utcOffsetMinutes,
+      currentSimMinute: 10_080,
+      clockMode: 'realtime',
+    });
+    expect(selfExcludedGhosts.filter((g) => g.kind === 'ghost_flight')).toHaveLength(0);
+
+    // 4. Deleting PA100 in weekly mode removes all 35 rotations from AC_0004 and cancels all 10 services
+    const weeklyDel = compileDeleteFlightLineSubmissionPlan({
+      flightLine: fl5x,
+      isPersisted: true,
+      otherFlightLines: [fl5x],
+      allTails: [tailAc4],
+      pendingPlans: [],
+      existingThroughServices: [],
+      nextBoundaryMinute: 10_080,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 1,
+      batchTag: 'del5x-w',
+      clockMode: 'weekly',
+    });
+    const weeklyCmds = weeklyDel.trailingBatch?.commands ?? [];
+    const setSched = weeklyCmds.find((c) => c.command.kind === 'SetAircraftSchedule');
+    expect(
+      setSched?.command.kind === 'SetAircraftSchedule' &&
+        setSched.command.revision.rotations.length === 0,
+    ).toBe(true);
+    expect(weeklyCmds.some((c) => c.command.kind === 'DeleteFlightLine')).toBe(true);
+    expect(weeklyCmds.filter((c) => c.command.kind === 'CancelService')).toHaveLength(10);
+
+    // 5. Deleting PA100 in realtime mode emits DeleteFlightLine + all 10 CancelService commands
+    const realtimeDel = compileDeleteFlightLineSubmissionPlan({
+      flightLine: fl5x,
+      isPersisted: true,
+      otherFlightLines: [fl5x],
+      allTails: [tailAc4],
+      pendingPlans: [],
+      existingThroughServices: [],
+      nextBoundaryMinute: 1_200,
+      worldId: WORLD_ID,
+      airlineId: AIRLINE_ID,
+      expectedVersion: 2,
+      batchTag: 'del5x-rt',
+      clockMode: 'realtime',
+    });
+    const rtCmds = realtimeDel.trailingBatch?.commands ?? [];
+    expect(rtCmds.some((c) => c.command.kind === 'DeleteFlightLine')).toBe(true);
+    expect(rtCmds.filter((c) => c.command.kind === 'CancelService')).toHaveLength(10);
   });
 });
