@@ -143,7 +143,6 @@ export function RoutesPortfolioScreen({
   const { t } = useTranslation('common');
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const timeFormat = useAppStore((s) => s.timeFormat);
-  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
   const liveTailStateById = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
@@ -162,11 +161,11 @@ export function RoutesPortfolioScreen({
   const [coverageFilter, setCoverageFilter] = useState<CycleCoverageFilter>('all');
   const [groupByFlightLine, setGroupByFlightLine] = useState<boolean>(false);
   const [sortBy, setSortBy] = useState<PortfolioSortKey>('flightLine');
-  const [expandedMyRouteKeys, setExpandedMyRouteKeys] = useState<Record<string, boolean>>({});
+  const [expandedMyRouteIds, setExpandedMyRouteIds] = useState<Record<string, boolean>>({});
   const [expandedAllRouteIds, setExpandedAllRouteIds] = useState<Record<string, boolean>>({});
 
-  const toggleMyRouteExpand = (rowKey: string) => {
-    setExpandedMyRouteKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  const toggleMyRouteExpand = (serviceId: string) => {
+    setExpandedMyRouteIds((prev) => ({ ...prev, [serviceId]: !prev[serviceId] }));
   };
 
   const toggleAllRouteExpand = (serviceId: string) => {
@@ -705,7 +704,7 @@ export function RoutesPortfolioScreen({
     const chainLabel = row.flightLine.stopAirportIds
       .map((id) => airportById.get(id)?.iataCode ?? String(id))
       .join('↔');
-    const isExpanded = Boolean(expandedMyRouteKeys[row.rowKey]);
+    const isExpanded = Boolean(expandedMyRouteIds[row.serviceId]);
     const activeRowCabins = deriveActiveCabinsFromScheduledSeats(row.scheduledWeeklySeatsByCabin);
 
     return (
@@ -713,8 +712,11 @@ export function RoutesPortfolioScreen({
         <tr
           data-testid={`routes-leg-row-${row.serviceId}`}
           aria-expanded={isExpanded}
-          onClick={() => {
-            toggleMyRouteExpand(row.rowKey);
+          onClick={(e) => {
+            if ((e.target as HTMLElement | null)?.closest('button, a, input, select, textarea')) {
+              return;
+            }
+            toggleMyRouteExpand(row.serviceId);
           }}
           className={`cursor-pointer border-b border-[var(--border-subtle)]/60 hover:bg-[var(--bg-surface-hover)]/45 ${
             isExpanded ? 'bg-[var(--bg-surface-hover)]/25' : ''
@@ -725,12 +727,12 @@ export function RoutesPortfolioScreen({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                data-testid={`routes-leg-expand-${row.serviceId}`}
+                data-testid={`flight-cabin-toggle-${row.serviceId}`}
                 aria-expanded={isExpanded}
                 aria-label={t('cabinBreakdown.toggleRowAria', { flight: row.flightNumber })}
                 onClick={(e) => {
                   e.stopPropagation();
-                  toggleMyRouteExpand(row.rowKey);
+                  toggleMyRouteExpand(row.serviceId);
                 }}
                 className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
@@ -868,15 +870,11 @@ export function RoutesPortfolioScreen({
                 const owner = row.ownerByWeekday[dayIdx] ?? null;
                 if (owner) {
                   return (
-                    <button
+                    <span
                       key={dayKey}
-                      type="button"
+                      data-testid={`routes-cycle-pill-${row.serviceId}-${dayKey}`}
                       title={`${t(`schedule.weekdays.${dayKey}`)}: ${owner.label}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openTailSchedule(owner.tailKey);
-                      }}
-                      className={`inline-flex h-6 min-w-[2.1rem] flex-col items-center justify-center rounded border px-1 text-[9px] font-semibold leading-tight transition hover:brightness-110 ${
+                      className={`inline-flex h-6 min-w-[2.1rem] flex-col items-center justify-center rounded border px-1 text-[9px] font-semibold leading-tight ${
                         owner.kind === 'planned'
                           ? 'border-dashed border-[#38BDF8] bg-[#0EA5E9]/20 text-[#BAE6FD]'
                           : 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#BFDBFE]'
@@ -886,26 +884,19 @@ export function RoutesPortfolioScreen({
                       <span className="max-w-[3.2rem] truncate text-[8px] opacity-85">
                         {owner.label.replace(/^AC_/, '')}
                       </span>
-                    </button>
+                    </span>
                   );
                 }
                 return (
-                  <button
+                  <span
                     key={dayKey}
-                    type="button"
+                    data-testid={`routes-cycle-pill-${row.serviceId}-${dayKey}`}
                     title={`${t(`schedule.weekdays.${dayKey}`)}: ${t('flightLine.noPlaneShort')}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openFlightLineEditor({
-                        flightLineId: row.flightLine.id,
-                        initialStep: 4,
-                      });
-                    }}
-                    className="inline-flex h-6 w-7 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[9px] font-semibold leading-tight text-[#FDE68A] hover:bg-[#F59E0B]/20"
+                    className="inline-flex h-6 w-7 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[9px] font-semibold leading-tight text-[#FDE68A]"
                   >
                     <span>{t(`schedule.weekdays.${dayKey}`)}</span>
                     <span className="text-[8px]">○</span>
-                  </button>
+                  </span>
                 );
               })}
             </div>
@@ -1200,7 +1191,14 @@ export function RoutesPortfolioScreen({
                             data-testid={`routes-all-row-${svc.id}`}
                             data-relationship={rel}
                             aria-expanded={isExpanded}
-                            onClick={() => {
+                            onClick={(e) => {
+                              if (
+                                (e.target as HTMLElement | null)?.closest(
+                                  'button, a, input, select, textarea',
+                                )
+                              ) {
+                                return;
+                              }
                               toggleAllRouteExpand(svc.id);
                             }}
                             className={`cursor-pointer hover:bg-[var(--bg-surface-hover)]/45 ${
@@ -1211,7 +1209,7 @@ export function RoutesPortfolioScreen({
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  data-testid={`routes-all-expand-${svc.id}`}
+                                  data-testid={`flight-cabin-toggle-${svc.id}`}
                                   aria-expanded={isExpanded}
                                   aria-label={t('cabinBreakdown.toggleRowAria', { flight: svc.id })}
                                   onClick={(e) => {

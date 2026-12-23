@@ -3732,8 +3732,18 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     expect(openEditorSpy).toHaveBeenCalledWith(expect.objectContaining({ flightLineId: flId }));
     expect(screen.queryByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeNull();
 
-    // Clicking the flight row expands the 5-row (4 cabins + Total) breakdown panel
-    fireEvent.click(screen.getByTestId(`pair-own-flight-row-${svcOut}`));
+    // RT-4e: Clicking the expand chevron button toggles cleanly once (no double-toggle bubbling onto <tr>)
+    const pairToggleBtn = screen.getByTestId(`flight-cabin-toggle-${svcOut}`);
+    fireEvent.click(pairToggleBtn);
+    expect(screen.getByTestId(`pair-own-flight-row-${svcOut}`).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeTruthy();
+    fireEvent.click(pairToggleBtn);
+    expect(screen.getByTestId(`pair-own-flight-row-${svcOut}`).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeNull();
+
+    // RT-4e: Clicking a read-only Mon–Sun status pill inside the row expands FlightCabinBreakdownPanel
+    fireEvent.click(screen.getByTestId(`pair-own-cycle-pill-${svcOut}-mon`));
+    expect(screen.getByTestId(`pair-own-flight-row-${svcOut}`).getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId(`pair-own-flight-breakdown-row-${svcOut}`)).toBeTruthy();
     expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-economy`)).toBeTruthy();
     expect(screen.getByTestId(`cabin-breakdown-row-${svcOut}-premiumEconomy`)).toBeTruthy();
@@ -3746,7 +3756,7 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
 
     // 2. RoutesPortfolioScreen: click-to-expand in BOTH My Routes AND All Routes (with strict rival redaction to —)
     const { qc: qcRoutes, i18n: i18nRoutes } = await makeTestWrapper();
-    render(
+    const { rerender: rerenderRoutes } = render(
       <QueryClientProvider client={qcRoutes}>
         <I18nextProvider i18n={i18nRoutes}>
           <RoutesPortfolioScreen world={WORLD} locale="en" />
@@ -3757,16 +3767,49 @@ describe('P1-1.6 Flight Line Editor, Routes Portfolio, Tail Schedule Workspace &
     await waitFor(() => {
       expect(screen.getByTestId(`routes-leg-row-${svcOut}`)).toBeTruthy();
     });
-    fireEvent.click(screen.getByTestId(`routes-leg-row-${svcOut}`));
+    // Clicking Edit opens FlightLineEditorModal without expanding the row
+    openEditorSpy.mockClear();
+    fireEvent.click(screen.getByTestId(`route-edit-fl-${svcOut}`));
+    expect(openEditorSpy).toHaveBeenCalledWith(expect.objectContaining({ flightLineId: flId }));
+    expect(screen.queryByTestId(`routes-leg-breakdown-row-${svcOut}`)).toBeNull();
+
+    // Clicking the expand chevron button toggles cleanly once without double-toggling
+    const routesToggleBtn = screen.getByTestId(`flight-cabin-toggle-${svcOut}`);
+    fireEvent.click(routesToggleBtn);
+    expect(screen.getByTestId(`routes-leg-row-${svcOut}`).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByTestId(`routes-leg-breakdown-row-${svcOut}`)).toBeTruthy();
+    fireEvent.click(routesToggleBtn);
+    expect(screen.getByTestId(`routes-leg-row-${svcOut}`).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId(`routes-leg-breakdown-row-${svcOut}`)).toBeNull();
+
+    // Clicking a read-only Mon–Sun weekday status pill inside the row expands FlightCabinBreakdownPanel
+    fireEvent.click(screen.getByTestId(`routes-cycle-pill-${svcOut}-mon`));
+    expect(screen.getByTestId(`routes-leg-row-${svcOut}`).getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId(`routes-leg-breakdown-row-${svcOut}`)).toBeTruthy();
     expect(screen.getByTestId(`cabin-breakdown-rev-${svcOut}-economy`).textContent).toContain('$676,000');
+
+    // Expanded serviceId state persists cleanly across live world updates / query refetches
+    rerenderRoutes(
+      <QueryClientProvider client={qcRoutes}>
+        <I18nextProvider i18n={i18nRoutes}>
+          <RoutesPortfolioScreen
+            world={{ ...WORLD, simMinute: WORLD.simMinute + 5, stateVersion: WORLD.stateVersion + 1 }}
+            locale="en"
+          />
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId(`routes-leg-breakdown-row-${svcOut}`)).toBeTruthy();
+    });
 
     // Switch to All Routes and expand rival row -> public per-cabin seats/traffic visible, all money redacted to —!
     fireEvent.click(screen.getByTestId('routes-scope-all'));
     await waitFor(() => {
       expect(screen.getByTestId(`routes-all-row-${rivalSvcId}`)).toBeTruthy();
     });
-    fireEvent.click(screen.getByTestId(`routes-all-row-${rivalSvcId}`));
+    fireEvent.click(screen.getByTestId(`flight-cabin-toggle-${rivalSvcId}`));
+    expect(screen.getByTestId(`routes-all-row-${rivalSvcId}`).getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId(`routes-all-breakdown-row-${rivalSvcId}`)).toBeTruthy();
     expect(screen.getByTestId(`cabin-breakdown-row-${rivalSvcId}-business`).textContent).toContain('280');
     expect(screen.getByTestId(`cabin-breakdown-rev-${rivalSvcId}-economy`).textContent.trim()).toBe('—');

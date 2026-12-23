@@ -3687,11 +3687,12 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('ledger-ticket-revenue')).toContainText('$');
       await expect(page.getByTestId('ledger-ticket-revenue')).not.toContainText('$0.00');
 
-      // RT-4b: Verify click-to-expand 4-cabin + Total breakdown in RoutesPortfolioScreen AND 1280x720 2x2 4-cabin Fare/Cap non-overlap in FlightLineEditorModal
+      // RT-4b / RT-4e: Verify click-to-expand 4-cabin + Total breakdown in RoutesPortfolioScreen AND 1280x720 2x2 4-cabin Fare/Cap non-overlap in FlightLineEditorModal
       await page.getByTestId('nav-routes').click();
       const firstLegRow = page.locator('[data-testid^="routes-leg-row-"]').first();
       await expect(firstLegRow).toBeVisible();
-      await firstLegRow.click();
+      await firstLegRow.locator('[data-testid^="flight-cabin-toggle-"]').click();
+      await expect(firstLegRow).toHaveAttribute('aria-expanded', 'true');
       const firstBreakdown = page.locator('[data-testid^="flight-cabin-breakdown-"]').first();
       await expect(firstBreakdown).toBeVisible();
       await expect(firstBreakdown).toContainText('Economy');

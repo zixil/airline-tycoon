@@ -155,7 +155,6 @@ function SinglePairModalInner({
   const toggleHighlightedRival = useAppStore((s) => s.toggleHighlightedRival);
   const timeFormat = useAppStore((s) => s.timeFormat);
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
-  const openTailSchedule = useAppStore((s) => s.openTailSchedule);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
   const liveTailStateById = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
@@ -167,7 +166,7 @@ function SinglePairModalInner({
   const [activeTab, setActiveTab] = useState<PairTabId>(initialTab);
   const [directionFilter, setDirectionFilter] = useState<PairDirectionFilter>('both');
   const [expandedPatterns, setExpandedPatterns] = useState<Readonly<Record<string, boolean>>>({});
-  const [expandedOwnFlightKeys, setExpandedOwnFlightKeys] = useState<
+  const [expandedOwnFlightIds, setExpandedOwnFlightIds] = useState<
     Readonly<Record<string, boolean>>
   >({});
 
@@ -574,8 +573,8 @@ function SinglePairModalInner({
     setExpandedPatterns((prev) => ({ ...prev, [patternKey]: !prev[patternKey] }));
   };
 
-  const toggleOwnFlightExpand = (rowKey: string) => {
-    setExpandedOwnFlightKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  const toggleOwnFlightExpand = (serviceId: string) => {
+    setExpandedOwnFlightIds((prev) => ({ ...prev, [serviceId]: !prev[serviceId] }));
   };
 
   const renderPatternList = (patterns: readonly RoutePairFlightPattern[], showHighlightToggle = false) => {
@@ -1427,7 +1426,7 @@ function SinglePairModalInner({
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]/60">
                         {unifiedOwnFlightRows.map((row) => {
-                          const isExpanded = Boolean(expandedOwnFlightKeys[row.rowKey]);
+                          const isExpanded = Boolean(expandedOwnFlightIds[row.serviceId]);
                           const activeRowCabins = deriveActiveCabinsFromScheduledSeats(
                             row.scheduledWeeklySeatsByCabin,
                           );
@@ -1456,8 +1455,15 @@ function SinglePairModalInner({
                               <tr
                                 data-testid={`pair-own-flight-row-${row.serviceId}`}
                                 aria-expanded={isExpanded}
-                                onClick={() => {
-                                  toggleOwnFlightExpand(row.rowKey);
+                                onClick={(e) => {
+                                  if (
+                                    (e.target as HTMLElement | null)?.closest(
+                                      'button, a, input, select, textarea',
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  toggleOwnFlightExpand(row.serviceId);
                                 }}
                                 className={`cursor-pointer hover:bg-[var(--bg-surface-hover)]/40 ${
                                   isExpanded ? 'bg-[var(--bg-surface-hover)]/25' : ''
@@ -1468,14 +1474,14 @@ function SinglePairModalInner({
                                   <div className="flex flex-wrap items-center gap-1">
                                     <button
                                       type="button"
-                                      data-testid={`pair-own-expand-${row.serviceId}`}
+                                      data-testid={`flight-cabin-toggle-${row.serviceId}`}
                                       aria-expanded={isExpanded}
                                       aria-label={t('common:cabinBreakdown.toggleRowAria', {
                                         flight: row.flightNumber,
                                       })}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        toggleOwnFlightExpand(row.rowKey);
+                                        toggleOwnFlightExpand(row.serviceId);
                                       }}
                                       className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                                     >
@@ -1558,16 +1564,11 @@ function SinglePairModalInner({
                                       const owner = row.ownerByWeekday[dayIdx] ?? null;
                                       if (owner) {
                                         return (
-                                          <button
+                                          <span
                                             key={dayKey}
-                                            type="button"
+                                            data-testid={`pair-own-cycle-pill-${row.serviceId}-${dayKey}`}
                                             title={`${t(`common:schedule.weekdays.${dayKey}`)}: ${owner.label}`}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              openTailSchedule(owner.tailKey);
-                                              onClose();
-                                            }}
-                                            className={`inline-flex h-5 min-w-[1.8rem] flex-col items-center justify-center rounded border px-1 text-[8px] font-semibold leading-none transition hover:brightness-110 ${
+                                            className={`inline-flex h-5 min-w-[1.8rem] flex-col items-center justify-center rounded border px-1 text-[8px] font-semibold leading-none ${
                                               owner.kind === 'planned'
                                                 ? 'border-dashed border-[#38BDF8] bg-[#0EA5E9]/20 text-[#BAE6FD]'
                                                 : 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#BFDBFE]'
@@ -1577,12 +1578,13 @@ function SinglePairModalInner({
                                             <span className="max-w-[2.6rem] truncate text-[7px] opacity-85">
                                               {owner.label.replace(/^AC_/, '')}
                                             </span>
-                                          </button>
+                                          </span>
                                         );
                                       }
                                       return (
                                         <span
                                           key={dayKey}
+                                          data-testid={`pair-own-cycle-pill-${row.serviceId}-${dayKey}`}
                                           title={`${t(`common:schedule.weekdays.${dayKey}`)}: ${t('common:flightLine.noPlaneShort')}`}
                                           className="inline-flex h-5 w-6 flex-col items-center justify-center rounded border border-dashed border-[#F59E0B]/70 bg-[#F59E0B]/10 text-[8px] font-semibold leading-none text-[#FDE68A]"
                                         >
