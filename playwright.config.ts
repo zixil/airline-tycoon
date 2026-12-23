@@ -1,8 +1,9 @@
 import { defineConfig } from '@playwright/test';
 
 const isCi = process.env.CI === 'true';
+const useSwiftShader = isCi || process.env.AIRLINE_TYCOON_SWIFTSHADER === '1';
 
-const launchArgs = isCi
+const launchArgs = useSwiftShader
   ? [
       '--ignore-gpu-blocklist',
       '--enable-webgl',

@@ -357,6 +357,8 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
   private readonly errors: string[] = [];
   private lastInterpolatedFlights: readonly InterpolatedFlightPosition[] = [];
   private lastRenderedPositionedCount = -1;
+  private lastRealtimePaintPerfMs = Number.NEGATIVE_INFINITY;
+  private isSoftwareRenderer = false;
   private projection: MapProjectionMode = 'mercator';
   private lastTelemetryEmitMs = -Infinity;
   private telemetryTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -379,6 +381,10 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
             : typeof fallbackRenderer === 'string'
               ? fallbackRenderer
               : null;
+        this.isSoftwareRenderer =
+          /swiftshader|llvmpipe|softpipe|software|basic render driver/i.test(
+            this.webglRenderer ?? '',
+          );
       }
     }
     if (this.suspended) {
@@ -1979,7 +1985,9 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
    * High-frequency imperative real-time flight cursor update (`ADR 0015 §2.3`):
    * Updates only `airline-active-aircraft` along great-circle trajectories without running
    * React reconciliation or recomputing static route buffers / screen-space airport labels,
-   * and performs zero WebGL work while `suspended` by an opaque full-screen workspace.
+   * skips redundant repaints when zero aircraft are airborne, adaptively throttles under slow /
+   * software WebGL rasterizers (`lastFrameMs > 50` or SwiftShader) to keep the main thread
+   * responsive, and performs zero WebGL work while `suspended` by an opaque full-screen workspace.
    */
   public setRealtimeFlights(flights: readonly MapFlightView[], simMinute: number): void {
     if (this.destroyed || !this.props) {
@@ -2002,6 +2010,16 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     if (this.suspended || !this.map || !this.overlay || !this.styleLoaded || !this.webgl2Supported) {
       if (this.suspended) {
         this.dirtyWhileSuspended = true;
+      }
+      return;
+    }
+
+    // Fast path: when there are zero candidate flights and the previous frame already cleared
+    // airborne markers to 0, skip all interpolation and WebGL work completely.
+    if (flights.length === 0 && this.lastRenderedPositionedCount === 0) {
+      if (prevActiveFlightCount !== 0) {
+        this.lastInterpolatedFlights = [];
+        this.scheduleTelemetryEmit(false);
       }
       return;
     }
@@ -2030,6 +2048,37 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
       }
     }
     this.lastInterpolatedFlights = interpolated;
+
+    if (interpolated.length === 0 && this.lastRenderedPositionedCount === 0) {
+      if (prevActiveFlightCount !== 0) {
+        this.scheduleTelemetryEmit(false);
+      }
+      return;
+    }
+
+    // Adaptive slow-GPU / SwiftShader guard (`RT-4d`): never queue back-to-back software WebGL
+    // frames that starve Chromium's main thread for user input, Playwright clicks, or SSE ticks.
+    // Still allow immediate visibility transitions (`0 -> >0` or `>0 -> 0`).
+    const nowPerfMs = performance.now();
+    const isSlowGpu = this.isSoftwareRenderer || this.lastFrameMs > 50;
+    const isVisibilityTransition =
+      (interpolated.length > 0 && this.lastRenderedPositionedCount <= 0) ||
+      (interpolated.length === 0 && this.lastRenderedPositionedCount > 0);
+    if (isSlowGpu && !isVisibilityTransition) {
+      if (this.pendingRepaint && nowPerfMs - this.lastRealtimePaintPerfMs < 4_000) {
+        if (prevActiveFlightCount !== interpolated.length) {
+          this.scheduleTelemetryEmit(false);
+        }
+        return;
+      }
+      const minIntervalMs = Math.min(1_000, Math.max(250, Math.round(this.lastFrameMs * 1.25)));
+      if (nowPerfMs - this.lastRealtimePaintPerfMs < minIntervalMs) {
+        if (prevActiveFlightCount !== interpolated.length) {
+          this.scheduleTelemetryEmit(false);
+        }
+        return;
+      }
+    }
 
     const mapRef = this.map;
     const positionedFlights: PositionedFlightDatum[] = [];
@@ -2099,6 +2148,7 @@ export class MapLibreDeckAdapter implements MapRendererAdapter {
     }
 
     this.lastRenderedPositionedCount = positionedFlights.length;
+    this.lastRealtimePaintPerfMs = nowPerfMs;
     this.isMapIdle = false;
     this.pendingRepaint = true;
     this.overlay.setProps({ layers });

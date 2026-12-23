@@ -110,6 +110,10 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
   const proxyServer = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (reqUrl.pathname.startsWith('/api/')) {
+      req.socket.setNoDelay(true);
+      res.socket?.setNoDelay(true);
+      const isSseRoute = reqUrl.pathname.endsWith('/stream');
+      let upstreamRes: http.IncomingMessage | null = null;
       const proxyReq = http.request(
         {
           hostname: '127.0.0.1',
@@ -118,14 +122,43 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
           method: req.method,
           headers: {
             ...req.headers,
+            ...(isSseRoute ? { 'accept-encoding': 'identity' } : {}),
             host: `127.0.0.1:${String(apiPort)}`,
           },
         },
         (proxyRes) => {
-          res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
-          proxyRes.pipe(res);
+          upstreamRes = proxyRes;
+          const contentType = proxyRes.headers['content-type'] ?? '';
+          const isEventStream = isSseRoute || contentType.includes('text/event-stream');
+          if (isEventStream) {
+            res.writeHead(proxyRes.statusCode ?? 200, {
+              ...proxyRes.headers,
+              'cache-control': 'no-cache, no-transform',
+              'x-accel-buffering': 'no',
+            });
+            res.flushHeaders();
+            proxyRes.on('data', (chunk: Buffer) => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.write(chunk);
+              }
+            });
+            proxyRes.on('end', () => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.end();
+              }
+            });
+            proxyRes.on('error', () => {
+              if (!res.writableEnded && !res.destroyed) {
+                res.end();
+              }
+            });
+          } else {
+            res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+            proxyRes.pipe(res);
+          }
         },
       );
+      proxyReq.setNoDelay(true);
       proxyReq.on('error', (err) => {
         if (!res.headersSent) {
           res.writeHead(502, { 'Content-Type': 'application/json' });
@@ -135,6 +168,9 @@ async function startFullStackHarness(): Promise<FullStackHarness> {
         }
       });
       res.on('close', () => {
+        if (upstreamRes && !upstreamRes.destroyed) {
+          upstreamRes.destroy();
+        }
         if (!proxyReq.destroyed) {
           proxyReq.destroy();
         }
@@ -3638,9 +3674,9 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
           return Number(clockEl?.getAttribute('data-sim-minute') ?? '0') >= 1_360;
         },
         undefined,
-        { timeout: 25_000 },
+        { timeout: 30_000 },
       );
-      await page.keyboard.press('Space');
+      await page.getByTestId('hud-clock-toggle-btn').click();
       await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
 
       // Verify Finance Rolling 7d panel & live settled ticket revenue
@@ -3684,21 +3720,23 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
       await page.setViewportSize({ width: 1440, height: 900 });
 
-      // 4. Stage PendingTailTransition on airborne tail, verify HUD `Transitions (1)` + Cancel, bilingual zh-CN, and auto-execution on landing
+      // 4. Stage PendingTailTransition on airborne tail, verify HUD `Transitions (1)` + Cancel, bilingual zh-CN, and auto-execution on landing.
+      //    On FleetScreen the map is covered (`suspended = true`, 0 WebGL frames), and `WST <-> EST` is a ~5h 20m leg:
+      //    step at `4×` (~5.3s airborne window per leg) so catching `In Flight` and pausing mid-air is deterministic
+      //    even under 4-vCPU CI SwiftShader runners (with a `1×` ~21s airborne fallback if landing coincided with pause).
       await page.getByTestId('nav-fleet').click();
       const tailOpLocator = page.getByTestId(`tail-op-state-${tailId}`);
       await expect(tailOpLocator).toBeVisible();
       if (!((await tailOpLocator.textContent()) ?? '').includes('In Flight')) {
-        await page.getByTestId('hud-speed-btn-16').click();
-        await expect(tailOpLocator).toContainText('In Flight', { timeout: 25_000 });
-        await page.keyboard.press('Space');
+        await page.getByTestId('hud-speed-btn-4').click();
+        await expect(tailOpLocator).toContainText('In Flight', { timeout: 35_000 });
+        await page.getByTestId('hud-clock-toggle-btn').click();
         await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
       }
-      // Guarantee tail is paused mid-air (if landing boundary coincided with pause tick, catch next leg at 4x)
       if (!((await tailOpLocator.textContent()) ?? '').includes('In Flight')) {
-        await page.getByTestId('hud-speed-btn-4').click();
-        await expect(tailOpLocator).toContainText('In Flight', { timeout: 25_000 });
-        await page.keyboard.press('Space');
+        await page.getByTestId('hud-speed-btn-1').click();
+        await expect(tailOpLocator).toContainText('In Flight', { timeout: 45_000 });
+        await page.getByTestId('hud-clock-toggle-btn').click();
         await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
       }
       await expect(tailOpLocator).toContainText('In Flight');
@@ -3732,7 +3770,8 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         timeout: 30_000,
       });
 
-      // 5. Strict zero-idle-frame guarantees (`Δ = 0` over 600 ms) when covered while unpaused AND when paused on map
+      // 5. Strict zero-idle-frame guarantees (`Δ = 0` over 600 ms) when covered while unpaused AND when paused on map.
+      //    Drain any single in-flight SwiftShader frame triggered before cover/pause before starting the 600 ms window.
       await backToMap(page);
       await page.getByTestId('hud-speed-btn-16').click();
       await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false');
@@ -3746,10 +3785,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         undefined,
         { timeout: 15_000 },
       );
-      await frameHelpers.waitForBrowserDoubleRaf();
-      const coveredFramesStart = await page.evaluate(
-        () => window.__AIRLINE_TYCOON_MAP_DEBUG__?.getTelemetry()?.frameCount ?? 0,
-      );
+      const coveredFramesStart = await frameHelpers.waitIdleFrames();
       await page.waitForTimeout(600);
       await frameHelpers.waitForBrowserDoubleRaf();
       const coveredFramesEnd = await page.evaluate(

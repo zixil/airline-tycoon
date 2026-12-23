@@ -102,10 +102,13 @@ export function registerWorldRoutes(app: FastifyInstance, worldService: WorldSer
 
     reply.hijack();
     const rawRes = reply.raw;
+    request.raw.socket.setNoDelay(true);
+    rawRes.socket?.setNoDelay(true);
     rawRes.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
+      'Content-Encoding': 'identity',
       'X-Accel-Buffering': 'no',
     });
     rawRes.flushHeaders();

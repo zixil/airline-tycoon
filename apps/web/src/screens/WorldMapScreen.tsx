@@ -413,6 +413,10 @@ export function WorldMapScreen({
   const realtimeWorldId = isRealtime && world ? world.worldId : null;
   const realtimeMapFlightsRef = useRef<readonly MapFlightView[]>(EMPTY_FLIGHTS);
   const realtimeDisplayMinuteRef = useRef<number>(world?.simMinute ?? 0);
+  const worldSimMinuteRef = useRef<number>(world?.simMinute ?? 0);
+  useEffect(() => {
+    worldSimMinuteRef.current = world?.simMinute ?? 0;
+  }, [world?.simMinute]);
 
   const rebuildRealtimeFlights = useCallback(() => {
     if (!realtimeWorldId) {
@@ -444,7 +448,7 @@ export function WorldMapScreen({
       const rt = useRealtimeStore.getState();
       const isPausedNow = rt.worldId === realtimeWorldId ? rt.paused : true;
       const simNow =
-        rt.worldId === realtimeWorldId ? rt.anchorSimMinute : (world?.simMinute ?? 0);
+        rt.worldId === realtimeWorldId ? rt.anchorSimMinute : worldSimMinuteRef.current;
       if (isPausedNow || suspended) {
         realtimeDisplayMinuteRef.current = simNow;
         cameraControllerRef.current?.setRealtimeFlights?.(
@@ -480,12 +484,7 @@ export function WorldMapScreen({
     return () => {
       unsubscribe();
     };
-  }, [
-    realtimeWorldId,
-    rebuildRealtimeFlights,
-    suspended,
-    world?.simMinute,
-  ]);
+  }, [realtimeWorldId, rebuildRealtimeFlights, suspended]);
 
   // Run 60 FPS `requestAnimationFrame` ONLY while `isRealtime && !realtimePaused && !suspended`.
   useEffect(() => {
@@ -493,7 +492,7 @@ export function WorldMapScreen({
       if (realtimeWorldId) {
         const rt = useRealtimeStore.getState();
         const stationaryMin =
-          rt.worldId === realtimeWorldId ? rt.anchorSimMinute : (world?.simMinute ?? 0);
+          rt.worldId === realtimeWorldId ? rt.anchorSimMinute : worldSimMinuteRef.current;
         realtimeDisplayMinuteRef.current = stationaryMin;
         rebuildRealtimeFlights();
         cameraControllerRef.current?.setRealtimeFlights?.(
@@ -540,7 +539,7 @@ export function WorldMapScreen({
         rafId = null;
       }
     };
-  }, [realtimePaused, realtimeWorldId, rebuildRealtimeFlights, suspended, world?.simMinute]);
+  }, [realtimePaused, realtimeWorldId, rebuildRealtimeFlights, suspended]);
 
   const homeBaseAirport = world ? (rawAirportById.get(world.player.homeAirportId) ?? null) : null;
   const homeBaseIata = homeBaseAirport?.iataCode ?? world?.player.homeAirportId ?? 'UTC';

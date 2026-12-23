@@ -632,4 +632,74 @@ describe('MapLibreDeckAdapter suspended lifecycle', () => {
 
     adapter.destroy();
   });
+
+  it('RT-4d: skips WebGL repaints when zero aircraft are airborne and throttles slow-GPU updates', async () => {
+    const { MapLibreDeckAdapter } = await import('./maplibreDeckAdapter.js');
+    const container = document.createElement('div');
+    setContainerSize(container, 1280, 720);
+    document.body.appendChild(container);
+    const adapter = new MapLibreDeckAdapter();
+    adapter.mount(container, createBaseProps());
+
+    const { map, overlay } = requireMockInstances();
+    map.emit('load');
+
+    // Initial sync complete; reset setProps counter
+    overlay.setProps.mockClear();
+
+    // 1. Zero airborne flights -> 0 WebGL repaints
+    adapter.setRealtimeFlights([], 100);
+    adapter.setRealtimeFlights([], 101);
+    expect(overlay.setProps).toHaveBeenCalledTimes(0);
+
+    const sampleFlight = {
+      id: 'LEG_1',
+      serviceId: 'SVC_1',
+      origin: { lon: -118.4, lat: 33.9 },
+      destination: { lon: -122.4, lat: 37.6 },
+      departureMinute: 60,
+      arrivalMinute: 300,
+      isPlayerOwned: true,
+      colorRgba: [201, 166, 107, 255] as const,
+    };
+
+    // 2. Visibility transition (0 -> 1 airborne) paints immediately
+    const nowSpy = vi.spyOn(performance, 'now');
+    nowSpy.mockReturnValue(1_000);
+    adapter.setRealtimeFlights([sampleFlight], 120);
+    expect(overlay.setProps).toHaveBeenCalledTimes(1);
+    const firstCallLayers = (overlay.setProps.mock.calls[0]?.[0] as { layers: unknown[] }).layers;
+    expect(firstCallLayers.some((l) => (l as { id?: string }).id === 'airline-active-aircraft')).toBe(
+      true,
+    );
+
+    // Simulate slow software GPU frame (>50ms) and still-pending repaint
+    map.emit('render');
+    nowSpy.mockReturnValue(1_600); // 600ms slow frame
+    map.emit('render');
+
+    // Calling setRealtimeFlights while repaint is pending / within adaptive slow-GPU interval is skipped
+    nowSpy.mockReturnValue(1_620);
+    adapter.setRealtimeFlights([sampleFlight], 121);
+    expect(overlay.setProps).toHaveBeenCalledTimes(1);
+
+    // Once map becomes idle and adaptive interval elapses, next paint proceeds
+    map.emit('idle');
+    nowSpy.mockReturnValue(2_700);
+    adapter.setRealtimeFlights([sampleFlight], 130);
+    expect(overlay.setProps).toHaveBeenCalledTimes(2);
+
+    // 3. Visibility transition (1 -> 0 airborne) clears immediately even within slow-GPU interval
+    nowSpy.mockReturnValue(2_710);
+    adapter.setRealtimeFlights([], 310);
+    expect(overlay.setProps).toHaveBeenCalledTimes(3);
+
+    // Subsequent empty ticks do 0 WebGL work
+    nowSpy.mockReturnValue(3_800);
+    adapter.setRealtimeFlights([], 315);
+    expect(overlay.setProps).toHaveBeenCalledTimes(3);
+
+    nowSpy.mockRestore();
+    adapter.destroy();
+  });
 });
