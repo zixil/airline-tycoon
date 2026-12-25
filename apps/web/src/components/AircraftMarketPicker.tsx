@@ -1,4 +1,9 @@
-import { type AircraftTypeFixture, type PublicAirportView } from '@airline-tycoon/shared';
+import {
+  evaluateMarginalAircraftCommonalityImpact,
+  type AircraftTypeFixture,
+  type MarginalCommonalityImpact,
+  type PublicAirportView,
+} from '@airline-tycoon/shared';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -18,6 +23,7 @@ import {
   type AircraftMarketEraFilter,
 } from '../screens/aircraftPhysicsUi.js';
 import { AviationGlyphSvg, AviationStatusIcon } from './AviationStatusIcon.js';
+import { AircraftLineageBadges, MarginalCommonalityBadge } from './CarrierPositioningBadges.js';
 import { StatusBadge } from './UiPrimitives.js';
 
 export interface AircraftMarketPickerProps {
@@ -31,6 +37,9 @@ export interface AircraftMarketPickerProps {
   readonly availableCashCents?: string | bigint | null;
   /** Optional delivery base airport; when provided in `buy` mode, blocks uncertified High-Plateau / short-runway purchases ahead of cash checks. */
   readonly deliveryBaseAirport?: PublicAirportView | null | undefined;
+  /** When `carrierPositioningMode === 'v1'`, displays `(maintenanceFamily, cockpitGroup)` and marginal `(ΔMaint%, ΔCrew%)` badges. */
+  readonly showCommonality?: boolean | undefined;
+  readonly activeFleetTypes?: readonly AircraftTypeFixture[] | undefined;
   readonly onAction: (aircraftType: AircraftTypeFixture) => void;
   readonly onInspect?: (aircraftType: AircraftTypeFixture) => void;
   readonly maxHeightClassName?: string;
@@ -60,6 +69,8 @@ interface AircraftRowStaticLabels {
 interface AircraftCatalogRowProps {
   readonly acType: AircraftTypeFixture;
   readonly hasExtended: boolean;
+  readonly showCommonality: boolean;
+  readonly marginalImpact: MarginalCommonalityImpact | null;
   readonly locale: SupportedLocale;
   readonly actionMode: 'buy' | 'select';
   readonly isSelected: boolean;
@@ -75,6 +86,8 @@ interface AircraftCatalogRowProps {
 const AircraftCatalogRow = memo(function AircraftCatalogRow({
   acType,
   hasExtended,
+  showCommonality,
+  marginalImpact,
   locale,
   actionMode,
   isSelected,
@@ -230,6 +243,26 @@ const AircraftCatalogRow = memo(function AircraftCatalogRow({
         {formatDecimalCentsString(acType.purchasePriceCents, locale)}
       </td>
 
+      {showCommonality && (
+        <td className="py-1.5 pr-3 whitespace-nowrap">
+          <div className="flex flex-col items-start gap-0.5">
+            <AircraftLineageBadges
+              aircraftType={acType}
+              compact
+              testId={`aircraft-lineage-badges-${acType.id}`}
+            />
+            {marginalImpact && (
+              <MarginalCommonalityBadge
+                impact={marginalImpact}
+                compact
+                showDilution
+                testId={`aircraft-commonality-delta-${acType.id}`}
+              />
+            )}
+          </div>
+        </td>
+      )}
+
       <td className="py-2 whitespace-nowrap">
         {actionMode === 'buy' ? (
           baseBlocked || insufficientCash ? (
@@ -351,6 +384,8 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
   actionPending = false,
   availableCashCents,
   deliveryBaseAirport,
+  showCommonality = false,
+  activeFleetTypes,
   onAction,
   onInspect,
   maxHeightClassName = 'max-h-[540px]',
@@ -475,7 +510,17 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
   const bottomSpacerHeight = isVirtualized
     ? Math.max(0, (filteredAircraft.length - endIndex) * ROW_HEIGHT_PX)
     : 0;
-  const tableColCount = hasExtended ? 10 : 9;
+  const tableColCount = (hasExtended ? 10 : 9) + (showCommonality ? 1 : 0);
+
+  const marginalImpactById = useMemo(() => {
+    if (!showCommonality) return null;
+    const activeList = activeFleetTypes ?? [];
+    const map = new Map<string, MarginalCommonalityImpact>();
+    for (const acType of aircraftTypes) {
+      map.set(acType.id, evaluateMarginalAircraftCommonalityImpact(activeList, acType));
+    }
+    return map;
+  }, [activeFleetTypes, aircraftTypes, showCommonality]);
 
   return (
     <div className="space-y-3" data-testid="aircraft-market-picker">
@@ -622,6 +667,9 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
                 <th className="py-2 pr-3">{t('fleet.colTurnaround')}</th>
                 <th className="py-2 pr-3">{t('fleet.colHourlyCost')}</th>
                 <th className="py-2 pr-3">{t('fleet.colPrice')}</th>
+                {showCommonality && (
+                  <th className="py-2 pr-3">{t('commonality.colMarketDelta')}</th>
+                )}
                 <th className="py-2">{t('fleet.colAction')}</th>
               </tr>
             </thead>
@@ -640,6 +688,8 @@ export const AircraftMarketPicker = memo(function AircraftMarketPicker({
                   key={acType.id}
                   acType={acType}
                   hasExtended={hasExtended}
+                  showCommonality={showCommonality}
+                  marginalImpact={marginalImpactById?.get(acType.id) ?? null}
                   locale={locale}
                   actionMode={actionMode}
                   isSelected={selectedTypeId === acType.id}

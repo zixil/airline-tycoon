@@ -5,9 +5,12 @@ import {
   asCommandId,
   asRevisionId,
   computeConfiguredCabinStats,
+  computeFleetCommonalityMetrics,
+  evaluateMarginalAircraftCommonalityImpact,
   asRotationId,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type AircraftCabinConfig,
   type AircraftTypeFixture,
@@ -41,6 +44,10 @@ import { isAirportOperationalForBase } from '../components/airportSearch.js';
 import { AirfieldElevationIcon } from '../components/AirfieldElevationIcon.js';
 import { AviationGlyphSvg, AviationStatusIcon } from '../components/AviationStatusIcon.js';
 import {
+  AircraftLineageBadges,
+  MarginalCommonalityBadge,
+} from '../components/CarrierPositioningBadges.js';
+import {
   CabinConfiguratorModal,
   type CabinScheduledLegCheckInput,
 } from '../components/CabinConfiguratorModal.js';
@@ -58,6 +65,10 @@ import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import { checkBaseAirportAircraftCompatibility } from './aircraftPhysicsUi.js';
+import {
+  formatCommonalityMultiplierDisplay,
+  formatMultiplierFromBps,
+} from './carrierPositioningUi.js';
 import {
   compilePendingAircraftBatchAmendment,
   computeEligibleBaseIdsForPlan,
@@ -112,6 +123,7 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
   const recordRecentAirport = useAppStore((s) => s.recordRecentAirport);
   const startMapPick = useAppStore((s) => s.startMapPick);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
   const liveCashCents = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId && s.playerHud ? s.playerHud.cashCents : null,
   );
@@ -247,6 +259,21 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
     () => fleetQuery.data?.aircraftTypes ?? [],
     [fleetQuery.data?.aircraftTypes],
   );
+  const activeDeliveredFleetTypes = useMemo<readonly AircraftTypeFixture[]>(() => {
+    const byId = new Map<string, AircraftTypeFixture>();
+    for (const at of aircraftTypes) {
+      byId.set(at.id, at);
+    }
+    const list: AircraftTypeFixture[] = [];
+    for (const ac of fleetQuery.data?.fleet ?? []) {
+      if (ac.lifecycle === 'sold') continue;
+      const found = byId.get(ac.typeId);
+      if (found) {
+        list.push(found);
+      }
+    }
+    return list;
+  }, [aircraftTypes, fleetQuery.data?.fleet]);
   const airports = useMemo(() => airportsQuery.data?.airports ?? [], [airportsQuery.data?.airports]);
 
   const inspectedAircraft = useMemo(() => {
@@ -256,6 +283,14 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
     }
     return aircraftTypes[0] ?? null;
   }, [aircraftTypes, inspectedTypeId]);
+
+  const inspectedCommonalityImpact = useMemo(
+    () =>
+      isV1Positioning && inspectedAircraft
+        ? evaluateMarginalAircraftCommonalityImpact(activeDeliveredFleetTypes, inspectedAircraft)
+        : null,
+    [activeDeliveredFleetTypes, inspectedAircraft, isV1Positioning],
+  );
 
   const deliveryBaseAirport = useMemo(
     () => airports.find((ap) => ap.id === effectiveDeliveryBaseId) ?? null,
@@ -664,6 +699,51 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
                     </div>
                   </div>
                 </div>
+
+                {isV1Positioning && inspectedCommonalityImpact && (
+                  <div
+                    data-testid="inspector-commonality-panel"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2.5"
+                  >
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                        {t('common:commonality.inspectorTitle')}
+                      </div>
+                      <AircraftLineageBadges
+                        aircraftType={inspectedAircraft}
+                        testId="inspector-lineage-badges"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <MarginalCommonalityBadge
+                        impact={inspectedCommonalityImpact}
+                        testId="inspector-commonality-impact"
+                      />
+                      <div className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                        <div>
+                          {t('common:commonality.inspectorMaintTransition', {
+                            before: formatMultiplierFromBps(
+                              inspectedCommonalityImpact.before.maintCommonalityMultiplierBps,
+                            ),
+                            after: formatMultiplierFromBps(
+                              inspectedCommonalityImpact.after.maintCommonalityMultiplierBps,
+                            ),
+                          })}
+                        </div>
+                        <div>
+                          {t('common:commonality.inspectorCrewTransition', {
+                            before: formatMultiplierFromBps(
+                              inspectedCommonalityImpact.before.crewCommonalityMultiplierBps,
+                            ),
+                            after: formatMultiplierFromBps(
+                              inspectedCommonalityImpact.after.crewCommonalityMultiplierBps,
+                            ),
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -751,6 +831,8 @@ function AircraftMarketWorkspace({ world, locale }: AircraftMarketWorkspaceProps
             actionPending={submitMutation.isPending}
             availableCashCents={availableCashCents}
             deliveryBaseAirport={deliveryBaseAirport}
+            showCommonality={isV1Positioning}
+            activeFleetTypes={activeDeliveredFleetTypes}
             onAction={handleBuyAircraft}
             onInspect={handleInspectAircraft}
           />
@@ -779,6 +861,7 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
   const timeFormat = useAppStore((s) => s.timeFormat);
   const tzMode = useAppStore((s) => s.timetableTimezoneMode);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
   const liveTailStateById = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
   );
@@ -1546,6 +1629,36 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
     return ownedFleet.filter((ac) => ac.maintenanceBaseId === effectiveBaseFilter);
   }, [effectiveBaseFilter, ownedFleet]);
 
+  const fleetCommonality = useMemo(() => {
+    if (!isV1Positioning) return null;
+    if (fleetQuery.data?.fleet) {
+      const activeList = fleetQuery.data.fleet
+        .filter((ac) => ac.lifecycle !== 'sold')
+        .map((ac) => aircraftTypeById.get(ac.typeId) ?? { id: ac.typeId });
+      return computeFleetCommonalityMetrics(activeList);
+    }
+    return world.player.fleetCommonality ?? computeFleetCommonalityMetrics([]);
+  }, [aircraftTypeById, fleetQuery.data?.fleet, isV1Positioning, world.player.fleetCommonality]);
+
+  const maintMultiplierDisplay = useMemo(
+    () =>
+      fleetCommonality
+        ? formatCommonalityMultiplierDisplay(
+            fleetCommonality.maintCommonalityMultiplierBps,
+            tCommon,
+          )
+        : null,
+    [fleetCommonality, tCommon],
+  );
+
+  const crewMultiplierDisplay = useMemo(
+    () =>
+      fleetCommonality
+        ? formatCommonalityMultiplierDisplay(fleetCommonality.crewCommonalityMultiplierBps, tCommon)
+        : null,
+    [fleetCommonality, tCommon],
+  );
+
   const filteredPlannedFleet = useMemo(() => {
     if (effectiveBaseFilter === 'ALL') return plannedFleet;
     return plannedFleet.filter((ac) => ac.plannedBaseId === effectiveBaseFilter);
@@ -1569,6 +1682,107 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
         >
           {notice}
         </div>
+      )}
+
+      {/* Planned Purchases (Accepted Queued Plans) */}
+      {isV1Positioning && fleetCommonality && maintMultiplierDisplay && crewMultiplierDisplay && (
+        <PanelCard
+          title={tCommon('commonality.fleetSummaryTitle')}
+          testId="fleet-commonality-summary"
+          actions={
+            <StatusBadge
+              tone={
+                fleetCommonality.activeAircraftCount === 0
+                  ? 'neutral'
+                  : fleetCommonality.maintCommonalityMultiplierBps <= 10_000 &&
+                      fleetCommonality.crewCommonalityMultiplierBps <= 10_200
+                    ? 'success'
+                    : 'warning'
+              }
+              label={tCommon('commonality.activeFleetBadge', {
+                count: fleetCommonality.activeAircraftCount,
+              })}
+            />
+          }
+        >
+          <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-5">
+            <div
+              data-testid="fleet-commonality-families"
+              className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {tCommon('commonality.activeFamiliesMetric')}
+              </div>
+              <div className="mt-0.5 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+                {String(fleetCommonality.activeMaintenanceFamilyCount)}
+              </div>
+            </div>
+            <div
+              data-testid="fleet-commonality-models"
+              className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {tCommon('commonality.activeModelsMetric')}
+              </div>
+              <div className="mt-0.5 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+                {String(fleetCommonality.activeModelCount)}
+              </div>
+            </div>
+            <div
+              data-testid="fleet-commonality-cockpits"
+              className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {tCommon('commonality.activeCockpitsMetric')}
+              </div>
+              <div className="mt-0.5 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+                {String(fleetCommonality.activeCockpitGroupCount)}
+              </div>
+            </div>
+            <div
+              data-testid="fleet-maint-multiplier"
+              className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {tCommon('commonality.maintMultiplierMetric')}
+              </div>
+              <div
+                className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
+                  maintMultiplierDisplay.tone === 'success'
+                    ? 'text-[var(--status-positive)]'
+                    : maintMultiplierDisplay.tone === 'danger'
+                      ? 'text-[var(--status-negative)]'
+                      : maintMultiplierDisplay.tone === 'warning'
+                        ? 'text-[#FDE68A]'
+                        : 'text-[var(--text-primary)]'
+                }`}
+              >
+                {maintMultiplierDisplay.fullText}
+              </div>
+            </div>
+            <div
+              data-testid="fleet-crew-multiplier"
+              className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3 py-2 col-span-2 sm:col-span-1"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {tCommon('commonality.crewMultiplierMetric')}
+              </div>
+              <div
+                className={`mt-0.5 font-mono text-sm font-bold tabular-nums ${
+                  crewMultiplierDisplay.tone === 'success'
+                    ? 'text-[var(--status-positive)]'
+                    : crewMultiplierDisplay.tone === 'danger'
+                      ? 'text-[var(--status-negative)]'
+                      : crewMultiplierDisplay.tone === 'warning'
+                        ? 'text-[#FDE68A]'
+                        : 'text-[var(--text-primary)]'
+                }`}
+              >
+                {crewMultiplierDisplay.fullText}
+              </div>
+            </div>
+          </div>
+        </PanelCard>
       )}
 
       {/* Planned Purchases (Accepted Queued Plans) */}
@@ -2216,6 +2430,15 @@ function OwnedFleetWorkspace({ world, locale, onOpenQueuedPlans }: OwnedFleetWor
                         <div className="font-mono text-[11px] text-[var(--text-secondary)]">
                           {acType?.modelCode ?? ac.typeId}
                         </div>
+                        {isV1Positioning && (
+                          <div className="mt-1">
+                            <AircraftLineageBadges
+                              aircraftType={acType ?? { id: ac.typeId }}
+                              compact
+                              testId={`owned-lineage-badges-${ac.id}`}
+                            />
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {realType && resolvedCabin && cabinStats ? (

@@ -430,6 +430,20 @@ export function translateApiError(
   }
 
   const reason = typeof details.reason === 'string' ? details.reason : undefined;
+  if (
+    reason === 'AIRLINE_POLICY_COOLDOWN_ACTIVE' ||
+    reason === 'SET_AIRLINE_POLICY_COOLDOWN'
+  ) {
+    const rawRem = pickParamString(details, params, ['cooldownRemainingMinutes']);
+    const remMinutes =
+      rawRem !== undefined && /^-?[0-9]+$/.test(rawRem)
+        ? Math.max(1, Number(rawRem))
+        : 10_080;
+    const totalHours = Math.max(1, Math.ceil(remMinutes / 60));
+    merged.remainingDays = Math.floor(totalHours / 24);
+    merged.remainingHours = totalHours % 24;
+    return t('errors:SET_AIRLINE_POLICY_COOLDOWN', { ...merged, defaultValue: error.message });
+  }
   if (reason === 'ROTATION_RING_OVERLAP') {
     if (!merged.aircraftId) merged.aircraftId = '—';
     return t('errors:ROTATION_RING_OVERLAP', { ...merged, defaultValue: error.message });

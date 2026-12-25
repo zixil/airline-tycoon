@@ -88,6 +88,24 @@ export function FlightCabinBreakdownPanel({
   const safeOwnFin = isOwn ? ownFinancials : null;
   const totalBoardedBig = traffic ? parseDecimalBigInt(traffic.boardedPassengers) : null;
   const totalRevenueBig = safeOwnFin ? parseDecimalBigInt(safeOwnFin.legRevenueCents) : null;
+  const ancillaryRevenueBig =
+    safeOwnFin?.ancillaryRevenueCents !== undefined
+      ? parseDecimalBigInt(safeOwnFin.ancillaryRevenueCents)
+      : 0n;
+  const ticketRevenueBig =
+    safeOwnFin === null
+      ? null
+      : safeOwnFin.ticketRevenueCents !== undefined
+        ? parseDecimalBigInt(safeOwnFin.ticketRevenueCents)
+        : totalRevenueBig !== null
+          ? totalRevenueBig >= ancillaryRevenueBig
+            ? totalRevenueBig - ancillaryRevenueBig
+            : totalRevenueBig
+          : null;
+  const showAncillaryReconciliation =
+    isOwn &&
+    safeOwnFin !== null &&
+    (ancillaryRevenueBig > 0n || safeOwnFin.ancillaryRevenueCents !== undefined);
   const totalCostBig = safeOwnFin ? parseDecimalBigInt(safeOwnFin.legOperatingCostCents) : null;
   const totalProfitBig = safeOwnFin ? parseDecimalBigInt(safeOwnFin.legContributionCents) : null;
   const totalMarginBps = safeOwnFin
@@ -179,7 +197,9 @@ export function FlightCabinBreakdownPanel({
                   ? hasRevenueCabinMap
                     ? (safeOwnFin.ownRevenueCentsByCabin?.[cabin] ?? '0')
                     : cabin === 'economy'
-                      ? safeOwnFin.legRevenueCents
+                      ? ticketRevenueBig !== null
+                        ? ticketRevenueBig.toString(10)
+                        : safeOwnFin.legRevenueCents
                       : '0'
                   : null;
               const cabinRevBig = cabinRevStr !== null ? parseDecimalBigInt(cabinRevStr) : null;
@@ -243,6 +263,33 @@ export function FlightCabinBreakdownPanel({
                 </tr>
               );
             })}
+
+            {showAncillaryReconciliation && (
+              <tr
+                data-testid={`cabin-breakdown-row-${serviceId}-ancillary`}
+                className="border-t border-dashed border-[var(--border-subtle)]/60 text-[var(--text-secondary)]"
+              >
+                <td colSpan={5} className="py-1.5 pr-2 font-sans text-[10px]">
+                  {t('cabinBreakdown.ancillaryRowLabel')}
+                </td>
+                <td
+                  data-testid={`cabin-breakdown-rev-${serviceId}-ancillary`}
+                  className="py-1.5 pl-2 text-right text-[var(--accent)]"
+                >
+                  <span>{formatDecimalCentsString(ancillaryRevenueBig, locale)}</span>
+                  {totalRevenueBig !== null && totalRevenueBig > 0n && (
+                    <span className="ml-1 text-[10px] text-[var(--text-muted)]">
+                      (
+                      {formatBpsPercent(
+                        Number((ancillaryRevenueBig * 10_000n + totalRevenueBig / 2n) / totalRevenueBig),
+                        locale,
+                      )}
+                      )
+                    </span>
+                  )}
+                </td>
+              </tr>
+            )}
 
             {/* Bold Total Row */}
             <tr
@@ -313,7 +360,30 @@ export function FlightCabinBreakdownPanel({
       >
         {isOwn && safeOwnFin && totalCostBig !== null && totalProfitBig !== null ? (
           <>
-            <span className="text-[var(--text-secondary)]">
+            {ticketRevenueBig !== null && (
+              <span
+                data-testid={`cabin-breakdown-pnl-ticket-${serviceId}`}
+                className="text-[var(--text-secondary)]"
+              >
+                {t('cabinBreakdown.pnlTicketRevenue')}:{' '}
+                <strong className="text-[var(--text-primary)]">
+                  {formatDecimalCentsString(ticketRevenueBig, locale)}
+                </strong>
+              </span>
+            )}
+            <span
+              data-testid={`cabin-breakdown-pnl-ancillary-${serviceId}`}
+              className="text-[var(--text-secondary)]"
+            >
+              {t('cabinBreakdown.pnlAncillaryRevenue')}:{' '}
+              <strong className="text-[var(--accent)]">
+                {formatDecimalCentsString(ancillaryRevenueBig, locale)}
+              </strong>
+            </span>
+            <span
+              data-testid={`cabin-breakdown-pnl-total-rev-${serviceId}`}
+              className="text-[var(--text-secondary)]"
+            >
               {t('cabinBreakdown.pnlRevenue')}:{' '}
               <strong className="text-[var(--text-primary)]">
                 {formatDecimalCentsString(safeOwnFin.legRevenueCents, locale)}

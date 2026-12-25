@@ -23,5 +23,6 @@
   "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "Aircraft {{aircraftId}} has active scheduled rotations. Unassign its schedule before rebasing.",
   "HIGH_PLATEAU_UNCERTIFIED": "{{aircraftModel}} is not High-Plateau certified for {{airportCode}} ({{elevationMeters}} m ≥ 2,438 m).",
   "CABIN_REFIT_BREAKS_SCHEDULED_LEG": "Cabin configuration makes scheduled leg {{originCode}} → {{destinationCode}} impossible to dispatch on {{aircraftId}}.",
+  "SET_AIRLINE_POLICY_COOLDOWN": "Company policy is on a 7-day cooldown ({{remainingDays}}d {{remainingHours}}h remaining).",
   "INTERNAL_ERROR": "An unexpected server error occurred."
 }

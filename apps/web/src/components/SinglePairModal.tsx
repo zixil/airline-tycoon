@@ -4,6 +4,7 @@ import {
   asUtcOffsetMinutes,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveCarrierPositioningMode,
   resolveEffectiveCabinClass4Capacities,
   resolveEffectiveLegSeatCapacity,
   resolveWorldClockMode,
@@ -60,10 +61,12 @@ import {
   resolveEffectiveOwnFlightLinesFromPlans,
   resolveEffectiveOwnServicesFromPlans,
 } from '../screens/pendingPlanCompiler.js';
+import { buildPublicAirlinePositioningMap } from '../screens/carrierPositioningUi.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { useRealtimeStore } from '../state/useRealtimeStore.js';
 import { resolveSearchAirportName } from './airportSearch.js';
 import { AirfieldElevationIcon } from './AirfieldElevationIcon.js';
+import { PublicCarrierPositioningPills } from './CarrierPositioningBadges.js';
 import { FlightCabinBreakdownPanel } from './FlightCabinBreakdownPanel.js';
 import { GameDialog } from './GameDialog.js';
 import { StatusBadge } from './UiPrimitives.js';
@@ -156,6 +159,11 @@ function SinglePairModalInner({
   const timeFormat = useAppStore((s) => s.timeFormat);
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
+  const positioningByAirlineId = useMemo(
+    () => buildPublicAirlinePositioningMap(world),
+    [world],
+  );
   const liveTailStateById = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
   );
@@ -642,6 +650,19 @@ function SinglePairModalInner({
                         {pat.plannedAircraft.batchRef} ({t('common:routesPortfolio.statusQueued')})
                       </span>
                     )}
+                    {(() => {
+                      const patPos = isV1Positioning
+                        ? positioningByAirlineId.get(pat.airlineId)
+                        : undefined;
+                      return patPos ? (
+                        <PublicCarrierPositioningPills
+                          positioning={patPos}
+                          locale={locale}
+                          compact
+                          testId={`pair-pattern-positioning-${pat.serviceId}`}
+                        />
+                      ) : null;
+                    })()}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
@@ -672,10 +693,25 @@ function SinglePairModalInner({
                         : undefined;
                       return (
                         <span
+                          data-testid={`pair-pattern-fares-${pat.serviceId}`}
                           title={tip}
-                          className={`font-mono tabular-nums ${fd.isMultiClass ? 'cursor-help' : ''}`}
+                          className={`inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums ${
+                            fd.isMultiClass ? 'cursor-help text-[var(--text-primary)]' : ''
+                          }`}
                         >
-                          {fd.compactText}
+                          {fd.isMultiClass
+                            ? fd.entries.map((entry) => (
+                                <span
+                                  key={entry.cabin}
+                                  className="inline-flex items-baseline gap-1 whitespace-nowrap"
+                                >
+                                  <span className="font-sans text-[10px] font-semibold text-[var(--text-secondary)]">
+                                    {t(`common:cabin.shortLabels.${entry.cabin}`)}
+                                  </span>
+                                  <span>{entry.formatted}</span>
+                                </span>
+                              ))
+                            : fd.compactText}
                         </span>
                       );
                     })()}
@@ -1099,7 +1135,7 @@ function SinglePairModalInner({
                             {activeCorridorSummary.byAirline.map((row) => (
                               <tr key={row.airlineId} data-testid={`pair-airline-row-${row.airlineId}`}>
                                 <td className="py-1.5 pr-2 font-sans">
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <span className="truncate font-medium text-[var(--text-primary)]">
                                       {row.airlineName}
                                     </span>
@@ -1120,6 +1156,21 @@ function SinglePairModalInner({
                                       }
                                     />
                                   </div>
+                                  {(() => {
+                                    const rowPos = isV1Positioning
+                                      ? positioningByAirlineId.get(row.airlineId)
+                                      : undefined;
+                                    return rowPos ? (
+                                      <div className="mt-1">
+                                        <PublicCarrierPositioningPills
+                                          positioning={rowPos}
+                                          locale={locale}
+                                          compact
+                                          testId={`pair-overview-positioning-${row.airlineId}`}
+                                        />
+                                      </div>
+                                    ) : null;
+                                  })()}
                                 </td>
                                 <td className="py-1.5 px-2 text-right text-[var(--text-primary)]">
                                   {row.weeklyFlights}×/wk

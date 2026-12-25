@@ -23,5 +23,6 @@
   "AIRCRAFT_HAS_ACTIVE_SCHEDULE": "飞机 {{aircraftId}} 仍有生效或待生效排班，请先清空排班后再执行转场。",
   "HIGH_PLATEAU_UNCERTIFIED": "{{aircraftModel}} 未取得高高原适航认证，无法执飞高高原机场 {{airportCode}}（标高 {{elevationMeters}} 米 ≥ 2,438 米）。",
   "CABIN_REFIT_BREAKS_SCHEDULED_LEG": "客舱构型导致飞机 {{aircraftId}} 的排班航段 {{originCode}} → {{destinationCode}} 无法合法派飞。",
+  "SET_AIRLINE_POLICY_COOLDOWN": "公司薪酬与服务政策处于 7 天调整冷却期（剩余 {{remainingDays}} 天 {{remainingHours}} 小时）。",
   "INTERNAL_ERROR": "服务器发生未预期的错误。"
 }

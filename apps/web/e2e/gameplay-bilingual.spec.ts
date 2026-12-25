@@ -3679,13 +3679,85 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.getByTestId('hud-clock-toggle-btn').click();
       await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
 
-      // Verify Finance Rolling 7d panel & live settled ticket revenue
+      // Verify Finance Rolling 7d panel & live settled ticket + ancillary revenue
       await page.getByTestId('nav-reports').click();
       await expect(page.getByTestId('finance-rolling-7d-panel')).toBeVisible();
       await expect(page.getByTestId('finance-rolling-7d-revenue')).toContainText('$');
       await expect(page.getByTestId('finance-rolling-7d-revenue')).not.toContainText('$0.00');
+      await expect(page.getByTestId('finance-rolling-7d-ticket-revenue')).toBeVisible();
+      await expect(page.getByTestId('finance-rolling-7d-ancillary-revenue')).toBeVisible();
       await expect(page.getByTestId('ledger-ticket-revenue')).toContainText('$');
       await expect(page.getByTestId('ledger-ticket-revenue')).not.toContainText('$0.00');
+      await expect(page.getByTestId('ledger-ancillary-revenue')).toBeVisible();
+
+      // AI-2 (ADR 0016): At 1280x720, verify Overview Company Policy & Brand Positioning + 7d cooldown activation,
+      // Aircraft Market marginal commonality badges (in-fleet, same-family, CCQ shared-cockpit, new-pool), Fleet (F, M, C) summary, and Rivals public brand redaction
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('company-policy-panel')).toBeVisible();
+      await expect(page.getByTestId('brand-meter-premiumness')).toBeVisible();
+      await expect(page.getByTestId('brand-meter-satisfaction')).toBeVisible();
+      await expect(page.getByTestId('brand-meter-proficiency')).toBeVisible();
+      await expect(page.getByTestId('overview-revenue-breakdown')).toBeVisible();
+      await expect(page.getByTestId('policy-cooldown-status')).toHaveAttribute(
+        'data-on-cooldown',
+        'false',
+      );
+      await expect(page.getByTestId('policy-apply-btn')).toBeDisabled();
+      await page.getByTestId('policy-salary-competitive').click();
+      await page.getByTestId('policy-luggage-unbundled_bag_fees').click();
+      await page.getByTestId('policy-meal-buy_on_board').click();
+      await expect(page.getByTestId('policy-apply-btn')).toBeEnabled();
+      await page.getByTestId('policy-apply-btn').click();
+      await expect(page.getByTestId('policy-feedback-notice')).toBeVisible();
+      await expect(page.getByTestId('policy-cooldown-status')).toHaveAttribute(
+        'data-on-cooldown',
+        'true',
+      );
+      await expect(page.getByTestId('policy-apply-btn')).toBeDisabled();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(4);
+
+      await page.getByTestId('nav-aircraft').click();
+      await expect(page.getByTestId('aircraft-commonality-delta-AC_NB_180')).toHaveAttribute(
+        'data-commonality-tier',
+        'in_fleet_model',
+      );
+      await expect(page.getByTestId('aircraft-commonality-delta-AC_NB_130')).toHaveAttribute(
+        'data-commonality-tier',
+        'same_family_variant',
+      );
+      await expect(page.getByTestId('aircraft-commonality-delta-AC_WB_260')).toHaveAttribute(
+        'data-commonality-tier',
+        'shared_cockpit_ccq',
+      );
+      await expect(page.getByTestId('aircraft-commonality-delta-AC_TP_78')).toHaveAttribute(
+        'data-commonality-tier',
+        'new_family_and_cockpit',
+      );
+      await page.getByTestId('aircraft-catalog-row-AC_WB_260').click();
+      await expect(page.getByTestId('inspector-commonality-panel')).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(4);
+
+      await page.getByTestId('nav-fleet').click();
+      await expect(page.getByTestId('fleet-commonality-summary')).toBeVisible();
+      await expect(page.getByTestId('fleet-maint-multiplier')).toContainText('0.90×');
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(4);
+
+      await page.getByTestId('nav-rivals').click();
+      await expect(page.locator('[data-testid^="rival-brand-"]').first()).toBeVisible();
+      await expect(page.locator('[data-testid^="rival-policy-"]').first()).toBeVisible();
+      const rtRivalsText = (await page.getByTestId('rivals-table').textContent()) ?? '';
+      expect(rtRivalsText).not.toContain('Staff Proficiency');
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(4);
+      await page.setViewportSize({ width: 1440, height: 900 });
 
       // RT-4b / RT-4e: Verify click-to-expand 4-cabin + Total breakdown in RoutesPortfolioScreen AND 1280x720 2x2 4-cabin Fare/Cap non-overlap in FlightLineEditorModal
       await page.getByTestId('nav-routes').click();
@@ -3763,6 +3835,17 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await switchInGameLocale(page, 'zh-CN', 'nav-reports');
       await expect(page.getByTestId('hud-transitions-btn')).toContainText('待切换');
       await expect(page.getByTestId('finance-rolling-7d-panel')).toContainText('近7日');
+      await expect(page.getByTestId('finance-rolling-7d-ancillary-revenue')).toContainText('辅营业务收入');
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await page.getByTestId('nav-overview').click();
+      await expect(page.getByTestId('company-policy-panel')).toContainText('高端度');
+      await expect(page.getByTestId('company-policy-panel')).toContainText('满意度');
+      await expect(page.getByTestId('company-policy-panel')).toContainText('员工熟练度');
+      await expect(page.getByTestId('policy-cooldown-status')).toContainText('冷却剩余');
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      ).toBeLessThanOrEqual(4);
+      await page.setViewportSize({ width: 1440, height: 900 });
 
       await switchInGameLocale(page, 'en', 'nav-fleet');
       await page.getByTestId('hud-speed-btn-32').click();

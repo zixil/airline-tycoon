@@ -349,6 +349,7 @@
     "summaryBaseChange": "运营基地变更",
     "summaryPartnership": "双边合作变更",
     "summaryDiscontinue": "航线计划停航",
+    "summaryPolicyUpdate": "航司政策调整",
     "summaryScheduleUpdate": "航线与时刻表排班",
     "summaryGeneralPlan": "已排队运营计划",
     "headlinePeriod": "最近已结算周期：第 {{week}} 周",
@@ -371,7 +372,9 @@
     "actionBuyAircraft": "浏览机型市场",
     "actionPlanRoute": "打开时刻表",
     "actionViewFinance": "查看财务报表",
-    "actionReviewQueue": "查看待执行计划"
+    "actionReviewQueue": "查看待执行计划",
+    "kpiTotalOperatingRevenue": "营业总收入",
+    "kpiOperatingCost": "运营成本"
   },
   "map": {
     "sectionTitle": "全球实时航网地图",
@@ -1151,6 +1154,7 @@
     "settlementAircraftOrder": "飞机采购 / 处置",
     "settlementBaseFee": "运营基地费用",
     "settlementCabinRefit": "客舱改装费用",
+    "settlementAncillaryOps": "辅营服务结算",
     "settlementFlightOps": "航班运营结算",
     "settlementWeeklyClose": "周度财务结账",
     "settlementGeneral": "总账结算",
@@ -1161,6 +1165,7 @@
     "incomeStatementLatestTitle": "结构化损益表（最近已结算：第 {{week}} 周）",
     "incomeStatementCumulativeTitle": "结构化损益表（累计总账）",
     "rowTicketRevenue": "客运票务收入",
+    "rowTotalOperatingRevenue": "营业总收入（客票 + 辅营）",
     "rowLegOpCost": "航段直接运营成本（航油 / 机组 / 维修 / 起降费）",
     "rowRouteContribution": "航线边际贡献（票务收入 − 航段成本）",
     "rowRecurringOverhead": "基地与航司固定运营费",
@@ -1189,7 +1194,8 @@
     "sortRevDesc": "收入（高 → 低）",
     "sortLfDesc": "客座率（高 → 低）",
     "sortRouteAsc": "航线（A → Z）",
-    "endingCashSeries": "期末现金（美元）"
+    "endingCashSeries": "期末现金（美元）",
+    "weeklyTicketAncillaryInline": "客票 {{ticket}} · 辅营 {{ancillary}}"
   },
   "rivals": {
     "title": "竞争对手公开市场情报",
@@ -1239,7 +1245,11 @@
     "colTrafficRoute": "航线",
     "colTrafficDepartures": "班次",
     "colTrafficPax": "实载 / 座位",
-    "colTrafficLf": "客座率"
+    "colTrafficLf": "客座率",
+    "colBrandReputation": "品牌声誉",
+    "colServicePolicy": "服务政策",
+    "publicFleetFootprintTooltip": "{{families}} 个维修系列 · {{models}} 款机型 · {{cockpits}} 个驾驶舱资质组",
+    "publicFleetFootprintShort": "{{families}}系 · {{models}}型 · {{cockpits}}舱"
   },
   "settings": {
     "title": "设置与存档导入导出",
@@ -1831,9 +1841,134 @@
     "totalRow": "合计",
     "avgShort": "均价",
     "realizedAvgFareHint": "按实载旅客计算的综合平均票价",
+    "ancillaryRowLabel": "辅营业务收入（行李费与机上付费餐食）",
+    "pnlTicketRevenue": "客票收入",
+    "pnlAncillaryRevenue": "辅营收入",
     "pnlRevenue": "总收入",
     "pnlCost": "运行成本",
     "pnlProfit": "利润",
     "pnlMargin": "利润率"
+  },
+  "brandPolicy": {
+    "panelTitle": "品牌定位、员工熟练度与公司政策",
+    "unsavedDraftBadge": "未保存草稿",
+    "queuedForNextWeekBadge": "已排队下周生效",
+    "cooldownReadyBadge": "可立即调整",
+    "cooldownDaysHours": "冷却剩余 {{days}}天 {{hours}}小时",
+    "cooldownHoursMinutes": "冷却剩余 {{hours}}小时 {{minutes}}分",
+    "cooldownMinutesOnly": "冷却剩余 {{minutes}}分",
+    "cooldownLockedNote": "每次政策调整后将进入 7 天锁定期（{{remaining}}）。",
+    "cooldownRuleNote": "应用公司薪酬与客舱服务政策变更后，将触发 7 天（10,080 分钟）政策稳定冷却期。",
+    "premiumnessLabel": "高端度",
+    "premiumnessShort": "高端",
+    "premiumnessDesc": "反映市场对产品豪华度的认知（客舱硬件、免费餐食与托运行李、员工熟练度上限），显著影响商务与高舱客群选择。",
+    "satisfactionLabel": "满意度",
+    "satisfactionShort": "满意",
+    "satisfactionDesc": "反映运行可靠性、乘务与机务熟练度及服务与预期匹配度 — 低成本航司凭借准点与透明定价同样可获高满意度。",
+    "staffProficiencyLabel": "员工熟练度",
+    "staffProficiencyDesc": "内部机组与机务团队运行熟练度（每 6 小时波次向当前薪酬档位目标上限演进；引入陌生机型系列时将产生培训稀释）。",
+    "publicMarketBadge": "公开指标",
+    "actorPrivateBadge": "仅己方可见",
+    "allCohortsTag": "全客群生效",
+    "proficiencyCeilingShort": "高端上限 {{cap}}",
+    "targetCeilingInline": "目标上限 {{target}} / 100",
+    "cockpitDragInline": "多机型资质拖累（基准 {{baseTarget}}）",
+    "editorTitle": "公司薪酬培训与客舱服务政策",
+    "editorSubtitle": "通过机组薪酬投入、经济舱行李/餐食拆分或包含策略以及两舱服务标准，自主塑造航司市场定位。",
+    "resetDraftAction": "重置草稿",
+    "applyPolicyAction": "应用政策",
+    "queuePolicyAction": "排队应用政策",
+    "appliedImmediateNotice": "已立即更新公司薪酬与服务政策（7 天政策冷却期已生效）。",
+    "queuedWeeklyNotice": "已排队提交公司政策更新（{{batchId}}），将于下一周边界生效。",
+    "salaryTierGroupLabel": "薪酬与培训档位",
+    "salary": {
+      "lean": "精简档",
+      "standard": "标准档",
+      "competitive": "优厚档",
+      "premier": "旗舰档"
+    },
+    "salaryMeta": "{{mult}} 机组薪资 · 目标 {{target}} · 上限 {{cap}}",
+    "luggageGroupLabel": "经济舱行李政策",
+    "luggage": {
+      "unbundled_bag_fees": "拆分付费行李",
+      "carry_on_included": "含免费手提行李",
+      "checked_bag_included": "含免费托运行李"
+    },
+    "luggageShort": {
+      "unbundled_bag_fees": "行李付费",
+      "carry_on_included": "含手提行李",
+      "checked_bag_included": "含托运行李"
+    },
+    "luggageTradeoff": {
+      "unbundled_bag_fees": "+$28–$45/人行李辅营收入 · 增加休闲客感知综合票价负担",
+      "carry_on_included": "+$12–$22/人托运辅营收入 · 均衡干线基准",
+      "checked_bag_included": "$0 行李收费 · +$4/人保障成本 · 提升高端度与休闲客吸引力"
+    },
+    "mealGroupLabel": "经济舱餐食政策",
+    "meal": {
+      "buy_on_board": "机上付费购买",
+      "snacks_and_drinks": "免费轻食饮品",
+      "hot_meals_haul_scaled": "免费热食正餐（按航距）"
+    },
+    "mealShort": {
+      "buy_on_board": "付费餐食",
+      "snacks_and_drinks": "含轻食饮品",
+      "hot_meals_haul_scaled": "含热食正餐"
+    },
+    "mealTradeoff": {
+      "buy_on_board": "+$6–$14/人机上零售辅营 · $2/人配餐成本 · >4.5h 中远程满意度受罚",
+      "snacks_and_drinks": "$0 餐食零售 · $5–$8/人配餐成本 · 中短途均衡标准",
+      "hot_meals_haul_scaled": "$0 餐食零售 · $9–$26/人航距分级热餐 · 显著提升远程满意度与高端度"
+    },
+    "premiumStandardGroupLabel": "高舱位服务标准",
+    "premiumStandard": {
+      "standard": "标准高舱服务",
+      "signature": "旗舰尊享服务"
+    },
+    "premiumStandardShort": {
+      "standard": "标准高舱",
+      "signature": "旗舰尊享"
+    },
+    "premiumStandardTradeoff": {
+      "standard": "$18–$55/人超经/公务/头等配餐 · 稳健干线标准",
+      "signature": "$32–$120/人旗舰精致餐饮与休息室 · 最大化公务/头等舱高端度认知"
+    }
+  },
+  "commonality": {
+    "baselineShort": "基准",
+    "colMarketDelta": "机队通用性影响 Δ",
+    "maintFamilyLabel": "维修机务系列",
+    "maintFamilyBadge": "机务系: {{family}}",
+    "cockpitGroupLabel": "驾驶舱机型资质组",
+    "cockpitGroupBadge": "驾驶舱: {{cockpit}}",
+    "tiers": {
+      "firstAircraftShort": "首套机队系列 ({{maintMult}} 维 / {{crewMult}} 组)",
+      "firstAircraftFull": "首套机队系列 · 维修 {{maintMult}} · 机组 {{crewMult}}",
+      "inFleetShort": "在役同型 ({{maintDelta}} 维 / {{crewDelta}} 组)",
+      "inFleetFull": "现役同款机型（维修 {{maintDelta}} / 机组 {{crewDelta}}）",
+      "sameFamilyShort": "同系衍生 ({{maintDelta}} 维 / {{crewDelta}} 组)",
+      "sameFamilyFull": "同维修系列衍生型（维修 {{maintDelta}} / 机组 {{crewDelta}}）",
+      "sharedCockpitShort": "通用驾驶舱 ({{maintDelta}} 维 / {{crewDelta}} 组)",
+      "sharedCockpitFull": "跨系列通用驾驶舱 CCQ（维修 {{maintDelta}} / 机组 {{crewDelta}}）",
+      "newPoolShort": "全新系列与驾驶舱 ({{maintDelta}} 维 / {{crewDelta}} 组)",
+      "newPoolFull": "全新维修系列与驾驶舱（维修 {{maintDelta}} / 机组 {{crewDelta}}）"
+    },
+    "dilution": {
+      "none": "0× 培训熟练度稀释",
+      "low": "0.35× 同系衍生改装稀释",
+      "moderate": "0.60× CCQ 跨系转机型稀释",
+      "full": "1.00× 全新机型资质培训稀释"
+    },
+    "marginalTooltip": "维修系数 {{beforeMaint}} → {{afterMaint}} · 机组系数 {{beforeCrew}} → {{afterCrew}} · {{dilution}}",
+    "inspectorTitle": "机队通用性与机组转机型边际影响",
+    "inspectorMaintTransition": "维修成本系数：{{before}} → {{after}}",
+    "inspectorCrewTransition": "机组成本系数：{{before}} → {{after}}",
+    "fleetSummaryTitle": "机队通用性与机型资质效率",
+    "activeFleetBadge": "{{count}} 架现役飞机",
+    "activeFamiliesMetric": "维修系列数 (F)",
+    "activeModelsMetric": "在役机型数 (M)",
+    "activeCockpitsMetric": "驾驶舱资质组 (C)",
+    "maintMultiplierMetric": "维修通用性系数",
+    "crewMultiplierMetric": "机组通用性系数"
   }
 }

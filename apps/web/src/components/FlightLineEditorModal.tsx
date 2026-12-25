@@ -8,9 +8,11 @@ import {
   asCommandId,
   ceilToFiveMinutes,
   compareCodepoint,
+  evaluateMarginalAircraftCommonalityImpact,
   floorMod,
   hasRealAircraftPhysics,
   requiresWeeklyBaseMaintenanceWindow,
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type AircraftTypeFixture,
   type AirportId,
@@ -19,6 +21,7 @@ import {
   type FlightLineTimeReference,
   type FlightLineView,
   type ForecastResponse,
+  type MarginalCommonalityImpact,
   type PublicAirportView,
   type WorldSummaryResponse,
 } from '@airline-tycoon/shared';
@@ -104,6 +107,7 @@ import {
 import { formatEnvelopeIssueCopy } from '../screens/envelopeIssueCopy.js';
 import { AirportPicker } from './AirportPicker.js';
 import { AviationGlyphSvg, AviationStatusIcon } from './AviationStatusIcon.js';
+import { MarginalCommonalityBadge } from './CarrierPositioningBadges.js';
 import { DurationStepInput } from './DurationStepInput.js';
 import { EnvelopeIssueIcon } from './EnvelopeIssueIcon.js';
 import { GameDialog } from './GameDialog.js';
@@ -152,6 +156,7 @@ export function FlightLineEditorModal({
   const setTimeFormat = useAppStore((s) => s.setTimeFormat);
   const worldClockMode = resolveWorldClockMode(world.settings);
   const isRealtime = worldClockMode === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
   const requireBaseMaintenance = requiresWeeklyBaseMaintenanceWindow(worldClockMode);
 
   const liveTailStateById = useRealtimeStore((s) =>
@@ -211,6 +216,24 @@ export function FlightLineEditorModal({
     for (const at of aircraftTypes) map.set(at.id, at);
     return map;
   }, [aircraftTypes]);
+  const activeDeliveredFleetTypes = useMemo<readonly AircraftTypeFixture[]>(() => {
+    if (!isV1Positioning) return [];
+    const list: AircraftTypeFixture[] = [];
+    for (const ac of fleetQuery.data?.fleet ?? []) {
+      if (ac.lifecycle === 'sold') continue;
+      const found = aircraftTypeById.get(ac.typeId);
+      if (found) list.push(found);
+    }
+    return list;
+  }, [aircraftTypeById, fleetQuery.data?.fleet, isV1Positioning]);
+  const marginalCommonalityByModelId = useMemo(() => {
+    if (!isV1Positioning) return null;
+    const map = new Map<string, MarginalCommonalityImpact>();
+    for (const at of aircraftTypes) {
+      map.set(at.id, evaluateMarginalAircraftCommonalityImpact(activeDeliveredFleetTypes, at));
+    }
+    return map;
+  }, [activeDeliveredFleetTypes, aircraftTypes, isV1Positioning]);
 
   const pendingPlans = useMemo(
     () => planProjectionQuery.data?.pendingPlans ?? [],
@@ -2315,6 +2338,19 @@ export function FlightLineEditorModal({
                                   })}
                                 </span>
                               )}
+                              {(() => {
+                                const modelImpact = isV1Positioning
+                                  ? marginalCommonalityByModelId?.get(model.id)
+                                  : undefined;
+                                return modelImpact ? (
+                                  <MarginalCommonalityBadge
+                                    impact={modelImpact}
+                                    compact
+                                    showDilution={false}
+                                    testId={`fl-model-commonality-${model.id}`}
+                                  />
+                                ) : null;
+                              })()}
                               <div className="flex items-center gap-1">
                                 {stop1Valid && !isHardIncompatible && (
                                   <span
@@ -3259,29 +3295,44 @@ export function FlightLineEditorModal({
                           )}
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          data-testid="fl-inline-buy-aircraft-btn"
-                          disabled={isBuyingInline || isSubmitting}
-                          title={inlineBuyTooltip}
-                          onClick={() => {
-                            void handleInlineBuyAircraft();
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
-                        >
-                          <AviationGlyphSvg category="cash" size={12} />
-                          <span>
-                            {isBuyingInline
-                              ? t('common:fleet.buying')
-                              : t('common:flightLine.inlineBuyButton', {
-                                  model: selectedAircraftType.name,
-                                  price: formatDecimalCentsString(
-                                    selectedAircraftType.purchasePriceCents,
-                                    locale,
-                                  ),
-                                })}
-                          </span>
-                        </button>
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                          {(() => {
+                            const selectedImpact = isV1Positioning
+                              ? marginalCommonalityByModelId?.get(selectedAircraftType.id)
+                              : undefined;
+                            return selectedImpact ? (
+                              <MarginalCommonalityBadge
+                                impact={selectedImpact}
+                                compact
+                                showDilution={false}
+                                testId="fl-inline-buy-commonality-badge"
+                              />
+                            ) : null;
+                          })()}
+                          <button
+                            type="button"
+                            data-testid="fl-inline-buy-aircraft-btn"
+                            disabled={isBuyingInline || isSubmitting}
+                            title={inlineBuyTooltip}
+                            onClick={() => {
+                              void handleInlineBuyAircraft();
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/60 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <AviationGlyphSvg category="cash" size={12} />
+                            <span>
+                              {isBuyingInline
+                                ? t('common:fleet.buying')
+                                : t('common:flightLine.inlineBuyButton', {
+                                    model: selectedAircraftType.name,
+                                    price: formatDecimalCentsString(
+                                      selectedAircraftType.purchasePriceCents,
+                                      locale,
+                                    ),
+                                  })}
+                            </span>
+                          </button>
+                        </div>
                       ))}
                   </div>
 

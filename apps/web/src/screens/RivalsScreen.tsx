@@ -1,6 +1,7 @@
 import {
   asBatchId,
   asCommandId,
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type AirlineId,
   type Command,
@@ -16,6 +17,7 @@ import {
   useSubmitCommandBatchMutation,
   useWorldFinanceQuery,
 } from '../api/index.js';
+import { PublicCarrierPositioningPills } from '../components/CarrierPositioningBadges.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
   formatBpsPercent,
@@ -24,6 +26,7 @@ import {
 } from '../i18n/format.js';
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
+import { buildPublicAirlinePositioningMap } from './carrierPositioningUi.js';
 import { resolveLiveExpectedVersion } from './realtimeTailHelpers.js';
 
 export interface RivalsScreenProps {
@@ -35,6 +38,11 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
   const { t } = useTranslation('common');
   const setLastError = useAppStore((s) => s.setLastError);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
+  const positioningByAirlineId = useMemo(
+    () => buildPublicAirlinePositioningMap(world),
+    [world],
+  );
   const financeQuery = useWorldFinanceQuery(isRealtime ? world.worldId : null);
   const reportsQuery = useReportsQuery(isRealtime ? null : world.worldId, world.stateVersion);
   const reportsData = isRealtime ? financeQuery.data : reportsQuery.data;
@@ -411,6 +419,12 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                   <th className="py-2 pr-3">{t('rivals.colAirline')}</th>
                   <th className="py-2 pr-3">{t('rivals.colBases')}</th>
                   <th className="py-2 pr-3">{t('rivals.colStatus')}</th>
+                  {isV1Positioning && (
+                    <>
+                      <th className="py-2 pr-3">{t('rivals.colBrandReputation')}</th>
+                      <th className="py-2 pr-3">{t('rivals.colServicePolicy')}</th>
+                    </>
+                  )}
                   <th className="py-2 pr-3">{t('rivals.colFleet')}</th>
                   <th className="py-2 pr-3">{t('rivals.colServices')}</th>
                   <th className="py-2 pr-3">{t('rivals.colPartners')}</th>
@@ -478,8 +492,87 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                           label={t(`airlineStatus.${rival.status}`)}
                         />
                       </td>
-                      <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
-                        {rival.fleetCount}
+                      {isV1Positioning && (() => {
+                        const rivalPos = positioningByAirlineId.get(rival.id);
+                        return (
+                          <>
+                            <td
+                              className="py-2 pr-3"
+                              data-testid={`rival-brand-${rival.id}`}
+                            >
+                              {rivalPos ? (
+                                <PublicCarrierPositioningPills
+                                  positioning={rivalPos}
+                                  locale={locale}
+                                  showReputation
+                                  showPolicies={false}
+                                />
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td
+                              className="py-2 pr-3"
+                              data-testid={`rival-policy-${rival.id}`}
+                            >
+                              {rivalPos ? (
+                                <PublicCarrierPositioningPills
+                                  positioning={rivalPos}
+                                  locale={locale}
+                                  compact
+                                  showReputation={false}
+                                  showPolicies
+                                />
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                          </>
+                        );
+                      })()}
+                      <td
+                        className="py-2 pr-3 text-[var(--text-primary)] tabular-nums"
+                        data-testid={`rival-fleet-${rival.id}`}
+                      >
+                        <div>{rival.fleetCount}</div>
+                        {isV1Positioning &&
+                          rival.fleetCount > 0 &&
+                          (rival.activeMaintenanceFamilyCount !== undefined ||
+                            rival.fleetCommonality !== undefined) && (
+                            <div
+                              data-testid={`rival-fleet-footprint-${rival.id}`}
+                              title={t('rivals.publicFleetFootprintTooltip', {
+                                families:
+                                  rival.activeMaintenanceFamilyCount ??
+                                  rival.fleetCommonality?.activeMaintenanceFamilyCount ??
+                                  0,
+                                models:
+                                  rival.activeModelCount ??
+                                  rival.fleetCommonality?.activeModelCount ??
+                                  0,
+                                cockpits:
+                                  rival.activeCockpitGroupCount ??
+                                  rival.fleetCommonality?.activeCockpitGroupCount ??
+                                  0,
+                              })}
+                              className="mt-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                            >
+                              {t('rivals.publicFleetFootprintShort', {
+                                families:
+                                  rival.activeMaintenanceFamilyCount ??
+                                  rival.fleetCommonality?.activeMaintenanceFamilyCount ??
+                                  0,
+                                models:
+                                  rival.activeModelCount ??
+                                  rival.fleetCommonality?.activeModelCount ??
+                                  0,
+                                cockpits:
+                                  rival.activeCockpitGroupCount ??
+                                  rival.fleetCommonality?.activeCockpitGroupCount ??
+                                  0,
+                              })}
+                            </div>
+                          )}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
                         {rival.activeServiceCount}
@@ -544,7 +637,7 @@ export function RivalsScreen({ world, locale }: RivalsScreenProps) {
                     {isExpanded && (
                       <tr data-testid={`rival-public-detail-${rival.id}`}>
                         <td
-                          colSpan={10}
+                          colSpan={isV1Positioning ? 12 : 10}
                           className="bg-[var(--bg-workspace)] px-3 py-3 text-xs"
                         >
                           <div className="space-y-3">

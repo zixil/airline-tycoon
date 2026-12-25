@@ -1,4 +1,8 @@
-import { resolveWorldClockMode, type WorldSummaryResponse } from '@airline-tycoon/shared';
+import {
+  resolveCarrierPositioningMode,
+  resolveWorldClockMode,
+  type WorldSummaryResponse,
+} from '@airline-tycoon/shared';
 import type { EChartsCoreOption } from 'echarts';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -67,6 +71,9 @@ function summarizeSettlement(settlementId: string, t: (key: string) => string): 
   if (settlementId.includes('cabin') || settlementId.includes('refit')) {
     return t('reports.settlementCabinRefit');
   }
+  if (settlementId.includes('ancillary')) {
+    return t('reports.settlementAncillaryOps');
+  }
   if (settlementId.includes('occ') || settlementId.includes('flight') || settlementId.includes('leg')) {
     return t('reports.settlementFlightOps');
   }
@@ -81,6 +88,7 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
   const [chartsMode, setChartsMode] = useState<'charts' | 'tables'>('charts');
   const [contribSort, setContribSort] = useState<ContributionSortMode>('contrib_desc');
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
 
   const financeQuery = useWorldFinanceQuery(isRealtime ? world.worldId : null);
   const reportsQuery = useReportsQuery(isRealtime ? null : world.worldId, world.stateVersion);
@@ -301,11 +309,30 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
   }
 
   const ledger = reportsData?.currentLedger;
+  const ledgerAncillaryBig = parseDecimalBigInt(ledger?.ancillary_revenue ?? '0');
+  const showAncillaryLines =
+    isV1Positioning ||
+    ledgerAncillaryBig > 0n ||
+    (latestWeek !== null && latestWeek.ancillaryRevenueCents > 0n) ||
+    (rolling7d !== null && parseDecimalBigInt(rolling7d.ancillaryRevenueCents ?? '0') > 0n);
+
+  const rolling7dRevenueParts = (() => {
+    if (!rolling7d) return null;
+    const total = parseDecimalBigInt(rolling7d.legRevenueCents);
+    const anc = parseDecimalBigInt(rolling7d.ancillaryRevenueCents ?? '0');
+    const tkt =
+      rolling7d.ticketRevenueCents !== undefined
+        ? parseDecimalBigInt(rolling7d.ticketRevenueCents)
+        : total >= anc
+          ? total - anc
+          : total;
+    return { total, ticket: tkt, ancillary: anc };
+  })();
 
   return (
     <div className="space-y-4" data-testid="reports-screen">
-      {/* Real-Time Rolling 7-Day Live Flight Financials (`GET /finance`, ADR 0015) */}
-      {isRealtime && rolling7d && (
+      {/* Real-Time Rolling 7-Day Live Flight Financials (`GET /finance`, ADR 0015 & ADR 0016) */}
+      {isRealtime && rolling7d && rolling7dRevenueParts && (
         <PanelCard
           title={t('realtime.analytics.rolling7dFinancePanelTitle')}
           testId="finance-rolling-7d-panel"
@@ -313,7 +340,11 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
             <StatusBadge tone="info" label={t('realtime.analytics.rolling7dPeriodBadge')} />
           }
         >
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+          <div
+            className={`grid gap-2.5 sm:grid-cols-2 ${
+              showAncillaryLines ? 'lg:grid-cols-7' : 'lg:grid-cols-5'
+            }`}
+          >
             <MetricTile
               label={t('realtime.analytics.rolling7dFlightContribution')}
               value={formatDecimalCentsString(rolling7d.flightContributionCents, locale)}
@@ -321,9 +352,23 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
             />
             <MetricTile
               label={t('realtime.analytics.rolling7dRevenue')}
-              value={formatDecimalCentsString(rolling7d.legRevenueCents, locale)}
+              value={formatDecimalCentsString(rolling7dRevenueParts.total, locale)}
               testId="finance-rolling-7d-revenue"
             />
+            {showAncillaryLines && (
+              <>
+                <MetricTile
+                  label={t('reports.ticketRevenue')}
+                  value={formatDecimalCentsString(rolling7dRevenueParts.ticket, locale)}
+                  testId="finance-rolling-7d-ticket-revenue"
+                />
+                <MetricTile
+                  label={t('reports.accounts.ancillary_revenue')}
+                  value={formatDecimalCentsString(rolling7dRevenueParts.ancillary, locale)}
+                  testId="finance-rolling-7d-ancillary-revenue"
+                />
+              </>
+            )}
             <MetricTile
               label={t('realtime.analytics.rolling7dOperatingCost')}
               value={formatDecimalCentsString(rolling7d.totalOperatingCostCents, locale)}
@@ -515,12 +560,23 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
               testId="income-statement-card"
             >
               {/* Preserved Cumulative Ledger Headline Tiles (keeps E2E selectors intact) */}
-              <div className="mb-3 grid gap-2 sm:grid-cols-2">
+              <div
+                className={`mb-3 grid gap-2 ${
+                  showAncillaryLines ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                }`}
+              >
                 <MetricTile
                   label={t('reports.ticketRevenue')}
                   value={formatDecimalCentsString(ledger.ticket_revenue, locale)}
                   testId="ledger-ticket-revenue"
                 />
+                {showAncillaryLines && (
+                  <MetricTile
+                    label={t('reports.accounts.ancillary_revenue')}
+                    value={formatDecimalCentsString(ledger.ancillary_revenue ?? '0', locale)}
+                    testId="ledger-ancillary-revenue"
+                  />
+                )}
                 <MetricTile
                   label={t('reports.operatingExpenses')}
                   value={formatDecimalCentsString(ledger.operating_expenses, locale)}
@@ -531,7 +587,7 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs" data-testid="structured-income-table">
                   <tbody className="divide-y divide-[var(--border-subtle)]/60">
-                    <tr>
+                    <tr data-testid="income-row-ticket-revenue">
                       <td className="py-1.5 pr-3 text-[var(--text-primary)]">
                         {t('reports.rowTicketRevenue')}
                       </td>
@@ -541,19 +597,38 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                           : formatDecimalCentsString(ledger.ticket_revenue, locale)}
                       </td>
                     </tr>
-                    {((latestWeek && latestWeek.ancillaryRevenueCents > 0n) ||
-                      (!latestWeek &&
-                        parseDecimalBigInt(ledger.ancillary_revenue ?? '0') > 0n)) && (
-                      <tr>
-                        <td className="py-1.5 pr-3 text-[var(--text-primary)]">
-                          {t('reports.accounts.ancillary_revenue')}
-                        </td>
-                        <td className="py-1.5 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
-                          {latestWeek
-                            ? formatDecimalCentsString(latestWeek.ancillaryRevenueCents, locale)
-                            : formatDecimalCentsString(ledger.ancillary_revenue ?? '0', locale)}
-                        </td>
-                      </tr>
+                    {showAncillaryLines && (
+                      <>
+                        <tr data-testid="income-row-ancillary-revenue">
+                          <td className="py-1.5 pr-3 text-[var(--text-primary)]">
+                            {t('reports.accounts.ancillary_revenue')}
+                          </td>
+                          <td className="py-1.5 text-right font-mono font-semibold text-[var(--accent)] tabular-nums">
+                            {latestWeek
+                              ? formatDecimalCentsString(latestWeek.ancillaryRevenueCents, locale)
+                              : formatDecimalCentsString(ledger.ancillary_revenue ?? '0', locale)}
+                          </td>
+                        </tr>
+                        <tr
+                          data-testid="income-row-total-revenue"
+                          className="bg-[var(--bg-workspace)]/40"
+                        >
+                          <td className="py-1.5 pr-3 font-medium text-[var(--text-primary)]">
+                            {t('reports.rowTotalOperatingRevenue')}
+                          </td>
+                          <td className="py-1.5 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                            {latestWeek
+                              ? formatDecimalCentsString(
+                                  latestWeek.ticketRevenueCents + latestWeek.ancillaryRevenueCents,
+                                  locale,
+                                )
+                              : formatDecimalCentsString(
+                                  parseDecimalBigInt(ledger.ticket_revenue) + ledgerAncillaryBig,
+                                  locale,
+                                )}
+                          </td>
+                        </tr>
+                      </>
                     )}
                     <tr>
                       <td className="py-1.5 pr-3 text-[var(--text-secondary)]">
@@ -761,6 +836,12 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                   <th className="py-2 pr-3">{t('reports.colDepartures')}</th>
                   <th className="py-2 pr-3">{t('reports.colPaxOffered')}</th>
                   <th className="py-2 pr-3">{t('reports.colLf')}</th>
+                  {showAncillaryLines && (
+                    <>
+                      <th className="py-2 pr-3">{t('reports.ticketRevenue')}</th>
+                      <th className="py-2 pr-3">{t('reports.accounts.ancillary_revenue')}</th>
+                    </>
+                  )}
                   <th className="py-2 pr-3">{t('reports.colLegRevenue')}</th>
                   <th className="py-2 pr-3">{t('reports.colLegCost')}</th>
                   <th className="py-2">{t('reports.colLegContribution')}</th>
@@ -771,6 +852,14 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                   const origIata = airportIataById.get(item.originId) ?? item.originId;
                   const destIata = airportIataById.get(item.destinationId) ?? item.destinationId;
                   const contrib = parseDecimalBigInt(item.legContributionCents);
+                  const itemTotalRev = parseDecimalBigInt(item.legRevenueCents);
+                  const itemAncRev = parseDecimalBigInt(item.ancillaryRevenueCents ?? '0');
+                  const itemTktRev =
+                    item.ticketRevenueCents !== undefined
+                      ? parseDecimalBigInt(item.ticketRevenueCents)
+                      : itemTotalRev >= itemAncRev
+                        ? itemTotalRev - itemAncRev
+                        : itemTotalRev;
                   return (
                     <tr key={item.serviceId} data-testid={`reports-contrib-row-${item.serviceId}`}>
                       <td className="py-2 pr-3">
@@ -789,6 +878,22 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                       <td className="py-2 pr-3 text-[var(--text-primary)]">
                         {formatBpsPercent(item.loadFactorBps, locale)}
                       </td>
+                      {showAncillaryLines && (
+                        <>
+                          <td
+                            data-testid={`reports-contrib-ticket-${item.serviceId}`}
+                            className="py-2 pr-3 text-[var(--text-primary)]"
+                          >
+                            {formatDecimalCentsString(itemTktRev, locale)}
+                          </td>
+                          <td
+                            data-testid={`reports-contrib-ancillary-${item.serviceId}`}
+                            className="py-2 pr-3 text-[var(--accent)]"
+                          >
+                            {formatDecimalCentsString(itemAncRev, locale)}
+                          </td>
+                        </>
+                      )}
                       <td className="py-2 pr-3 text-[var(--text-primary)]">
                         {formatDecimalCentsString(item.legRevenueCents, locale)}
                       </td>
@@ -846,7 +951,23 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                         W{w.week + 1}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-primary)] tabular-nums">
-                        {formatDecimalCentsString(s.ticketRevenueCents, locale)}
+                        <div>
+                          {formatDecimalCentsString(
+                            s.ticketRevenueCents + s.ancillaryRevenueCents,
+                            locale,
+                          )}
+                        </div>
+                        {(showAncillaryLines || s.ancillaryRevenueCents > 0n) && (
+                          <div
+                            data-testid={`weekly-rev-breakdown-w${String(w.week + 1)}`}
+                            className="font-mono text-[10px] text-[var(--text-secondary)]"
+                          >
+                            {t('reports.weeklyTicketAncillaryInline', {
+                              ticket: formatDecimalCentsString(s.ticketRevenueCents, locale),
+                              ancillary: formatDecimalCentsString(s.ancillaryRevenueCents, locale),
+                            })}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 pr-3 text-[var(--text-secondary)] tabular-nums">
                         {formatDecimalCentsString(s.operationalCostCents, locale)}

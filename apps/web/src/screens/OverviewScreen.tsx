@@ -1,4 +1,5 @@
 import {
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type PlanProjectionResponse,
   type WorldSummaryResponse,
@@ -12,6 +13,7 @@ import {
   useReportsQuery,
   useWorldOverviewQuery,
 } from '../api/index.js';
+import { CompanyPolicyPanel } from '../components/CompanyPolicyPanel.js';
 import { EChartPanel } from '../components/EChartPanel.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -81,6 +83,7 @@ function humanizeBatchFallback(batchId: string, t: (key: string) => string): str
   if (batchId.includes('base')) return t('overview.summaryBaseChange');
   if (batchId.includes('partner')) return t('overview.summaryPartnership');
   if (batchId.includes('cancel')) return t('overview.summaryDiscontinue');
+  if (batchId.includes('policy')) return t('overview.summaryPolicyUpdate');
   if (batchId.includes('rt-') || batchId.includes('sched')) return t('overview.summaryScheduleUpdate');
   return t('overview.summaryGeneralPlan');
 }
@@ -96,6 +99,7 @@ export function OverviewScreen({
   const setSelectedAirportId = useAppStore((s) => s.setSelectedAirportId);
   const [trendView, setTrendView] = useState<'chart' | 'table'>('chart');
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
   const livePlayerHud = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId ? s.playerHud : null,
   );
@@ -341,6 +345,44 @@ export function OverviewScreen({
     livePlayerHud?.rolling7dProfitCents ?? rolling7d?.flightContributionCents ?? '0';
   const rollingProfitBig = parseDecimalBigInt(rollingProfitCentsStr);
 
+  const periodRevenueBreakdown = useMemo(() => {
+    if (isRealtime && rolling7d) {
+      const totalBig = parseDecimalBigInt(rolling7d.legRevenueCents);
+      const ancBig = parseDecimalBigInt(rolling7d.ancillaryRevenueCents ?? '0');
+      const tktBig =
+        rolling7d.ticketRevenueCents !== undefined
+          ? parseDecimalBigInt(rolling7d.ticketRevenueCents)
+          : totalBig >= ancBig
+            ? totalBig - ancBig
+            : totalBig;
+      const costBig = parseDecimalBigInt(rolling7d.totalOperatingCostCents);
+      return {
+        hasData: true,
+        totalRevenueCents: totalBig,
+        ticketRevenueCents: tktBig,
+        ancillaryRevenueCents: ancBig,
+        operatingCostCents: costBig,
+      };
+    }
+    if (latestSummary) {
+      return {
+        hasData: true,
+        totalRevenueCents:
+          latestSummary.ticketRevenueCents + latestSummary.ancillaryRevenueCents,
+        ticketRevenueCents: latestSummary.ticketRevenueCents,
+        ancillaryRevenueCents: latestSummary.ancillaryRevenueCents,
+        operatingCostCents: latestSummary.operationalCostCents,
+      };
+    }
+    return {
+      hasData: false,
+      totalRevenueCents: 0n,
+      ticketRevenueCents: 0n,
+      ancillaryRevenueCents: 0n,
+      operatingCostCents: 0n,
+    };
+  }, [isRealtime, latestSummary, rolling7d]);
+
   const lastNetProfitDisplay = isRealtime
     ? formatDecimalCentsString(rollingProfitCentsStr, locale)
     : latestSummary
@@ -521,7 +563,72 @@ export function OverviewScreen({
             </div>
           </div>
         </div>
+
+        {/* Ticket vs. Ancillary Revenue & Operating Cost Strip (Rolling 7d or Latest Completed Week) */}
+        {(isV1Positioning ||
+          periodRevenueBreakdown.ancillaryRevenueCents > 0n ||
+          periodRevenueBreakdown.hasData) && (
+          <div
+            data-testid="overview-revenue-breakdown"
+            className="mt-3 grid grid-cols-2 gap-2.5 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-workspace)] px-3.5 py-2.5 text-xs sm:grid-cols-4"
+          >
+            <div data-testid="overview-kpi-total-revenue">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('overview.kpiTotalOperatingRevenue')}
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                {periodRevenueBreakdown.hasData
+                  ? formatDecimalCentsString(periodRevenueBreakdown.totalRevenueCents, locale)
+                  : '—'}
+              </div>
+            </div>
+            <div data-testid="overview-kpi-ticket-revenue">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('reports.ticketRevenue')}
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                {periodRevenueBreakdown.hasData
+                  ? formatDecimalCentsString(periodRevenueBreakdown.ticketRevenueCents, locale)
+                  : '—'}
+              </div>
+            </div>
+            <div data-testid="overview-kpi-ancillary-revenue">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('reports.accounts.ancillary_revenue')}
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-[var(--accent)] tabular-nums">
+                {periodRevenueBreakdown.hasData
+                  ? formatDecimalCentsString(periodRevenueBreakdown.ancillaryRevenueCents, locale)
+                  : '—'}
+              </div>
+            </div>
+            <div data-testid="overview-kpi-operating-cost">
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {t('overview.kpiOperatingCost')}
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-[var(--text-secondary)] tabular-nums">
+                {periodRevenueBreakdown.hasData
+                  ? formatDecimalCentsString(periodRevenueBreakdown.operatingCostCents, locale)
+                  : '—'}
+              </div>
+            </div>
+          </div>
+        )}
       </PanelCard>
+
+      {/* Brand Positioning, Staff Proficiency & Company Policy (ADR 0016 AI-2, carrierPositioningMode === 'v1') */}
+      {isV1Positioning && (
+        <CompanyPolicyPanel
+          world={world}
+          livePlayer={
+            overviewQuery.data && overviewQuery.data.stateVersion >= world.stateVersion
+              ? overviewQuery.data.player
+              : undefined
+          }
+          planProjection={planProjection}
+          locale={locale}
+        />
+      )}
 
       {/* Multi-Week Trend Chart + Prioritized Actionable Alerts */}
       <div className="grid gap-4 lg:grid-cols-12">

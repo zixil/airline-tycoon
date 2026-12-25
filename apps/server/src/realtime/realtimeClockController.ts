@@ -1302,9 +1302,11 @@ export class RealtimeClockController {
     }
     for (const ev of advanced.batchEvents) {
       if (ev.type === 'demand_refresh') {
+        scopeSet.add('world');
         scopeSet.add('routes');
         scopeSet.add('routePairs');
         scopeSet.add('fleet');
+        scopeSet.add('rivals');
       } else if (ev.type === 'ai_planning') {
         scopeSet.add('rivals');
         scopeSet.add('routes');
@@ -1653,12 +1655,13 @@ export class RealtimeClockController {
       session.prevTailStatesById = new Map(tailStates.map((t) => [t.aircraftId, t]));
       session.prevAirborneIds = new Set(activeFlights.map((f) => f.occurrenceId));
 
-      const hasPartnershipCmd = params.batch.commands.some(
+      const hasPartnershipOrPolicyCmd = params.batch.commands.some(
         (c) =>
           c.command.kind === 'OfferPartnership' ||
           c.command.kind === 'AcceptPartnership' ||
           c.command.kind === 'EndPartnership' ||
-          c.command.kind === 'SetPartnerLimit',
+          c.command.kind === 'SetPartnerLimit' ||
+          c.command.kind === 'SetAirlinePolicy',
       );
       const invalidatedScopes: RealtimeInvalidatedScope[] = [
         'world',
@@ -1666,7 +1669,7 @@ export class RealtimeClockController {
         'routes',
         'routePairs',
         'finance',
-        ...(hasPartnershipCmd ? (['rivals'] as const) : []),
+        ...(hasPartnershipOrPolicyCmd ? (['rivals'] as const) : []),
       ];
 
       const mutationFrame: RealtimeStreamMutationEvent = {

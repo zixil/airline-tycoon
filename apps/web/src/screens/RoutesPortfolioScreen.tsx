@@ -4,6 +4,7 @@ import {
   compareCodepoint,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveCarrierPositioningMode,
   resolveEffectiveCabinClass4Capacities,
   resolveEffectiveLegSeatCapacity,
   resolveWorldClockMode,
@@ -30,6 +31,7 @@ import {
   useRoutesQuery,
   useWorldFinanceQuery,
 } from '../api/index.js';
+import { PublicCarrierPositioningPills } from '../components/CarrierPositioningBadges.js';
 import { FlightCabinBreakdownPanel } from '../components/FlightCabinBreakdownPanel.js';
 import { PanelCard, StatusBadge } from '../components/UiPrimitives.js';
 import {
@@ -42,6 +44,7 @@ import {
 import type { SupportedLocale } from '../i18n/index.js';
 import { useAppStore } from '../state/useAppStore.js';
 import { useRealtimeStore } from '../state/useRealtimeStore.js';
+import { buildPublicAirlinePositioningMap } from './carrierPositioningUi.js';
 import {
   buildEffectiveTailSnapshots,
   computeFlightLineTimings,
@@ -144,6 +147,11 @@ export function RoutesPortfolioScreen({
   const openFlightLineEditor = useAppStore((s) => s.openFlightLineEditor);
   const timeFormat = useAppStore((s) => s.timeFormat);
   const isRealtime = resolveWorldClockMode(world.settings) === 'realtime';
+  const isV1Positioning = resolveCarrierPositioningMode(world.settings) === 'v1';
+  const positioningByAirlineId = useMemo(
+    () => buildPublicAirlinePositioningMap(world),
+    [world],
+  );
   const liveTailStateById = useRealtimeStore((s) =>
     isRealtime && s.worldId === world.worldId ? s.tailStateById : null,
   );
@@ -371,6 +379,12 @@ export function RoutesPortfolioScreen({
           (traffic
             ? {
                 legRevenueCents: traffic.legRevenueCents,
+                ...(traffic.ticketRevenueCents !== undefined
+                  ? { ticketRevenueCents: traffic.ticketRevenueCents }
+                  : {}),
+                ...(traffic.ancillaryRevenueCents !== undefined
+                  ? { ancillaryRevenueCents: traffic.ancillaryRevenueCents }
+                  : {}),
                 legOperatingCostCents: traffic.legOperatingCostCents,
                 legContributionCents: traffic.legContributionCents,
                 ...(traffic.ownRevenueCentsByCabin !== undefined
@@ -1239,6 +1253,21 @@ export function RoutesPortfolioScreen({
                               <div className="pl-5 font-mono text-[10px] text-[var(--text-muted)]">
                                 {svc.id}
                               </div>
+                              {(() => {
+                                const svcPos = isV1Positioning
+                                  ? positioningByAirlineId.get(svc.airlineId)
+                                  : undefined;
+                                return svcPos ? (
+                                  <div className="mt-1 pl-5">
+                                    <PublicCarrierPositioningPills
+                                      positioning={svcPos}
+                                      locale={locale}
+                                      compact
+                                      testId={`routes-all-positioning-${svc.id}`}
+                                    />
+                                  </div>
+                                ) : null;
+                              })()}
                             </td>
                             <td className="px-3 py-2 align-top">
                               <div className="font-mono font-semibold text-[var(--text-primary)]">

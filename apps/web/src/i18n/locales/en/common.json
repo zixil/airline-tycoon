@@ -349,6 +349,7 @@
     "summaryBaseChange": "Operating base change",
     "summaryPartnership": "Bilateral partnership update",
     "summaryDiscontinue": "Service discontinuation",
+    "summaryPolicyUpdate": "Company policy update",
     "summaryScheduleUpdate": "Route & schedule assignment",
     "summaryGeneralPlan": "Queued operational plan",
     "headlinePeriod": "Latest Completed Period: Week {{week}}",
@@ -371,7 +372,9 @@
     "actionBuyAircraft": "Browse Aircraft",
     "actionPlanRoute": "Open Schedule",
     "actionViewFinance": "Open Finance",
-    "actionReviewQueue": "Open Queued Plans"
+    "actionReviewQueue": "Open Queued Plans",
+    "kpiTotalOperatingRevenue": "Total Operating Revenue",
+    "kpiOperatingCost": "Operating Cost"
   },
   "map": {
     "sectionTitle": "Live Global Network Map",
@@ -1151,6 +1154,7 @@
     "settlementAircraftOrder": "Aircraft acquisition / disposal",
     "settlementBaseFee": "Operating base fee",
     "settlementCabinRefit": "Cabin reconfiguration",
+    "settlementAncillaryOps": "Ancillary service settlement",
     "settlementFlightOps": "Flight operations settlement",
     "settlementWeeklyClose": "Weekly accounting close",
     "settlementGeneral": "Ledger settlement",
@@ -1161,6 +1165,7 @@
     "incomeStatementLatestTitle": "Structured Income Statement (Latest Completed Week {{week}})",
     "incomeStatementCumulativeTitle": "Structured Income Statement (Cumulative Ledger)",
     "rowTicketRevenue": "Ticket Revenue",
+    "rowTotalOperatingRevenue": "Total Operating Revenue (Ticket + Ancillary)",
     "rowLegOpCost": "Flight Leg Operating Costs (Fuel / Crew / Maint / Fees)",
     "rowRouteContribution": "Flight Contribution (Revenue − Leg Ops)",
     "rowRecurringOverhead": "Recurring Base & Airline Overhead",
@@ -1189,7 +1194,8 @@
     "sortRevDesc": "Revenue (High → Low)",
     "sortLfDesc": "Load Factor (High → Low)",
     "sortRouteAsc": "Route (A → Z)",
-    "endingCashSeries": "Ending Cash ($)"
+    "endingCashSeries": "Ending Cash ($)",
+    "weeklyTicketAncillaryInline": "Tkt {{ticket}} · Anc {{ancillary}}"
   },
   "rivals": {
     "title": "Public Competitor Intelligence",
@@ -1239,7 +1245,11 @@
     "colTrafficRoute": "Route",
     "colTrafficDepartures": "Deps",
     "colTrafficPax": "Boarded / Seats",
-    "colTrafficLf": "Load Factor"
+    "colTrafficLf": "Load Factor",
+    "colBrandReputation": "Brand Reputation",
+    "colServicePolicy": "Service Policy",
+    "publicFleetFootprintTooltip": "{{families}} maintenance families · {{models}} models · {{cockpits}} cockpit groups",
+    "publicFleetFootprintShort": "{{families}}F · {{models}}M · {{cockpits}}C"
   },
   "settings": {
     "title": "Settings & Save Portability",
@@ -1831,9 +1841,134 @@
     "totalRow": "Total",
     "avgShort": "avg",
     "realizedAvgFareHint": "Realized average ticket fare across boarded passengers",
+    "ancillaryRowLabel": "Ancillary Revenue (Baggage & Buy-on-Board)",
+    "pnlTicketRevenue": "Ticket Rev",
+    "pnlAncillaryRevenue": "Ancillary Rev",
     "pnlRevenue": "Total Revenue",
     "pnlCost": "Operating Cost",
     "pnlProfit": "Profit",
     "pnlMargin": "Profit Margin"
+  },
+  "brandPolicy": {
+    "panelTitle": "Brand Positioning, Crew Readiness & Company Policy",
+    "unsavedDraftBadge": "Unsaved Draft",
+    "queuedForNextWeekBadge": "Queued Next Week",
+    "cooldownReadyBadge": "Policy Ready",
+    "cooldownDaysHours": "Cooldown {{days}}d {{hours}}h",
+    "cooldownHoursMinutes": "Cooldown {{hours}}h {{minutes}}m",
+    "cooldownMinutesOnly": "Cooldown {{minutes}}m",
+    "cooldownLockedNote": "Company policy is locked for 7 days after each change ({{remaining}} remaining).",
+    "cooldownRuleNote": "Applying a policy change activates a 7-day (10,080-minute) cooldown across compensation and onboard service standards.",
+    "premiumnessLabel": "Premiumness",
+    "premiumnessShort": "Prem",
+    "premiumnessDesc": "Product luxury perception driven by cabin hardware, complimentary meals & bags, and crew proficiency cap — weighted heavily by Business and Premium cohorts.",
+    "satisfactionLabel": "Satisfaction",
+    "satisfactionShort": "Sat",
+    "satisfactionDesc": "Operational execution, crew readiness, and expectation alignment across all passenger cohorts — low-cost carriers can earn high Satisfaction without luxury perks.",
+    "staffProficiencyLabel": "Staff Proficiency",
+    "staffProficiencyDesc": "Internal crew & maintenance operational readiness (drifts toward your Salary Tier ceiling every 6h wave; diluted when adding unfamiliar aircraft types).",
+    "publicMarketBadge": "Public Market",
+    "actorPrivateBadge": "Private",
+    "allCohortsTag": "All Cohorts",
+    "proficiencyCeilingShort": "Prem Cap {{cap}}",
+    "targetCeilingInline": "Target Ceiling {{target}} / 100",
+    "cockpitDragInline": "Multi-pool drag (base {{baseTarget}})",
+    "editorTitle": "Company Compensation & Service Policy",
+    "editorSubtitle": "Shape your carrier positioning emergently via crew training investment, Economy unbundling vs. inclusions, and Premium cabin service.",
+    "resetDraftAction": "Reset Draft",
+    "applyPolicyAction": "Apply Policy",
+    "queuePolicyAction": "Queue Policy",
+    "appliedImmediateNotice": "Updated company compensation & service policy immediately (7-day cooldown active).",
+    "queuedWeeklyNotice": "Queued company policy update ({{batchId}}) for the next week boundary.",
+    "salaryTierGroupLabel": "Salary & Training Tier",
+    "salary": {
+      "lean": "Lean",
+      "standard": "Standard",
+      "competitive": "Competitive",
+      "premier": "Premier"
+    },
+    "salaryMeta": "{{mult}} crew · Target {{target}} · Cap {{cap}}",
+    "luggageGroupLabel": "Economy Luggage Policy",
+    "luggage": {
+      "unbundled_bag_fees": "Unbundled Bag Fees",
+      "carry_on_included": "Carry-On Included",
+      "checked_bag_included": "Checked Bag Included"
+    },
+    "luggageShort": {
+      "unbundled_bag_fees": "Paid Bags",
+      "carry_on_included": "Carry-On Incl.",
+      "checked_bag_included": "Checked Bag Incl."
+    },
+    "luggageTradeoff": {
+      "unbundled_bag_fees": "+$28–$45/pax bag ancillary · higher effective fare pain for Leisure",
+      "carry_on_included": "+$12–$22/pax checked-bag ancillary · balanced baseline",
+      "checked_bag_included": "$0 bag fee · +$4/pax handling · boosts Premiumness & Leisure appeal"
+    },
+    "mealGroupLabel": "Economy Meal Policy",
+    "meal": {
+      "buy_on_board": "Buy-on-Board",
+      "snacks_and_drinks": "Snacks & Drinks",
+      "hot_meals_haul_scaled": "Hot Meals (Haul-Scaled)"
+    },
+    "mealShort": {
+      "buy_on_board": "Buy-on-Board",
+      "snacks_and_drinks": "Snacks Incl.",
+      "hot_meals_haul_scaled": "Hot Meals"
+    },
+    "mealTradeoff": {
+      "buy_on_board": "+$6–$14/pax BoB ancillary · $2/pax provisioning · penalized on >4.5h hauls",
+      "snacks_and_drinks": "$0 BoB · $5–$8/pax catering · neutral short/medium-haul baseline",
+      "hot_meals_haul_scaled": "$0 BoB · $9–$26/pax haul-scaled catering · boosts long-haul & Premiumness"
+    },
+    "premiumStandardGroupLabel": "Premium Cabin Service Standard",
+    "premiumStandard": {
+      "standard": "Standard Premium",
+      "signature": "Signature Flagship"
+    },
+    "premiumStandardShort": {
+      "standard": "Std Prem",
+      "signature": "Signature"
+    },
+    "premiumStandardTradeoff": {
+      "standard": "$18–$55/pax Prem/Biz/First catering · solid mainline service",
+      "signature": "$32–$120/pax flagship dining & lounge · maximizes Business/First Premiumness"
+    }
+  },
+  "commonality": {
+    "baselineShort": "Baseline",
+    "colMarketDelta": "Fleet Commonality Δ",
+    "maintFamilyLabel": "Maintenance Family",
+    "maintFamilyBadge": "Fam: {{family}}",
+    "cockpitGroupLabel": "Cockpit Type Rating",
+    "cockpitGroupBadge": "Cockpit: {{cockpit}}",
+    "tiers": {
+      "firstAircraftShort": "1st Family ({{maintMult}} M / {{crewMult}} C)",
+      "firstAircraftFull": "First Fleet Family · {{maintMult}} Maint · {{crewMult}} Crew",
+      "inFleetShort": "In Fleet ({{maintDelta}} M / {{crewDelta}} C)",
+      "inFleetFull": "In Fleet ({{maintDelta}} Maint / {{crewDelta}} Crew)",
+      "sameFamilyShort": "Same Family ({{maintDelta}} M / {{crewDelta}} C)",
+      "sameFamilyFull": "Same Maint Family ({{maintDelta}} Maint / {{crewDelta}} Crew)",
+      "sharedCockpitShort": "CCQ Cockpit ({{maintDelta}} M / {{crewDelta}} C)",
+      "sharedCockpitFull": "Shared Cockpit / CCQ ({{maintDelta}} Maint / {{crewDelta}} Crew)",
+      "newPoolShort": "New Family & Cockpit ({{maintDelta}} M / {{crewDelta}} C)",
+      "newPoolFull": "New Family & Cockpit ({{maintDelta}} Maint / {{crewDelta}} Crew)"
+    },
+    "dilution": {
+      "none": "0× training dilution",
+      "low": "0.35× variant training dilution",
+      "moderate": "0.60× CCQ transition dilution",
+      "full": "1.00× new-type training dilution"
+    },
+    "marginalTooltip": "Maint {{beforeMaint}} → {{afterMaint}} · Crew {{beforeCrew}} → {{afterCrew}} · {{dilution}}",
+    "inspectorTitle": "Fleet Commonality & Crew Transition Impact",
+    "inspectorMaintTransition": "Maint mult: {{before}} → {{after}}",
+    "inspectorCrewTransition": "Crew mult: {{before}} → {{after}}",
+    "fleetSummaryTitle": "Fleet Commonality & Type-Rating Efficiency",
+    "activeFleetBadge": "{{count}} Active Aircraft",
+    "activeFamiliesMetric": "Maint Families (F)",
+    "activeModelsMetric": "Active Models (M)",
+    "activeCockpitsMetric": "Cockpit Groups (C)",
+    "maintMultiplierMetric": "Maintenance Multiplier",
+    "crewMultiplierMetric": "Crew Multiplier"
   }
 }

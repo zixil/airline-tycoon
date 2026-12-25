@@ -1,4 +1,4 @@
-import type { AircraftTypeFixture } from '../contracts/core.js';
+import type { AircraftTypeFixture, SalaryTier } from '../contracts/core.js';
 
 export interface AircraftCommonalityClassification {
   readonly maintenanceFamily: string;
@@ -12,6 +12,80 @@ export interface FleetCommonalityMetrics {
   readonly activeCockpitGroupCount: number;
   readonly maintCommonalityMultiplierBps: number;
   readonly crewCommonalityMultiplierBps: number;
+}
+
+export type MarginalCommonalityTier =
+  | 'first_aircraft'
+  | 'in_fleet_model'
+  | 'same_family_variant'
+  | 'shared_cockpit_ccq'
+  | 'new_family_and_cockpit';
+
+export type MarginalDilutionTier = 'none' | 'low' | 'moderate' | 'full';
+
+export interface MarginalCommonalityImpact {
+  readonly tier: MarginalCommonalityTier;
+  readonly candidateClassification: AircraftCommonalityClassification;
+  readonly before: FleetCommonalityMetrics;
+  readonly after: FleetCommonalityMetrics;
+  readonly maintDeltaBps: number;
+  readonly crewDeltaBps: number;
+  readonly dilutionTier: MarginalDilutionTier;
+  readonly dilutionFactorBps: number;
+}
+
+export interface SalaryTierSummarySpec {
+  readonly salaryTierMultiplierBps: number;
+  readonly targetProficiencyBps: number;
+  readonly hireProficiencyBps: number;
+  readonly proficiencyCapBps: number;
+}
+
+/**
+ * Shared read-only UI & domain reference summary for company-wide `SalaryTier` (`ADR 0016 §2.3.1`).
+ */
+export const SALARY_TIER_SUMMARY_SPECS: Readonly<Record<SalaryTier, SalaryTierSummarySpec>> =
+  Object.freeze({
+    lean: Object.freeze({
+      salaryTierMultiplierBps: 8_800,
+      targetProficiencyBps: 5_200,
+      hireProficiencyBps: 4_200,
+      proficiencyCapBps: 6_200,
+    }),
+    standard: Object.freeze({
+      salaryTierMultiplierBps: 10_000,
+      targetProficiencyBps: 7_000,
+      hireProficiencyBps: 5_200,
+      proficiencyCapBps: 8_200,
+    }),
+    competitive: Object.freeze({
+      salaryTierMultiplierBps: 11_400,
+      targetProficiencyBps: 8_500,
+      hireProficiencyBps: 6_000,
+      proficiencyCapBps: 9_400,
+    }),
+    premier: Object.freeze({
+      salaryTierMultiplierBps: 13_000,
+      targetProficiencyBps: 9_700,
+      hireProficiencyBps: 6_600,
+      proficiencyCapBps: 10_000,
+    }),
+  });
+
+/**
+ * Computes effective steady-state `staffProficiencyBps` target accounting for multi-cockpit
+ * simulator/training fragmentation (`ADR 0016 §2.3.2`).
+ */
+export function computeEffectiveTargetProficiencyBps(
+  salaryTier: SalaryTier,
+  activeMaintenanceFamilyCount: number,
+  activeCockpitGroupCount: number,
+): number {
+  const spec = SALARY_TIER_SUMMARY_SPECS[salaryTier];
+  const f = Math.max(0, Math.trunc(activeMaintenanceFamilyCount));
+  const c = Math.max(0, Math.min(f, Math.trunc(activeCockpitGroupCount)));
+  const cockpitDrag = 150 * Math.max(0, c - 1) + 40 * Math.max(0, f - c);
+  return Math.max(2_500, spec.targetProficiencyBps - cockpitDrag);
 }
 
 /**
@@ -411,4 +485,108 @@ export function computeFleetCommonalityMetrics(
     cockpitByFamily.size,
     cockpits.size,
   );
+}
+
+/**
+ * Evaluates the exact marginal `(maintenance, crew)` multiplier impact and crew training
+ * proficiency dilution tier of adding one `candidateAircraftType` to an airline's current
+ * delivered active fleet (`ADR 0016 §2.2.3 & §2.3.3`):
+ * - `0` active aircraft -> `first_aircraft` (`0.90x` maint, `1.00x` crew, `0` dilution)
+ * - Already-operated model -> `in_fleet_model` (`+0` maint, `+0` crew)
+ * - New variant in an active `maintenanceFamily` -> `same_family_variant` (`+200 bps` maint, `+0` crew, `0.35x` low dilution)
+ * - New `maintenanceFamily` in an active `cockpitGroup` -> `shared_cockpit_ccq` (`+1_000 bps` maint, `+200 bps` crew, `0.60x` moderate dilution)
+ * - New `maintenanceFamily` & new `cockpitGroup` -> `new_family_and_cockpit` (`+1_000 bps` maint, `+800 bps` crew, `1.00x` full dilution)
+ */
+export function evaluateMarginalAircraftCommonalityImpact(
+  activeAircraftTypes: Iterable<
+    Pick<AircraftTypeFixture, 'id'> & {
+      readonly maintenanceFamily?: string | undefined;
+      readonly cockpitGroup?: string | undefined;
+    }
+  >,
+  candidateAircraftType: Pick<AircraftTypeFixture, 'id'> & {
+    readonly maintenanceFamily?: string | undefined;
+    readonly cockpitGroup?: string | undefined;
+  },
+): MarginalCommonalityImpact {
+  const activeList = [...activeAircraftTypes];
+  const before = computeFleetCommonalityMetrics(activeList);
+  const candidateClassification = resolveAircraftCommonality(candidateAircraftType);
+  const after = computeFleetCommonalityMetrics([...activeList, candidateAircraftType]);
+
+  if (before.activeAircraftCount === 0) {
+    return {
+      tier: 'first_aircraft',
+      candidateClassification,
+      before,
+      after,
+      maintDeltaBps: after.maintCommonalityMultiplierBps - before.maintCommonalityMultiplierBps,
+      crewDeltaBps: after.crewCommonalityMultiplierBps - before.crewCommonalityMultiplierBps,
+      dilutionTier: 'none',
+      dilutionFactorBps: 0,
+    };
+  }
+
+  const activeModels = new Set<string>();
+  const activeFamilies = new Set<string>();
+  const activeCockpits = new Set<string>();
+  for (const acType of activeList) {
+    activeModels.add(acType.id);
+    const comm = resolveAircraftCommonality(acType);
+    activeFamilies.add(comm.maintenanceFamily);
+    activeCockpits.add(comm.cockpitGroup);
+  }
+
+  const maintDeltaBps = after.maintCommonalityMultiplierBps - before.maintCommonalityMultiplierBps;
+  const crewDeltaBps = after.crewCommonalityMultiplierBps - before.crewCommonalityMultiplierBps;
+
+  if (activeModels.has(candidateAircraftType.id)) {
+    return {
+      tier: 'in_fleet_model',
+      candidateClassification,
+      before,
+      after,
+      maintDeltaBps,
+      crewDeltaBps,
+      dilutionTier: 'none',
+      dilutionFactorBps: 0,
+    };
+  }
+
+  if (activeFamilies.has(candidateClassification.maintenanceFamily)) {
+    return {
+      tier: 'same_family_variant',
+      candidateClassification,
+      before,
+      after,
+      maintDeltaBps,
+      crewDeltaBps,
+      dilutionTier: 'low',
+      dilutionFactorBps: 3_500,
+    };
+  }
+
+  if (activeCockpits.has(candidateClassification.cockpitGroup)) {
+    return {
+      tier: 'shared_cockpit_ccq',
+      candidateClassification,
+      before,
+      after,
+      maintDeltaBps,
+      crewDeltaBps,
+      dilutionTier: 'moderate',
+      dilutionFactorBps: 6_000,
+    };
+  }
+
+  return {
+    tier: 'new_family_and_cockpit',
+    candidateClassification,
+    before,
+    after,
+    maintDeltaBps,
+    crewDeltaBps,
+    dilutionTier: 'full',
+    dilutionFactorBps: 10_000,
+  };
 }
