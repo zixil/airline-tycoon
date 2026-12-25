@@ -3,6 +3,7 @@ import {
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  resolveCarrierPositioningMode,
   resolveEffectiveLegSeatCapacity,
   type AircraftId,
   type AirlineId,
@@ -21,10 +22,13 @@ import {
   allocateBookingEpoch,
   applyCommandBatch,
   computeAircraftSaleProceedsCents,
+  computeAirlineFleetCommonality,
   computeAirlineWeeklyOverheadCents,
+  computeLegAncillaryRevenueCents,
   computeLegOperatingCost,
   computeWeeklyDepreciationCents,
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
   getOccurrencesForAircraft,
   getOrderedAircraftRevisions,
   getStaticCatalogOdDemandTable,
@@ -374,6 +378,13 @@ function evaluateSingleEpochForAirline(params: {
   let boardedPassengers = 0n;
   let throughPassengers = 0n;
   let offeredSeats = 0n;
+  const isV1Positioning = resolveCarrierPositioningMode(allocated.state.settings) === 'v1';
+  const actorPolicy = isV1Positioning
+    ? getEffectiveAirlinePolicy(allocated.state.airlines[airlineId])
+    : undefined;
+  const actorCommonality = isV1Positioning
+    ? computeAirlineFleetCommonality(allocated.state, airlineId, catalog)
+    : undefined;
 
   for (const occId of Object.keys(allocated.state.occurrences).sort(compareCodepoint)) {
     const occ = allocated.state.occurrences[occId];
@@ -400,6 +411,17 @@ function evaluateSingleEpochForAirline(params: {
       cabinConfig: ac.cabinConfig,
       fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
       passengerServiceCents: economicConfig.passengerServiceCents,
+      ...(isV1Positioning
+        ? {
+            carrierPositioningMode: 'v1' as const,
+            maintCommonalityMultiplierBps: actorCommonality?.maintCommonalityMultiplierBps,
+            crewCommonalityMultiplierBps: actorCommonality?.crewCommonalityMultiplierBps,
+            policy: actorPolicy,
+            ...(occ.reservedSeatsByCabin !== undefined
+              ? { boardedPassengersByCabin: occ.reservedSeatsByCabin }
+              : {}),
+          }
+        : {}),
     });
 
     let occRev = revenueByOcc.get(occ.id) ?? 0n;
@@ -408,6 +430,18 @@ function evaluateSingleEpochForAirline(params: {
       // Defensive support for synthetic test fixtures with pre-frozen reservedSeats lacking full manifests.
       const svcFare = allocated.state.services[occ.serviceId]?.fareCents ?? 0n;
       occRev += BigInt(occ.reservedSeats - manifestedSeats) * svcFare;
+    }
+    if (isV1Positioning && actorPolicy && occ.isFerry !== true && occ.reservedSeats > 0) {
+      occRev += computeLegAncillaryRevenueCents({
+        policy: actorPolicy,
+        blockMinutes,
+        boardedPassengers: occ.reservedSeats,
+        ...(occ.reservedSeatsByCabin !== undefined
+          ? { boardedPassengersByCabin: occ.reservedSeatsByCabin }
+          : {}),
+        aircraftType: acType,
+        cabinConfig: ac.cabinConfig,
+      });
     }
 
     revenueCents += occRev;
@@ -1041,6 +1075,7 @@ export function evaluateAiCandidateForecast(params: {
       case 'EndPartnership':
       case 'SetPartnerLimit':
       case 'CloseBase':
+      case 'SetAirlinePolicy':
         break;
       case 'ReconfigureAircraftCabin': {
         if ('aircraftId' in cmd.aircraft) {
@@ -1198,6 +1233,7 @@ export function evaluateAiCandidateForecast(params: {
       case 'EstablishBase':
       case 'CloseBase':
       case 'RebaseAircraft':
+      case 'SetAirlinePolicy':
         hasImmediateCommand = true;
         earliestCommandEffectiveMinute = nextBoundaryNum;
         break;

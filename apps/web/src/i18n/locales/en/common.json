@@ -100,7 +100,8 @@
     "cmdEndPartnership": "End partnership {{partnershipId}}",
     "cmdSetPartnerLimit": "Set world bilateral partner limit to {{limit}}",
     "cmdCancelPendingTailTransition": "Cancel pending transition for {{aircraftId}}",
-    "cmdRecallAircraftToBase": "Recall {{aircraftId}} to operating base"
+    "cmdRecallAircraftToBase": "Recall {{aircraftId}} to operating base",
+    "cmdSetAirlinePolicy": "Update airline compensation & service policy"
   },
   "recovery": {
     "bannerTitle": "Campaign Backup Restored",
@@ -1138,6 +1139,7 @@
       "cash": "Cash",
       "equity": "Equity",
       "ticket_revenue": "Ticket Revenue",
+      "ancillary_revenue": "Ancillary Revenue",
       "operating_expenses": "Operating Expenses",
       "depreciation_expense": "Depreciation Expense",
       "interest_expense": "Interest Expense",

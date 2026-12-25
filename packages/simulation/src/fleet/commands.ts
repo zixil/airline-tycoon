@@ -1,4 +1,6 @@
 import {
+  AIRLINE_POLICY_COOLDOWN_MINUTES,
+  AirlinePolicyStateSchema,
   CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
   areCabinConfigsEqual,
@@ -15,12 +17,14 @@ import {
   isAircraftHighPlateauUncertifiedForAirport,
   normalizeCabinFaresNumber,
   resolveAircraftCabinConfig,
+  resolveCarrierPositioningMode,
   resolveEffectiveLegSeatCapacity,
   resolveWorldClockMode,
   type AircraftCabinConfig,
   type AircraftId,
   type AircraftRef,
   type AirlineId,
+  type AirlinePolicyState,
   type AirportId,
   type AircraftTypeId,
   type Command,
@@ -63,6 +67,7 @@ import {
 import { validateGlobalAirportSlots } from '../network/slots.js';
 import {
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
   resolveTailOperationalState,
   type AircraftRetirementEvent,
   type AircraftScheduleState,
@@ -72,6 +77,7 @@ import {
   type ScheduledLegState,
   type WorldState,
 } from '../world/index.js';
+import { computeDeliveryDilutedProficiencyBps } from '../step/brandReputation.js';
 import {
   computeLegBlockMinutes,
   validateAirportAircraftCompatibility,
@@ -255,6 +261,16 @@ export function applyBuyAircraft(params: {
     pendingRevisions: [],
   };
 
+  const isV1 = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const nextStaffProficiencyBps = isV1
+    ? computeDeliveryDilutedProficiencyBps({
+        state,
+        airlineId,
+        newAircraftType: aircraftType,
+        catalog,
+      })
+    : undefined;
+
   batchRefs.set(ref, aircraftId);
 
   return {
@@ -267,6 +283,9 @@ export function applyBuyAircraft(params: {
           [airlineId]: {
             ...airline,
             ledger: purchase.balances,
+            ...(nextStaffProficiencyBps !== undefined
+              ? { staffProficiencyBps: nextStaffProficiencyBps }
+              : {}),
           },
         },
         fleet: {
@@ -3725,6 +3744,104 @@ export function applyRecallAircraftToBase(params: {
   };
 }
 
+export function applySetAirlinePolicy(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly policy: AirlinePolicyState;
+  readonly nextBoundaryMinute: SimMinute;
+}): ValidationResult<{ readonly state: WorldState }> {
+  const { state, airlineId, policy, nextBoundaryMinute } = params;
+  const airline = state.airlines[airlineId];
+  if (!airline) {
+    return {
+      ok: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: `Unknown acting airline "${airlineId}"`,
+      },
+    };
+  }
+
+  if (resolveCarrierPositioningMode(state.settings) !== 'v1') {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: 'SetAirlinePolicy is only supported when carrierPositioningMode is "v1"',
+        details: { reason: 'CARRIER_POSITIONING_LEGACY_MODE' },
+      },
+    };
+  }
+
+  const parsed = AirlinePolicyStateSchema.safeParse(policy);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Invalid airline policy payload: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+        details: { reason: 'INVALID_AIRLINE_POLICY' },
+      },
+    };
+  }
+
+  const normalized = parsed.data;
+  const current = getEffectiveAirlinePolicy(airline);
+  const unchanged =
+    current.salaryTier === normalized.salaryTier &&
+    current.economyLuggagePolicy === normalized.economyLuggagePolicy &&
+    current.economyMealPolicy === normalized.economyMealPolicy &&
+    current.premiumCabinServiceStandard === normalized.premiumCabinServiceStandard;
+
+  if (unchanged) {
+    return { ok: true, value: { state } };
+  }
+
+  const nowNum = Number(nextBoundaryMinute);
+  if (airline.lastPolicyChangeMinute !== undefined) {
+    const elapsed = nowNum - Number(airline.lastPolicyChangeMinute);
+    if (elapsed < AIRLINE_POLICY_COOLDOWN_MINUTES) {
+      const availableAtMinute =
+        Number(airline.lastPolicyChangeMinute) + AIRLINE_POLICY_COOLDOWN_MINUTES;
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_INPUT',
+          message: `Airline policy cooldown active for "${airlineId}": ${String(availableAtMinute - nowNum)} minutes remaining before minute ${String(availableAtMinute)}`,
+          details: {
+            reason: 'AIRLINE_POLICY_COOLDOWN_ACTIVE',
+            airlineId,
+            lastPolicyChangeMinute: Number(airline.lastPolicyChangeMinute),
+            availableAtMinute,
+            cooldownRemainingMinutes: availableAtMinute - nowNum,
+          },
+          params: {
+            availableAtMinute,
+            cooldownRemainingMinutes: availableAtMinute - nowNum,
+          },
+        },
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      state: {
+        ...state,
+        airlines: {
+          ...state.airlines,
+          [airlineId]: {
+            ...airline,
+            policy: { ...normalized },
+            lastPolicyChangeMinute: nextBoundaryMinute,
+          },
+        },
+      },
+    },
+  };
+}
+
 export function applyCancelPendingTailTransition(params: {
   readonly state: WorldState;
   readonly airlineId: AirlineId;
@@ -4743,6 +4860,24 @@ export function applyCommandBatch(params: {
         ledgerEntries.push(...res.value.ledgerEntries);
         stagedEvents.push(...res.value.stagedEvents);
         touchedAircraftIds.add(cmd.aircraftId);
+        break;
+      }
+
+      case 'SetAirlinePolicy': {
+        const res = applySetAirlinePolicy({
+          state: workingState,
+          airlineId: envelope.airlineId,
+          policy: cmd.policy,
+          nextBoundaryMinute,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            failedCommandId: envelope.id,
+            error: res.error,
+          };
+        }
+        workingState = res.value.state;
         break;
       }
     }

@@ -1,6 +1,11 @@
 import {
   AircraftCabinConfigSchema,
+  AirlinePolicyStateSchema,
   CABIN_CLASS4_ORDER,
+  DEFAULT_AIRLINE_POLICY,
+  DEFAULT_PREMIUMNESS_REPUTATION_BPS,
+  DEFAULT_SATISFACTION_REPUTATION_BPS,
+  DEFAULT_STAFF_PROFICIENCY_BPS,
   FlightLineTemplateSchema,
   PendingTailTransitionSchema,
   RngStateSnapshotSchema,
@@ -27,6 +32,7 @@ import {
   normalizeCabinFaresNumber,
   type CabinClass4,
   type CabinFaresBigIntCents,
+  type CarrierPositioningMode,
   type Difficulty,
   type PendingTailTransition,
   type SimMinute,
@@ -39,6 +45,7 @@ import type {
   AircraftLifecycle,
   AircraftScheduleState,
   AircraftState,
+  AirlineDisruptionRecord,
   AirlineState,
   AirlineStatus,
   BookingLifecycleStatus,
@@ -302,6 +309,10 @@ function parseLedgerBalances(raw: unknown, label: string): AirlineLedgerBalances
     debt: asDecimalBigInt(obj.debt, `${label}.debt`),
     equity: asDecimalBigInt(obj.equity, `${label}.equity`),
     ticket_revenue: asDecimalBigInt(obj.ticket_revenue, `${label}.ticket_revenue`),
+    ancillary_revenue:
+      obj.ancillary_revenue === undefined
+        ? 0n
+        : asDecimalBigInt(obj.ancillary_revenue, `${label}.ancillary_revenue`),
     operating_expenses: asDecimalBigInt(obj.operating_expenses, `${label}.operating_expenses`),
     depreciation_expense: asDecimalBigInt(obj.depreciation_expense, `${label}.depreciation_expense`),
     interest_expense: asDecimalBigInt(obj.interest_expense, `${label}.interest_expense`),
@@ -344,6 +355,10 @@ function parseWeeklyBucket(raw: unknown, label: string): WeeklyAirlineMetricsBuc
     rpkMeters: asDecimalBigInt(obj.rpkMeters, `${label}.rpkMeters`),
     askMeters: asDecimalBigInt(obj.askMeters, `${label}.askMeters`),
     legRevenueCents: asDecimalBigInt(obj.legRevenueCents, `${label}.legRevenueCents`),
+    ancillaryRevenueCents:
+      obj.ancillaryRevenueCents === undefined
+        ? 0n
+        : asDecimalBigInt(obj.ancillaryRevenueCents, `${label}.ancillaryRevenueCents`),
     legOperatingCostCents: asDecimalBigInt(
       obj.legOperatingCostCents,
       `${label}.legOperatingCostCents`,
@@ -446,6 +461,20 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       );
     }
   }
+  const rawCarrierMode = settingsObj.carrierPositioningMode;
+  let carrierPositioningMode: CarrierPositioningMode | undefined;
+  if (rawCarrierMode !== undefined) {
+    if (rawCarrierMode === 'legacy' || rawCarrierMode === 'v1') {
+      carrierPositioningMode = rawCarrierMode;
+    } else {
+      const renderedCarrierMode =
+        typeof rawCarrierMode === 'string' ? rawCarrierMode : typeof rawCarrierMode;
+      throw new RangeError(
+        `WorldState.settings.carrierPositioningMode must be "legacy" | "v1", received ${renderedCarrierMode}`,
+      );
+    }
+  }
+  const isV1Positioning = carrierPositioningMode === 'v1';
   const settings = {
     maxPartnersPerAirline: asSafeInt(
       settingsObj.maxPartnersPerAirline,
@@ -459,6 +488,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     ...(extraBaseWeeklyOverheadCents !== undefined ? { extraBaseWeeklyOverheadCents } : {}),
     ...(allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
     ...(clockMode === 'realtime' ? { clockMode: 'realtime' as const } : {}),
+    ...(isV1Positioning ? { carrierPositioningMode: 'v1' as const } : {}),
   };
 
   const airlinesObj = asObj(root.airlines, 'WorldState.airlines');
@@ -538,6 +568,73 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         flightLines = parsedMap;
       }
     }
+    let v1AirlineFields: Partial<AirlineState> = {};
+    if (isV1Positioning) {
+      const policy =
+        obj.policy === undefined
+          ? { ...DEFAULT_AIRLINE_POLICY }
+          : AirlinePolicyStateSchema.parse(obj.policy);
+      const lastPolicyChangeMinute =
+        obj.lastPolicyChangeMinute === undefined
+          ? undefined
+          : asSimMin(obj.lastPolicyChangeMinute, `airlines.${key}.lastPolicyChangeMinute`);
+      const staffProficiencyBps =
+        obj.staffProficiencyBps === undefined
+          ? DEFAULT_STAFF_PROFICIENCY_BPS
+          : asSafeInt(obj.staffProficiencyBps, `airlines.${key}.staffProficiencyBps`, 0);
+      if (staffProficiencyBps > 10_000) {
+        throw new RangeError(`airlines.${key}.staffProficiencyBps cannot exceed 10000`);
+      }
+      const premiumnessReputationBps =
+        obj.premiumnessReputationBps === undefined
+          ? DEFAULT_PREMIUMNESS_REPUTATION_BPS
+          : asSafeInt(obj.premiumnessReputationBps, `airlines.${key}.premiumnessReputationBps`, 0);
+      if (premiumnessReputationBps > 10_000) {
+        throw new RangeError(`airlines.${key}.premiumnessReputationBps cannot exceed 10000`);
+      }
+      const satisfactionReputationBps =
+        obj.satisfactionReputationBps === undefined
+          ? DEFAULT_SATISFACTION_REPUTATION_BPS
+          : asSafeInt(
+              obj.satisfactionReputationBps,
+              `airlines.${key}.satisfactionReputationBps`,
+              0,
+            );
+      if (satisfactionReputationBps > 10_000) {
+        throw new RangeError(`airlines.${key}.satisfactionReputationBps cannot exceed 10000`);
+      }
+      let recentDisruptions: AirlineDisruptionRecord[] | undefined;
+      if (obj.recentDisruptions !== undefined) {
+        if (!Array.isArray(obj.recentDisruptions)) {
+          throw new TypeError(`airlines.${key}.recentDisruptions must be an array`);
+        }
+        const parsedDisruptions = obj.recentDisruptions.map((item, dIdx) => {
+          const dObj = asObj(item, `airlines.${key}.recentDisruptions[${String(dIdx)}]`);
+          return {
+            atMinute: asSimMin(
+              dObj.atMinute,
+              `airlines.${key}.recentDisruptions[${String(dIdx)}].atMinute`,
+            ),
+            voidedPassengers: asSafeInt(
+              dObj.voidedPassengers,
+              `airlines.${key}.recentDisruptions[${String(dIdx)}].voidedPassengers`,
+              1,
+            ),
+          };
+        });
+        if (parsedDisruptions.length > 0) {
+          recentDisruptions = parsedDisruptions;
+        }
+      }
+      v1AirlineFields = {
+        policy,
+        ...(lastPolicyChangeMinute !== undefined ? { lastPolicyChangeMinute } : {}),
+        staffProficiencyBps,
+        premiumnessReputationBps,
+        satisfactionReputationBps,
+        ...(recentDisruptions !== undefined ? { recentDisruptions } : {}),
+      };
+    }
     airlines[key] = {
       id,
       name: asNonEmptyStr(obj.name, `airlines.${key}.name`),
@@ -547,6 +644,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
       status: parseAirlineStatus(obj.status, `airlines.${key}.status`),
       ledger: parseLedgerBalances(obj.ledger, `airlines.${key}.ledger`),
       ...(flightLines !== undefined ? { flightLines } : {}),
+      ...v1AirlineFields,
     };
   }
 
@@ -1045,6 +1143,20 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           obj.legRevenueCents,
           `WorldState.rollingSettledLegs[${String(idx)}].legRevenueCents`,
         ),
+        ...(obj.ancillaryRevenueCents !== undefined
+          ? (() => {
+              const anc = asDecimalBigInt(
+                obj.ancillaryRevenueCents,
+                `WorldState.rollingSettledLegs[${String(idx)}].ancillaryRevenueCents`,
+              );
+              if (anc < 0n) {
+                throw new RangeError(
+                  `WorldState.rollingSettledLegs[${String(idx)}].ancillaryRevenueCents must be nonnegative`,
+                );
+              }
+              return anc > 0n ? { ancillaryRevenueCents: anc } : {};
+            })()
+          : {}),
         legOperatingCostCents: asDecimalBigInt(
           obj.legOperatingCostCents,
           `WorldState.rollingSettledLegs[${String(idx)}].legOperatingCostCents`,
@@ -1052,6 +1164,28 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
         ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
         ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
         ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
+        ...(isV1Positioning && obj.aircraftTypeId !== undefined
+          ? {
+              aircraftTypeId: asAircraftTypeId(
+                asNonEmptyStr(
+                  obj.aircraftTypeId,
+                  `WorldState.rollingSettledLegs[${String(idx)}].aircraftTypeId`,
+                ),
+              ),
+            }
+          : {}),
+        ...(isV1Positioning && obj.cabinConfig !== undefined
+          ? { cabinConfig: AircraftCabinConfigSchema.parse(obj.cabinConfig) }
+          : {}),
+        ...(isV1Positioning && obj.turnaroundSlackMinutes !== undefined
+          ? {
+              turnaroundSlackMinutes: asSafeInt(
+                obj.turnaroundSlackMinutes,
+                `WorldState.rollingSettledLegs[${String(idx)}].turnaroundSlackMinutes`,
+                0,
+              ),
+            }
+          : {}),
         ...(isFerry === true ? { isFerry: true } : {}),
       };
     });

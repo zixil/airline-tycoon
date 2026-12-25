@@ -1,9 +1,11 @@
 import {
+  DEFAULT_AIRLINE_POLICY,
   MINUTES_PER_WEEK,
   asSimMinute,
   compareCodepoint,
   createSeededRng,
   floorDiv,
+  resolveCarrierPositioningMode,
   type AirlineId,
   type ScheduleRevision,
 } from '@airline-tycoon/shared';
@@ -18,6 +20,9 @@ import { activateDueServiceDiscontinuations } from '../network/services.js';
 import type { WeekReport } from '../step/economics.js';
 import {
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
+  getEffectivePremiumnessReputationBps,
+  getEffectiveSatisfactionReputationBps,
   type AircraftScheduleState,
   type AircraftState,
   type AirlineState,
@@ -154,10 +159,12 @@ function getOrBuildPublicProjectionBase(
     simMinute,
   );
 
+  const isV1 = resolveCarrierPositioningMode(duePromoted.settings) === 'v1';
   const basePublicAirlines: Record<string, AirlineState> = {};
   for (const airlineId of Object.keys(duePromoted.airlines).sort(compareCodepoint)) {
     const airline = duePromoted.airlines[airlineId];
     if (!airline) continue;
+    const effPolicy = getEffectiveAirlinePolicy(airline);
     basePublicAirlines[airlineId] = {
       id: airline.id,
       name: airline.name,
@@ -166,6 +173,19 @@ function getOrBuildPublicProjectionBase(
       operatingBaseIds: [...getAirlineOperatingBaseIds(airline)],
       status: airline.status,
       ledger: createEmptyLedgerBalances(),
+      ...(isV1
+        ? {
+            // Expose observable customer-facing service/luggage standards while neutralizing private HR salaryTier.
+            policy: {
+              salaryTier: DEFAULT_AIRLINE_POLICY.salaryTier,
+              economyLuggagePolicy: effPolicy.economyLuggagePolicy,
+              economyMealPolicy: effPolicy.economyMealPolicy,
+              premiumCabinServiceStandard: effPolicy.premiumCabinServiceStandard,
+            },
+            premiumnessReputationBps: getEffectivePremiumnessReputationBps(airline),
+            satisfactionReputationBps: getEffectiveSatisfactionReputationBps(airline),
+          }
+        : {}),
     };
   }
 
@@ -280,6 +300,7 @@ function getOrBuildPublicProjectionBase(
       originId: svc.originId,
       destinationId: svc.destinationId,
       fareCents: svc.fareCents,
+      ...(svc.cabinFaresCents !== undefined ? { cabinFaresCents: svc.cabinFaresCents } : {}),
       ...(svc.maxBoardedPassengers !== undefined
         ? { maxBoardedPassengers: svc.maxBoardedPassengers }
         : {}),
@@ -313,6 +334,7 @@ function getOrBuildPublicProjectionBase(
       airlineId: ts.airlineId,
       legServiceIds: ts.legServiceIds,
       fareCents: ts.fareCents,
+      ...(ts.cabinFaresCents !== undefined ? { cabinFaresCents: ts.cabinFaresCents } : {}),
       fareHistory: [],
       lifecycle: publicDiscontinuing ? ts.lifecycle : 'active',
       discontinueEffectiveMinute: publicDiscontinuing ? ts.discontinueEffectiveMinute : null,
@@ -468,6 +490,10 @@ function getOrBuildPublicProjectionBase(
       }
     } else if (id.startsWith('leg-settle:')) {
       const occId = id.slice('leg-settle:'.length);
+      const op = airlineByOccId.get(occId);
+      if (op) pushSettled(op, id);
+    } else if (id.startsWith('leg-ancillary:')) {
+      const occId = id.slice('leg-ancillary:'.length);
       const op = airlineByOccId.get(occId);
       if (op) pushSettled(op, id);
     }
@@ -700,6 +726,7 @@ export function projectWorldStateForActor(params: {
             legRevenueCents: 0n,
             legOperatingCostCents: 0n,
           };
+          Reflect.deleteProperty(redacted, 'ancillaryRevenueCents');
           Reflect.deleteProperty(redacted, 'legRevenueCentsByCabin');
           return redacted;
         })

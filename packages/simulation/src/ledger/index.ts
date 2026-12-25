@@ -13,6 +13,7 @@ export const LEDGER_ACCOUNTS = [
   'debt',
   'equity',
   'ticket_revenue',
+  'ancillary_revenue',
   'operating_expenses',
   'depreciation_expense',
   'interest_expense',
@@ -48,7 +49,7 @@ export interface SimulationLedgerEntry {
 /**
  * Signed account balances in normal-balance convention:
  * - Debit-normal: cash, aircraft_assets, operating_expenses, depreciation_expense, interest_expense
- * - Credit-normal: accumulated_depreciation, debt, equity, ticket_revenue
+ * - Credit-normal: accumulated_depreciation, debt, equity, ticket_revenue, ancillary_revenue
  */
 export interface AirlineLedgerBalances {
   readonly cash: bigint;
@@ -57,6 +58,7 @@ export interface AirlineLedgerBalances {
   readonly debt: bigint;
   readonly equity: bigint;
   readonly ticket_revenue: bigint;
+  readonly ancillary_revenue: bigint;
   readonly operating_expenses: bigint;
   readonly depreciation_expense: bigint;
   readonly interest_expense: bigint;
@@ -70,6 +72,7 @@ export function createEmptyLedgerBalances(): AirlineLedgerBalances {
     debt: 0n,
     equity: 0n,
     ticket_revenue: 0n,
+    ancillary_revenue: 0n,
     operating_expenses: 0n,
     depreciation_expense: 0n,
     interest_expense: 0n,
@@ -130,7 +133,8 @@ export function verifyAccountingEquation(balances: AirlineLedgerBalances): boole
 
 export function computeNetIncomeCents(balances: AirlineLedgerBalances): bigint {
   return (
-    balances.ticket_revenue -
+    balances.ticket_revenue +
+    balances.ancillary_revenue -
     balances.operating_expenses -
     balances.depreciation_expense -
     balances.interest_expense
@@ -482,6 +486,39 @@ export function postLegSettlement(params: {
       ]),
     );
   }
+
+  return {
+    ok: true,
+    balances: applyLedgerEntries(params.balances, entries),
+    entries,
+    skippedDuplicate: false,
+  };
+}
+
+/**
+ * Settles a completed flight leg's net ancillary revenue (baggage, seat fees, buy-on-board)
+ * upon arrival (`ADR 0016 §2.4.3`, idempotency key `leg-ancillary:${occurrenceId}`).
+ */
+export function postLegAncillaryRevenue(params: {
+  readonly airlineId: AirlineId;
+  readonly balances: AirlineLedgerBalances;
+  readonly ancillaryRevenueCents: bigint;
+  readonly settlementId: string;
+  readonly settledIds?: ReadonlySet<string>;
+}): LedgerPostSuccess {
+  assertNonNegativeBigInt(params.ancillaryRevenueCents, 'ancillaryRevenueCents');
+
+  if (params.settledIds?.has(params.settlementId)) {
+    return { ok: true, balances: params.balances, entries: [], skippedDuplicate: true };
+  }
+  if (params.ancillaryRevenueCents === 0n) {
+    return { ok: true, balances: params.balances, entries: [], skippedDuplicate: false };
+  }
+
+  const entries = buildTransactionEntries(params.airlineId, params.settlementId, [
+    { account: 'cash', side: 'debit', amountCents: params.ancillaryRevenueCents },
+    { account: 'ancillary_revenue', side: 'credit', amountCents: params.ancillaryRevenueCents },
+  ]);
 
   return {
     ok: true,

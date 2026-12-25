@@ -1,4 +1,5 @@
 import {
+  DEFAULT_AIRLINE_POLICY,
   MINUTES_PER_DAY,
   MINUTES_PER_WEEK,
   allocateLargestRemainder,
@@ -9,6 +10,7 @@ import {
   floorMod,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type AircraftId,
   type AirlineId,
@@ -40,7 +42,11 @@ import {
 } from '../fleet/index.js';
 import type { CatalogIndex } from '../network/catalog.js';
 import { SLOT_WINDOW_15_MINUTES, SLOT_WINDOW_60_MINUTES } from '../network/slots.js';
-import type { WorldState } from '../world/index.js';
+import { getEffectiveAirlinePolicy, type WorldState } from '../world/index.js';
+import {
+  computeAirlineFleetCommonality,
+  computeLegAncillaryRevenueCents,
+} from './brandReputation.js';
 import { DEFAULT_ECONOMIC_CONFIG, computeLegOperatingCost } from './economics.js';
 
 /**
@@ -221,6 +227,40 @@ export function stripHiddenRivalPendingRevisions(
   });
   const queueChanged = filteredQueue.length !== state.eventQueue.length;
   const metaChanged = state.operationalMeta !== undefined;
+  const isV1 = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const nextAirlines: Record<string, (typeof state.airlines)[string]> = {};
+  let airlinesChanged = false;
+  if (isV1) {
+    for (const [aid, airline] of Object.entries(state.airlines)) {
+      if (aid !== actorAirlineId) {
+        const effPol = getEffectiveAirlinePolicy(airline);
+        const needsRedact =
+          effPol.salaryTier !== DEFAULT_AIRLINE_POLICY.salaryTier ||
+          airline.staffProficiencyBps !== undefined ||
+          airline.lastPolicyChangeMinute !== undefined ||
+          airline.recentDisruptions !== undefined;
+        if (needsRedact) {
+          airlinesChanged = true;
+          const redactedAirline = {
+            ...airline,
+            policy: {
+              salaryTier: DEFAULT_AIRLINE_POLICY.salaryTier,
+              economyLuggagePolicy: effPol.economyLuggagePolicy,
+              economyMealPolicy: effPol.economyMealPolicy,
+              premiumCabinServiceStandard: effPol.premiumCabinServiceStandard,
+            },
+          };
+          Reflect.deleteProperty(redactedAirline, 'staffProficiencyBps');
+          Reflect.deleteProperty(redactedAirline, 'lastPolicyChangeMinute');
+          Reflect.deleteProperty(redactedAirline, 'recentDisruptions');
+          nextAirlines[aid] = redactedAirline;
+          continue;
+        }
+      }
+      nextAirlines[aid] = airline;
+    }
+  }
+
   const existingRolling = state.rollingSettledLegs;
   const nextRollingSettledLegs =
     existingRolling !== undefined &&
@@ -228,6 +268,7 @@ export function stripHiddenRivalPendingRevisions(
       (rec) =>
         rec.airlineId !== actorAirlineId &&
         (rec.legRevenueCents !== 0n ||
+          rec.ancillaryRevenueCents !== undefined ||
           rec.legOperatingCostCents !== 0n ||
           rec.legRevenueCentsByCabin !== undefined),
     )
@@ -235,6 +276,7 @@ export function stripHiddenRivalPendingRevisions(
           if (
             rec.airlineId !== actorAirlineId &&
             (rec.legRevenueCents !== 0n ||
+              rec.ancillaryRevenueCents !== undefined ||
               rec.legOperatingCostCents !== 0n ||
               rec.legRevenueCentsByCabin !== undefined)
           ) {
@@ -243,6 +285,7 @@ export function stripHiddenRivalPendingRevisions(
               legRevenueCents: 0n,
               legOperatingCostCents: 0n,
             };
+            Reflect.deleteProperty(redacted, 'ancillaryRevenueCents');
             Reflect.deleteProperty(redacted, 'legRevenueCentsByCabin');
             return redacted;
           }
@@ -252,6 +295,7 @@ export function stripHiddenRivalPendingRevisions(
   const rollingChanged = nextRollingSettledLegs !== existingRolling;
 
   if (
+    !airlinesChanged &&
     !schedulesChanged &&
     !fleetChanged &&
     !servicesChanged &&
@@ -267,6 +311,7 @@ export function stripHiddenRivalPendingRevisions(
 
   const nextState: Record<string, unknown> = {
     ...state,
+    ...(airlinesChanged ? { airlines: nextAirlines } : {}),
     ...(schedulesChanged ? { schedules: nextSchedules } : {}),
     ...(fleetChanged ? { fleet: nextFleet } : {}),
     ...(servicesChanged ? { services: nextServices } : {}),
@@ -750,6 +795,7 @@ export function forecastCommandBatch(params: {
           }
           break;
         case 'DeleteFlightLine':
+        case 'SetAirlinePolicy':
           break;
         case 'CancelPendingTailTransition':
         case 'RecallAircraftToBase':
@@ -1232,8 +1278,18 @@ export function forecastCommandBatch(params: {
         : compareCodepoint(a.id, b.id),
     );
 
+  const isV1Positioning = resolveCarrierPositioningMode(alloc.state.settings) === 'v1';
+  const actorPolicy = isV1Positioning
+    ? getEffectiveAirlinePolicy(alloc.state.airlines[airlineId])
+    : undefined;
+  const actorCommonality = isV1Positioning
+    ? computeAirlineFleetCommonality(alloc.state, airlineId, catalog)
+    : undefined;
+
   const occurrences: ForecastResponse['occurrences'] = [];
   let totalPassengers = 0;
+  let totalTicketRevenueCents = 0n;
+  let totalAncillaryRevenueCents = 0n;
   let totalRevenueCents = 0n;
   let totalCostCents = 0n;
 
@@ -1258,15 +1314,42 @@ export function forecastCommandBatch(params: {
       cabinConfig: aircraft.cabinConfig,
       fuelPriceCentsPerKg: DEFAULT_ECONOMIC_CONFIG.fuelPriceCentsPerKg,
       passengerServiceCents: DEFAULT_ECONOMIC_CONFIG.passengerServiceCents,
+      ...(isV1Positioning
+        ? {
+            carrierPositioningMode: 'v1' as const,
+            maintCommonalityMultiplierBps: actorCommonality?.maintCommonalityMultiplierBps,
+            crewCommonalityMultiplierBps: actorCommonality?.crewCommonalityMultiplierBps,
+            policy: actorPolicy,
+            ...(occ.reservedSeatsByCabin !== undefined
+              ? { boardedPassengersByCabin: occ.reservedSeatsByCabin }
+              : {}),
+          }
+        : {}),
     });
 
-    const revCents = revenueByOcc.get(occ.id) ?? 0n;
+    const ticketRevCents = revenueByOcc.get(occ.id) ?? 0n;
+    const ancillaryRevCents =
+      isV1Positioning && actorPolicy && occ.isFerry !== true && occ.reservedSeats > 0
+        ? computeLegAncillaryRevenueCents({
+            policy: actorPolicy,
+            blockMinutes,
+            boardedPassengers: occ.reservedSeats,
+            ...(occ.reservedSeatsByCabin !== undefined
+              ? { boardedPassengersByCabin: occ.reservedSeatsByCabin }
+              : {}),
+            aircraftType,
+            cabinConfig: aircraft.cabinConfig,
+          })
+        : 0n;
+    const revCents = ticketRevCents + ancillaryRevCents;
     const contribCents = revCents - cost.totalOperatingCostCents;
     const loadFactorBps = Number(
       divRoundHalfAwayFromZero(BigInt(occ.reservedSeats) * 10_000n, BigInt(occ.capacity)),
     );
 
     totalPassengers += occ.reservedSeats;
+    totalTicketRevenueCents += ticketRevCents;
+    totalAncillaryRevenueCents += ancillaryRevCents;
     totalRevenueCents += revCents;
     totalCostCents += cost.totalOperatingCostCents;
 
@@ -1284,6 +1367,8 @@ export function forecastCommandBatch(params: {
       estimatedBookedSeats: occ.reservedSeats,
       estimatedLoadFactorBps: loadFactorBps,
       estimatedRevenueCents: revCents.toString(10),
+      estimatedTicketRevenueCents: ticketRevCents.toString(10),
+      estimatedAncillaryRevenueCents: ancillaryRevCents.toString(10),
       estimatedOperatingCostCents: cost.totalOperatingCostCents.toString(10),
       estimatedContributionCents: contribCents.toString(10),
     });
@@ -1300,6 +1385,8 @@ export function forecastCommandBatch(params: {
     totals: {
       estimatedPassengers: totalPassengers,
       estimatedRevenueCents: totalRevenueCents.toString(10),
+      estimatedTicketRevenueCents: totalTicketRevenueCents.toString(10),
+      estimatedAncillaryRevenueCents: totalAncillaryRevenueCents.toString(10),
       estimatedOperatingCostCents: totalCostCents.toString(10),
       estimatedContributionCents: (totalRevenueCents - totalCostCents).toString(10),
     },

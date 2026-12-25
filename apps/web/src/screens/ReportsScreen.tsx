@@ -34,6 +34,7 @@ const KNOWN_LEDGER_ACCOUNTS = new Set([
   'cash',
   'equity',
   'ticket_revenue',
+  'ancillary_revenue',
   'operating_expenses',
   'depreciation_expense',
   'interest_expense',
@@ -198,7 +199,9 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
           name: t('reports.colRev'),
           type: 'bar',
           itemStyle: { color: '#C9A66B' },
-          data: weeklySummaries.map((w) => Number(w.ticketRevenueCents) / 100),
+          data: weeklySummaries.map(
+            (w) => Number(w.ticketRevenueCents + w.ancillaryRevenueCents) / 100,
+          ),
         },
         {
           name: t('reports.colOpCost'),
@@ -468,7 +471,10 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                         {formatDecimalCentsString(s.endingCashCents, locale)}
                       </td>
                       <td className="py-1.5 pr-3 text-[var(--text-primary)]">
-                        {formatDecimalCentsString(s.ticketRevenueCents, locale)}
+                        {formatDecimalCentsString(
+                          s.ticketRevenueCents + s.ancillaryRevenueCents,
+                          locale,
+                        )}
                       </td>
                       <td className="py-1.5 pr-3 text-[var(--text-secondary)]">
                         {formatDecimalCentsString(s.operationalCostCents, locale)}
@@ -535,6 +541,20 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                           : formatDecimalCentsString(ledger.ticket_revenue, locale)}
                       </td>
                     </tr>
+                    {((latestWeek && latestWeek.ancillaryRevenueCents > 0n) ||
+                      (!latestWeek &&
+                        parseDecimalBigInt(ledger.ancillary_revenue ?? '0') > 0n)) && (
+                      <tr>
+                        <td className="py-1.5 pr-3 text-[var(--text-primary)]">
+                          {t('reports.accounts.ancillary_revenue')}
+                        </td>
+                        <td className="py-1.5 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                          {latestWeek
+                            ? formatDecimalCentsString(latestWeek.ancillaryRevenueCents, locale)
+                            : formatDecimalCentsString(ledger.ancillary_revenue ?? '0', locale)}
+                        </td>
+                      </tr>
+                    )}
                     <tr>
                       <td className="py-1.5 pr-3 text-[var(--text-secondary)]">
                         {t('reports.rowLegOpCost')}
@@ -552,7 +572,9 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                       <td className="py-1.5 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
                         {latestWeek
                           ? formatDecimalCentsString(
-                              latestWeek.ticketRevenueCents - latestWeek.legOperatingCostCents,
+                              latestWeek.ticketRevenueCents +
+                                latestWeek.ancillaryRevenueCents -
+                                latestWeek.legOperatingCostCents,
                               locale,
                             )
                           : '—'}
@@ -639,7 +661,8 @@ export function ReportsScreen({ world, locale }: ReportsScreenProps) {
                         {latestWeek
                           ? formatDecimalCentsString(latestWeek.netProfitCents, locale)
                           : formatDecimalCentsString(
-                              parseDecimalBigInt(ledger.ticket_revenue) -
+                              parseDecimalBigInt(ledger.ticket_revenue) +
+                                parseDecimalBigInt(ledger.ancillary_revenue ?? '0') -
                                 parseDecimalBigInt(ledger.operating_expenses) -
                                 parseDecimalBigInt(ledger.depreciation_expense) -
                                 parseDecimalBigInt(ledger.interest_expense),

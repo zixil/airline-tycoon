@@ -117,6 +117,104 @@ export function requiresWeeklyBaseMaintenanceWindow(
   return resolveWorldClockMode(input) !== 'realtime';
 }
 
+export const CARRIER_POSITIONING_MODES = ['legacy', 'v1'] as const;
+export const CarrierPositioningModeSchema = z.enum(CARRIER_POSITIONING_MODES);
+export type CarrierPositioningMode = z.infer<typeof CarrierPositioningModeSchema>;
+
+/**
+ * Resolves the authoritative carrier-positioning physics mode (`ADR 0016 §2.1`).
+ * Historical saves, M1/52-week replays, and `createInitialWorldState` calls omitting
+ * `carrierPositioningMode` default to `'legacy'`, while new live `'realtime'` worlds default to `'v1'`.
+ */
+export function resolveCarrierPositioningMode(
+  input?:
+    | CarrierPositioningMode
+    | { readonly carrierPositioningMode?: CarrierPositioningMode | undefined }
+    | {
+        readonly settings?:
+          | { readonly carrierPositioningMode?: CarrierPositioningMode | undefined }
+          | undefined;
+      }
+    | null,
+): CarrierPositioningMode {
+  if (typeof input === 'string') {
+    return input === 'v1' ? 'v1' : 'legacy';
+  }
+  if (input && typeof input === 'object') {
+    if ('settings' in input && input.settings !== undefined) {
+      return input.settings.carrierPositioningMode === 'v1' ? 'v1' : 'legacy';
+    }
+    if ('carrierPositioningMode' in input) {
+      return input.carrierPositioningMode === 'v1' ? 'v1' : 'legacy';
+    }
+  }
+  return 'legacy';
+}
+
+export const SALARY_TIERS = ['lean', 'standard', 'competitive', 'premier'] as const;
+export const SalaryTierSchema = z.enum(SALARY_TIERS);
+export type SalaryTier = z.infer<typeof SalaryTierSchema>;
+
+export const ECONOMY_LUGGAGE_POLICIES = [
+  'unbundled_bag_fees',
+  'carry_on_included',
+  'checked_bag_included',
+] as const;
+export const EconomyLuggagePolicySchema = z.enum(ECONOMY_LUGGAGE_POLICIES);
+export type EconomyLuggagePolicy = z.infer<typeof EconomyLuggagePolicySchema>;
+
+export const ECONOMY_MEAL_POLICIES = [
+  'buy_on_board',
+  'snacks_and_drinks',
+  'hot_meals_haul_scaled',
+] as const;
+export const EconomyMealPolicySchema = z.enum(ECONOMY_MEAL_POLICIES);
+export type EconomyMealPolicy = z.infer<typeof EconomyMealPolicySchema>;
+
+export const PREMIUM_CABIN_SERVICE_STANDARDS = ['standard', 'signature'] as const;
+export const PremiumCabinServiceStandardSchema = z.enum(PREMIUM_CABIN_SERVICE_STANDARDS);
+export type PremiumCabinServiceStandard = z.infer<typeof PremiumCabinServiceStandardSchema>;
+
+export const PublicAirlinePolicyViewSchema = z.object({
+  economyLuggagePolicy: EconomyLuggagePolicySchema,
+  economyMealPolicy: EconomyMealPolicySchema,
+  premiumCabinServiceStandard: PremiumCabinServiceStandardSchema,
+});
+export type PublicAirlinePolicyView = z.infer<typeof PublicAirlinePolicyViewSchema>;
+
+export const AirlinePolicyStateSchema = PublicAirlinePolicyViewSchema.extend({
+  salaryTier: SalaryTierSchema,
+});
+export type AirlinePolicyState = z.infer<typeof AirlinePolicyStateSchema>;
+
+export const DEFAULT_AIRLINE_POLICY: AirlinePolicyState = Object.freeze({
+  salaryTier: 'standard',
+  economyLuggagePolicy: 'checked_bag_included',
+  economyMealPolicy: 'snacks_and_drinks',
+  premiumCabinServiceStandard: 'standard',
+});
+
+export const DEFAULT_STAFF_PROFICIENCY_BPS = 7_000;
+export const DEFAULT_PREMIUMNESS_REPUTATION_BPS = 5_000;
+export const DEFAULT_SATISFACTION_REPUTATION_BPS = 7_000;
+export const AIRLINE_POLICY_COOLDOWN_MINUTES = 10_080;
+
+export const LEDGER_ACCOUNT_CODES = [
+  'cash',
+  'aircraft_assets',
+  'accumulated_depreciation',
+  'debt',
+  'equity',
+  'ticket_revenue',
+  'ancillary_revenue',
+  'operating_expenses',
+  'depreciation_expense',
+  'interest_expense',
+] as const;
+export const LedgerAccountCodeSchema = z.enum(LEDGER_ACCOUNT_CODES);
+export type LedgerAccountCode = z.infer<typeof LedgerAccountCodeSchema>;
+export type LedgerEntryCategory = LedgerAccountCode;
+
 export const JobStatusSchema = z.enum(['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED']);
 export type JobStatus = z.infer<typeof JobStatusSchema>;
 
@@ -322,6 +420,8 @@ export const AircraftTypeFixtureSchema = z.object({
   icaoTypeCode: z.string().min(1).optional(),
   manufacturer: z.string().min(1),
   family: z.string().min(1).optional(),
+  maintenanceFamily: z.string().min(1).optional(),
+  cockpitGroup: z.string().min(1).optional(),
   name: z.string().min(1),
   category: AircraftCategorySchema.optional(),
   introYear: z.number().int().min(1900).max(2100).optional(),

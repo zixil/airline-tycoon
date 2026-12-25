@@ -135,6 +135,12 @@ function serializeWeeklyTrafficItem(
     boardedPassengers: item.boardedPassengers.toString(10),
     loadFactorBps: item.loadFactorBps,
     legRevenueCents: item.legRevenueCents.toString(10),
+    ...(item.ticketRevenueCents !== undefined
+      ? { ticketRevenueCents: item.ticketRevenueCents.toString(10) }
+      : {}),
+    ...(item.ancillaryRevenueCents !== undefined
+      ? { ancillaryRevenueCents: item.ancillaryRevenueCents.toString(10) }
+      : {}),
     legOperatingCostCents: item.legOperatingCostCents.toString(10),
     ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
     ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),

@@ -4,6 +4,7 @@ import {
   compareCodepoint,
   divRoundHalfAwayFromZero,
   floorDiv,
+  resolveCarrierPositioningMode,
   resolveEffectiveLegSeatCapacity,
   type AircraftTypeFixture,
   type AirlineId,
@@ -19,12 +20,14 @@ import {
   DEFAULT_ECONOMIC_CONFIG,
   activateDueScheduleRevisions,
   activateDueServiceDiscontinuations,
+  computeAirlineFleetCommonality,
   computeAirlineWeeklyOverheadCents,
   computeEffectivePartnerCap,
   computeLegOperatingCost,
   countActivePartnershipsForAirline,
   extractPublicCompletedOdTotals,
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
   getOrderedAircraftRevisions,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
@@ -202,6 +205,11 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
 
   let flightAndServiceCostCents = 0n;
   let scheduledLegCount = 0;
+  const isV1Positioning = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const ownPolicy = isV1Positioning ? getEffectiveAirlinePolicy(airlineState) : undefined;
+  const ownCommonality = isV1Positioning
+    ? computeAirlineFleetCommonality(state, airlineId, catalog)
+    : undefined;
 
   const fleetList: readonly AircraftState[] =
     params.ownFleet ??
@@ -253,6 +261,14 @@ export function estimateRecurringWeeklyOperatingCostCents(params: {
         cabinConfig: ac.cabinConfig,
         fuelPriceCentsPerKg: fuelPrice,
         passengerServiceCents: paxService,
+        ...(isV1Positioning
+          ? {
+              carrierPositioningMode: 'v1' as const,
+              maintCommonalityMultiplierBps: ownCommonality?.maintCommonalityMultiplierBps,
+              crewCommonalityMultiplierBps: ownCommonality?.crewCommonalityMultiplierBps,
+              policy: ownPolicy,
+            }
+          : {}),
       });
       flightAndServiceCostCents += cost.totalOperatingCostCents;
     }

@@ -42,6 +42,7 @@ import {
 import type { CatalogIndex } from '../network/catalog.js';
 import { validateGlobalAirportSlots } from '../network/slots.js';
 import { getOrCreateWeekAccumulator, updateAirlineWeekBucket } from '../step/economics.js';
+import { recordAirlineDisruptionPassengers } from '../step/brandReputation.js';
 import {
   getAirlineOperatingBaseIds,
   type AircraftScheduleState,
@@ -72,6 +73,7 @@ export interface VoidUnflownOccurrencesResult {
   readonly voidedOccurrenceIds: readonly OccurrenceId[];
   readonly cancelledBookingIds: readonly BookingId[];
   readonly trimmedBookingIds: readonly BookingId[];
+  readonly voidedPassengers: number;
 }
 
 /**
@@ -88,8 +90,10 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
   readonly state: WorldState;
   readonly aircraftId: AircraftId;
   readonly fromMinute: SimMinute | number;
+  readonly recordDisruption?: boolean;
 }): VoidUnflownOccurrencesResult {
   const { state, aircraftId } = params;
+  const shouldRecordDisruption = params.recordDisruption ?? true;
   const fromMinNum = Number(params.fromMinute);
   const aircraft = state.fleet[aircraftId];
   if (!aircraft) {
@@ -98,6 +102,7 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
       voidedOccurrenceIds: [],
       cancelledBookingIds: [],
       trimmedBookingIds: [],
+      voidedPassengers: 0,
     };
   }
 
@@ -122,6 +127,7 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
       voidedOccurrenceIds: [],
       cancelledBookingIds: [],
       trimmedBookingIds: [],
+      voidedPassengers: 0,
     };
   }
 
@@ -131,6 +137,7 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
   const nextBookings: Record<string, BookingManifestState> = {};
   const cancelledBookingIds: BookingId[] = [];
   const trimmedBookingIds: BookingId[] = [];
+  let voidedPassengers = 0;
 
   const decrementOccurrenceSeats = (
     occId: OccurrenceId,
@@ -228,6 +235,7 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
         }
       }
       cancelledBookingIds.push(manifest.id);
+      voidedPassengers += manifest.passengerCount;
       continue;
     }
 
@@ -269,6 +277,7 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
     const remPax = Number(revSum % paxBig);
 
     trimmedBookingIds.push(manifest.id);
+    voidedPassengers += manifest.passengerCount;
 
     if (remPax === 0) {
       nextBookings[manifest.id] = {
@@ -388,17 +397,28 @@ export function voidUnflownAircraftOccurrencesFrom(params: {
     }
   }
 
+  let nextState: WorldState = {
+    ...state,
+    occurrences: nextOccurrences,
+    bookings: nextBookings,
+    schedules: nextSchedules,
+    eventQueue: nextEventQueue,
+  };
+  if (shouldRecordDisruption && voidedPassengers > 0) {
+    nextState = recordAirlineDisruptionPassengers({
+      state: nextState,
+      airlineId: aircraft.ownerAirlineId,
+      atMinute: state.clock.simMinute,
+      voidedPassengers,
+    });
+  }
+
   return {
-    state: {
-      ...state,
-      occurrences: nextOccurrences,
-      bookings: nextBookings,
-      schedules: nextSchedules,
-      eventQueue: nextEventQueue,
-    },
+    state: nextState,
     voidedOccurrenceIds: voidedList,
     cancelledBookingIds,
     trimmedBookingIds,
+    voidedPassengers,
   };
 }
 
@@ -1271,6 +1291,7 @@ export function executeTailFollowupAtBase(params: {
   readonly catalog: CatalogIndex;
   readonly followup?: PendingTailTransitionFollowup | undefined;
   readonly settlementTag: string;
+  readonly recordDisruption?: boolean;
 }): {
   readonly state: WorldState;
   readonly ledgerEntries: readonly SimulationLedgerEntry[];
@@ -1280,6 +1301,9 @@ export function executeTailFollowupAtBase(params: {
     state: params.state,
     aircraftId,
     fromMinute: atMinute,
+    ...(params.recordDisruption !== undefined
+      ? { recordDisruption: params.recordDisruption }
+      : {}),
   }).state;
 
   const aircraft = workingState.fleet[aircraftId];
@@ -1581,6 +1605,7 @@ export function reconcileAircraftOccurrencesAfterCabinRefit(params: {
   readonly aircraftType: AircraftTypeFixture;
   readonly nextConfig: AircraftCabinConfig;
   readonly fromMinute: SimMinute;
+  readonly recordDisruption?: boolean;
 }): {
   readonly state: WorldState;
   readonly updatedOccurrenceIds: readonly OccurrenceId[];
@@ -1588,6 +1613,7 @@ export function reconcileAircraftOccurrencesAfterCabinRefit(params: {
   readonly cancelledBookingIds: readonly BookingId[];
 } {
   const { state, aircraftId, aircraftType, nextConfig, fromMinute } = params;
+  const shouldRecordDisruption = params.recordDisruption ?? true;
   const aircraft = state.fleet[aircraftId];
   if (!aircraft) {
     return {
@@ -1633,6 +1659,7 @@ export function reconcileAircraftOccurrencesAfterCabinRefit(params: {
   const updatedOccurrenceIds: OccurrenceId[] = [];
   const trimmedBookingIds: BookingId[] = [];
   const cancelledBookingIds: BookingId[] = [];
+  let spilledPassengers = 0;
 
   const decrementOccurrenceSeats = (occId: OccurrenceId, cabin: CabinClass4, seats: number): void => {
     const cur = nextOccurrences[occId];
@@ -1754,6 +1781,7 @@ export function reconcileAircraftOccurrencesAfterCabinRefit(params: {
           trimmedBookingIds.push(manifest.id);
         }
         excess -= drop;
+        spilledPassengers += drop;
       }
 
       // Pass 2: if excess remains from in-transit connecting bookings, truncate before `curOcc.id`.
@@ -1873,16 +1901,27 @@ export function reconcileAircraftOccurrencesAfterCabinRefit(params: {
         }
 
         excess -= manifest.passengerCount;
+        spilledPassengers += manifest.passengerCount;
       }
     }
   }
 
+  let nextState: WorldState = {
+    ...state,
+    occurrences: nextOccurrences,
+    bookings: nextBookings,
+  };
+  if (shouldRecordDisruption && spilledPassengers > 0) {
+    nextState = recordAirlineDisruptionPassengers({
+      state: nextState,
+      airlineId: aircraft.ownerAirlineId,
+      atMinute: state.clock.simMinute,
+      voidedPassengers: spilledPassengers,
+    });
+  }
+
   return {
-    state: {
-      ...state,
-      occurrences: nextOccurrences,
-      bookings: nextBookings,
-    },
+    state: nextState,
     updatedOccurrenceIds,
     trimmedBookingIds,
     cancelledBookingIds,
@@ -1995,6 +2034,7 @@ export function executeSchedulePreservingCabinRefitAtBase(params: {
       aircraftType,
       nextConfig: appliedNextConfig,
       fromMinute: atMinute,
+      recordDisruption: false,
     }).state;
   }
 
@@ -2131,6 +2171,7 @@ export function executePendingTailTransitionAtGround(params: {
       catalog,
       followup: pt.action,
       settlementTag: `pt:${String(pt.queuedAtMinute)}:${String(atMinute)}`,
+      recordDisruption: false,
     });
     return {
       state: res.state,
@@ -2283,6 +2324,7 @@ export function executePendingTailTransitionAtGround(params: {
       state,
       aircraftId,
       fromMinute: atMinute,
+      recordDisruption: false,
     }).state;
     workingState = clampPriorLegReservedDwellForTransition({
       state: workingState,
@@ -2355,6 +2397,7 @@ export function executePendingTailTransitionAtGround(params: {
     state,
     aircraftId,
     fromMinute: atMinute,
+    recordDisruption: false,
   }).state;
   workingState = clampPriorLegReservedDwellForTransition({
     state: workingState,

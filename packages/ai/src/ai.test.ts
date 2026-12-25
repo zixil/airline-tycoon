@@ -1125,6 +1125,7 @@ describe('packages/ai M3-A Pure Deterministic Rival AI Engine', () => {
       rask: null,
       cask: null,
       ticketRevenueCents: 220_000_000n,
+      ancillaryRevenueCents: 0n,
       legOperatingCostCents: 199_500_000n,
       weeklyOverheadCents: 500_000n, // recurring = 200,000,000c ($2m/wk -> 4w reserve = $8m)
       weeklyDepreciationCents: 1_000_000n,

@@ -453,6 +453,10 @@ export function parseLatestTrafficByService(params: {
 
       if (isOwn && rec.airlineId === actorAirlineId) {
         const revStr = typeof rec.legRevenueCents === 'string' ? rec.legRevenueCents : '0';
+        const ticketRevStr =
+          typeof rec.ticketRevenueCents === 'string' ? rec.ticketRevenueCents : undefined;
+        const ancillaryRevStr =
+          typeof rec.ancillaryRevenueCents === 'string' ? rec.ancillaryRevenueCents : undefined;
         const costStr =
           typeof rec.legOperatingCostCents === 'string' ? rec.legOperatingCostCents : '0';
         const ownRevenueCentsByCabin = parseOptionalCabinBigIntStrings(
@@ -461,12 +465,16 @@ export function parseLatestTrafficByService(params: {
         const ownFin: OwnServiceWeeklyTraffic = {
           ...entry,
           legRevenueCents: revStr,
+          ...(ticketRevStr !== undefined ? { ticketRevenueCents: ticketRevStr } : {}),
+          ...(ancillaryRevStr !== undefined ? { ancillaryRevenueCents: ancillaryRevStr } : {}),
           legOperatingCostCents: costStr,
           legContributionCents: (BigInt(revStr) - BigInt(costStr)).toString(10),
           ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
         };
         ownFinancialsByServiceId.set(svcId, {
           legRevenueCents: ownFin.legRevenueCents,
+          ...(ticketRevStr !== undefined ? { ticketRevenueCents: ticketRevStr } : {}),
+          ...(ancillaryRevStr !== undefined ? { ancillaryRevenueCents: ancillaryRevStr } : {}),
           legOperatingCostCents: ownFin.legOperatingCostCents,
           legContributionCents: ownFin.legContributionCents,
           ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
@@ -563,6 +571,8 @@ export function buildRolling7dTrafficByService(params: {
         const ownRevenueCentsByCabin = serializeCabinBigIntStrings(item.legRevenueCentsByCabin);
         ownFinancialsByServiceId.set(item.serviceId, {
           legRevenueCents: item.legRevenueCents.toString(10),
+          ticketRevenueCents: item.ticketRevenueCents.toString(10),
+          ancillaryRevenueCents: item.ancillaryRevenueCents.toString(10),
           legOperatingCostCents: item.legOperatingCostCents.toString(10),
           legContributionCents: item.legContributionCents.toString(10),
           ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),

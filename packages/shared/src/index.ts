@@ -5,3 +5,4 @@ export * from './commands/index.js';
 export * from './contracts/index.js';
 export * from './math/lut.js';
 export * from './physics/aircraftEnvelope.js';
+export * from './physics/aircraftCommonality.js';

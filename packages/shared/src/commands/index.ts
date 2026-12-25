@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   AircraftCabinConfigSchema,
+  AirlinePolicyStateSchema,
   CabinFaresCentsSchema,
   PendingTailTransitionTriggerSchema,
 } from '../contracts/core.js';
@@ -303,6 +304,10 @@ export const CommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('RecallAircraftToBase'),
     aircraftId: AircraftIdSchema,
     followup: PendingTailTransitionFollowupSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal('SetAirlinePolicy'),
+    policy: AirlinePolicyStateSchema,
   }),
 ]);
 

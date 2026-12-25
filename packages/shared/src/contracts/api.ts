@@ -30,14 +30,19 @@ import {
 import {
   AircraftCabinConfigSchema,
   AircraftTypeFixtureSchema,
+  AirlinePolicyStateSchema,
   AirportFixtureObjectSchema,
   BatchStatusSchema,
   CabinClass4BigIntStringSchema,
   CabinClass4CountsSchema,
   CabinClass4LoadFactorBpsSchema,
   CabinFaresCentsStringSchema,
+  CarrierPositioningModeSchema,
+  EconomyLuggagePolicySchema,
+  EconomyMealPolicySchema,
   ErrorCodeSchema,
   JobStatusSchema,
+  PremiumCabinServiceStandardSchema,
   RealtimeSpeedMultiplierSchema,
   TailOperationalStateSchema,
   WorldClockModeSchema,
@@ -69,6 +74,7 @@ export const CreateWorldRequestSchema = z.object({
   coalesceEpochManifests: z.boolean().optional(),
   allowAiBaseExpansion: z.boolean().optional(),
   clockMode: WorldClockModeSchema.optional(),
+  carrierPositioningMode: CarrierPositioningModeSchema.optional(),
   autosaveEnabled: z.boolean().optional(),
 });
 export type CreateWorldRequest = z.infer<typeof CreateWorldRequestSchema>;
@@ -86,6 +92,16 @@ export const WorldBatchStatusSummarySchema = z.object({
 });
 export type WorldBatchStatusSummary = z.infer<typeof WorldBatchStatusSummarySchema>;
 
+export const FleetCommonalitySummarySchema = z.object({
+  activeAircraftCount: z.number().int().min(0),
+  activeModelCount: z.number().int().min(0),
+  activeMaintenanceFamilyCount: z.number().int().min(0),
+  activeCockpitGroupCount: z.number().int().min(0),
+  maintCommonalityMultiplierBps: z.number().int().min(0),
+  crewCommonalityMultiplierBps: z.number().int().min(0),
+});
+export type FleetCommonalitySummary = z.infer<typeof FleetCommonalitySummarySchema>;
+
 export const PlayerAirlineSummarySchema = z.object({
   id: AirlineIdSchema,
   name: z.string().min(1),
@@ -98,11 +114,18 @@ export const PlayerAirlineSummarySchema = z.object({
   activeServiceCount: z.number().int().min(0),
   activeThroughServiceCount: z.number().int().min(0),
   activePartnerCount: z.number().int().min(0),
+  policy: AirlinePolicyStateSchema.optional(),
+  lastPolicyChangeMinute: z.number().int().min(0).nullable().optional(),
+  staffProficiencyBps: z.number().int().min(0).max(10_000).optional(),
+  premiumnessReputationBps: z.number().int().min(0).max(10_000).optional(),
+  satisfactionReputationBps: z.number().int().min(0).max(10_000).optional(),
+  fleetCommonality: FleetCommonalitySummarySchema.optional(),
 });
 export type PlayerAirlineSummary = z.infer<typeof PlayerAirlineSummarySchema>;
 
 /**
- * Public-only rival airline summary: strictly excludes private cash, ledger, costs, and hidden plans.
+ * Public-only rival airline summary: strictly excludes private cash, ledger, costs,
+ * hidden plans, internal `salaryTier`, and internal `staffProficiencyBps`.
  */
 export const PublicRivalSummarySchema = z.object({
   id: AirlineIdSchema,
@@ -113,6 +136,15 @@ export const PublicRivalSummarySchema = z.object({
   fleetCount: z.number().int().min(0),
   activeServiceCount: z.number().int().min(0),
   activePartnerCount: z.number().int().min(0),
+  economyLuggagePolicy: EconomyLuggagePolicySchema.optional(),
+  economyMealPolicy: EconomyMealPolicySchema.optional(),
+  premiumCabinServiceStandard: PremiumCabinServiceStandardSchema.optional(),
+  premiumnessReputationBps: z.number().int().min(0).max(10_000).optional(),
+  satisfactionReputationBps: z.number().int().min(0).max(10_000).optional(),
+  activeModelCount: z.number().int().min(0).optional(),
+  activeMaintenanceFamilyCount: z.number().int().min(0).optional(),
+  activeCockpitGroupCount: z.number().int().min(0).optional(),
+  fleetCommonality: FleetCommonalitySummarySchema.optional(),
 });
 export type PublicRivalSummary = z.infer<typeof PublicRivalSummarySchema>;
 
@@ -184,6 +216,8 @@ export const Rolling7dAirlineFinancialsViewSchema = z.object({
   boardedPassengers: DecimalBigIntStringSchema,
   loadFactorBps: z.number().int().min(0).max(10_000).nullable(),
   legRevenueCents: DecimalBigIntStringSchema,
+  ticketRevenueCents: DecimalBigIntStringSchema.optional(),
+  ancillaryRevenueCents: DecimalBigIntStringSchema.optional(),
   legOperatingCostCents: DecimalBigIntStringSchema,
   ferryOperatingCostCents: DecimalBigIntStringSchema,
   totalOperatingCostCents: DecimalBigIntStringSchema,
@@ -238,6 +272,7 @@ export const WorldSummaryResponseSchema = z.object({
     coalesceEpochManifests: z.boolean().optional(),
     allowAiBaseExpansion: z.boolean().optional(),
     clockMode: WorldClockModeSchema.optional(),
+    carrierPositioningMode: CarrierPositioningModeSchema.optional(),
   }),
   playerAirlineId: AirlineIdSchema,
   player: PlayerAirlineSummarySchema,
@@ -341,6 +376,8 @@ export type PublicServiceWeeklyTraffic = z.infer<typeof PublicServiceWeeklyTraff
 
 export const OwnServiceWeeklyTrafficSchema = PublicServiceWeeklyTrafficSchema.extend({
   legRevenueCents: DecimalBigIntStringSchema,
+  ticketRevenueCents: DecimalBigIntStringSchema.optional(),
+  ancillaryRevenueCents: DecimalBigIntStringSchema.optional(),
   legOperatingCostCents: DecimalBigIntStringSchema,
   legContributionCents: DecimalBigIntStringSchema,
   /** Strictly own-only per-cabin settled ticket revenue; omitted on non-own records. */
@@ -350,6 +387,8 @@ export type OwnServiceWeeklyTraffic = z.infer<typeof OwnServiceWeeklyTrafficSche
 
 export const RoutePairOwnFinancialsSchema = z.object({
   legRevenueCents: DecimalBigIntStringSchema,
+  ticketRevenueCents: DecimalBigIntStringSchema.optional(),
+  ancillaryRevenueCents: DecimalBigIntStringSchema.optional(),
   legOperatingCostCents: DecimalBigIntStringSchema,
   legContributionCents: DecimalBigIntStringSchema,
   /** Strictly own-only per-cabin settled ticket revenue; omitted on non-own records. */
@@ -596,6 +635,8 @@ export const ForecastOccurrenceEstimateSchema = z.object({
   estimatedBookedSeats: z.number().int().min(0),
   estimatedLoadFactorBps: z.number().int().min(0).max(10_000),
   estimatedRevenueCents: DecimalBigIntStringSchema,
+  estimatedTicketRevenueCents: DecimalBigIntStringSchema.optional(),
+  estimatedAncillaryRevenueCents: DecimalBigIntStringSchema.optional(),
   estimatedOperatingCostCents: DecimalBigIntStringSchema,
   estimatedContributionCents: DecimalBigIntStringSchema,
 });
@@ -650,6 +691,8 @@ export const ForecastResponseSchema = z.object({
   totals: z.object({
     estimatedPassengers: z.number().int().min(0),
     estimatedRevenueCents: DecimalBigIntStringSchema,
+    estimatedTicketRevenueCents: DecimalBigIntStringSchema.optional(),
+    estimatedAncillaryRevenueCents: DecimalBigIntStringSchema.optional(),
     estimatedOperatingCostCents: DecimalBigIntStringSchema,
     estimatedContributionCents: DecimalBigIntStringSchema,
   }),
@@ -851,6 +894,7 @@ export const OwnLedgerBalancesViewSchema = z.object({
   debt: DecimalBigIntStringSchema,
   equity: DecimalBigIntStringSchema,
   ticket_revenue: DecimalBigIntStringSchema,
+  ancillary_revenue: DecimalBigIntStringSchema.optional(),
   operating_expenses: DecimalBigIntStringSchema,
   depreciation_expense: DecimalBigIntStringSchema,
   interest_expense: DecimalBigIntStringSchema,

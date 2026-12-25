@@ -5,6 +5,7 @@ import {
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  resolveCarrierPositioningMode,
   resolveEffectiveCabinClass4Capacities,
   resolveWorldClockMode,
   type AircraftId,
@@ -50,6 +51,7 @@ import {
   computeAircraftSaleProceedsCents,
   computeAirlineWeeklyOverheadCents,
   evaluateInsolvency,
+  postLegAncillaryRevenue,
   postLegSettlement,
   postWeeklyDepreciation,
   postWeeklyOverhead,
@@ -59,6 +61,7 @@ import type { CatalogIndex } from '../network/catalog.js';
 import { SLOT_WINDOW_60_MINUTES } from '../network/slots.js';
 import {
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
   type AircraftRetirementEvent,
   type AircraftScheduleState,
   type AircraftState,
@@ -75,6 +78,11 @@ import {
   type WeeklyMetricsAccumulator,
   type WorldState,
 } from '../world/index.js';
+import {
+  computeAirlineFleetCommonality,
+  computeLegAncillaryRevenueCents,
+  stepAllAirlinesBrandAndProficiency,
+} from './brandReputation.js';
 import {
   DEFAULT_ECONOMIC_CONFIG,
   buildWeekReport,
@@ -161,6 +169,8 @@ export interface ServiceWeeklyTrafficSummary {
   readonly boardedPassengers: bigint;
   readonly loadFactorBps: number | null;
   readonly legRevenueCents: bigint;
+  readonly ticketRevenueCents?: bigint;
+  readonly ancillaryRevenueCents?: bigint;
   readonly legOperatingCostCents: bigint;
   readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
   readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
@@ -360,6 +370,7 @@ interface MutableWeeklyAirlineBucket {
   rpkMeters: bigint;
   askMeters: bigint;
   legRevenueCents: bigint;
+  ancillaryRevenueCents: bigint;
   legOperatingCostCents: bigint;
   disposalGainOrLossCents: bigint;
   blockMinutesFlown: number;
@@ -393,6 +404,7 @@ function toMutableWeeklyAccumulator(
       rpkMeters: b.rpkMeters,
       askMeters: b.askMeters,
       legRevenueCents: b.legRevenueCents,
+      ancillaryRevenueCents: b.ancillaryRevenueCents ?? 0n,
       legOperatingCostCents: b.legOperatingCostCents,
       disposalGainOrLossCents: b.disposalGainOrLossCents,
       blockMinutesFlown: b.blockMinutesFlown,
@@ -422,6 +434,7 @@ function getOrCreateMutableAirlineBucket(
       rpkMeters: empty.rpkMeters,
       askMeters: empty.askMeters,
       legRevenueCents: empty.legRevenueCents,
+      ancillaryRevenueCents: empty.ancillaryRevenueCents ?? 0n,
       legOperatingCostCents: empty.legOperatingCostCents,
       disposalGainOrLossCents: empty.disposalGainOrLossCents,
       blockMinutesFlown: empty.blockMinutesFlown,
@@ -448,6 +461,7 @@ function freezeMutableWeeklyAccumulator(acc: MutableWeeklyAccumulator): WeeklyMe
       rpkMeters: b.rpkMeters,
       askMeters: b.askMeters,
       legRevenueCents: b.legRevenueCents,
+      ancillaryRevenueCents: b.ancillaryRevenueCents,
       legOperatingCostCents: b.legOperatingCostCents,
       disposalGainOrLossCents: b.disposalGainOrLossCents,
       blockMinutesFlown: b.blockMinutesFlown,
@@ -694,6 +708,12 @@ function handleArrivalEvent(params: {
     );
   }
 
+  const isV1Positioning = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const opPolicy = isV1Positioning ? getEffectiveAirlinePolicy(operatingAirline) : undefined;
+  const opCommonality = isV1Positioning
+    ? computeAirlineFleetCommonality({ fleet: workingFleet }, operatingAirline.id, catalog)
+    : undefined;
+
   const costBreakdown = computeLegOperatingCost({
     aircraftType,
     origin,
@@ -704,7 +724,28 @@ function handleArrivalEvent(params: {
     cabinConfig: aircraft.cabinConfig,
     fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
     passengerServiceCents: economicConfig.passengerServiceCents,
+    ...(isV1Positioning
+      ? {
+          carrierPositioningMode: 'v1' as const,
+          maintCommonalityMultiplierBps: opCommonality?.maintCommonalityMultiplierBps,
+          crewCommonalityMultiplierBps: opCommonality?.crewCommonalityMultiplierBps,
+          policy: opPolicy,
+          boardedPassengersByCabin: boardedByCabinMutable,
+        }
+      : {}),
   });
+
+  const legAncillaryRevenueCents =
+    isV1Positioning && opPolicy && occ.isFerry !== true && occ.reservedSeats > 0
+      ? computeLegAncillaryRevenueCents({
+          policy: opPolicy,
+          blockMinutes,
+          boardedPassengers: occ.reservedSeats,
+          boardedPassengersByCabin: boardedByCabinMutable,
+          aircraftType,
+          cabinConfig: aircraft.cabinConfig,
+        })
+      : 0n;
 
   const settled = postLegSettlement({
     airlineId: operatingAirline.id,
@@ -716,6 +757,25 @@ function handleArrivalEvent(params: {
   });
   workingSettledIds.push(settlementId);
   workingSettledSet.add(settlementId);
+
+  let finalBalances = settled.balances;
+  const allEntries: SimulationLedgerEntry[] = [...settled.entries];
+  if (legAncillaryRevenueCents > 0n) {
+    const ancSettlementId = `leg-ancillary:${occ.id}`;
+    const ancSettled = postLegAncillaryRevenue({
+      airlineId: operatingAirline.id,
+      balances: finalBalances,
+      ancillaryRevenueCents: legAncillaryRevenueCents,
+      settlementId: ancSettlementId,
+      settledIds: workingSettledSet,
+    });
+    if (!ancSettled.skippedDuplicate) {
+      finalBalances = ancSettled.balances;
+      allEntries.push(...ancSettled.entries);
+      workingSettledIds.push(ancSettlementId);
+      workingSettledSet.add(ancSettlementId);
+    }
+  }
 
   const weekIndex = resolveAccountingWeekIndex(event.simMinute, event.priority);
   const workingAcc = getWorkingAccumulator(weekIndex);
@@ -731,6 +791,7 @@ function handleArrivalEvent(params: {
   opBucket.rpkMeters += boardedSeatsBig * distBig;
   opBucket.askMeters += offeredSeatsBig * distBig;
   opBucket.legRevenueCents += totalLegRevenueCents;
+  opBucket.ancillaryRevenueCents += legAncillaryRevenueCents;
   opBucket.legOperatingCostCents += costBreakdown.totalOperatingCostCents;
   opBucket.blockMinutesFlown += blockMinutes;
   opBucket.flightsCompleted += 1;
@@ -797,6 +858,22 @@ function handleArrivalEvent(params: {
       if (hasRev) legRevenueCentsByCabin = revOut;
     }
 
+    const turnaroundSlackMinutes =
+      isV1Positioning && occ.isFerry !== true
+        ? isRealtimeClock
+          ? Number(aircraft.groundOccupancyUntilMinute) > Number(aircraft.purchasedAtMinute)
+            ? Math.max(0, Number(occ.departureMinute) - Number(aircraft.groundOccupancyUntilMinute))
+            : Math.max(
+                Math.max(
+                  0,
+                  Number(occ.departureMinute) - Number(aircraft.groundOccupancyUntilMinute),
+                ),
+                Math.max(0, occ.reservedDwellAfterArrivalMinutes - aircraftType.turnaroundMinutes),
+              )
+          : Math.max(0, occ.reservedDwellAfterArrivalMinutes - aircraftType.turnaroundMinutes) +
+            Math.max(0, Number(occ.departureMinute) - Number(aircraft.groundOccupancyUntilMinute))
+        : undefined;
+
     workingRollingSettledLegs.push({
       occurrenceId: occ.id,
       serviceId: occ.serviceId,
@@ -807,18 +884,26 @@ function handleArrivalEvent(params: {
       arrivalMinute: occ.arrivalMinute,
       offeredSeats: occ.capacity,
       boardedPassengers: occ.reservedSeats,
-      legRevenueCents: totalLegRevenueCents,
+      legRevenueCents: totalLegRevenueCents + legAncillaryRevenueCents,
+      ...(legAncillaryRevenueCents > 0n ? { ancillaryRevenueCents: legAncillaryRevenueCents } : {}),
       legOperatingCostCents: costBreakdown.totalOperatingCostCents,
       ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
       ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
       ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
+      ...(isV1Positioning
+        ? {
+            aircraftTypeId: aircraft.typeId,
+            ...(aircraft.cabinConfig !== undefined ? { cabinConfig: aircraft.cabinConfig } : {}),
+            ...(turnaroundSlackMinutes !== undefined ? { turnaroundSlackMinutes } : {}),
+          }
+        : {}),
       ...(occ.isFerry === true ? { isFerry: true } : {}),
     });
   }
 
   workingAirlines[operatingAirline.id] = {
     ...operatingAirline,
-    ledger: settled.balances,
+    ledger: finalBalances,
   };
   workingFleet[aircraft.id] = {
     ...aircraft,
@@ -846,7 +931,7 @@ function handleArrivalEvent(params: {
     }
   }
 
-  return settled.entries;
+  return allEntries;
 }
 
 function handleServiceDiscontinuationEvent(
@@ -1181,6 +1266,7 @@ export function pruneSettledCompletedBookingsAndOccurrences(
       revSet.add(occ.revisionId);
     } else {
       prunedSettleIds.add(`leg-settle:${occId}`);
+      prunedSettleIds.add(`leg-ancillary:${occId}`);
     }
   }
 
@@ -1278,6 +1364,8 @@ function extractWeekServiceTrafficReport(params: {
     offeredSeats: bigint;
     boardedPassengers: bigint;
     legRevenueCents: bigint;
+    ticketRevenueCents: bigint;
+    ancillaryRevenueCents: bigint;
     legOperatingCostCents: bigint;
     readonly offeredSeatsByCabin: Record<CabinClass4, bigint>;
     readonly boardedPassengersByCabin: Record<CabinClass4, bigint>;
@@ -1285,6 +1373,16 @@ function extractWeekServiceTrafficReport(params: {
   }
 
   const byAirlineService = new Map<string, Map<string, MutableServiceAgg>>();
+  const isV1Positioning = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const commonalityByAirline = new Map<string, ReturnType<typeof computeAirlineFleetCommonality>>();
+  if (isV1Positioning) {
+    for (const aid of Object.keys(state.airlines).sort(compareCodepoint)) {
+      commonalityByAirline.set(
+        aid,
+        computeAirlineFleetCommonality(state, aid as AirlineId, catalog),
+      );
+    }
+  }
 
   for (const occId of Object.keys(state.occurrences).sort(compareCodepoint)) {
     const occ = state.occurrences[occId];
@@ -1309,6 +1407,20 @@ function extractWeekServiceTrafficReport(params: {
 
     const distanceMeters = catalog.getPairDistanceMeters(occ.originId, occ.destinationId);
     const blockMinutes = occ.arrivalMinute - occ.departureMinute;
+    const occBrdBig = settledBoardedByOccCabin.get(occ.id);
+    let occBrdNum: Partial<Record<CabinClass4, number>> | undefined;
+    if (occBrdBig) {
+      occBrdNum = {};
+      for (const cls of CABIN_CLASS4_ORDER) {
+        const b = occBrdBig[cls];
+        if (b !== undefined && b > 0n) {
+          occBrdNum[cls] = Number(b);
+        }
+      }
+    }
+    const opAirline = state.airlines[occ.operatingAirlineId];
+    const opPolicy = isV1Positioning ? getEffectiveAirlinePolicy(opAirline) : undefined;
+    const opComm = isV1Positioning ? commonalityByAirline.get(occ.operatingAirlineId) : undefined;
     const costBreakdown = computeLegOperatingCost({
       aircraftType,
       origin,
@@ -1319,7 +1431,28 @@ function extractWeekServiceTrafficReport(params: {
       cabinConfig: aircraft.cabinConfig,
       fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
       passengerServiceCents: economicConfig.passengerServiceCents,
+      ...(isV1Positioning
+        ? {
+            carrierPositioningMode: 'v1' as const,
+            maintCommonalityMultiplierBps: opComm?.maintCommonalityMultiplierBps,
+            crewCommonalityMultiplierBps: opComm?.crewCommonalityMultiplierBps,
+            policy: opPolicy,
+            ...(occBrdNum !== undefined ? { boardedPassengersByCabin: occBrdNum } : {}),
+          }
+        : {}),
     });
+    const occTicketRev = settledRevenueByOccId.get(occ.id) ?? 0n;
+    const occAncillaryRev =
+      isV1Positioning && opPolicy && occ.isFerry !== true && occ.reservedSeats > 0
+        ? computeLegAncillaryRevenueCents({
+            policy: opPolicy,
+            blockMinutes,
+            boardedPassengers: occ.reservedSeats,
+            ...(occBrdNum !== undefined ? { boardedPassengersByCabin: occBrdNum } : {}),
+            aircraftType,
+            cabinConfig: aircraft.cabinConfig,
+          })
+        : 0n;
 
     let airlineMap = byAirlineService.get(occ.operatingAirlineId);
     if (!airlineMap) {
@@ -1337,6 +1470,8 @@ function extractWeekServiceTrafficReport(params: {
         offeredSeats: 0n,
         boardedPassengers: 0n,
         legRevenueCents: 0n,
+        ticketRevenueCents: 0n,
+        ancillaryRevenueCents: 0n,
         legOperatingCostCents: 0n,
         offeredSeatsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
         boardedPassengersByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
@@ -1348,7 +1483,9 @@ function extractWeekServiceTrafficReport(params: {
     agg.departures += 1;
     agg.offeredSeats += BigInt(occ.capacity);
     agg.boardedPassengers += BigInt(occ.reservedSeats);
-    agg.legRevenueCents += settledRevenueByOccId.get(occ.id) ?? 0n;
+    agg.ticketRevenueCents += occTicketRev;
+    agg.ancillaryRevenueCents += occAncillaryRev;
+    agg.legRevenueCents += occTicketRev + occAncillaryRev;
     agg.legOperatingCostCents += costBreakdown.totalOperatingCostCents;
     if (occ.isFerry !== true && occ.capacity > 0) {
       const occCaps = resolveEffectiveCabinClass4Capacities(
@@ -1405,6 +1542,8 @@ function extractWeekServiceTrafficReport(params: {
         boardedPassengers: agg.boardedPassengers,
         loadFactorBps,
         legRevenueCents: agg.legRevenueCents,
+        ticketRevenueCents: agg.ticketRevenueCents,
+        ancillaryRevenueCents: agg.ancillaryRevenueCents,
         legOperatingCostCents: agg.legOperatingCostCents,
         offeredSeatsByCabin,
         boardedPassengersByCabin,
@@ -1653,6 +1792,15 @@ function handleAccountingCloseEvent(params: {
     weekAccumulator: createEmptyWeekAccumulator(openingWeekIndex),
     ...(humanBankrupt ? { pausedForBankruptcy: true } : {}),
   };
+
+  if (!realtimeCadence && resolveCarrierPositioningMode(closedState.settings) === 'v1') {
+    closedState = stepAllAirlinesBrandAndProficiency({
+      state: closedState,
+      catalog,
+      asOfMinute: weekEndMinute,
+      waveCount: WAVES_PER_WEEK,
+    });
+  }
 
   const weekReport = buildWeekReport({
     state: closedState,
@@ -2032,9 +2180,11 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
     return workingAccumulator;
   };
 
-  const workingRollingSettledLegs: RollingSettledLegRecord[] | undefined = isRealtimeWorld
-    ? [...(workingState.rollingSettledLegs ?? [])]
-    : undefined;
+  const isV1Positioning = resolveCarrierPositioningMode(workingState.settings) === 'v1';
+  const workingRollingSettledLegs: RollingSettledLegRecord[] | undefined =
+    isRealtimeWorld || isV1Positioning
+      ? [...(workingState.rollingSettledLegs ?? [])]
+      : undefined;
 
   const flushWorkingFlightState = (): void => {
     if (!flightStateDirty) {
@@ -2549,6 +2699,19 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
             : realtimeCadence
               ? BOOKING_WAVE_MINUTES
               : MINUTES_PER_WEEK;
+        if (
+          realtimeCadence &&
+          Number(bookingEpochMinute) > 0 &&
+          resolveCarrierPositioningMode(workingState.settings) === 'v1'
+        ) {
+          workingState = stepAllAirlinesBrandAndProficiency({
+            state: workingState,
+            catalog,
+            asOfMinute: bookingEpochMinute,
+            waveCount: Math.max(1, Math.floor(epochDurationMinutes / BOOKING_WAVE_MINUTES)),
+          });
+          reloadWorkingFlightState();
+        }
         const allocRes = allocateBookingEpoch({
           state: {
             ...workingState,

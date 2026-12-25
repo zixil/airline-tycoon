@@ -6,6 +6,7 @@ import {
   computeCabinReferenceFareBigInt,
   mulDivRoundHalfAwayFromZero,
   resolveCabinClass4ComfortBps,
+  resolveCarrierPositioningMode,
   resolveEffectiveCabinClass4Capacities,
   simMinuteToLocalParts,
   type AircraftId,
@@ -42,13 +43,17 @@ import {
   isServiceOccurrenceBookable,
   isThroughOccurrenceBookable,
 } from '../network/services.js';
-import type {
-  ConnectionKind,
-  PassengerItineraryState,
-  PassengerSegment,
-  ScheduledLegState,
-  ThroughServiceState,
-  WorldState,
+import { computeLegBrandEquivalentFareDeltaCents } from '../step/brandReputation.js';
+import {
+  getEffectiveAirlinePolicy,
+  getEffectivePremiumnessReputationBps,
+  getEffectiveSatisfactionReputationBps,
+  type ConnectionKind,
+  type PassengerItineraryState,
+  type PassengerSegment,
+  type ScheduledLegState,
+  type ThroughServiceState,
+  type WorldState,
 } from '../world/index.js';
 
 const throughServicesByFirstLegCache = new WeakMap<
@@ -164,6 +169,8 @@ export interface CandidateItineraryOffer {
   readonly cabinComfortBps?: number;
   /** Optional reference-allocator seat-slot keys (`${occId}#${cabinClass}` or `occId`) when multi-cabin slots are active. */
   readonly legSlotKeys?: readonly OccurrenceId[];
+  /** Optional ADR 0016 per-segment (`[leisure, business, premium]`) brand & ancillary fare-equivalent delta in cents. */
+  readonly brandEquivalentFareDeltaBySegment?: readonly [bigint, bigint, bigint];
 }
 
 export interface EpochSeatSlot {
@@ -357,6 +364,7 @@ interface MutableCandidateItineraryOffer {
   readonly cabinClass?: CabinClass4;
   readonly cabinComfortBps?: number;
   readonly legSlotKeys?: readonly OccurrenceId[];
+  brandEquivalentFareDeltaBySegment?: readonly [bigint, bigint, bigint];
 }
 
 function createEpochItineraryPoolResult(params: {
@@ -498,7 +506,7 @@ function precomputeOfferSegmentBaseCosts(params: {
   const stopsBig = BigInt(offer.stops);
   const selfBig = BigInt(offer.selfTransfers);
 
-  const computeForSeg = (seg: PassengerSegment): CostFixed => {
+  const computeForSeg = (seg: PassengerSegment, segIdx: 0 | 1 | 2): CostFixed => {
     const coeff = SEGMENT_COEFFICIENTS[seg];
     const fareTerm = mulDivRoundHalfAwayFromZero(
       coeff.alphaCost,
@@ -514,13 +522,29 @@ function precomputeOfferSegmentBaseCosts(params: {
     const selfTransferTerm = coeff.etaCost * selfBig;
     const depPenalty = LOCAL_DEPARTURE_PENALTY_COST[seg][depLocalHour] ?? asCostFixed(0n);
     const arrPenalty = LOCAL_ARRIVAL_PENALTY_COST[seg][arrLocalHour] ?? asCostFixed(0n);
-    if (offer.cabinClass !== undefined) {
-      const cabinBenefit = computeCabinUtilityCostAdjustment(
-        seg,
-        offer.cabinClass,
-        offer.cabinComfortBps ?? 10_000,
-      );
-      const raw = fareTerm + timeTerm + stopsTerm + selfTransferTerm + depPenalty + arrPenalty - cabinBenefit;
+    const brandDeltaCents = offer.brandEquivalentFareDeltaBySegment?.[segIdx] ?? 0n;
+    const brandTerm =
+      brandDeltaCents !== 0n
+        ? mulDivRoundHalfAwayFromZero(coeff.alphaCost, brandDeltaCents, referenceFareCents)
+        : 0n;
+    if (offer.cabinClass !== undefined || brandTerm !== 0n) {
+      const cabinBenefit =
+        offer.cabinClass !== undefined
+          ? computeCabinUtilityCostAdjustment(
+              seg,
+              offer.cabinClass,
+              offer.cabinComfortBps ?? 10_000,
+            )
+          : 0n;
+      const raw =
+        fareTerm +
+        timeTerm +
+        stopsTerm +
+        selfTransferTerm +
+        depPenalty +
+        arrPenalty +
+        brandTerm -
+        cabinBenefit;
       return asCostFixed(raw < 0n ? 0n : raw);
     }
     return asCostFixed(
@@ -529,9 +553,9 @@ function precomputeOfferSegmentBaseCosts(params: {
   };
 
   return [
-    computeForSeg('leisure'),
-    computeForSeg('business'),
-    computeForSeg('premium'),
+    computeForSeg('leisure', 0),
+    computeForSeg('business', 1),
+    computeForSeg('premium', 2),
   ];
 }
 
@@ -1621,6 +1645,35 @@ export function buildEpochItineraryPool(params: {
     }
   }
 
+  const isV1Positioning = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const occBrandDeltaBySlotKey = isV1Positioning
+    ? new Map<string, readonly [bigint, bigint, bigint]>()
+    : null;
+  if (occBrandDeltaBySlotKey !== null) {
+    for (let occIdx = 0; occIdx < occCount; occIdx += 1) {
+      const occ = allFutureOccurrences[occIdx];
+      if (!occ) continue;
+      const airline = state.airlines[occ.operatingAirlineId];
+      if (!airline) continue;
+      const policy = getEffectiveAirlinePolicy(airline);
+      const premiumnessReputationBps = getEffectivePremiumnessReputationBps(airline);
+      const satisfactionReputationBps = getEffectiveSatisfactionReputationBps(airline);
+      const blockMinutes = Math.max(0, Number(occ.arrivalMinute) - Number(occ.departureMinute));
+      for (const cabin of CABIN_CLASS4_ORDER) {
+        occBrandDeltaBySlotKey.set(
+          `${occ.id}#${cabin}`,
+          computeLegBrandEquivalentFareDeltaCents({
+            policy,
+            premiumnessReputationBps,
+            satisfactionReputationBps,
+            blockMinutes,
+            cabinClass: cabin,
+          }),
+        );
+      }
+    }
+  }
+
   // Release temporary join structures before grouping surviving offers by OD cell.
   allUnits.length = 0;
   unitEdgeList.length = 0;
@@ -1688,6 +1741,23 @@ export function buildEpochItineraryPool(params: {
     for (let i = 0; i < offers.length; i += 1) {
       const offer = offers[i];
       if (!offer) continue;
+      if (occBrandDeltaBySlotKey !== null) {
+        const cabin = offer.cabinClass ?? 'economy';
+        let sumL = 0n;
+        let sumB = 0n;
+        let sumP = 0n;
+        for (let l = 0; l < offer.legOccurrenceIds.length; l += 1) {
+          const legOccId = offer.legOccurrenceIds[l];
+          if (!legOccId) continue;
+          const delta = occBrandDeltaBySlotKey.get(`${legOccId}#${cabin}`);
+          if (delta) {
+            sumL += delta[0];
+            sumB += delta[1];
+            sumP += delta[2];
+          }
+        }
+        offer.brandEquivalentFareDeltaBySegment = [sumL, sumB, sumP];
+      }
       offer.baseCostBySegment = precomputeOfferSegmentBaseCosts({
         offer,
         referenceFareCents,
@@ -1741,6 +1811,7 @@ function computeEpochPoolGraphCacheKey(params: {
   const occParts: string[] = [];
   const usedServiceIds = new Set<string>();
   const usedAircraftIds = new Set<string>();
+  const usedAirlineIds = new Set<string>();
 
   for (const occId of Object.keys(state.occurrences).sort(compareCodepoint)) {
     const occ = state.occurrences[occId];
@@ -1754,6 +1825,7 @@ function computeEpochPoolGraphCacheKey(params: {
     );
     usedServiceIds.add(occ.serviceId);
     usedAircraftIds.add(occ.aircraftId);
+    usedAirlineIds.add(occ.operatingAirlineId);
   }
 
   const acParts: string[] = [];
@@ -1781,6 +1853,7 @@ function computeEpochPoolGraphCacheKey(params: {
     svcParts.push(
       `${svc.id}|${svc.airlineId}|${svc.originId}|${svc.destinationId}|${svc.fareCents.toString()}|${svc.lifecycle}|${String(svc.discontinueEffectiveMinute ?? '')}|${histTag}${cabinFaresTag}`,
     );
+    usedAirlineIds.add(svc.airlineId);
   }
 
   const tsParts: string[] = [];
@@ -1809,22 +1882,36 @@ function computeEpochPoolGraphCacheKey(params: {
   }
 
   const scopePart = onlyOdKeys ? [...onlyOdKeys].sort(compareCodepoint).join(',') : '*';
+  const isV1Positioning = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const airlineBrandParts: string[] = [];
+  if (isV1Positioning) {
+    for (const airlineId of [...usedAirlineIds].sort(compareCodepoint)) {
+      const airline = state.airlines[airlineId];
+      if (!airline) continue;
+      const pol = getEffectiveAirlinePolicy(airline);
+      const premBps = getEffectivePremiumnessReputationBps(airline);
+      const satBps = getEffectiveSatisfactionReputationBps(airline);
+      airlineBrandParts.push(
+        `${airlineId}|${pol.economyLuggagePolicy}|${pol.economyMealPolicy}|${pol.premiumCabinServiceStandard}|${String(premBps)}|${String(satBps)}`,
+      );
+    }
+  }
 
-  const digest = sha256Hex(
-    [
-      catalog.cacheKey,
-      state.rulesVersion,
-      String(bookingEpochMinute),
-      String(maxDepartureSearchMinute),
-      allowTransfers ? 'T1' : 'T0',
-      scopePart,
-      occParts.join(';'),
-      acParts.join(';'),
-      svcParts.join(';'),
-      tsParts.join(';'),
-      partnerParts.join(';'),
-    ].join('\n'),
-  );
+  const digestInputs = [
+    catalog.cacheKey,
+    state.rulesVersion,
+    String(bookingEpochMinute),
+    String(maxDepartureSearchMinute),
+    allowTransfers ? 'T1' : 'T0',
+    scopePart,
+    occParts.join(';'),
+    acParts.join(';'),
+    svcParts.join(';'),
+    tsParts.join(';'),
+    partnerParts.join(';'),
+    ...(isV1Positioning ? [`V1:${airlineBrandParts.join(';')}`] : []),
+  ];
+  const digest = sha256Hex(digestInputs.join('\n'));
 
   return `pool:${catalog.catalogId}:ep${String(bookingEpochMinute)}:${digest.slice(0, 32)}`;
 }
@@ -1966,13 +2053,25 @@ export function enumerateCohortCandidates(params: {
         stops: offer.stops,
         selfTransfers: offer.selfTransfers,
       });
-      if (offer.cabinClass !== undefined) {
-        const benefit = computeCabinUtilityCostAdjustment(
-          cohort.segment,
-          offer.cabinClass,
-          offer.cabinComfortBps ?? 10_000,
-        );
-        const adjusted = rawCost - benefit;
+      const brandDeltaCents = offer.brandEquivalentFareDeltaBySegment?.[segIndex] ?? 0n;
+      const brandTerm =
+        brandDeltaCents !== 0n
+          ? mulDivRoundHalfAwayFromZero(
+              SEGMENT_COEFFICIENTS[cohort.segment].alphaCost,
+              brandDeltaCents,
+              computeReferenceFareCents(fallbackDirectDist),
+            )
+          : 0n;
+      if (offer.cabinClass !== undefined || brandTerm !== 0n) {
+        const benefit =
+          offer.cabinClass !== undefined
+            ? computeCabinUtilityCostAdjustment(
+                cohort.segment,
+                offer.cabinClass,
+                offer.cabinComfortBps ?? 10_000,
+              )
+            : 0n;
+        const adjusted = rawCost + brandTerm - benefit;
         generalizedCost = asCostFixed(adjusted < 0n ? 0n : adjusted);
       } else {
         generalizedCost = rawCost;
@@ -2071,15 +2170,28 @@ export function enumerateCohortCandidatesReference(params: {
       stops: offer.stops,
       selfTransfers: offer.selfTransfers,
     });
+    const segIndex = cohort.segment === 'leisure' ? 0 : cohort.segment === 'business' ? 1 : 2;
+    const brandDeltaCents = offer.brandEquivalentFareDeltaBySegment?.[segIndex] ?? 0n;
+    const brandTerm =
+      brandDeltaCents !== 0n
+        ? mulDivRoundHalfAwayFromZero(
+            SEGMENT_COEFFICIENTS[cohort.segment].alphaCost,
+            brandDeltaCents,
+            computeReferenceFareCents(directDistanceMeters),
+          )
+        : 0n;
     const generalizedCost =
-      offer.cabinClass !== undefined
+      offer.cabinClass !== undefined || brandTerm !== 0n
         ? (() => {
-            const benefit = computeCabinUtilityCostAdjustment(
-              cohort.segment,
-              offer.cabinClass,
-              offer.cabinComfortBps ?? 10_000,
-            );
-            const adjusted = rawCost - benefit;
+            const benefit =
+              offer.cabinClass !== undefined
+                ? computeCabinUtilityCostAdjustment(
+                    cohort.segment,
+                    offer.cabinClass,
+                    offer.cabinComfortBps ?? 10_000,
+                  )
+                : 0n;
+            const adjusted = rawCost + brandTerm - benefit;
             return asCostFixed(adjusted < 0n ? 0n : adjusted);
           })()
         : rawCost;

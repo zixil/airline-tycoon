@@ -16,6 +16,7 @@ import {
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
+  resolveCarrierPositioningMode,
   resolveEffectiveCabinClass4Capacities,
   resolveEffectiveLegSeatCapacity,
   resolveWorldClockMode,
@@ -102,6 +103,7 @@ import {
   DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS,
   DEFAULT_STARTING_CASH_CENTS,
   RULES_VERSION,
+  computeAirlineFleetCommonality,
   computeEarliestUnfrozenTransitionMinute,
   computeEffectivePartnerCap,
   computeTotalEquityCents,
@@ -109,6 +111,10 @@ import {
   forecastCommandBatch,
   formatEventCursor,
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
+  getEffectivePremiumnessReputationBps,
+  getEffectiveSatisfactionReputationBps,
+  getEffectiveStaffProficiencyBps,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   resolveTailOperationalState,
@@ -304,6 +310,10 @@ function parseOwnServiceTrafficList(raw: unknown): OwnServiceWeeklyTraffic[] | u
       continue;
     }
     const revStr = typeof rec.legRevenueCents === 'string' ? rec.legRevenueCents : '0';
+    const ticketRevStr =
+      typeof rec.ticketRevenueCents === 'string' ? rec.ticketRevenueCents : undefined;
+    const ancillaryRevStr =
+      typeof rec.ancillaryRevenueCents === 'string' ? rec.ancillaryRevenueCents : undefined;
     const costStr = typeof rec.legOperatingCostCents === 'string' ? rec.legOperatingCostCents : '0';
     const contribStr = (BigInt(revStr) - BigInt(costStr)).toString(10);
     const offeredSeatsByCabin = parseOptionalCabinStrings(rec.offeredSeatsByCabin);
@@ -325,6 +335,8 @@ function parseOwnServiceTrafficList(raw: unknown): OwnServiceWeeklyTraffic[] | u
       ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
       ...(loadFactorBpsByCabin !== undefined ? { loadFactorBpsByCabin } : {}),
       legRevenueCents: revStr,
+      ...(ticketRevStr !== undefined ? { ticketRevenueCents: ticketRevStr } : {}),
+      ...(ancillaryRevStr !== undefined ? { ancillaryRevenueCents: ancillaryRevStr } : {}),
       legOperatingCostCents: costStr,
       legContributionCents: contribStr,
       ...(ownRevenueCentsByCabin !== undefined ? { ownRevenueCentsByCabin } : {}),
@@ -1339,20 +1351,50 @@ export class WorldService {
 
     const simMin = asSimMinute(worldRecord.simMinute);
     const effectivePartnerCap = computeEffectivePartnerCap(state);
+    const carrierPositioningMode = resolveCarrierPositioningMode(state.settings);
+    const isV1Positioning = carrierPositioningMode === 'v1';
+    const summaryCatalog = isV1Positioning
+      ? (this.verifiedReadCache.get(worldId)?.catalog ??
+          (await this.resolveCatalogForWorldRecord(state.catalogId)))
+      : null;
 
     const rivals: PublicRivalSummary[] = Object.values(state.airlines)
       .filter((a) => !a.isHuman)
       .sort((a, b) => compareCodepoint(a.id, b.id))
-      .map((r) => ({
-        id: r.id,
-        name: r.name,
-        homeAirportId: r.homeAirportId,
-        operatingBaseIds: [...getAirlineOperatingBaseIds(r)],
-        status: r.status,
-        fleetCount: fleetCountByAirline.get(r.id) ?? 0,
-        activeServiceCount: activeServiceCountByAirline.get(r.id) ?? 0,
-        activePartnerCount: countActivePartnershipsForAirline(state, r.id, simMin),
-      }));
+      .map((r) => {
+        const rivalPolicy = isV1Positioning ? getEffectiveAirlinePolicy(r) : undefined;
+        const rivalCommonality =
+          isV1Positioning && summaryCatalog
+            ? computeAirlineFleetCommonality(state, r.id, summaryCatalog)
+            : undefined;
+        return {
+          id: r.id,
+          name: r.name,
+          homeAirportId: r.homeAirportId,
+          operatingBaseIds: [...getAirlineOperatingBaseIds(r)],
+          status: r.status,
+          fleetCount: fleetCountByAirline.get(r.id) ?? 0,
+          activeServiceCount: activeServiceCountByAirline.get(r.id) ?? 0,
+          activePartnerCount: countActivePartnershipsForAirline(state, r.id, simMin),
+          ...(rivalPolicy !== undefined
+            ? {
+                economyLuggagePolicy: rivalPolicy.economyLuggagePolicy,
+                economyMealPolicy: rivalPolicy.economyMealPolicy,
+                premiumCabinServiceStandard: rivalPolicy.premiumCabinServiceStandard,
+                premiumnessReputationBps: getEffectivePremiumnessReputationBps(r),
+                satisfactionReputationBps: getEffectiveSatisfactionReputationBps(r),
+              }
+            : {}),
+          ...(rivalCommonality !== undefined
+            ? {
+                activeModelCount: rivalCommonality.activeModelCount,
+                activeMaintenanceFamilyCount: rivalCommonality.activeMaintenanceFamilyCount,
+                activeCockpitGroupCount: rivalCommonality.activeCockpitGroupCount,
+                fleetCommonality: { ...rivalCommonality },
+              }
+            : {}),
+        };
+      });
 
     // Public active partnerships + own partnerships (redacting third-party unactivated future partnerships/cutoffs).
     const partnerships: PublicPartnershipView[] = [];
@@ -1480,6 +1522,7 @@ export class WorldService {
           ? { allowAiBaseExpansion: state.settings.allowAiBaseExpansion }
           : {}),
         clockMode,
+        carrierPositioningMode,
       },
       playerAirlineId: playerAirline.id,
       player: {
@@ -1494,6 +1537,28 @@ export class WorldService {
         activeServiceCount: activeServiceCountByAirline.get(playerAirline.id) ?? 0,
         activeThroughServiceCount: activeThroughCountByAirline.get(playerAirline.id) ?? 0,
         activePartnerCount: countActivePartnershipsForAirline(state, playerAirline.id, simMin),
+        ...(isV1Positioning
+          ? (() => {
+              const ownCommonality = summaryCatalog
+                ? computeAirlineFleetCommonality(state, playerAirline.id, summaryCatalog)
+                : undefined;
+              return {
+                policy: getEffectiveAirlinePolicy(playerAirline),
+                lastPolicyChangeMinute:
+                  playerAirline.lastPolicyChangeMinute !== undefined
+                    ? Number(playerAirline.lastPolicyChangeMinute)
+                    : null,
+                staffProficiencyBps: getEffectiveStaffProficiencyBps(playerAirline),
+                premiumnessReputationBps: getEffectivePremiumnessReputationBps(playerAirline),
+                satisfactionReputationBps: getEffectiveSatisfactionReputationBps(playerAirline),
+                ...(ownCommonality !== undefined
+                  ? {
+                      fleetCommonality: { ...ownCommonality },
+                    }
+                  : {}),
+              };
+            })()
+          : {}),
       },
       ...(clockMode === 'realtime'
         ? {
@@ -1610,6 +1675,10 @@ export class WorldService {
       })),
     ];
 
+    const resolvedClockMode = request.clockMode ?? 'realtime';
+    const resolvedCarrierPositioningMode =
+      request.carrierPositioningMode ?? (resolvedClockMode === 'realtime' ? 'v1' : 'legacy');
+
     const created = await createPersistedWorld({
       repo: this.persistence.worlds,
       shadowVault: this.shadowVault,
@@ -1626,7 +1695,8 @@ export class WorldService {
         pruneCompletedBookings: request.pruneCompletedBookings ?? true,
         coalesceEpochManifests: request.coalesceEpochManifests ?? true,
         allowAiBaseExpansion: request.allowAiBaseExpansion ?? true,
-        clockMode: request.clockMode ?? 'realtime',
+        clockMode: resolvedClockMode,
+        carrierPositioningMode: resolvedCarrierPositioningMode,
         airlines,
       },
       transformInitialState: (initial) => {
@@ -3501,6 +3571,7 @@ export class WorldService {
         debt: l.debt.toString(10),
         equity: l.equity.toString(10),
         ticket_revenue: l.ticket_revenue.toString(10),
+        ancillary_revenue: l.ancillary_revenue.toString(10),
         operating_expenses: l.operating_expenses.toString(10),
         depreciation_expense: l.depreciation_expense.toString(10),
         interest_expense: l.interest_expense.toString(10),

@@ -1,5 +1,7 @@
 import {
+  AirlinePolicyStateSchema,
   CABIN_CLASS4_ORDER,
+  CARRIER_POSITIONING_MODES,
   MINUTES_PER_WEEK,
   WORLD_CLOCK_MODES,
   asSimMinute,
@@ -511,6 +513,7 @@ export function validateWorldStateInvariants(params: {
       l.debt < 0n ||
       l.equity < 0n ||
       l.ticket_revenue < 0n ||
+      l.ancillary_revenue < 0n ||
       l.depreciation_expense < 0n ||
       l.interest_expense < 0n
     ) {
@@ -518,6 +521,54 @@ export function validateWorldStateInvariants(params: {
         'LEDGER_BALANCE',
         `Airline "${airline.id}" has invalid negative non-cash account balance`,
       );
+    }
+    if (airline.policy !== undefined && !AirlinePolicyStateSchema.safeParse(airline.policy).success) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Airline "${airline.id}" has invalid policy state`,
+      );
+    }
+    if (
+      airline.lastPolicyChangeMinute !== undefined &&
+      (!Number.isSafeInteger(airline.lastPolicyChangeMinute) ||
+        airline.lastPolicyChangeMinute < 0 ||
+        airline.lastPolicyChangeMinute > state.clock.simMinute)
+    ) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Airline "${airline.id}" has invalid lastPolicyChangeMinute (${String(airline.lastPolicyChangeMinute)})`,
+      );
+    }
+    for (const [bpsField, bpsVal] of [
+      ['staffProficiencyBps', airline.staffProficiencyBps],
+      ['premiumnessReputationBps', airline.premiumnessReputationBps],
+      ['satisfactionReputationBps', airline.satisfactionReputationBps],
+    ] as const) {
+      if (
+        bpsVal !== undefined &&
+        (!Number.isSafeInteger(bpsVal) || bpsVal < 0 || bpsVal > 10_000)
+      ) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `Airline "${airline.id}" ${bpsField} (${String(bpsVal)}) violates [0, 10000]`,
+        );
+      }
+    }
+    if (airline.recentDisruptions !== undefined) {
+      for (const dis of airline.recentDisruptions) {
+        if (
+          !Number.isSafeInteger(dis.atMinute) ||
+          dis.atMinute < 0 ||
+          dis.atMinute > state.clock.simMinute ||
+          !Number.isSafeInteger(dis.voidedPassengers) ||
+          dis.voidedPassengers <= 0
+        ) {
+          return fail(
+            'LIFECYCLE_INTEGRITY',
+            `Airline "${airline.id}" contains invalid recentDisruptions record`,
+          );
+        }
+      }
     }
     if (!verifyAccountingEquation(l)) {
       return fail(
@@ -829,6 +880,45 @@ export function validateWorldStateInvariants(params: {
       'LIFECYCLE_INTEGRITY',
       `WorldState.settings.clockMode must be "realtime" | "weekly"`,
     );
+  }
+  if (
+    state.settings.carrierPositioningMode !== undefined &&
+    !(CARRIER_POSITIONING_MODES as readonly unknown[]).includes(
+      state.settings.carrierPositioningMode,
+    )
+  ) {
+    return fail(
+      'LIFECYCLE_INTEGRITY',
+      `WorldState.settings.carrierPositioningMode must be "legacy" | "v1"`,
+    );
+  }
+  if (state.rollingSettledLegs !== undefined) {
+    for (const rec of state.rollingSettledLegs) {
+      if (rec.legRevenueCents < 0n || rec.legOperatingCostCents < 0n) {
+        return fail(
+          'LEDGER_BALANCE',
+          `RollingSettledLegRecord "${rec.occurrenceId}" has negative revenue or operating cost`,
+        );
+      }
+      if (
+        rec.ancillaryRevenueCents !== undefined &&
+        (rec.ancillaryRevenueCents < 0n || rec.ancillaryRevenueCents > rec.legRevenueCents)
+      ) {
+        return fail(
+          'LEDGER_BALANCE',
+          `RollingSettledLegRecord "${rec.occurrenceId}" ancillaryRevenueCents (${rec.ancillaryRevenueCents.toString()}) violates [0, legRevenueCents=${rec.legRevenueCents.toString()}]`,
+        );
+      }
+      if (
+        rec.turnaroundSlackMinutes !== undefined &&
+        (!Number.isSafeInteger(rec.turnaroundSlackMinutes) || rec.turnaroundSlackMinutes < 0)
+      ) {
+        return fail(
+          'LIFECYCLE_INTEGRITY',
+          `RollingSettledLegRecord "${rec.occurrenceId}" has negative turnaroundSlackMinutes`,
+        );
+      }
+    }
   }
 
   const pendingOfferPairs = new Set<string>();

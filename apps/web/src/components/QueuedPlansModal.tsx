@@ -99,6 +99,9 @@ function resolveTargetWorkspaceForPlan(plan: PendingPlanSummaryView): AppScreenI
   ) {
     return 'rivals';
   }
+  if (kinds.has('SetAirlinePolicy')) {
+    return 'reports';
+  }
   if (kinds.has('SetPartnerLimit')) {
     return 'settings';
   }
@@ -307,6 +310,8 @@ export function QueuedPlansModal({
         });
       case 'RecallAircraftToBase':
         return t('common:queuedPlans.cmdRecallAircraftToBase', { aircraftId: cmd.aircraftId });
+      case 'SetAirlinePolicy':
+        return t('common:queuedPlans.cmdSetAirlinePolicy');
     }
   };
 

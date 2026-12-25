@@ -1,19 +1,27 @@
 import {
+  CARRIER_POSITIONING_MODES,
+  DEFAULT_AIRLINE_POLICY,
+  DEFAULT_PREMIUMNESS_REPUTATION_BPS,
+  DEFAULT_SATISFACTION_REPUTATION_BPS,
+  DEFAULT_STAFF_PROFICIENCY_BPS,
   WORLD_CLOCK_MODES,
   asSimMinute,
   compareCodepoint,
   createSeededRng,
   requiresWeeklyBaseMaintenanceWindow,
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type AircraftCabinConfig,
   type AircraftId,
   type AircraftTypeId,
   type AirlineId,
+  type AirlinePolicyState,
   type AirportId,
   type BookingId,
   type CabinClass4,
   type CabinFaresBigIntCents,
   type CabinFaresCents,
+  type CarrierPositioningMode,
   type CatalogId,
   type CohortId,
   type CommandBatch,
@@ -39,7 +47,13 @@ import {
   type WorldStatus,
 } from '@airline-tycoon/shared';
 
-export { requiresWeeklyBaseMaintenanceWindow, resolveWorldClockMode, type WorldClockMode };
+export {
+  requiresWeeklyBaseMaintenanceWindow,
+  resolveCarrierPositioningMode,
+  resolveWorldClockMode,
+  type CarrierPositioningMode,
+  type WorldClockMode,
+};
 import {
   EVENT_PRIORITY,
   RULES_VERSION,
@@ -99,6 +113,13 @@ export interface WorldSettings {
    * `undefined` or `'weekly'` so historical replay hashes remain bit-identical.
    */
   readonly clockMode?: WorldClockMode;
+  /**
+   * Optional carrier-positioning & brand physics regime (`ADR 0016`): `'v1'` enables decoupled
+   * `(maintenanceFamily, cockpitGroup)` fleet commonality, company-wide salary & proficiency,
+   * meal/luggage ancillaries, and `Premiumness`/`Satisfaction` reputations; `'legacy'` (default when
+   * omitted) preserves exact historical replay hashes (`eef44bca...`, `58ee058a...`).
+   */
+  readonly carrierPositioningMode?: CarrierPositioningMode;
 }
 
 export interface SimulationClockCursor {
@@ -127,6 +148,11 @@ export interface FlightLineState {
   readonly throughDraftFares: readonly FlightLineThroughDraftFare[];
 }
 
+export interface AirlineDisruptionRecord {
+  readonly atMinute: SimMinute;
+  readonly voidedPassengers: number;
+}
+
 export interface AirlineState {
   readonly id: AirlineId;
   readonly name: string;
@@ -140,6 +166,42 @@ export interface AirlineState {
    * Omitted when empty so canonical world hashes for M1–M5 worlds remain bit-identical.
    */
   readonly flightLines?: Readonly<Record<string, FlightLineState>>;
+  /** `ADR 0016` airline policy (`salaryTier` is actor-private; service/luggage standards are public). */
+  readonly policy?: AirlinePolicyState;
+  /** Actor-private timestamp of the latest `SetAirlinePolicy` mutation (`10,080m` cooldown). */
+  readonly lastPolicyChangeMinute?: SimMinute;
+  /** Actor-private company-wide staff proficiency in basis points (`0..10,000`, default `7,000`). */
+  readonly staffProficiencyBps?: number;
+  /** Public brand luxury & soft-product reputation in basis points (`0..10,000`, default `5,000`). */
+  readonly premiumnessReputationBps?: number;
+  /** Public operational reliability & value reputation in basis points (`0..10,000`, default `7,000`). */
+  readonly satisfactionReputationBps?: number;
+  /** Rolling 7-day abrupt booked-passenger cancellation records (`Satisfaction` disruption penalty). */
+  readonly recentDisruptions?: readonly AirlineDisruptionRecord[];
+}
+
+export function getEffectiveAirlinePolicy(
+  airline: Pick<AirlineState, 'policy'> | undefined,
+): AirlinePolicyState {
+  return airline?.policy ?? DEFAULT_AIRLINE_POLICY;
+}
+
+export function getEffectiveStaffProficiencyBps(
+  airline: Pick<AirlineState, 'staffProficiencyBps'> | undefined,
+): number {
+  return airline?.staffProficiencyBps ?? DEFAULT_STAFF_PROFICIENCY_BPS;
+}
+
+export function getEffectivePremiumnessReputationBps(
+  airline: Pick<AirlineState, 'premiumnessReputationBps'> | undefined,
+): number {
+  return airline?.premiumnessReputationBps ?? DEFAULT_PREMIUMNESS_REPUTATION_BPS;
+}
+
+export function getEffectiveSatisfactionReputationBps(
+  airline: Pick<AirlineState, 'satisfactionReputationBps'> | undefined,
+): number {
+  return airline?.satisfactionReputationBps ?? DEFAULT_SATISFACTION_REPUTATION_BPS;
 }
 
 /**
@@ -335,6 +397,7 @@ export interface WeeklyAirlineMetricsBucket {
   readonly rpkMeters: bigint;
   readonly askMeters: bigint;
   readonly legRevenueCents: bigint;
+  readonly ancillaryRevenueCents?: bigint;
   readonly legOperatingCostCents: bigint;
   readonly disposalGainOrLossCents: bigint;
   readonly blockMinutesFlown: number;
@@ -374,10 +437,14 @@ export interface RollingSettledLegRecord {
   readonly offeredSeats: number;
   readonly boardedPassengers: number;
   readonly legRevenueCents: bigint;
+  readonly ancillaryRevenueCents?: bigint;
   readonly legOperatingCostCents: bigint;
   readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
   readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
   readonly legRevenueCentsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly aircraftTypeId?: AircraftTypeId;
+  readonly cabinConfig?: AircraftCabinConfig;
+  readonly turnaroundSlackMinutes?: number;
   readonly isFerry?: boolean;
 }
 
@@ -470,6 +537,7 @@ export interface CreateInitialWorldStateInput {
   readonly extraBaseWeeklyOverheadCents?: bigint;
   readonly allowAiBaseExpansion?: boolean;
   readonly clockMode?: WorldClockMode;
+  readonly carrierPositioningMode?: CarrierPositioningMode;
   readonly airlines: readonly InitialAirlineSeed[];
 }
 
@@ -501,6 +569,16 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       `clockMode must be "realtime" | "weekly", received ${JSON.stringify(rawClockMode)}`,
     );
   }
+  const rawCarrierMode: unknown = input.carrierPositioningMode;
+  if (
+    rawCarrierMode !== undefined &&
+    !CARRIER_POSITIONING_MODES.includes(rawCarrierMode as CarrierPositioningMode)
+  ) {
+    throw new RangeError(
+      `carrierPositioningMode must be "legacy" | "v1", received ${JSON.stringify(rawCarrierMode)}`,
+    );
+  }
+  const isV1Positioning = rawCarrierMode === 'v1';
 
   const rng = createSeededRng(input.seed);
   const airlines: Record<string, AirlineState> = {};
@@ -536,6 +614,14 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       operatingBaseIds,
       status: 'active',
       ledger: funded.balances,
+      ...(isV1Positioning
+        ? {
+            policy: { ...DEFAULT_AIRLINE_POLICY },
+            staffProficiencyBps: DEFAULT_STAFF_PROFICIENCY_BPS,
+            premiumnessReputationBps: DEFAULT_PREMIUMNESS_REPUTATION_BPS,
+            satisfactionReputationBps: DEFAULT_SATISFACTION_REPUTATION_BPS,
+          }
+        : {}),
     };
     ledgerEntries.push(...funded.entries);
     settledIds.push(settlementId);
@@ -575,6 +661,7 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
         : {}),
       ...(input.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
       ...(input.clockMode === 'realtime' ? { clockMode: 'realtime' as const } : {}),
+      ...(isV1Positioning ? { carrierPositioningMode: 'v1' as const } : {}),
     },
     cohortGenerationWatermarkMinute: asSimMinute(0),
     airlines,

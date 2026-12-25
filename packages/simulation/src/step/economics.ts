@@ -1,6 +1,7 @@
 import {
   COST_SCALE_BIGINT,
   DAYS_PER_WEEK,
+  DEFAULT_AIRLINE_POLICY,
   MINUTES_PER_WEEK,
   compareCodepoint,
   computeBlockFuelBurnKg,
@@ -11,10 +12,17 @@ import {
   type AircraftCabinConfig,
   type AircraftTypeFixture,
   type AirlineId,
+  type AirlinePolicyState,
   type AirportFixture,
+  type CabinClass4,
+  type CarrierPositioningMode,
   type DistanceMeters,
   type SimMinute,
 } from '@airline-tycoon/shared';
+import {
+  SALARY_TIER_PHYSICS,
+  computeLegHandlingAndCateringCostCents,
+} from './brandReputation.js';
 import {
   DEFAULT_EXTRA_BASE_WEEKLY_OVERHEAD_CENTS,
   DEFAULT_WEEKLY_OVERHEAD_CENTS,
@@ -77,6 +85,11 @@ export function computeLegOperatingCost(params: {
   readonly cabinConfig?: AircraftCabinConfig | undefined;
   readonly fuelPriceCentsPerKg?: bigint;
   readonly passengerServiceCents?: bigint;
+  readonly carrierPositioningMode?: CarrierPositioningMode | undefined;
+  readonly maintCommonalityMultiplierBps?: number | undefined;
+  readonly crewCommonalityMultiplierBps?: number | undefined;
+  readonly policy?: AirlinePolicyState | undefined;
+  readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, number>>> | undefined;
 }): LegOperatingCostBreakdown {
   const {
     aircraftType,
@@ -120,16 +133,56 @@ export function computeLegOperatingCost(params: {
   }
 
   const fuelCostCents = divRoundHalfAwayFromZero(totalFuelMicroKg * fuelPrice, 1_000_000n);
-  const crewCostCents = divRoundHalfAwayFromZero(
-    BigInt(blockMinutes) * BigInt(aircraftType.crewCentsPerBlockHour),
-    60n,
-  );
-  const maintenanceCostCents = divRoundHalfAwayFromZero(
-    BigInt(blockMinutes) * BigInt(aircraftType.maintenanceCentsPerBlockHour),
-    60n,
-  );
+  const isV1 = params.carrierPositioningMode === 'v1';
+  let crewCostCents: bigint;
+  let maintenanceCostCents: bigint;
+  let passengerServiceCostCents: bigint;
+
+  if (isV1) {
+    const effPolicy = params.policy ?? DEFAULT_AIRLINE_POLICY;
+    const maintMultBps = BigInt(params.maintCommonalityMultiplierBps ?? 10_000);
+    const crewMultBps = BigInt(params.crewCommonalityMultiplierBps ?? 10_000);
+    const salaryMultBps = BigInt(
+      SALARY_TIER_PHYSICS[effPolicy.salaryTier].salaryTierMultiplierBps,
+    );
+    const effectiveCrewPerBlockHour = divRoundHalfAwayFromZero(
+      BigInt(aircraftType.crewCentsPerBlockHour) * crewMultBps * salaryMultBps,
+      100_000_000n,
+    );
+    const effectiveMaintPerBlockHour = divRoundHalfAwayFromZero(
+      BigInt(aircraftType.maintenanceCentsPerBlockHour) * maintMultBps,
+      10_000n,
+    );
+    crewCostCents = divRoundHalfAwayFromZero(
+      BigInt(blockMinutes) * effectiveCrewPerBlockHour,
+      60n,
+    );
+    maintenanceCostCents = divRoundHalfAwayFromZero(
+      BigInt(blockMinutes) * effectiveMaintPerBlockHour,
+      60n,
+    );
+    passengerServiceCostCents = computeLegHandlingAndCateringCostCents({
+      policy: effPolicy,
+      blockMinutes,
+      boardedPassengers,
+      ...(params.boardedPassengersByCabin !== undefined
+        ? { boardedPassengersByCabin: params.boardedPassengersByCabin }
+        : {}),
+      aircraftType,
+      ...(cabinConfig !== undefined ? { cabinConfig } : {}),
+    });
+  } else {
+    crewCostCents = divRoundHalfAwayFromZero(
+      BigInt(blockMinutes) * BigInt(aircraftType.crewCentsPerBlockHour),
+      60n,
+    );
+    maintenanceCostCents = divRoundHalfAwayFromZero(
+      BigInt(blockMinutes) * BigInt(aircraftType.maintenanceCentsPerBlockHour),
+      60n,
+    );
+    passengerServiceCostCents = BigInt(boardedPassengers) * paxServiceRate;
+  }
   const airportFeeCents = BigInt(origin.departureFeeCents) + BigInt(destination.arrivalFeeCents);
-  const passengerServiceCostCents = BigInt(boardedPassengers) * paxServiceRate;
 
   const totalOperatingCostCents =
     fuelCostCents +
@@ -156,6 +209,7 @@ export function createEmptyWeeklyBucket(): WeeklyAirlineMetricsBucket {
     rpkMeters: 0n,
     askMeters: 0n,
     legRevenueCents: 0n,
+    ancillaryRevenueCents: 0n,
     legOperatingCostCents: 0n,
     disposalGainOrLossCents: 0n,
     blockMinutesFlown: 0,
@@ -231,6 +285,7 @@ export interface AirlineWeekReport {
    */
   readonly cask: bigint | null;
   readonly ticketRevenueCents: bigint;
+  readonly ancillaryRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly weeklyOverheadCents: bigint;
   readonly weeklyDepreciationCents: bigint;
@@ -341,6 +396,9 @@ export function buildWeekReport(params: {
     const rpk = divRoundHalfAwayFromZero(bucket.rpkMeters, 1_000n);
     const ask = divRoundHalfAwayFromZero(bucket.askMeters, 1_000n);
 
+    const ancillaryRevenueCents = bucket.ancillaryRevenueCents ?? 0n;
+    const totalOperatingRevenueCents = bucket.legRevenueCents + ancillaryRevenueCents;
+
     // Operational cost for CASK excludes one-off aircraft disposal gain/loss.
     const operationalCostCents =
       bucket.legOperatingCostCents + weeklyOverheadCents + weeklyDepreciationCents;
@@ -356,7 +414,7 @@ export function buildWeekReport(params: {
       bucket.askMeters === 0n
         ? null
         : divRoundHalfAwayFromZero(
-            bucket.legRevenueCents * 1_000n * COST_SCALE_BIGINT,
+            totalOperatingRevenueCents * 1_000n * COST_SCALE_BIGINT,
             bucket.askMeters,
           );
     const caskFixed =
@@ -367,7 +425,7 @@ export function buildWeekReport(params: {
             bucket.askMeters,
           );
 
-    const operationalProfitCents = bucket.legRevenueCents - operationalCostCents;
+    const operationalProfitCents = totalOperatingRevenueCents - operationalCostCents;
     const netProfitCents = operationalProfitCents + bucket.disposalGainOrLossCents;
 
     const marketShareBps =
@@ -415,7 +473,7 @@ export function buildWeekReport(params: {
       activeAircraftCount === 0
         ? null
         : divRoundHalfAwayFromZero(
-            bucket.legRevenueCents,
+            totalOperatingRevenueCents,
             BigInt(activeAircraftCount) * BigInt(DAYS_PER_WEEK),
           );
 
@@ -458,6 +516,7 @@ export function buildWeekReport(params: {
       rask: raskFixed,
       cask: caskFixed,
       ticketRevenueCents: bucket.legRevenueCents,
+      ancillaryRevenueCents,
       legOperatingCostCents: bucket.legOperatingCostCents,
       weeklyOverheadCents,
       weeklyDepreciationCents,

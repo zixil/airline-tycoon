@@ -111,6 +111,8 @@ export function computeEligibleBaseIdsForPlan(params: {
 
 export function getCanonicalCommandRank(env: CommandEnvelope): number {
   switch (env.command.kind) {
+    case 'SetAirlinePolicy':
+      return 5;
     case 'EstablishBase':
       return 10;
     case 'BuyAircraft':

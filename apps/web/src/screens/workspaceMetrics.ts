@@ -10,6 +10,7 @@ import { parseDecimalBigInt } from '../i18n/format.js';
 export interface WeeklyReportMetricsSummary {
   readonly weekIndex: number;
   readonly ticketRevenueCents: bigint;
+  readonly ancillaryRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly weeklyOverheadCents: bigint;
   readonly weeklyDepreciationCents: bigint;
@@ -45,6 +46,7 @@ export function extractWeeklyReportMetrics(
   return {
     weekIndex: report.week,
     ticketRevenueCents: parseDecimalBigInt(readStr(m, 'ticketRevenueCents')),
+    ancillaryRevenueCents: parseDecimalBigInt(readStr(m, 'ancillaryRevenueCents')),
     legOperatingCostCents: parseDecimalBigInt(readStr(m, 'legOperatingCostCents')),
     weeklyOverheadCents: parseDecimalBigInt(readStr(m, 'weeklyOverheadCents')),
     weeklyDepreciationCents: parseDecimalBigInt(readStr(m, 'weeklyDepreciationCents')),

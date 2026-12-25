@@ -22,6 +22,8 @@ export interface Rolling7dServiceTrafficSummary {
   readonly boardedPassengers: bigint;
   readonly loadFactorBps: number | null;
   readonly legRevenueCents: bigint;
+  readonly ticketRevenueCents: bigint;
+  readonly ancillaryRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly legContributionCents: bigint;
   readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
@@ -44,6 +46,8 @@ export interface Rolling7dCorridorCarrierMetrics {
   readonly boardedPassengers: bigint;
   readonly loadFactorBps: number | null;
   readonly legRevenueCents: bigint;
+  readonly ticketRevenueCents: bigint;
+  readonly ancillaryRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly legContributionCents: bigint;
   readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
@@ -63,6 +67,8 @@ export interface Rolling7dAirlineFinancialSummary {
   readonly boardedPassengers: bigint;
   readonly loadFactorBps: number | null;
   readonly legRevenueCents: bigint;
+  readonly ticketRevenueCents: bigint;
+  readonly ancillaryRevenueCents: bigint;
   readonly legOperatingCostCents: bigint;
   readonly ferryOperatingCostCents: bigint;
   readonly totalOperatingCostCents: bigint;
@@ -116,6 +122,8 @@ export function computeRolling7dServiceTraffic(params: {
     offeredSeats: bigint;
     boardedPassengers: bigint;
     legRevenueCents: bigint;
+    ticketRevenueCents: bigint;
+    ancillaryRevenueCents: bigint;
     legOperatingCostCents: bigint;
     hasCabinData: boolean;
     readonly offeredSeatsByCabin: Record<CabinClass4, bigint>;
@@ -145,6 +153,8 @@ export function computeRolling7dServiceTraffic(params: {
         offeredSeats: 0n,
         boardedPassengers: 0n,
         legRevenueCents: 0n,
+        ticketRevenueCents: 0n,
+        ancillaryRevenueCents: 0n,
         legOperatingCostCents: 0n,
         hasCabinData: false,
         offeredSeatsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
@@ -158,7 +168,11 @@ export function computeRolling7dServiceTraffic(params: {
     agg.boardedPassengers += BigInt(rec.boardedPassengers);
     const isOwnOrUnscoped = actorAirlineId === undefined || rec.airlineId === actorAirlineId;
     if (isOwnOrUnscoped) {
+      const anc = rec.ancillaryRevenueCents ?? 0n;
+      const tkt = rec.legRevenueCents > anc ? rec.legRevenueCents - anc : 0n;
       agg.legRevenueCents += rec.legRevenueCents;
+      agg.ticketRevenueCents += tkt;
+      agg.ancillaryRevenueCents += anc;
       agg.legOperatingCostCents += rec.legOperatingCostCents;
     }
     if (
@@ -235,6 +249,8 @@ export function computeRolling7dServiceTraffic(params: {
         boardedPassengers: agg.boardedPassengers,
         loadFactorBps,
         legRevenueCents: agg.legRevenueCents,
+        ticketRevenueCents: agg.ticketRevenueCents,
+        ancillaryRevenueCents: agg.ancillaryRevenueCents,
         legOperatingCostCents: agg.legOperatingCostCents,
         legContributionCents: agg.legRevenueCents - agg.legOperatingCostCents,
         ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
@@ -280,6 +296,8 @@ export function computeRolling7dCorridorMetrics(params: {
       offeredSeats: bigint;
       boardedPassengers: bigint;
       legRevenueCents: bigint;
+      ticketRevenueCents: bigint;
+      ancillaryRevenueCents: bigint;
       legOperatingCostCents: bigint;
     }
   >();
@@ -298,6 +316,8 @@ export function computeRolling7dCorridorMetrics(params: {
         offeredSeats: 0n,
         boardedPassengers: 0n,
         legRevenueCents: 0n,
+        ticketRevenueCents: 0n,
+        ancillaryRevenueCents: 0n,
         legOperatingCostCents: 0n,
       };
       byCarrier.set(rec.airlineId, agg);
@@ -306,7 +326,11 @@ export function computeRolling7dCorridorMetrics(params: {
     agg.offeredSeats += BigInt(rec.offeredSeats);
     agg.boardedPassengers += BigInt(rec.boardedPassengers);
     if (actorAirlineId === undefined || rec.airlineId === actorAirlineId) {
+      const anc = rec.ancillaryRevenueCents ?? 0n;
+      const tkt = rec.legRevenueCents > anc ? rec.legRevenueCents - anc : 0n;
       agg.legRevenueCents += rec.legRevenueCents;
+      agg.ticketRevenueCents += tkt;
+      agg.ancillaryRevenueCents += anc;
       agg.legOperatingCostCents += rec.legOperatingCostCents;
     }
   }
@@ -327,6 +351,8 @@ export function computeRolling7dCorridorMetrics(params: {
       boardedPassengers: agg.boardedPassengers,
       loadFactorBps,
       legRevenueCents: agg.legRevenueCents,
+      ticketRevenueCents: agg.ticketRevenueCents,
+      ancillaryRevenueCents: agg.ancillaryRevenueCents,
       legOperatingCostCents: agg.legOperatingCostCents,
       legContributionCents: agg.legRevenueCents - agg.legOperatingCostCents,
     };
@@ -354,6 +380,8 @@ export function computeRolling7dAirlineFinancials(params: {
   let offeredSeats = 0n;
   let boardedPassengers = 0n;
   let legRevenueCents = 0n;
+  let ticketRevenueCents = 0n;
+  let ancillaryRevenueCents = 0n;
   let legOperatingCostCents = 0n;
   let ferryOperatingCostCents = 0n;
 
@@ -363,10 +391,14 @@ export function computeRolling7dAirlineFinancials(params: {
       ferryDepartures += 1;
       ferryOperatingCostCents += rec.legOperatingCostCents;
     } else {
+      const anc = rec.ancillaryRevenueCents ?? 0n;
+      const tkt = rec.legRevenueCents > anc ? rec.legRevenueCents - anc : 0n;
       commercialDepartures += 1;
       offeredSeats += BigInt(rec.offeredSeats);
       boardedPassengers += BigInt(rec.boardedPassengers);
       legRevenueCents += rec.legRevenueCents;
+      ticketRevenueCents += tkt;
+      ancillaryRevenueCents += anc;
       legOperatingCostCents += rec.legOperatingCostCents;
     }
   }
@@ -387,6 +419,8 @@ export function computeRolling7dAirlineFinancials(params: {
     boardedPassengers,
     loadFactorBps,
     legRevenueCents,
+    ticketRevenueCents,
+    ancillaryRevenueCents,
     legOperatingCostCents,
     ferryOperatingCostCents,
     totalOperatingCostCents,

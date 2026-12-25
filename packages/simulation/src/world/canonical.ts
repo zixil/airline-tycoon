@@ -3,14 +3,20 @@ import {
   compareCodepoint,
   normalizeCabinFaresBigInt,
   normalizeCabinFaresNumber,
+  resolveCarrierPositioningMode,
   type CabinClass4,
   type PendingTailTransition,
   type RotationTemplate,
   type ScheduleRevision,
 } from '@airline-tycoon/shared';
 import { canonicalJsonStringify, sha256Hex } from '../hash/index.js';
+import type { AirlineLedgerBalances } from '../ledger/index.js';
 import {
   getAirlineOperatingBaseIds,
+  getEffectiveAirlinePolicy,
+  getEffectivePremiumnessReputationBps,
+  getEffectiveSatisfactionReputationBps,
+  getEffectiveStaffProficiencyBps,
   type AircraftScheduleState,
   type AircraftState,
   type AirlineState,
@@ -258,13 +264,18 @@ function compareQueuedEvents(a: QueuedSimulationEvent, b: QueuedSimulationEvent)
   return compareCodepoint(a.id, b.id);
 }
 
-function canonicalizeWeeklyBucket(bucket: WeeklyAirlineMetricsBucket): Record<string, unknown> {
+function canonicalizeWeeklyBucket(
+  bucket: WeeklyAirlineMetricsBucket,
+  isV1: boolean,
+): Record<string, unknown> {
+  const ancillaryRevenueCents = bucket.ancillaryRevenueCents ?? 0n;
   return {
     offeredSeats: bucket.offeredSeats,
     boardedSeats: bucket.boardedSeats,
     rpkMeters: bucket.rpkMeters,
     askMeters: bucket.askMeters,
     legRevenueCents: bucket.legRevenueCents,
+    ...(isV1 || ancillaryRevenueCents !== 0n ? { ancillaryRevenueCents } : {}),
     legOperatingCostCents: bucket.legOperatingCostCents,
     disposalGainOrLossCents: bucket.disposalGainOrLossCents,
     blockMinutesFlown: bucket.blockMinutesFlown,
@@ -281,10 +292,11 @@ function canonicalizeWeeklyBucket(bucket: WeeklyAirlineMetricsBucket): Record<st
 
 function canonicalizeWeekAccumulator(
   accumulator: WeeklyMetricsAccumulator,
+  isV1: boolean,
 ): Record<string, unknown> {
   return {
     weekIndex: accumulator.weekIndex,
-    byAirline: sortRecordByKey(accumulator.byAirline, canonicalizeWeeklyBucket),
+    byAirline: sortRecordByKey(accumulator.byAirline, (b) => canonicalizeWeeklyBucket(b, isV1)),
   };
 }
 
@@ -326,12 +338,40 @@ function canonicalizeFlightLine(fl: FlightLineState): Record<string, unknown> {
   };
 }
 
-function canonicalizeAirline(airline: AirlineState): Record<string, unknown> {
+function canonicalizeLedgerBalances(
+  ledger: AirlineLedgerBalances,
+  isV1: boolean,
+): Record<string, unknown> {
+  return {
+    cash: ledger.cash,
+    aircraft_assets: ledger.aircraft_assets,
+    accumulated_depreciation: ledger.accumulated_depreciation,
+    debt: ledger.debt,
+    equity: ledger.equity,
+    ticket_revenue: ledger.ticket_revenue,
+    ...(isV1 || ledger.ancillary_revenue !== 0n
+      ? { ancillary_revenue: ledger.ancillary_revenue }
+      : {}),
+    operating_expenses: ledger.operating_expenses,
+    depreciation_expense: ledger.depreciation_expense,
+    interest_expense: ledger.interest_expense,
+  };
+}
+
+function canonicalizeAirline(airline: AirlineState, isV1: boolean): Record<string, unknown> {
   const bases = getAirlineOperatingBaseIds(airline);
   const isDefaultSingleBase = bases.length === 1 && bases[0] === airline.homeAirportId;
   const flightLinesRecord = airline.flightLines;
   const hasFlightLines =
     flightLinesRecord !== undefined && Object.keys(flightLinesRecord).length > 0;
+  const disruptions =
+    isV1 && airline.recentDisruptions && airline.recentDisruptions.length > 0
+      ? [...airline.recentDisruptions].sort((a, b) =>
+          a.atMinute !== b.atMinute
+            ? a.atMinute - b.atMinute
+            : a.voidedPassengers - b.voidedPassengers,
+        )
+      : undefined;
   return {
     id: airline.id,
     name: airline.name,
@@ -339,9 +379,21 @@ function canonicalizeAirline(airline: AirlineState): Record<string, unknown> {
     homeAirportId: airline.homeAirportId,
     ...(isDefaultSingleBase ? {} : { operatingBaseIds: [...bases].sort(compareCodepoint) }),
     status: airline.status,
-    ledger: airline.ledger,
+    ledger: canonicalizeLedgerBalances(airline.ledger, isV1),
     ...(hasFlightLines
       ? { flightLines: sortRecordByKey(flightLinesRecord, canonicalizeFlightLine) }
+      : {}),
+    ...(isV1
+      ? {
+          policy: getEffectiveAirlinePolicy(airline),
+          ...(airline.lastPolicyChangeMinute !== undefined
+            ? { lastPolicyChangeMinute: airline.lastPolicyChangeMinute }
+            : {}),
+          staffProficiencyBps: getEffectiveStaffProficiencyBps(airline),
+          premiumnessReputationBps: getEffectivePremiumnessReputationBps(airline),
+          satisfactionReputationBps: getEffectiveSatisfactionReputationBps(airline),
+          ...(disruptions !== undefined ? { recentDisruptions: disruptions } : {}),
+        }
       : {}),
   };
 }
@@ -364,6 +416,7 @@ function canonicalizeWorldSettings(settings: WorldSettings): Record<string, unkn
       : {}),
     ...(settings.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
     ...(settings.clockMode === 'realtime' ? { clockMode: 'realtime' } : {}),
+    ...(settings.carrierPositioningMode === 'v1' ? { carrierPositioningMode: 'v1' } : {}),
   };
 }
 
@@ -399,7 +452,10 @@ function canonicalizePositiveCabinBigInts(
   return hasAny ? out : undefined;
 }
 
-function canonicalizeRollingSettledLeg(rec: RollingSettledLegRecord): Record<string, unknown> {
+function canonicalizeRollingSettledLeg(
+  rec: RollingSettledLegRecord,
+  isV1: boolean,
+): Record<string, unknown> {
   const offeredByCabin = canonicalizePositiveCabinNumbers(rec.offeredSeatsByCabin);
   const boardedByCabin = canonicalizePositiveCabinNumbers(rec.boardedPassengersByCabin);
   const revenueByCabin = canonicalizePositiveCabinBigInts(rec.legRevenueCentsByCabin);
@@ -414,10 +470,18 @@ function canonicalizeRollingSettledLeg(rec: RollingSettledLegRecord): Record<str
     offeredSeats: rec.offeredSeats,
     boardedPassengers: rec.boardedPassengers,
     legRevenueCents: rec.legRevenueCents,
+    ...(rec.ancillaryRevenueCents !== undefined && rec.ancillaryRevenueCents > 0n
+      ? { ancillaryRevenueCents: rec.ancillaryRevenueCents }
+      : {}),
     legOperatingCostCents: rec.legOperatingCostCents,
     ...(offeredByCabin !== undefined ? { offeredSeatsByCabin: offeredByCabin } : {}),
     ...(boardedByCabin !== undefined ? { boardedPassengersByCabin: boardedByCabin } : {}),
     ...(revenueByCabin !== undefined ? { legRevenueCentsByCabin: revenueByCabin } : {}),
+    ...(isV1 && rec.aircraftTypeId !== undefined ? { aircraftTypeId: rec.aircraftTypeId } : {}),
+    ...(isV1 && rec.cabinConfig !== undefined ? { cabinConfig: rec.cabinConfig } : {}),
+    ...(isV1 && rec.turnaroundSlackMinutes !== undefined
+      ? { turnaroundSlackMinutes: rec.turnaroundSlackMinutes }
+      : {}),
     ...(rec.isFerry === true ? { isFerry: true } : {}),
   };
 }
@@ -437,6 +501,7 @@ function compareRollingSettledLegs(a: RollingSettledLegRecord, b: RollingSettled
  * into canonical deterministic ordering for hashing and checkpoint serialization.
  */
 export function canonicalizeWorldState(state: WorldState): Record<string, unknown> {
+  const isV1 = resolveCarrierPositioningMode(state.settings) === 'v1';
   const rollingLegs =
     state.rollingSettledLegs !== undefined && state.rollingSettledLegs.length > 0
       ? state.rollingSettledLegs
@@ -456,7 +521,7 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
     rng: state.rng,
     settings: canonicalizeWorldSettings(state.settings),
     cohortGenerationWatermarkMinute: state.cohortGenerationWatermarkMinute,
-    airlines: sortRecordByKey(state.airlines, canonicalizeAirline),
+    airlines: sortRecordByKey(state.airlines, (a) => canonicalizeAirline(a, isV1)),
     fleet: sortRecordByKey(state.fleet, canonicalizeAircraft),
     services: sortRecordByKey(state.services, canonicalizeService),
     throughServices: sortRecordByKey(state.throughServices, canonicalizeThroughService),
@@ -471,13 +536,13 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
       ? { eventSequenceCounter: state.eventSequenceCounter }
       : {}),
     ...(state.weekAccumulator !== undefined
-      ? { weekAccumulator: canonicalizeWeekAccumulator(state.weekAccumulator) }
+      ? { weekAccumulator: canonicalizeWeekAccumulator(state.weekAccumulator, isV1) }
       : {}),
     ...(rollingLegs !== undefined
       ? {
           rollingSettledLegs: [...rollingLegs]
             .sort(compareRollingSettledLegs)
-            .map(canonicalizeRollingSettledLeg),
+            .map((leg) => canonicalizeRollingSettledLeg(leg, isV1)),
         }
       : {}),
     ...(state.pausedForBankruptcy !== undefined
