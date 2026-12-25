@@ -120,6 +120,7 @@ import {
   resolveTailOperationalState,
   serializeCanonicalWorldState,
   sha256Bytes,
+  validateAirportAircraftCompatibility,
   validateWorldStateInvariants,
   type AirlineState,
   type CatalogIndex,
@@ -1632,8 +1633,12 @@ export class WorldService {
       });
     }
 
+    const resolvedClockMode = request.clockMode ?? 'realtime';
+    const resolvedCarrierPositioningMode =
+      request.carrierPositioningMode ?? (resolvedClockMode === 'realtime' ? 'v1' : 'legacy');
+
     // Deterministically select 5 distinct operational rival hub airports (no AI routes until M3).
-    const hubCandidates = catalogIndex.sortedAirports.filter(
+    const baseHubCandidates = catalogIndex.sortedAirports.filter(
       (a) =>
         a.id !== homeAirport.id &&
         a.runwayCount > 0 &&
@@ -1641,6 +1646,23 @@ export class WorldService {
         a.longestRunwayMeters >= 2_800 &&
         a.populationCatchment > 0,
     );
+    const hubCandidates =
+      resolvedCarrierPositioningMode === 'v1'
+        ? (() => {
+            const certifiedFeasible = baseHubCandidates.filter((a) => {
+              for (const acType of catalogIndex.aircraftTypes.values()) {
+                if (acType.inProduction === false) continue;
+                if (BigInt(acType.purchasePriceCents) > startingCashCents) continue;
+                if (validateAirportAircraftCompatibility(a, acType) !== null) continue;
+                return true;
+              }
+              return false;
+            });
+            return certifiedFeasible.length >= RIVAL_AI_SEEDS.length
+              ? certifiedFeasible
+              : baseHubCandidates;
+          })()
+        : baseHubCandidates;
     const fallbackCandidates = catalogIndex.sortedAirports.filter(
       (a) => a.id !== homeAirport.id && a.runwayCount > 0 && a.movementsPerHour > 0,
     );
@@ -1674,10 +1696,6 @@ export class WorldService {
         startingCashCents,
       })),
     ];
-
-    const resolvedClockMode = request.clockMode ?? 'realtime';
-    const resolvedCarrierPositioningMode =
-      request.carrierPositioningMode ?? (resolvedClockMode === 'realtime' ? 'v1' : 'legacy');
 
     const created = await createPersistedWorld({
       repo: this.persistence.worlds,

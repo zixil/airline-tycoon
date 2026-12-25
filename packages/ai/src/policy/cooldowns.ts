@@ -1,7 +1,11 @@
 import {
   MINUTES_PER_WEEK,
   compareCodepoint,
+  computeCabinRefitCostCents,
   floorDiv,
+  getDefaultAircraftCabinConfig,
+  hasRealAircraftPhysics,
+  type AircraftTypeFixture,
   type AirlineId,
   type CommandBatch,
 } from '@airline-tycoon/shared';
@@ -580,6 +584,7 @@ export function checkDiscretionaryPurchaseCashReserve(params: {
   readonly estimatedWeeklyOperatingCostCents: bigint;
   readonly reserveWeeks?: bigint;
   readonly baseEstablishmentCostCents?: bigint;
+  readonly state?: WorldState;
 }): CashReserveCheckResult {
   const { batch, catalog, availableCashCents, estimatedWeeklyOperatingCostCents } = params;
   const reserveWeeks = params.reserveWeeks ?? DISCRETIONARY_CASH_RESERVE_WEEKS;
@@ -587,14 +592,34 @@ export function checkDiscretionaryPurchaseCashReserve(params: {
     params.baseEstablishmentCostCents ?? DEFAULT_BASE_ESTABLISHMENT_COST_CENTS;
 
   let totalPurchasePriceCents = 0n;
+  const boughtTypeByBatchRef = new Map<string, AircraftTypeFixture>();
   for (const env of batch.commands) {
     if (env.command.kind === 'BuyAircraft') {
       const acType = catalog.aircraftTypes.get(env.command.typeId);
       if (acType) {
         totalPurchasePriceCents += BigInt(acType.purchasePriceCents);
+        boughtTypeByBatchRef.set(env.command.ref, acType);
       }
     } else if (env.command.kind === 'EstablishBase') {
       totalPurchasePriceCents += baseEstablishmentCost;
+    } else if (env.command.kind === 'ReconfigureAircraftCabin') {
+      const existingAc =
+        'aircraftId' in env.command.aircraft
+          ? params.state?.fleet[env.command.aircraft.aircraftId]
+          : undefined;
+      const acType = existingAc
+        ? catalog.aircraftTypes.get(existingAc.typeId)
+        : 'batchRef' in env.command.aircraft
+          ? boughtTypeByBatchRef.get(env.command.aircraft.batchRef)
+          : undefined;
+      if (acType && hasRealAircraftPhysics(acType)) {
+        const prevCabin = existingAc?.cabinConfig ?? getDefaultAircraftCabinConfig(acType);
+        totalPurchasePriceCents += computeCabinRefitCostCents(
+          prevCabin,
+          env.command.cabinConfig,
+          acType,
+        );
+      }
     }
   }
 

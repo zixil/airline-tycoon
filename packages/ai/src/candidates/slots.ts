@@ -676,3 +676,227 @@ export function proposeNonDestructiveNearestSlotRotations(params: {
     maxSingleShiftMinutes,
   };
 }
+
+export interface UniformFlightLineSlotResult {
+  readonly localDepartureMinute: number;
+  readonly rotations: readonly RotationTemplate[];
+  readonly shiftMinutes: number;
+}
+
+/**
+ * `5m`-quantized uniform Flight-Line slot solver (`ADR 0016 §2.6` / `AI-3`):
+ * - Searches `desiredLocalDepartureMinute + shift5m` in `±5m` steps (`0, +5, -5, ..., ±maxShiftMinutes`).
+ * - Compiles canonical `ROT_<FL_ID>_D<1..7>` / `ROT_<FL_ID>_D<1..7>_R<2..R>` rotations across all
+ *   `activeWeekdays` and `repeatsPerDay` runs at `r * singleRunCycleMinutes`.
+ * - Verifies tail weekly ring non-overlap, circular continuity, base maintenance (when `clockMode === 'weekly'`),
+ *   and rolling `60m` (`C60`) / `15m` (`C15`) airport slot limits across all touched airports simultaneously.
+ */
+export function proposeUniformFlightLineSlotSchedule(params: {
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+  readonly aircraftRef: AircraftRef;
+  readonly existingAircraftId?: AircraftId;
+  readonly aircraftType: AircraftTypeFixture;
+  readonly baseAirport: AirportFixture;
+  readonly flightLineId: string;
+  readonly activeWeekdays: readonly number[];
+  readonly repeatsPerDay: number;
+  readonly perRunLegSpecs: readonly (readonly ProposedPhysicalLegSpec[])[];
+  readonly desiredLocalDepartureMinute: number;
+  readonly maxShiftMinutes: number;
+  readonly nextBoundaryMinute: SimMinute;
+}): UniformFlightLineSlotResult | null {
+  const {
+    state,
+    catalog,
+    aircraftRef,
+    existingAircraftId,
+    aircraftType,
+    baseAirport,
+    flightLineId,
+    activeWeekdays,
+    repeatsPerDay,
+    perRunLegSpecs,
+    desiredLocalDepartureMinute,
+    maxShiftMinutes,
+    nextBoundaryMinute,
+  } = params;
+
+  if (
+    activeWeekdays.length === 0 ||
+    repeatsPerDay < 1 ||
+    perRunLegSpecs.length !== repeatsPerDay
+  ) {
+    return null;
+  }
+
+  const firstRunSpecs = perRunLegSpecs[0];
+  if (!firstRunSpecs || firstRunSpecs.length < 2) {
+    return null;
+  }
+
+  let singleRunCycleMinutes = 0;
+  for (const leg of firstRunSpecs) {
+    singleRunCycleMinutes += leg.blockMinutes + leg.dwellAfterArrivalMinutes;
+  }
+  if (singleRunCycleMinutes <= 0 || singleRunCycleMinutes >= MINUTES_PER_WEEK) {
+    return null;
+  }
+  if (repeatsPerDay > 1 && singleRunCycleMinutes * repeatsPerDay > MINUTES_PER_DAY) {
+    return null;
+  }
+
+  const touchedAirports = new Set<AirportId>([baseAirport.id]);
+  for (const runSpecs of perRunLegSpecs) {
+    for (const leg of runSpecs) {
+      touchedAirports.add(leg.originId);
+      touchedAirports.add(leg.destinationId);
+    }
+  }
+
+  const backgroundAirportMovements = collectBackgroundAirportRingMovements({
+    state,
+    catalog,
+    touchedAirports,
+    nextBoundaryMinute,
+    ...(existingAircraftId ? { excludedAircraftId: existingAircraftId } : {}),
+  });
+
+  const snappedDesired = Math.round(desiredLocalDepartureMinute / 5) * 5;
+  const maxStep5 = Math.max(0, Math.floor(maxShiftMinutes / 5) * 5);
+  const shiftOffsets5m: number[] = [0];
+  for (let delta = 5; delta <= maxStep5; delta += 5) {
+    shiftOffsets5m.push(delta, -delta);
+  }
+
+  const sortedWeekdays = [...activeWeekdays].sort((a, b) => a - b);
+  const requireBaseMaintenanceWindow = requiresWeeklyBaseMaintenanceWindow(state);
+
+  for (const shift of shiftOffsets5m) {
+    const candidateLocalDep = floorMod(snappedDesired + shift, MINUTES_PER_DAY);
+    // Avoid dead-of-night first-run starts (00:00..04:55 local) unless shift budget leaves no daytime choice
+    if (candidateLocalDep < 300 && Math.abs(shift) < maxStep5) {
+      continue;
+    }
+
+    const summaries: CompiledTailRotationSummary[] = [];
+    const addedByAirport = new Map<AirportId, number[]>();
+    let validRunLayout = true;
+
+    for (const weekday of sortedWeekdays) {
+      const firstUtcDep = localDayAndMinuteToUtcMinuteOfWeek(
+        weekday,
+        candidateLocalDep,
+        baseAirport.utcOffsetMinutes,
+      );
+      for (let r = 0; r < repeatsPerDay; r += 1) {
+        const runSpecs = perRunLegSpecs[r];
+        const firstSpec = runSpecs?.[0];
+        const lastSpec = runSpecs?.[runSpecs.length - 1];
+        if (!runSpecs || !firstSpec || !lastSpec) {
+          validRunLayout = false;
+          break;
+        }
+        const runUtcDep = floorMod(firstUtcDep + r * singleRunCycleMinutes, MINUTES_PER_WEEK);
+        summaries.push({
+          departureMinuteOfWeek: runUtcDep,
+          totalOccupancyMinutes: singleRunCycleMinutes,
+          firstOriginId: firstSpec.originId,
+          finalDestinationId: lastSpec.destinationId,
+          legs: runSpecs,
+        });
+
+        let cursor = runUtcDep;
+        for (const leg of runSpecs) {
+          const depMin = floorMod(cursor, MINUTES_PER_WEEK);
+          const arrMin = floorMod(cursor + leg.blockMinutes, MINUTES_PER_WEEK);
+
+          const depList = addedByAirport.get(leg.originId) ?? [];
+          depList.push(depMin);
+          addedByAirport.set(leg.originId, depList);
+
+          const arrList = addedByAirport.get(leg.destinationId) ?? [];
+          arrList.push(arrMin);
+          addedByAirport.set(leg.destinationId, arrList);
+
+          cursor += leg.blockMinutes + leg.dwellAfterArrivalMinutes;
+        }
+      }
+      if (!validRunLayout) break;
+    }
+
+    if (!validRunLayout) {
+      continue;
+    }
+
+    if (
+      !verifyTailRingAndMaintenance({
+        rotations: summaries,
+        turnaroundMinutes: aircraftType.turnaroundMinutes,
+        maintenanceBaseId: baseAirport.id,
+        requireBaseMaintenanceWindow,
+      })
+    ) {
+      continue;
+    }
+
+    let slotsValid = true;
+    for (const [aptId, newMovements] of addedByAirport.entries()) {
+      const airport = catalog.airports.get(aptId);
+      if (!airport) {
+        slotsValid = false;
+        break;
+      }
+      const existingMovs = backgroundAirportMovements.get(aptId) ?? [];
+      if (!checkRingMovementsWithinAirportCapacity(airport, existingMovs, newMovements)) {
+        slotsValid = false;
+        break;
+      }
+    }
+    if (!slotsValid) {
+      continue;
+    }
+
+    const rotations: RotationTemplate[] = [];
+    for (const weekday of sortedWeekdays) {
+      const firstUtcDep = localDayAndMinuteToUtcMinuteOfWeek(
+        weekday,
+        candidateLocalDep,
+        baseAirport.utcOffsetMinutes,
+      );
+      for (let r = 0; r < repeatsPerDay; r += 1) {
+        const runSpecs = perRunLegSpecs[r];
+        if (!runSpecs) continue;
+        const runUtcDep = floorMod(firstUtcDep + r * singleRunCycleMinutes, MINUTES_PER_WEEK);
+        const rotId =
+          r === 0
+            ? asRotationId(`ROT_${flightLineId}_D${String(weekday + 1)}`)
+            : asRotationId(`ROT_${flightLineId}_D${String(weekday + 1)}_R${String(r + 1)}`);
+        rotations.push({
+          rotationId: rotId,
+          aircraft: aircraftRef,
+          departureMinuteOfWeek: runUtcDep,
+          legs: runSpecs.map((spec, legIdx) => ({
+            legId: `L${String(legIdx + 1)}`,
+            serviceId: spec.serviceId,
+            dwellAfterArrivalMinutes: spec.dwellAfterArrivalMinutes,
+          })),
+        });
+      }
+    }
+
+    rotations.sort((a, b) =>
+      a.departureMinuteOfWeek !== b.departureMinuteOfWeek
+        ? a.departureMinuteOfWeek - b.departureMinuteOfWeek
+        : compareCodepoint(a.rotationId, b.rotationId),
+    );
+
+    return {
+      localDepartureMinute: candidateLocalDep,
+      rotations,
+      shiftMinutes: Math.abs(shift),
+    };
+  }
+
+  return null;
+}

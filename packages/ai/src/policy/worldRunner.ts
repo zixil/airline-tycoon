@@ -11,6 +11,8 @@ import {
 import {
   activateDueScheduleRevisions,
   applyCommandBatch,
+  applyRealtimeCommandBatch,
+  resolveWorldClockMode,
   type AiPlanningHook,
   type AiPlanningHookOutput,
   type CatalogIndex,
@@ -242,14 +244,31 @@ export function seedInitialRivalNetworks(
     });
     decisionLogs.push(plan.decisionLog);
 
+    const isRealtimeWorld = resolveWorldClockMode(workingState.settings) === 'realtime';
     for (const batch of plan.acceptedBatches) {
-      const applied = applyCommandBatch({
-        state: workingState,
-        batch,
-        catalog,
-        nextBoundaryMinute: asSimMinute(0),
-        materializeOccurrences: true,
-      });
+      const versionStampedBatch: CommandBatch =
+        batch.commands[0]?.expectedVersion === workingState.currentVersion
+          ? batch
+          : {
+              id: batch.id,
+              commands: batch.commands.map((env) => ({
+                ...env,
+                expectedVersion: workingState.currentVersion,
+              })),
+            };
+      const applied = isRealtimeWorld
+        ? applyRealtimeCommandBatch({
+            state: workingState,
+            batch: versionStampedBatch,
+            catalog,
+          })
+        : applyCommandBatch({
+            state: workingState,
+            batch: versionStampedBatch,
+            catalog,
+            nextBoundaryMinute: asSimMinute(0),
+            materializeOccurrences: true,
+          });
       if (!applied.ok) {
         continue;
       }

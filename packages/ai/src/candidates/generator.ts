@@ -12,6 +12,7 @@ import {
   getDefaultAircraftCabinConfig,
   hasRealAircraftPhysics,
   mulDivRoundHalfAwayFromZero,
+  resolveCarrierPositioningMode,
   resolveEffectiveLegSeatCapacity,
   type AircraftId,
   type AircraftRef,
@@ -74,9 +75,12 @@ import {
   type AiSchedulePattern,
   type ProposedPhysicalLegSpec,
 } from './slots.js';
+import { generateV1FlightLineCandidatePlans } from './flightLinePlanner.js';
 
 export type AiCandidateKind =
   | 'fare_adjustment'
+  | 'cabin_refit'
+  | 'policy_update'
   | 'schedule_addition'
   | 'schedule_removal'
   | 'route_exit'
@@ -738,6 +742,9 @@ export function generateAiCandidatePlans(
   } = params;
 
   const airlineId = snapshot.self.airlineId;
+  if (resolveCarrierPositioningMode(workingState.settings) === 'v1') {
+    return generateV1FlightLineCandidatePlans(params);
+  }
   const airline = workingState.airlines[airlineId];
   if (!airline || airline.status === 'bankrupt') {
     return [];

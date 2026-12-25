@@ -1361,12 +1361,14 @@ export class RealtimeClockController {
       this.broadcastToSession(session, tickFrame);
     }
 
+    const aiRivalsLen = advanced.chunkPerf?.aiRivals.length ?? 0;
     emitPerfLog({
       logger: this.logger,
       perfOp: 'world.realtimeTickBatch',
       totalMs: nowMs() - batchStart,
       stagesMs: {
         workerTickMs,
+        aiPlanningMs: advanced.chunkPerf?.aiPlanningTotalMs ?? 0,
         hostDeserializeMs,
         checkpointCommitMs,
         projectionAndSseMs: nowMs() - projStart,
@@ -1377,6 +1379,7 @@ export class RealtimeClockController {
         ticksAdvanced: advanced.ticksAdvanced,
         simMinute: Number(syncedState.clock.simMinute),
         crossedWeekClose: advanced.crossedWeekClose,
+        ...(aiRivalsLen > 0 ? { aiRivalsEvaluated: aiRivalsLen } : {}),
       },
     });
   }

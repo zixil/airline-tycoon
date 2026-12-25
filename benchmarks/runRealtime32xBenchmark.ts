@@ -56,6 +56,13 @@ export interface Realtime32xBenchmarkReport {
     readonly p95Ms: number;
     readonly maxMs: number;
   };
+  readonly singleRivalAiPlanningMs: {
+    readonly count: number;
+    readonly avgMs: number;
+    readonly p50Ms: number;
+    readonly p95Ms: number;
+    readonly maxMs: number;
+  };
   readonly checkpointsObserved: number;
   readonly checkpointPersistMaxMs: number;
   readonly rolling7dPlayerCommercialDepartures: number;
@@ -93,6 +100,7 @@ export async function runRealtime32xBenchmark(): Promise<Realtime32xBenchmarkRep
 
   const batchComputeSamplesMs: number[] = [];
   const workerStageSamplesMs: number[] = [];
+  const aiPlanningSamplesMs: number[] = [];
   const checkpointSamplesMs: number[] = [];
   let peakRssMb = sampleProcessMemoryMb().rssMb;
 
@@ -104,6 +112,12 @@ export async function runRealtime32xBenchmark(): Promise<Realtime32xBenchmarkRep
       batchComputeSamplesMs.push(rec.totalMs);
       if (typeof rec.stagesMs.workerTickMs === 'number') {
         workerStageSamplesMs.push(rec.stagesMs.workerTickMs);
+      }
+      const aiMs = rec.stagesMs.aiPlanningMs;
+      const aiCount =
+        typeof rec.meta?.aiRivalsEvaluated === 'number' ? rec.meta.aiRivalsEvaluated : 0;
+      if (typeof aiMs === 'number' && aiCount > 0) {
+        aiPlanningSamplesMs.push(roundMs(aiMs / aiCount));
       }
     } else if (rec.perfOp === 'world.realtimeCheckpoint') {
       checkpointSamplesMs.push(rec.totalMs);
@@ -319,6 +333,7 @@ export async function runRealtime32xBenchmark(): Promise<Realtime32xBenchmarkRep
     // Clear setup perf samples so batch stats reflect steady-state 32x progression across 10,080m (1 full week)
     batchComputeSamplesMs.length = 0;
     workerStageSamplesMs.length = 0;
+    aiPlanningSamplesMs.length = 0;
     checkpointSamplesMs.length = 0;
 
     const tStartMs = performance.now();
@@ -373,6 +388,15 @@ export async function runRealtime32xBenchmark(): Promise<Realtime32xBenchmarkRep
     const maxCkptMs =
       checkpointSamplesMs.length > 0 ? roundMs(Math.max(...checkpointSamplesMs)) : 0;
 
+    const avgAiMs =
+      aiPlanningSamplesMs.length > 0
+        ? roundMs(
+            aiPlanningSamplesMs.reduce((acc, v) => acc + v, 0) / aiPlanningSamplesMs.length,
+          )
+        : 0;
+    const maxAiMs =
+      aiPlanningSamplesMs.length > 0 ? roundMs(Math.max(...aiPlanningSamplesMs)) : 0;
+
     const cpus = os.cpus();
     return {
       benchmark: 'adr-0015-rt4-realtime-32x',
@@ -390,6 +414,13 @@ export async function runRealtime32xBenchmark(): Promise<Realtime32xBenchmarkRep
         p50Ms: percentile(batchComputeSamplesMs, 50),
         p95Ms: percentile(batchComputeSamplesMs, 95),
         maxMs: maxBatchMs,
+      },
+      singleRivalAiPlanningMs: {
+        count: aiPlanningSamplesMs.length,
+        avgMs: avgAiMs,
+        p50Ms: percentile(aiPlanningSamplesMs, 50),
+        p95Ms: percentile(aiPlanningSamplesMs, 95),
+        maxMs: maxAiMs,
       },
       checkpointsObserved: checkpointSamplesMs.length,
       checkpointPersistMaxMs: maxCkptMs,

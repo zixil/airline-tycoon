@@ -5,6 +5,7 @@ import {
   divRoundHalfAwayFromZero,
   mulCostFixed,
   mulDivRoundHalfAwayFromZero,
+  resolveCarrierPositioningMode,
   serializeBigIntDecimal,
   type BatchId,
   type CommandBatch,
@@ -69,12 +70,24 @@ export function scoreAiCandidateForecast(params: {
   const { forecast, availableCashCents, personality } = params;
   const minThreshold = params.minScoreThresholdCost ?? MIN_AI_ACCEPT_SCORE_COST;
 
-  // 1. Normalized expected weekly profit delta: (deltaProfit - amortizedBaseFee) / max(currentWeeklyOperatingCostCents, 1).
+  const isV1Positioning =
+    resolveCarrierPositioningMode(forecast.postBatchState.settings) === 'v1';
+
+  // 1. Normalized expected weekly profit delta:
+  // In 'legacy' mode, divide strictly by max(currentWeeklyOperatingCostCents, 1) for golden hash parity.
+  // In 'v1' mode, include post-plan recurring operating scale + annualized capital denominator so
+  // initial/growth aircraft acquisitions do not saturate normProfitDelta at +1.0 against a $2.5k empty-fleet overhead.
   const amortizedBaseWeeklyCost = forecast.amortizedBaseEstablishmentWeeklyCostCents ?? 0n;
   const effectiveWeeklyProfitDeltaCents =
     forecast.expectedWeeklyProfitDeltaCents - amortizedBaseWeeklyCost;
-  const profitDenom =
-    params.currentWeeklyOperatingCostCents > 1n ? params.currentWeeklyOperatingCostCents : 1n;
+  const v1ScaleFloor =
+    forecast.postPlanRecurringWeeklyOperatingCostCents +
+    divRoundHalfAwayFromZero(forecast.totalPurchasePriceCents, 104n);
+  const rawProfitDenom =
+    isV1Positioning && v1ScaleFloor > params.currentWeeklyOperatingCostCents
+      ? v1ScaleFloor
+      : params.currentWeeklyOperatingCostCents;
+  const profitDenom = rawProfitDenom > 1n ? rawProfitDenom : 1n;
   const normProfitDelta = clampNormalizedCostFeature(
     mulDivRoundHalfAwayFromZero(effectiveWeeklyProfitDeltaCents, COST_SCALE_BIGINT, profitDenom),
   );
@@ -119,13 +132,15 @@ export function scoreAiCandidateForecast(params: {
         : rawThroughPaxTerm;
 
   let categoryContribution = 0n;
-  for (const cat of forecast.purchasedAircraftCategories) {
-    if (cat === personality.preferredCategories[0]) {
-      categoryContribution += 350_000n;
-    } else if (cat === personality.preferredCategories[1]) {
-      categoryContribution -= 150_000n;
-    } else {
-      categoryContribution -= 350_000n;
+  if (!isV1Positioning) {
+    for (const cat of forecast.purchasedAircraftCategories) {
+      if (cat === personality.preferredCategories[0]) {
+        categoryContribution += 350_000n;
+      } else if (cat === personality.preferredCategories[1]) {
+        categoryContribution -= 150_000n;
+      } else {
+        categoryContribution -= 350_000n;
+      }
     }
   }
 
@@ -231,6 +246,14 @@ export function compareScoredAiCandidates(
 ): number {
   if (a.score.totalScoreCost !== b.score.totalScoreCost) {
     return a.score.totalScoreCost > b.score.totalScoreCost ? -1 : 1;
+  }
+  if (
+    resolveCarrierPositioningMode(a.forecast.postBatchState.settings) === 'v1' &&
+    a.forecast.expectedWeeklyProfitDeltaCents !== b.forecast.expectedWeeklyProfitDeltaCents
+  ) {
+    return a.forecast.expectedWeeklyProfitDeltaCents > b.forecast.expectedWeeklyProfitDeltaCents
+      ? -1
+      : 1;
   }
   if (a.candidate.tieBreakDraw !== b.candidate.tieBreakDraw) {
     return b.candidate.tieBreakDraw - a.candidate.tieBreakDraw;

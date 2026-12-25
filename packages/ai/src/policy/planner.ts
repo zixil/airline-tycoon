@@ -1,5 +1,7 @@
 import {
   createSeededRng,
+  resolveCarrierPositioningMode,
+  resolveWorldClockMode,
   type AircraftId,
   type AirportId,
   type CommandBatch,
@@ -97,10 +99,15 @@ export function planRivalAirlineWeek(
   const includeGenerated = params.includeGeneratedCandidates ?? true;
 
   const airlineId = snapshot.self.airlineId;
-  // Seed strictly from (seed, airlineId, weekIndex) so AI planning is 100% invariant to
-  // chunk-size (`currentVersion`) and `importWorld` worldId reassignment.
+  const isV1Realtime =
+    resolveCarrierPositioningMode(snapshot.settings) === 'v1' &&
+    resolveWorldClockMode(snapshot.settings) === 'realtime';
+  // Seed strictly from (seed, airlineId, weekIndex/simMinute) so AI planning is 100% invariant to
+  // chunk-size (`currentVersion`) and `importWorld` worldId reassignment, while keeping 'legacy' hashes bit-identical.
   const rng = createSeededRng(
-    `${snapshot.seed}:ai-plan:${airlineId}:w${String(snapshot.weekIndex)}`,
+    isV1Realtime
+      ? `${snapshot.seed}:ai-plan-v2:${airlineId}:m${String(Number(snapshot.simMinute))}`
+      : `${snapshot.seed}:ai-plan:${airlineId}:w${String(snapshot.weekIndex)}`,
   );
 
   let workingState = snapshot.sandboxState;
@@ -161,7 +168,12 @@ export function planRivalAirlineWeek(
     };
   }
 
-  const maxActions = Math.min(3, Math.max(0, budget.maxAcceptedActionsPerWeek));
+  // In 'v1' + 'realtime' staggered waves (ADR 0015/0016 §2.7.3), execute 1 high-conviction atomic
+  // action batch per staggered wave unless caller explicitly supplied a customBudget (e.g. initial world seeding).
+  const maxActions =
+    isV1Realtime && params.customBudget === undefined
+      ? Math.min(1, Math.max(0, budget.maxAcceptedActionsPerWeek))
+      : Math.min(3, Math.max(0, budget.maxAcceptedActionsPerWeek));
   let baseExpandedThisWeek = false;
 
   for (let roundIndex = 1; roundIndex <= maxActions; roundIndex += 1) {
@@ -250,6 +262,7 @@ export function planRivalAirlineWeek(
         catalog,
         availableCashCents: workingAirline.ledger.cash,
         estimatedWeeklyOperatingCostCents: baseline.currentWeeklyOperatingCostCents,
+        state: workingState,
         ...(workingState.settings.baseEstablishmentCostCents !== undefined
           ? { baseEstablishmentCostCents: workingState.settings.baseEstablishmentCostCents }
           : {}),

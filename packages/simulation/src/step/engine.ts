@@ -42,6 +42,7 @@ import {
   REALTIME_MATERIALIZATION_HORIZON_MINUTES,
   activateDueScheduleRevisions,
   applyCommandBatch,
+  applyRealtimeCommandBatch,
   executeAircraftRetirementEvent,
   executePendingTailTransitionAtGround,
   materializeAndEnqueueRealtimeDepartures,
@@ -2574,13 +2575,19 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           eventQueue: heap.toSortedArray(),
           eventSequenceCounter: seqCounter,
         };
-        const batchRes = applyCommandBatch({
-          state: stateForBatch,
-          batch,
-          catalog,
-          nextBoundaryMinute: ev.simMinute,
-          materializeOccurrences: true,
-        });
+        const batchRes = realtimeCadence
+          ? applyRealtimeCommandBatch({
+              state: stateForBatch,
+              batch,
+              catalog,
+            })
+          : applyCommandBatch({
+              state: stateForBatch,
+              batch,
+              catalog,
+              nextBoundaryMinute: ev.simMinute,
+              materializeOccurrences: true,
+            });
 
         const batchCommandIds = batch.commands.map((c) => c.id);
 
@@ -2643,27 +2650,6 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
             workingBookings = { ...workingState.bookings };
             bookingsByOccurrence.clear();
             indexBookings(Object.values(workingBookings));
-          }
-          if (realtimeCadence) {
-            const activeAcIds = Object.keys(workingState.fleet)
-              .sort(compareCodepoint)
-              .map((id) => workingState.fleet[id]?.id)
-              .filter(
-                (id): id is AircraftId =>
-                  id !== undefined && workingState.fleet[id]?.lifecycle !== 'sold',
-              );
-            const matAfterBatch = materializeAndEnqueueRealtimeDepartures({
-              state: workingState,
-              aircraftIds: activeAcIds,
-              fromMinute: Number(ev.simMinute),
-              horizonMinutes: REALTIME_MATERIALIZATION_HORIZON_MINUTES,
-              catalog,
-              nextEventSequence: seqCounter,
-            });
-            workingState = matAfterBatch.state;
-            if (matAfterBatch.nextEventSequence > seqCounter) {
-              seqCounter = matAfterBatch.nextEventSequence;
-            }
           }
           ledgerEntries.push(...batchRes.ledgerEntries);
 

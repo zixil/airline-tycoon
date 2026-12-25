@@ -1,13 +1,21 @@
 import {
+  CABIN_CLASS4_ORDER,
   MINUTES_PER_WEEK,
+  asOccurrenceId,
+  asRevisionId,
   asSimMinute,
   compareCodepoint,
   divRoundHalfAwayFromZero,
+  hasRealAircraftPhysics,
+  resolveAircraftCabinConfig,
+  resolveCabinClass4SeatCounts,
   resolveCarrierPositioningMode,
   resolveEffectiveLegSeatCapacity,
+  resolveWorldClockMode,
   type AircraftId,
   type AirlineId,
   type AirportId,
+  type CabinClass4,
   type OccurrenceId,
   type SimMinute,
   type ThroughServiceId,
@@ -33,10 +41,12 @@ import {
   getOrderedAircraftRevisions,
   getStaticCatalogOdDemandTable,
   materializeAircraftOccurrences,
+  stepAirlineBrandAndProficiencyForWave,
   type BatchExecutionFailure,
   type CatalogIndex,
   type CommercialServiceState,
   type DomainValidationError,
+  type RollingSettledLegRecord,
   type ScheduledLegState,
   type SimulationEconomicConfig,
   type ThroughServiceState,
@@ -264,6 +274,317 @@ function computeFleetDepreciationForWeek(params: {
   return totalDepr;
 }
 
+function resolveSteadyForecastEpochMinute(
+  state: WorldState,
+  commandBoundaryMinute: SimMinute,
+): SimMinute {
+  const isV1Realtime =
+    resolveCarrierPositioningMode(state.settings) === 'v1' &&
+    resolveWorldClockMode(state.settings) === 'realtime';
+  if (!isV1Realtime) {
+    return commandBoundaryMinute;
+  }
+  const wm = Math.max(
+    Number(state.clock.simMinute),
+    Number(state.cohortGenerationWatermarkMinute),
+  );
+  if (wm === 0) {
+    return asSimMinute(0);
+  }
+  return asSimMinute(Math.ceil((wm + 1) / MINUTES_PER_WEEK) * MINUTES_PER_WEEK);
+}
+
+/**
+ * Projects staged `PendingTailTransition`s and due service discontinuations onto an isolated
+ * week-aligned steady-state shadow copy at `steadyEpochMinute` (`ADR 0015` + `ADR 0016`) so
+ * mid-flight `SetAircraftSchedule`, `ReconfigureAircraftCabin`, and `DeleteFlightLine` recalls
+ * evaluate their true post-landing steady-state weekly demand, revenue, and cost deltas.
+ */
+function projectRealtimeSteadyShadowState(
+  state: WorldState,
+  catalog: CatalogIndex,
+  steadyEpochMinute: SimMinute,
+): WorldState {
+  if (
+    resolveCarrierPositioningMode(state.settings) !== 'v1' ||
+    resolveWorldClockMode(state.settings) !== 'realtime'
+  ) {
+    return state;
+  }
+
+  const epochNum = Number(steadyEpochMinute);
+  let fleetChanged = false;
+  let schedChanged = false;
+  const nextFleet: Record<string, (typeof state.fleet)[string]> = { ...state.fleet };
+  const nextSchedules: Record<string, (typeof state.schedules)[string]> = { ...state.schedules };
+  const resetAircraftIds = new Set<AircraftId>();
+
+  for (const acId of Object.keys(state.fleet).sort(compareCodepoint) as AircraftId[]) {
+    const ac = state.fleet[acId];
+    const pt = ac?.pendingTransition;
+    if (!ac || !pt || ac.lifecycle === 'sold') {
+      continue;
+    }
+    const acType = catalog.aircraftTypes.get(ac.typeId);
+    const cleanAc = { ...ac };
+    Reflect.deleteProperty(cleanAc, 'pendingTransition');
+    fleetChanged = true;
+
+    if (pt.action.kind === 'set_schedule') {
+      schedChanged = true;
+      resetAircraftIds.add(acId);
+      nextFleet[acId] = {
+        ...cleanAc,
+        currentAirportId: ac.maintenanceBaseId,
+        groundOccupancyUntilMinute: steadyEpochMinute,
+        inFlightOccurrenceId: null,
+      };
+      nextSchedules[acId] = {
+        aircraftId: acId,
+        activeRevision:
+          pt.action.rotations.length > 0
+            ? {
+                revisionId: asRevisionId(`rev:ai-shadow:${acId}:${String(epochNum)}`),
+                effectiveFromMinute: epochNum,
+                rotations: [...pt.action.rotations],
+              }
+            : null,
+        pendingRevisions: [],
+      };
+    } else if (pt.action.kind === 'reconfigure_cabin') {
+      resetAircraftIds.add(acId);
+      nextFleet[acId] = {
+        ...cleanAc,
+        ...(acType && hasRealAircraftPhysics(acType)
+          ? { cabinConfig: resolveAircraftCabinConfig(acType, pt.action.cabinConfig) }
+          : {}),
+      };
+    } else {
+      schedChanged = true;
+      resetAircraftIds.add(acId);
+      const followup =
+        pt.action.kind === 'unassign_and_followup' ? pt.action : pt.action.followup;
+      const targetBase = followup?.rebaseToAirportId ?? ac.maintenanceBaseId;
+      nextFleet[acId] = {
+        ...cleanAc,
+        maintenanceBaseId: targetBase,
+        currentAirportId: targetBase,
+        groundOccupancyUntilMinute: steadyEpochMinute,
+        inFlightOccurrenceId: null,
+        ...(followup?.cabinConfig && acType && hasRealAircraftPhysics(acType)
+          ? { cabinConfig: resolveAircraftCabinConfig(acType, followup.cabinConfig) }
+          : {}),
+        ...(followup?.sellAircraft ? { lifecycle: 'sold' as const } : {}),
+      };
+      nextSchedules[acId] = {
+        aircraftId: acId,
+        activeRevision: null,
+        pendingRevisions: [],
+      };
+    }
+  }
+
+  let servicesChanged = false;
+  const nextServices: Record<string, CommercialServiceState> = { ...state.services };
+  for (const [svcId, svc] of Object.entries(state.services)) {
+    if (
+      svc.lifecycle === 'discontinuing' &&
+      svc.discontinueEffectiveMinute !== null &&
+      Number(svc.discontinueEffectiveMinute) <= epochNum
+    ) {
+      nextServices[svcId] = { ...svc, lifecycle: 'discontinued' };
+      servicesChanged = true;
+    }
+  }
+
+  let throughChanged = false;
+  const nextThrough: Record<string, ThroughServiceState> = { ...state.throughServices };
+  for (const [tsId, ts] of Object.entries(state.throughServices)) {
+    if (
+      ts.lifecycle === 'discontinuing' &&
+      ts.discontinueEffectiveMinute !== null &&
+      Number(ts.discontinueEffectiveMinute) <= epochNum
+    ) {
+      nextThrough[tsId] = { ...ts, lifecycle: 'discontinued' };
+      throughChanged = true;
+    }
+  }
+
+  if (!fleetChanged && !schedChanged && !servicesChanged && !throughChanged) {
+    return state;
+  }
+
+  let nextOccurrences = state.occurrences;
+  let nextBookings = state.bookings;
+  if (resetAircraftIds.size > 0) {
+    const filteredOccs: Record<string, ScheduledLegState> = {};
+    for (const [occId, occ] of Object.entries(state.occurrences)) {
+      if (resetAircraftIds.has(occ.aircraftId) && Number(occ.departureMinute) >= epochNum) {
+        continue;
+      }
+      filteredOccs[occId] = occ;
+    }
+    const filteredBookings: Record<string, (typeof state.bookings)[string]> = {};
+    for (const [bId, b] of Object.entries(state.bookings)) {
+      if (b.itinerary.legOccurrenceIds.every((id) => filteredOccs[id] !== undefined)) {
+        filteredBookings[bId] = b;
+      }
+    }
+    nextOccurrences = filteredOccs;
+    nextBookings = filteredBookings;
+  }
+
+  return {
+    ...state,
+    ...(fleetChanged ? { fleet: nextFleet } : {}),
+    ...(schedChanged ? { schedules: nextSchedules } : {}),
+    ...(servicesChanged ? { services: nextServices } : {}),
+    ...(throughChanged ? { throughServices: nextThrough } : {}),
+    occurrences: nextOccurrences,
+    bookings: nextBookings,
+  };
+}
+
+/**
+ * Projects 56 waves (2 weeks) of `stepAirlineBrandAndProficiencyForWave` over the acting airline's
+ * steady-state scheduled commercial legs so `SetAirlinePolicy`, `ReconfigureAircraftCabin`,
+ * `BuyAircraft` proficiency dilution, and fare value-alignment impacts on `Premiumness` and
+ * `Satisfaction` are valued accurately by `allocateBookingEpoch`.
+ */
+function projectConvergedV1AirlineBrand(params: {
+  readonly state: WorldState;
+  readonly airlineId: AirlineId;
+  readonly catalog: CatalogIndex;
+  readonly asOfMinute: number;
+}): WorldState {
+  const { state, airlineId, catalog, asOfMinute } = params;
+  if (resolveCarrierPositioningMode(state.settings) !== 'v1') {
+    return state;
+  }
+  const airline = state.airlines[airlineId];
+  if (!airline || airline.status === 'bankrupt') {
+    return state;
+  }
+
+  const synthLegs: RollingSettledLegRecord[] = [];
+  const arrMin = asSimMinute(Math.max(0, asOfMinute - 60));
+  const depBase = Math.max(0, asOfMinute - 180);
+  let synthIdx = 0;
+
+  for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
+    const ac = state.fleet[acId];
+    if (
+      !ac ||
+      ac.ownerAirlineId !== airlineId ||
+      ac.lifecycle !== 'active' ||
+      ac.retirementEffectiveMinute !== null
+    ) {
+      continue;
+    }
+    const acType = catalog.aircraftTypes.get(ac.typeId);
+    if (!acType) continue;
+    const revs = getOrderedAircraftRevisions(state.schedules[ac.id]);
+    const finalRev = revs[revs.length - 1];
+    if (!finalRev || finalRev.rotations.length === 0) continue;
+
+    const seatsByCabin = resolveCabinClass4SeatCounts(acType, ac.cabinConfig);
+    const freqBySvc = new Map<string, number>();
+    for (const rot of finalRev.rotations) {
+      for (const leg of rot.legs) {
+        freqBySvc.set(leg.serviceId, (freqBySvc.get(leg.serviceId) ?? 0) + 1);
+      }
+    }
+
+    for (const [svcId, freq] of freqBySvc.entries()) {
+      const svc = state.services[svcId];
+      if (!svc || svc.lifecycle === 'discontinued') continue;
+      const dist = catalog.getPairDistanceMeters(svc.originId, svc.destinationId);
+      const blockMin = Math.max(20, computeLegBlockMinutesForBrand(dist, acType.cruiseKmh));
+      const mult = Math.max(1, freq);
+      const offeredByCabin: Record<CabinClass4, number> = {
+        economy: seatsByCabin.economy * mult,
+        premiumEconomy: seatsByCabin.premiumEconomy * mult,
+        business: seatsByCabin.business * mult,
+        first: seatsByCabin.first * mult,
+      };
+      const boardedByCabin: Record<CabinClass4, number> = {
+        economy: Math.round(offeredByCabin.economy * 0.68),
+        premiumEconomy: Math.round(offeredByCabin.premiumEconomy * 0.68),
+        business: Math.round(offeredByCabin.business * 0.68),
+        first: Math.round(offeredByCabin.first * 0.68),
+      };
+      const totOffered =
+        offeredByCabin.economy +
+        offeredByCabin.premiumEconomy +
+        offeredByCabin.business +
+        offeredByCabin.first;
+      const totBoarded =
+        boardedByCabin.economy +
+        boardedByCabin.premiumEconomy +
+        boardedByCabin.business +
+        boardedByCabin.first;
+      if (totOffered <= 0) continue;
+
+      let ticketRev = 0n;
+      const ticketRevByCabin: Partial<Record<CabinClass4, bigint>> = {};
+      for (const cls of CABIN_CLASS4_ORDER) {
+        const pax = boardedByCabin[cls];
+        if (pax <= 0) continue;
+        const fare = svc.cabinFaresCents?.[cls] ?? svc.fareCents;
+        const rev = BigInt(pax) * fare;
+        ticketRev += rev;
+        ticketRevByCabin[cls] = rev;
+      }
+
+      synthIdx += 1;
+      synthLegs.push({
+        occurrenceId: asOccurrenceId(`occ:synth:${ac.id}:${String(synthIdx)}`),
+        serviceId: svc.id,
+        airlineId,
+        aircraftTypeId: ac.typeId,
+        originId: svc.originId,
+        destinationId: svc.destinationId,
+        departureMinute: asSimMinute(Math.max(0, depBase - blockMin)),
+        arrivalMinute: arrMin,
+        offeredSeats: totOffered,
+        boardedPassengers: totBoarded,
+        legRevenueCents: ticketRev,
+        ancillaryRevenueCents: 0n,
+        legOperatingCostCents: 0n,
+        offeredSeatsByCabin: offeredByCabin,
+        boardedPassengersByCabin: boardedByCabin,
+        legRevenueCentsByCabin: ticketRevByCabin,
+      });
+    }
+  }
+
+  if (synthLegs.length === 0 && (state.rollingSettledLegs?.length ?? 0) === 0) {
+    return state;
+  }
+
+  const convergedAirline = stepAirlineBrandAndProficiencyForWave({
+    state,
+    airline,
+    catalog,
+    asOfMinute,
+    settledCommercialLegs: synthLegs,
+    waveCount: 56,
+  });
+
+  return {
+    ...state,
+    airlines: {
+      ...state.airlines,
+      [airlineId]: convergedAirline,
+    },
+  };
+}
+
+function computeLegBlockMinutesForBrand(distanceMeters: number, cruiseKmh: number): number {
+  const safeCruise = Math.max(180, cruiseKmh);
+  return Math.max(25, Math.round((distanceMeters / 1_000 / safeCruise) * 60) + 25);
+}
+
 function prepareEpochStateBeforeMaterialization(
   state: WorldState,
   epochMinute: SimMinute,
@@ -378,12 +699,15 @@ function evaluateSingleEpochForAirline(params: {
   let boardedPassengers = 0n;
   let throughPassengers = 0n;
   let offeredSeats = 0n;
-  const isV1Positioning = resolveCarrierPositioningMode(allocated.state.settings) === 'v1';
+  const isV1Positioning = resolveCarrierPositioningMode(prepared.settings) === 'v1';
+  // CRITICAL (`ADR 0016 §2.2.3`): Compute `(M, F, C)` commonality on the FULL unpruned `prepared`
+  // fleet — NEVER on `allocated.state`, because `onlyOdKeys` prunes `allocated.state.fleet` down
+  // to `relevantFleet` touching `onlyOdKeys`!
   const actorPolicy = isV1Positioning
-    ? getEffectiveAirlinePolicy(allocated.state.airlines[airlineId])
+    ? getEffectiveAirlinePolicy(prepared.airlines[airlineId])
     : undefined;
   const actorCommonality = isV1Positioning
-    ? computeAirlineFleetCommonality(allocated.state, airlineId, catalog)
+    ? computeAirlineFleetCommonality(prepared, airlineId, catalog)
     : undefined;
 
   for (const occId of Object.keys(allocated.state.occurrences).sort(compareCodepoint)) {
@@ -392,7 +716,7 @@ function evaluateSingleEpochForAirline(params: {
     if (Number(occ.departureMinute) < epochNum || Number(occ.departureMinute) >= weekEndNum) {
       continue;
     }
-    const ac = allocated.state.fleet[occ.aircraftId];
+    const ac = prepared.fleet[occ.aircraftId] ?? allocated.state.fleet[occ.aircraftId];
     const acType = ac ? catalog.aircraftTypes.get(ac.typeId) : undefined;
     const origin = catalog.airports.get(occ.originId);
     const destination = catalog.airports.get(occ.destinationId);
@@ -449,6 +773,94 @@ function evaluateSingleEpochForAirline(params: {
     boardedPassengers += BigInt(occ.reservedSeats);
     throughPassengers += throughPaxByOcc.get(occ.id) ?? 0n;
     offeredSeats += BigInt(occ.capacity);
+  }
+
+  // Capture fleet-wide commonality `(F, M, C)` and `SetAirlinePolicy` operating-cost / ancillary
+  // spillover across the airline's untouched scheduled legs outside `onlyOdKeys` in `O(|ownFleet|)`.
+  if (isV1Positioning && onlyOdKeys !== undefined && candidateOwnAircraftIds) {
+    for (const acId of candidateOwnAircraftIds) {
+      const ac = prepared.fleet[acId];
+      if (!ac || ac.ownerAirlineId !== airlineId || ac.lifecycle === 'sold') continue;
+      const acType = catalog.aircraftTypes.get(ac.typeId);
+      if (!acType) continue;
+      const seatsByCabin = resolveCabinClass4SeatCounts(acType, ac.cabinConfig);
+      const acLegs =
+        preMaterializedDelta?.occurrenceOverridesByAircraft.get(acId) ??
+        (lazyAircraftOccurrences
+          ? lazyAircraftOccurrences(acId)
+          : getOccurrencesForAircraft(prepared.occurrences, acId));
+
+      for (const occ of acLegs) {
+        if (occ.operatingAirlineId !== airlineId || occ.isFerry === true) continue;
+        if (Number(occ.departureMinute) < epochNum || Number(occ.departureMinute) >= weekEndNum) {
+          continue;
+        }
+        if (allocated.state.occurrences[occ.id] !== undefined) {
+          continue; // Already evaluated inside allocated scope
+        }
+        const origin = catalog.airports.get(occ.originId);
+        const destination = catalog.airports.get(occ.destinationId);
+        if (!origin || !destination) continue;
+
+        const distanceMeters = catalog.getPairDistanceMeters(occ.originId, occ.destinationId);
+        const blockMinutes = occ.arrivalMinute - occ.departureMinute;
+        const estBoardedByCabin: Record<CabinClass4, number> = {
+          economy: Math.round(seatsByCabin.economy * 0.68),
+          premiumEconomy: Math.round(seatsByCabin.premiumEconomy * 0.68),
+          business: Math.round(seatsByCabin.business * 0.68),
+          first: Math.round(seatsByCabin.first * 0.68),
+        };
+        const estBoarded =
+          occ.reservedSeats > 0
+            ? occ.reservedSeats
+            : Math.min(
+                occ.capacity,
+                estBoardedByCabin.economy +
+                  estBoardedByCabin.premiumEconomy +
+                  estBoardedByCabin.business +
+                  estBoardedByCabin.first,
+              );
+
+        const cost = computeLegOperatingCost({
+          aircraftType: acType,
+          origin,
+          destination,
+          distanceMeters,
+          blockMinutes,
+          boardedPassengers: estBoarded,
+          cabinConfig: ac.cabinConfig,
+          fuelPriceCentsPerKg: economicConfig.fuelPriceCentsPerKg,
+          passengerServiceCents: economicConfig.passengerServiceCents,
+          carrierPositioningMode: 'v1',
+          maintCommonalityMultiplierBps: actorCommonality?.maintCommonalityMultiplierBps,
+          crewCommonalityMultiplierBps: actorCommonality?.crewCommonalityMultiplierBps,
+          policy: actorPolicy,
+          boardedPassengersByCabin: estBoardedByCabin,
+        });
+        legOperatingCostCents += cost.totalOperatingCostCents;
+
+        const svc = prepared.services[occ.serviceId];
+        if (svc && estBoarded > 0) {
+          let ticketRev = 0n;
+          for (const cls of CABIN_CLASS4_ORDER) {
+            const p = estBoardedByCabin[cls];
+            if (p <= 0) continue;
+            ticketRev += BigInt(p) * (svc.cabinFaresCents?.[cls] ?? svc.fareCents);
+          }
+          const ancRev = actorPolicy
+            ? computeLegAncillaryRevenueCents({
+                policy: actorPolicy,
+                blockMinutes,
+                boardedPassengers: estBoarded,
+                boardedPassengersByCabin: estBoardedByCabin,
+                aircraftType: acType,
+                cabinConfig: ac.cabinConfig,
+              })
+            : 0n;
+          revenueCents += ticketRev + ancRev;
+        }
+      }
+    }
   }
 
   const depreciationCents = computeFleetDepreciationForWeek({
@@ -602,6 +1014,9 @@ export function createAiRoundBaselineCache(params: {
     ownThroughServiceIds,
   );
 
+  const isV1Positioning = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const steadyEpochMinute = resolveSteadyForecastEpochMinute(state, nextBoundaryMinute);
+  const steadyEpochNum = Number(steadyEpochMinute);
   const nextBoundaryNum = Number(nextBoundaryMinute);
   // Prune already-completed historical bookings & finished prior-week occurrences from the isolated
   // planning baseline ONCE per round so multi-candidate evaluation stays O(1) across 52+ week campaigns.
@@ -622,13 +1037,21 @@ export function createAiRoundBaselineCache(params: {
     occurrences: activeOccurrences,
     bookings: activeBookings,
   };
+  const forecastBaseState = isV1Positioning
+    ? projectConvergedV1AirlineBrand({
+        state: projectRealtimeSteadyShadowState(prunedState, catalog, steadyEpochMinute),
+        airlineId,
+        catalog,
+        asOfMinute: steadyEpochNum,
+      })
+    : prunedState;
 
   const weekCache = new Map<number, AiSingleWeekMetrics>();
   const scopedWeekCache = new Map<string, AiSingleWeekMetrics>();
   const materializedEpochCache = new Map<number, PreparedMaterializedBaselineEpoch>();
 
-  let baselineMaxEffective = nextBoundaryNum;
-  for (const sched of Object.values(prunedState.schedules)) {
+  let baselineMaxEffective = steadyEpochNum;
+  for (const sched of Object.values(forecastBaseState.schedules)) {
     for (const rev of getOrderedAircraftRevisions(sched)) {
       if (rev.effectiveFromMinute > baselineMaxEffective) {
         baselineMaxEffective = rev.effectiveFromMinute;
@@ -639,10 +1062,10 @@ export function createAiRoundBaselineCache(params: {
   const getMaterializedBaselineEpoch = (weekOffset: number): PreparedMaterializedBaselineEpoch => {
     const hit = materializedEpochCache.get(weekOffset);
     if (hit) return hit;
-    const epochNum = nextBoundaryNum + weekOffset * MINUTES_PER_WEEK;
+    const epochNum = steadyEpochNum + weekOffset * MINUTES_PER_WEEK;
     const epochMin = asSimMinute(epochNum);
     const prepared = prepareEpochStateBeforeMaterialization(
-      prunedState,
+      forecastBaseState,
       epochMin,
       nextBoundaryMinute,
     );
@@ -686,7 +1109,7 @@ export function createAiRoundBaselineCache(params: {
   const getBaselineWeekMetrics = (weekOffset: number): AiSingleWeekMetrics => {
     const existing = weekCache.get(weekOffset);
     if (existing) return existing;
-    const epochMin = asSimMinute(nextBoundaryNum + weekOffset * MINUTES_PER_WEEK);
+    const epochMin = asSimMinute(steadyEpochNum + weekOffset * MINUTES_PER_WEEK);
     const mat = getMaterializedBaselineEpoch(weekOffset);
     const computed = evaluateSingleEpochForAirline({
       state: mat.state,
@@ -712,7 +1135,7 @@ export function createAiRoundBaselineCache(params: {
     const cacheKey = `${String(weekOffset)}|${scopeKey}`;
     const existing = scopedWeekCache.get(cacheKey);
     if (existing) return existing;
-    const epochMin = asSimMinute(nextBoundaryNum + weekOffset * MINUTES_PER_WEEK);
+    const epochMin = asSimMinute(steadyEpochNum + weekOffset * MINUTES_PER_WEEK);
     const mat = getMaterializedBaselineEpoch(weekOffset);
     const computed = evaluateSingleEpochForAirline({
       state: mat.state,
@@ -1070,12 +1493,18 @@ export function evaluateAiCandidateForecast(params: {
       }
       case 'UpsertService':
       case 'UpsertThroughService':
+      case 'UpsertFlightLine':
+      case 'DeleteFlightLine':
       case 'OfferPartnership':
       case 'AcceptPartnership':
       case 'EndPartnership':
       case 'SetPartnerLimit':
       case 'CloseBase':
       case 'SetAirlinePolicy':
+        break;
+      case 'RecallAircraftToBase':
+      case 'CancelPendingTailTransition':
+        touchedExistingAircraft.add(cmd.aircraftId);
         break;
       case 'ReconfigureAircraftCabin': {
         if ('aircraftId' in cmd.aircraft) {
@@ -1131,6 +1560,15 @@ export function evaluateAiCandidateForecast(params: {
     }
   }
 
+  const isV1Positioning = resolveCarrierPositioningMode(baselineState.settings) === 'v1';
+  const isRealtime = resolveWorldClockMode(baselineState.settings) === 'realtime';
+  const steadyEpochMinute = resolveSteadyForecastEpochMinute(baselineState, nextBoundaryMinute);
+  const steadyEpochNum = Number(steadyEpochMinute);
+  const evalPostBatchState =
+    isV1Positioning && isRealtime
+      ? projectRealtimeSteadyShadowState(postBatchState, catalog, steadyEpochMinute)
+      : postBatchState;
+
   // Track exact localized batch entity deltas (0..4 items) relative to baselineState.
   const changedAircraftIds = new Set<AircraftId>(touchedExistingAircraft);
   const candidateOwnAircraftIds: AircraftId[] = [...baseline.ownAircraftIds];
@@ -1146,6 +1584,8 @@ export function evaluateAiCandidateForecast(params: {
   }
   for (const acId of baseline.ownAircraftIds) {
     if (
+      evalPostBatchState.fleet[acId] !== baselineState.fleet[acId] ||
+      evalPostBatchState.schedules[acId] !== baselineState.schedules[acId] ||
       postBatchState.fleet[acId] !== baselineState.fleet[acId] ||
       postBatchState.schedules[acId] !== baselineState.schedules[acId]
     ) {
@@ -1154,7 +1594,7 @@ export function evaluateAiCandidateForecast(params: {
   }
   // If batch bought an aircraft without SetAircraftSchedule, detect it on postBatchState.fleet keys only when BuyAircraft occurred.
   if (purchasedAircraftCategories.length > 0) {
-    for (const acIdStr of Object.keys(postBatchState.fleet)) {
+    for (const acIdStr of Object.keys(evalPostBatchState.fleet)) {
       const acId = acIdStr as AircraftId;
       if (baselineState.fleet[acId] === undefined) {
         changedAircraftIds.add(acId);
@@ -1184,7 +1624,8 @@ export function evaluateAiCandidateForecast(params: {
     }
   }
 
-  const diffFromBoundary = Math.max(0, maxTransitionMinute - nextBoundaryNum);
+  const diffFromBoundary =
+    isV1Positioning && isRealtime ? 0 : Math.max(0, maxTransitionMinute - nextBoundaryNum);
   const steadyOffset =
     diffFromBoundary === 0
       ? 0
@@ -1193,7 +1634,7 @@ export function evaluateAiCandidateForecast(params: {
 
   const { affectedOdKeys, scopeKey } = computeAffectedOdClosure(
     baseline,
-    postBatchState,
+    evalPostBatchState,
     candidate,
     changedThroughServiceIds,
   );
@@ -1234,6 +1675,10 @@ export function evaluateAiCandidateForecast(params: {
       case 'CloseBase':
       case 'RebaseAircraft':
       case 'SetAirlinePolicy':
+      case 'UpsertFlightLine':
+      case 'DeleteFlightLine':
+      case 'RecallAircraftToBase':
+      case 'CancelPendingTailTransition':
         hasImmediateCommand = true;
         earliestCommandEffectiveMinute = nextBoundaryNum;
         break;
@@ -1256,7 +1701,7 @@ export function evaluateAiCandidateForecast(params: {
 
   for (let offset = 0; offset <= steadyOffset; offset += 1) {
     const weightWeeks = offset < steadyOffset ? 1n : BigInt(horizonWeeks - steadyOffset);
-    const epochNum = nextBoundaryNum + offset * MINUTES_PER_WEEK;
+    const epochNum = steadyEpochNum + offset * MINUTES_PER_WEEK;
     if (
       offset < steadyOffset &&
       !hasImmediateCommand &&
@@ -1274,10 +1719,10 @@ export function evaluateAiCandidateForecast(params: {
     if (changedServiceIds.size > 0) {
       const copy: Record<string, CommercialServiceState> = { ...baseMat.state.services };
       for (const svcId of changedServiceIds) {
-        const rawSvc = postBatchState.services[svcId];
+        const rawSvc = evalPostBatchState.services[svcId];
         if (!rawSvc) continue;
         if (
-          offset > 0 &&
+          (offset > 0 || (isV1Positioning && isRealtime)) &&
           rawSvc.lifecycle === 'discontinuing' &&
           rawSvc.discontinueEffectiveMinute !== null &&
           Number(rawSvc.discontinueEffectiveMinute) <= epochNum
@@ -1295,10 +1740,10 @@ export function evaluateAiCandidateForecast(params: {
     if (changedThroughServiceIds.size > 0) {
       const copy: Record<string, ThroughServiceState> = { ...baseMat.state.throughServices };
       for (const tsId of changedThroughServiceIds) {
-        const rawTs = postBatchState.throughServices[tsId];
+        const rawTs = evalPostBatchState.throughServices[tsId];
         if (!rawTs) continue;
         if (
-          offset > 0 &&
+          (offset > 0 || (isV1Positioning && isRealtime)) &&
           rawTs.lifecycle === 'discontinuing' &&
           rawTs.discontinueEffectiveMinute !== null &&
           Number(rawTs.discontinueEffectiveMinute) <= epochNum
@@ -1321,8 +1766,8 @@ export function evaluateAiCandidateForecast(params: {
       let candToMinute = baseMat.toMinute;
 
       for (const acId of changedAircraftIds) {
-        const rawAc = postBatchState.fleet[acId];
-        const rawSched = postBatchState.schedules[acId];
+        const rawAc = evalPostBatchState.fleet[acId];
+        const rawSched = evalPostBatchState.schedules[acId];
         if (rawAc) {
           fleetCopy[acId] = rawAc;
         }
@@ -1336,11 +1781,14 @@ export function evaluateAiCandidateForecast(params: {
             // Promote due pending revisions at epochMin for this single aircraft.
             const miniPromoted = activateDueScheduleRevisions(
               {
-                ...postBatchState,
+                ...evalPostBatchState,
                 fleet: rawAc ? { [acId]: rawAc } : {},
                 schedules: { [acId]: rawSched },
                 occurrences: Object.fromEntries(
-                  getOccurrencesForAircraft(baselineState.occurrences, acId).map((o) => [o.id, o]),
+                  getOccurrencesForAircraft(evalPostBatchState.occurrences, acId).map((o) => [
+                    o.id,
+                    o,
+                  ]),
                 ),
               },
               epochMin,
@@ -1361,8 +1809,8 @@ export function evaluateAiCandidateForecast(params: {
 
       for (const acId of changedAircraftIds) {
         const carryMap: Record<string, ScheduledLegState> = {};
-        for (const occ of getOccurrencesForAircraft(baselineState.occurrences, acId)) {
-          if (offset > 0) {
+        for (const occ of getOccurrencesForAircraft(evalPostBatchState.occurrences, acId)) {
+          if (offset > 0 || (isV1Positioning && isRealtime)) {
             if (Number(occ.departureMinute) >= epochNum) {
               if (occ.frozen || occ.reservedSeats > 0) {
                 carryMap[occ.id] = occ;
@@ -1383,7 +1831,7 @@ export function evaluateAiCandidateForecast(params: {
         }
 
         const singleAcState: WorldState = {
-          ...postBatchState,
+          ...evalPostBatchState,
           services: candServices,
           throughServices: candThroughServices,
           fleet: candFleet,
@@ -1408,18 +1856,27 @@ export function evaluateAiCandidateForecast(params: {
       }
     }
 
-    const candPreparedState: WorldState = {
+    const rawCandPreparedState: WorldState = {
       ...baseMat.state,
-      airlines: postBatchState.airlines,
+      airlines: evalPostBatchState.airlines,
       fleet: candFleet,
       schedules: candSchedules,
       services: candServices,
       throughServices: candThroughServices,
-      partnerships: postBatchState.partnerships,
-      partnershipOffers: postBatchState.partnershipOffers,
-      eventQueue: postBatchState.eventQueue,
+      partnerships: evalPostBatchState.partnerships,
+      partnershipOffers: evalPostBatchState.partnershipOffers,
+      eventQueue: evalPostBatchState.eventQueue,
       cohortGenerationWatermarkMinute: epochMin,
     };
+
+    const candPreparedState = isV1Positioning
+      ? projectConvergedV1AirlineBrand({
+          state: rawCandPreparedState,
+          airlineId,
+          catalog,
+          asOfMinute: epochNum,
+        })
+      : rawCandPreparedState;
 
     const candWeek = evaluateSingleEpochForAirline({
       state: candPreparedState,
@@ -1514,7 +1971,7 @@ export function evaluateAiCandidateForecast(params: {
 
   const postNet = airline
     ? countBaseSpokesAndActiveThroughOds(
-        postBatchState,
+        evalPostBatchState,
         airlineId,
         getAirlineOperatingBaseIds(airline),
         candidateOwnAircraftIds,

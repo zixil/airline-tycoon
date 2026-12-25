@@ -6,11 +6,16 @@ import {
   floorDiv,
   resolveCarrierPositioningMode,
   resolveEffectiveLegSeatCapacity,
+  resolveWorldClockMode,
   type AircraftTypeFixture,
   type AirlineId,
   type AirportFixture,
   type AirportId,
+  type CabinFaresBigIntCents,
   type CatalogId,
+  type EconomyLuggagePolicy,
+  type EconomyMealPolicy,
+  type PremiumCabinServiceStandard,
   type ServiceId,
   type SimMinute,
   type ThroughServiceId,
@@ -28,6 +33,8 @@ import {
   extractPublicCompletedOdTotals,
   getAirlineOperatingBaseIds,
   getEffectiveAirlinePolicy,
+  getEffectivePremiumnessReputationBps,
+  getEffectiveSatisfactionReputationBps,
   getOrderedAircraftRevisions,
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
@@ -62,6 +69,11 @@ export interface PublicCarrierMarketSummary {
   readonly status: AirlineStatus;
   readonly activeFleetCount: number;
   readonly activeServiceCount: number;
+  readonly economyLuggagePolicy?: EconomyLuggagePolicy;
+  readonly economyMealPolicy?: EconomyMealPolicy;
+  readonly premiumCabinServiceStandard?: PremiumCabinServiceStandard;
+  readonly premiumnessReputationBps?: number;
+  readonly satisfactionReputationBps?: number;
 }
 
 export interface PublicMarketRouteSummary {
@@ -70,6 +82,7 @@ export interface PublicMarketRouteSummary {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: bigint;
+  readonly cabinFaresCents?: CabinFaresBigIntCents;
   readonly weeklyFrequency: number;
   readonly weeklySeatsOffered: number;
 }
@@ -81,6 +94,7 @@ export interface PublicThroughRouteSummary {
   readonly originId: AirportId;
   readonly destinationId: AirportId;
   readonly fareCents: bigint;
+  readonly cabinFaresCents?: CabinFaresBigIntCents;
 }
 
 export interface AiSelfPrivateSnapshot {
@@ -420,6 +434,7 @@ function getOrBuildSnapshotWorldIndex(
       originId: svc.originId,
       destinationId: svc.destinationId,
       fareCents: svc.fareCents,
+      ...(svc.cabinFaresCents ? { cabinFaresCents: svc.cabinFaresCents } : {}),
       weeklyFrequency: freqByService.get(svc.id) ?? 0,
       weeklySeatsOffered: seatsByService.get(svc.id) ?? 0,
     });
@@ -451,9 +466,11 @@ function getOrBuildSnapshotWorldIndex(
       originId: firstSvc.originId,
       destinationId: lastSvc.destinationId,
       fareCents: ts.fareCents,
+      ...(ts.cabinFaresCents ? { cabinFaresCents: ts.cabinFaresCents } : {}),
     });
   }
 
+  const isV1Positioning = resolveCarrierPositioningMode(duePromoted.settings) === 'v1';
   const publicAirlines: PublicCarrierMarketSummary[] = Object.keys(duePromoted.airlines)
     .sort(compareCodepoint)
     .map((id) => {
@@ -461,6 +478,7 @@ function getOrBuildSnapshotWorldIndex(
       if (!a) {
         throw new Error(`Missing airline "${id}"`);
       }
+      const pubPol = isV1Positioning ? getEffectiveAirlinePolicy(a) : undefined;
       return {
         id: a.id,
         name: a.name,
@@ -469,6 +487,15 @@ function getOrBuildSnapshotWorldIndex(
         status: a.status,
         activeFleetCount: activeFleetCountByCarrier.get(a.id) ?? 0,
         activeServiceCount: activeServiceCountByCarrier.get(a.id) ?? 0,
+        ...(isV1Positioning && pubPol
+          ? {
+              economyLuggagePolicy: pubPol.economyLuggagePolicy,
+              economyMealPolicy: pubPol.economyMealPolicy,
+              premiumCabinServiceStandard: pubPol.premiumCabinServiceStandard,
+              premiumnessReputationBps: getEffectivePremiumnessReputationBps(a),
+              satisfactionReputationBps: getEffectiveSatisfactionReputationBps(a),
+            }
+          : {}),
       };
     });
 
@@ -534,11 +561,19 @@ export function buildAiPlanningSnapshot(
     throw new RangeError(`Unknown actorAirlineId "${actorAirlineId}" in buildAiPlanningSnapshot`);
   }
 
-  const worldIdx = getOrBuildSnapshotWorldIndex(worldState, catalog);
+  const worldIdx = getOrBuildSnapshotWorldIndex(sandboxState, catalog);
   const simMinute = sandboxState.clock.simMinute;
-  const nextBoundaryNum = resolveNextCommandBoundaryMinute(Number(simMinute));
+  const isV1Realtime =
+    resolveCarrierPositioningMode(sandboxState.settings) === 'v1' &&
+    resolveWorldClockMode(sandboxState.settings) === 'realtime';
+  const nextBoundaryNum = isV1Realtime
+    ? Number(simMinute)
+    : resolveNextCommandBoundaryMinute(Number(simMinute));
   const nextBoundaryMinute = asSimMinute(nextBoundaryNum);
-  const weekIndex = floorDiv(nextBoundaryNum, MINUTES_PER_WEEK);
+  const weekIndex = floorDiv(
+    isV1Realtime ? Number(simMinute) : nextBoundaryNum,
+    MINUTES_PER_WEEK,
+  );
 
   // Extract own fleet, schedules, services, and through-services in canonical order in O(|own|).
   const ownFleet: AircraftState[] = [];

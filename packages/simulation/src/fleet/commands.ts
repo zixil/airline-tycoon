@@ -2764,10 +2764,21 @@ export function refreshMaterializedOccurrences(params: {
   const toMinute = Math.max(Number(nextBoundaryMinute) + horizonDuration, maxEffective + MINUTES_PER_WEEK);
 
   const nextOccurrences: Record<string, ScheduledLegState> = {};
+  const inFlightOccIds = new Set<string>();
+  for (const ac of Object.values(state.fleet)) {
+    if (ac.inFlightOccurrenceId !== undefined && ac.inFlightOccurrenceId !== null) {
+      inFlightOccIds.add(ac.inFlightOccurrenceId);
+    }
+  }
 
-  // Retain all historical (< nextBoundaryMinute) and frozen/booked occurrences verbatim.
+  // Retain all historical (< nextBoundaryMinute), actively airborne, and frozen/booked occurrences verbatim.
   for (const [id, occ] of Object.entries(state.occurrences)) {
-    if (occ.frozen || occ.reservedSeats > 0 || occ.departureMinute < nextBoundaryMinute) {
+    if (
+      inFlightOccIds.has(id) ||
+      occ.frozen ||
+      occ.reservedSeats > 0 ||
+      occ.departureMinute < nextBoundaryMinute
+    ) {
       nextOccurrences[id] = occ;
     }
   }
