@@ -7,11 +7,27 @@ const isLowCoreOrCi =
   availableParallelism <= 4 ||
   process.env.CI === 'true' ||
   process.env.AIRLINE_TYCOON_VITEST_LOW_CORE === '1';
+const hasPostgresUrl = Boolean(process.env.DATABASE_URL?.trim());
 
-const STRESS_SLO_SUITES = [
-  'apps/server/src/m3AiHeadless.test.ts',
-  'apps/server/src/m5bWorkerAndApiLoad.test.ts',
+// Suites that connect to the shared PostgreSQL DATABASE_URL service (run serially when
+// DATABASE_URL is configured to avoid cross-file migration/schema contention; locally without
+// DATABASE_URL they use isolated PGlite directories and run in parallel inside `integration`).
+const POSTGRES_PARITY_SUITES = [
+  'packages/database/src/database.test.ts',
+  'apps/server/src/api.test.ts',
+  'apps/server/src/m2aPersistenceWorker.test.ts',
 ];
+
+// Suites with strict wall-clock HTTP p95 latency SLOs that require quiet, uncontested CPU.
+const STRESS_SLO_SUITES = ['apps/server/src/m5bWorkerAndApiLoad.test.ts'];
+
+const integrationMaxWorkers = isLowCoreOrCi
+  ? Math.min(3, Math.max(2, availableParallelism - 1))
+  : Math.min(4, Math.max(2, Math.floor(availableParallelism / 2)));
+
+const integrationExclude = hasPostgresUrl
+  ? [...configDefaults.exclude, ...POSTGRES_PARITY_SUITES, ...STRESS_SLO_SUITES]
+  : [...configDefaults.exclude, ...STRESS_SLO_SUITES];
 
 export default defineConfig({
   resolve: {
@@ -57,23 +73,34 @@ export default defineConfig({
         test: {
           name: 'integration',
           include: ['packages/database/src/**/*.test.ts', 'apps/server/src/**/*.test.ts'],
-          exclude: [...configDefaults.exclude, ...STRESS_SLO_SUITES],
-          ...(isLowCoreOrCi
-            ? { fileParallelism: false }
-            : {
-                fileParallelism: true,
-                maxWorkers: Math.min(4, Math.max(1, Math.floor(availableParallelism / 4))),
-              }),
+          exclude: integrationExclude,
+          fileParallelism: true,
+          maxWorkers: integrationMaxWorkers,
           sequence: { groupOrder: 1 },
         },
       },
+      ...(hasPostgresUrl
+        ? [
+            {
+              extends: true as const,
+              test: {
+                name: 'integration-postgres',
+                include: POSTGRES_PARITY_SUITES,
+                fileParallelism: false,
+                maxWorkers: 1,
+                sequence: { groupOrder: 2 },
+              },
+            },
+          ]
+        : []),
       {
         extends: true,
         test: {
           name: 'stress-slo',
           include: STRESS_SLO_SUITES,
           fileParallelism: false,
-          sequence: { groupOrder: 2 },
+          maxWorkers: 1,
+          sequence: { groupOrder: hasPostgresUrl ? 3 : 2 },
         },
       },
     ],

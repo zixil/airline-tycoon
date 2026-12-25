@@ -54,8 +54,11 @@ export default defineConfig(
       '**/node_modules/**',
       '**/coverage/**',
       '**/.pglite/**',
+      '**/.cache/**',
       '**/test-results/**',
       '**/playwright-report/**',
+      'data/**',
+      'docs/**',
       'packages/database/src/migrations/**',
       'scripts/**',
     ],
@@ -282,7 +285,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['**/*.config.{ts,mjs,js}', '**/*.test.{ts,tsx}', '**/*.spec.{ts,tsx}'],
+    files: ['**/*.config.{ts,mjs,js}', '**/*.test.{ts,tsx}', '**/*.spec.{ts,tsx}', 'apps/web/e2e/**/*.ts'],
     languageOptions: {
       globals: { ...globals.node, ...globals.browser },
     },
