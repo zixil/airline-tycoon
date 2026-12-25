@@ -3557,6 +3557,228 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
     }
   });
 
+interface RealtimeTailApiSnapshot {
+  readonly paused: boolean;
+  readonly speed: number;
+  readonly simMinute: number;
+  readonly operationalState: string;
+  readonly maintenanceBaseId: string;
+  readonly currentAirportId: string;
+  readonly inFlightDestinationId: string | null;
+  readonly inFlightArrivalMinute: number | null;
+  readonly pendingTransition: unknown;
+}
+
+async function fetchSingleWorldId(apiPort: number): Promise<string> {
+  const resp = await fetch(`http://127.0.0.1:${String(apiPort)}/api/v1/worlds`);
+  if (!resp.ok) {
+    throw new Error(`GET /api/v1/worlds failed (${String(resp.status)})`);
+  }
+  const body = (await resp.json()) as {
+    readonly worlds?: readonly { readonly worldId?: string }[];
+  };
+  const worldId = body.worlds?.[0]?.worldId;
+  if (!worldId) {
+    throw new Error('Expected at least one created world in GET /api/v1/worlds');
+  }
+  return worldId;
+}
+
+async function fetchTailRealtimeSnapshot(
+  apiPort: number,
+  worldId: string,
+  tailId: string,
+): Promise<RealtimeTailApiSnapshot> {
+  const [worldResp, fleetResp] = await Promise.all([
+    fetch(`http://127.0.0.1:${String(apiPort)}/api/v1/worlds/${worldId}`),
+    fetch(`http://127.0.0.1:${String(apiPort)}/api/v1/worlds/${worldId}/fleet`),
+  ]);
+  if (!worldResp.ok) {
+    throw new Error(`GET /api/v1/worlds/${worldId} failed (${String(worldResp.status)})`);
+  }
+  if (!fleetResp.ok) {
+    throw new Error(`GET /api/v1/worlds/${worldId}/fleet failed (${String(fleetResp.status)})`);
+  }
+  const worldJson = (await worldResp.json()) as {
+    readonly simMinute?: number;
+    readonly clock?: { readonly paused?: boolean; readonly speed?: number };
+  };
+  const fleetJson = (await fleetResp.json()) as {
+    readonly fleet?: readonly {
+      readonly id?: string;
+      readonly operationalState?: string;
+      readonly maintenanceBaseId?: string;
+      readonly currentAirportId?: string;
+      readonly inFlightOccurrence?: {
+        readonly destinationId?: string;
+        readonly arrivalMinute?: number;
+      } | null;
+      readonly pendingTransition?: unknown;
+    }[];
+  };
+  const tail = fleetJson.fleet?.find((ac) => ac.id === tailId);
+  if (!tail) {
+    throw new Error(`Tail "${tailId}" not found in GET /api/v1/worlds/${worldId}/fleet`);
+  }
+  return {
+    paused: worldJson.clock?.paused ?? true,
+    speed: worldJson.clock?.speed ?? 1,
+    simMinute: worldJson.simMinute ?? 0,
+    operationalState: tail.operationalState ?? 'idle_at_base',
+    maintenanceBaseId: tail.maintenanceBaseId ?? '',
+    currentAirportId: tail.currentAirportId ?? '',
+    inFlightDestinationId: tail.inFlightOccurrence?.destinationId ?? null,
+    inFlightArrivalMinute: tail.inFlightOccurrence?.arrivalMinute ?? null,
+    pendingTransition: tail.pendingTransition ?? null,
+  };
+}
+
+function isCancelableInboundInFlight(snap: RealtimeTailApiSnapshot): boolean {
+  return (
+    snap.paused &&
+    snap.operationalState === 'in_flight' &&
+    snap.inFlightDestinationId !== null &&
+    snap.inFlightDestinationId === snap.maintenanceBaseId
+  );
+}
+
+async function ensureRealtimeClockPaused(
+  page: Page,
+  apiPort: number,
+  worldId: string,
+): Promise<void> {
+  const speedControls = page.getByTestId('hud-speed-controls');
+  const uiPaused = (await speedControls.getAttribute('data-paused')) === 'true';
+  if (!uiPaused) {
+    await page.getByTestId('hud-clock-toggle-btn').click();
+  }
+  await expect(speedControls).toHaveAttribute('data-paused', 'true', { timeout: 15_000 });
+
+  // Wait for authoritative backend paused state to settle so no further ticks advance.
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const resp = await fetch(`http://127.0.0.1:${String(apiPort)}/api/v1/worlds/${worldId}`);
+    if (resp.ok) {
+      const json = (await resp.json()) as { readonly clock?: { readonly paused?: boolean } };
+      if (json.clock?.paused === true) {
+        return;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new Error(`Backend clock for world "${worldId}" did not settle to paused: true`);
+}
+
+async function waitForBackendTailCondition(params: {
+  readonly apiPort: number;
+  readonly worldId: string;
+  readonly tailId: string;
+  readonly timeoutMs: number;
+  readonly pollMs?: number;
+  readonly predicate: (snap: RealtimeTailApiSnapshot) => boolean;
+}): Promise<RealtimeTailApiSnapshot> {
+  const pollMs = params.pollMs ?? 80;
+  const deadline = Date.now() + params.timeoutMs;
+  let lastSnap = await fetchTailRealtimeSnapshot(params.apiPort, params.worldId, params.tailId);
+  while (Date.now() < deadline) {
+    if (params.predicate(lastSnap)) {
+      return lastSnap;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+    lastSnap = await fetchTailRealtimeSnapshot(params.apiPort, params.worldId, params.tailId);
+  }
+  return lastSnap;
+}
+
+/**
+ * Deterministically pauses `tailId` while confirmed `in_flight` inbound to its maintenance base
+ * (so `RecallAircraftToBase` stages a cancelable `PendingTailTransition` rather than a mandatory
+ * outstation positioning ferry), resilient to multi-second SwiftShader/CI main-thread stalls.
+ */
+async function pauseTailInFlightReturningToBase(params: {
+  readonly page: Page;
+  readonly apiPort: number;
+  readonly worldId: string;
+  readonly tailId: string;
+  readonly expectedInboundBadgeText: string;
+}): Promise<RealtimeTailApiSnapshot> {
+  const { page, apiPort, worldId, tailId, expectedInboundBadgeText } = params;
+  await ensureRealtimeClockPaused(page, apiPort, worldId);
+  let snap = await fetchTailRealtimeSnapshot(apiPort, worldId, tailId);
+
+  for (let attempt = 0; attempt < 4 && !isCancelableInboundInFlight(snap); attempt += 1) {
+    // Stage 1: If far from the inbound leg (idle at base, turnaround at base, or early outbound),
+    // sprint at 16x (or 4x on retry attempts) on FleetScreen (map covered, 0 WebGL frames) until
+    // approaching or at the outstation.
+    const alreadyNearOrInbound =
+      snap.operationalState === 'turnaround_outstation' ||
+      (snap.operationalState === 'in_flight' &&
+        (snap.inFlightDestinationId === snap.maintenanceBaseId ||
+          (snap.inFlightArrivalMinute !== null &&
+            snap.inFlightArrivalMinute - snap.simMinute <= 180)));
+
+    if (!alreadyNearOrInbound) {
+      const sprintSpeedBtn = attempt === 0 ? 'hud-speed-btn-16' : 'hud-speed-btn-4';
+      await page.getByTestId(sprintSpeedBtn).click();
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false', {
+        timeout: 10_000,
+      });
+      snap = await waitForBackendTailCondition({
+        apiPort,
+        worldId,
+        tailId,
+        timeoutMs: attempt === 0 ? 20_000 : 35_000,
+        pollMs: 80,
+        predicate: (s) =>
+          s.operationalState === 'turnaround_outstation' ||
+          (s.operationalState === 'in_flight' &&
+            (s.inFlightDestinationId === s.maintenanceBaseId ||
+              (s.inFlightArrivalMinute !== null && s.inFlightArrivalMinute - s.simMinute <= 180))),
+      });
+    }
+
+    // Stage 2: Capture the ~320m inbound leg at 4x (~5.3s window) on attempt 0, falling back to 1x
+    // (~21.3s window) on subsequent attempts so even severe CI main-thread stalls cannot overshoot.
+    const captureSpeedBtn = attempt === 0 ? 'hud-speed-btn-4' : 'hud-speed-btn-1';
+    if (
+      !(
+        snap.operationalState === 'in_flight' &&
+        snap.inFlightDestinationId === snap.maintenanceBaseId
+      )
+    ) {
+      await page.getByTestId(captureSpeedBtn).click();
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false', {
+        timeout: 10_000,
+      });
+      await waitForBackendTailCondition({
+        apiPort,
+        worldId,
+        tailId,
+        timeoutMs: attempt === 0 ? 25_000 : 45_000,
+        pollMs: 80,
+        predicate: (s) =>
+          s.operationalState === 'in_flight' &&
+          s.inFlightDestinationId !== null &&
+          s.inFlightDestinationId === s.maintenanceBaseId,
+      });
+    }
+
+    // Immediately pause and verify settled backend state while paused.
+    await ensureRealtimeClockPaused(page, apiPort, worldId);
+    snap = await fetchTailRealtimeSnapshot(apiPort, worldId, tailId);
+  }
+
+  expect(
+    isCancelableInboundInFlight(snap),
+    `Expected tail "${tailId}" to be paused in_flight returning to base "${snap.maintenanceBaseId}", got ${JSON.stringify(snap)}`,
+  ).toBe(true);
+  await expect(page.getByTestId(`tail-op-state-${tailId}`)).toContainText(
+    expectedInboundBadgeText,
+    { timeout: 10_000 },
+  );
+  return snap;
+}
+
   test('RT-4 (ADR 0015): default realtime boot, live HUD clock/speed/Space guards, SSE airborne traffic, post-landing PendingTailTransition staging & cancellation, bilingual labels, and 0 idle frames', async ({
     page,
   }) => {
@@ -3588,6 +3810,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await selectAirportFromPicker(page, 'setup-home-airport', 'WST', 'APT_WST');
       await page.getByTestId('setup-create-submit').click();
       await waitForMapShell(page);
+      const worldId = await fetchSingleWorldId(harness.apiPort);
 
       await expect(page.getByTestId('game-hud')).toHaveAttribute('data-clock-mode', 'realtime');
       await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
@@ -3650,10 +3873,19 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await page.keyboard.press('Space');
       await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
 
-      // Unpause at 32x -> live clock advances, SSE airborne aircraft render on WorldMapCanvas, and touchdown settles revenue
-      await page.getByTestId('hud-speed-btn-32').click();
-      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'false');
-      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-speed', '32');
+      // Exercise all HUD speed buttons (1x, 4x, 16x, 32x) independently of the mid-flight transition pause window,
+      // then run at 32x -> live clock advances, SSE airborne aircraft render on WorldMapCanvas, and touchdown settles revenue.
+      for (const speedStep of [1, 4, 16, 32] as const) {
+        await page.getByTestId(`hud-speed-btn-${String(speedStep)}`).click();
+        await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute(
+          'data-paused',
+          'false',
+        );
+        await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute(
+          'data-speed',
+          String(speedStep),
+        );
+      }
 
       await page.waitForFunction(
         () => {
@@ -3676,8 +3908,7 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
         undefined,
         { timeout: 30_000 },
       );
-      await page.getByTestId('hud-clock-toggle-btn').click();
-      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      await ensureRealtimeClockPaused(page, harness.apiPort, worldId);
 
       // Verify Finance Rolling 7d panel & live settled ticket + ancillary revenue
       await page.getByTestId('nav-reports').click();
@@ -3793,42 +4024,45 @@ test.describe('M2-D Full-Stack Playable Vertical Slice & Bilingual E2E Gate', ()
       await expect(page.getByTestId('flight-line-editor-modal')).toHaveCount(0);
       await page.setViewportSize({ width: 1440, height: 900 });
 
-      // 4. Stage PendingTailTransition on airborne tail, verify HUD `Transitions (1)` + Cancel, bilingual zh-CN, and auto-execution on landing.
-      //    On FleetScreen the map is covered (`suspended = true`, 0 WebGL frames), and `WST <-> EST` is a ~5h 20m leg:
-      //    step at `4×` (~5.3s airborne window per leg) so catching `In Flight` and pausing mid-air is deterministic
-      //    even under 4-vCPU CI SwiftShader runners (with a `1×` ~21s airborne fallback if landing coincided with pause).
+      // 4. Stage PendingTailTransition on airborne tail returning to base, verify HUD `Transitions (1)` + Cancel, bilingual zh-CN, and auto-execution on landing.
+      //    Catch `tailId` paused while confirmed `in_flight` inbound (`EST -> WST`, destination === base) so `RecallAircraftToBase`
+      //    is always cancelable (never hitting the mandatory outstation ferry lock under multi-second SwiftShader CI stalls).
       await page.getByTestId('nav-fleet').click();
       const tailOpLocator = page.getByTestId(`tail-op-state-${tailId}`);
       await expect(tailOpLocator).toBeVisible();
-      if (!((await tailOpLocator.textContent()) ?? '').includes('In Flight')) {
-        await page.getByTestId('hud-speed-btn-4').click();
-        await expect(tailOpLocator).toContainText('In Flight', { timeout: 35_000 });
-        await page.getByTestId('hud-clock-toggle-btn').click();
-        await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
-      }
-      if (!((await tailOpLocator.textContent()) ?? '').includes('In Flight')) {
-        await page.getByTestId('hud-speed-btn-1').click();
-        await expect(tailOpLocator).toContainText('In Flight', { timeout: 45_000 });
-        await page.getByTestId('hud-clock-toggle-btn').click();
-        await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
-      }
-      await expect(tailOpLocator).toContainText('In Flight');
+      await pauseTailInFlightReturningToBase({
+        page,
+        apiPort: harness.apiPort,
+        worldId,
+        tailId,
+        expectedInboundBadgeText: 'In Flight EST → WST',
+      });
 
-      // Stage RecallAircraftToBase -> HUD `Transitions (1)` & Fleet pendingTransition banner appear
+      // Keep the clock strictly paused across staging -> popover inspection -> cancellation -> re-staging.
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      await expect(page.getByTestId(`recall-to-base-btn-${tailId}`)).toBeEnabled({
+        timeout: 10_000,
+      });
       await page.getByTestId(`recall-to-base-btn-${tailId}`).click();
       await expect(page.getByTestId('hud-transitions-btn')).toBeVisible();
       await expect(page.getByTestId('hud-transitions-count')).toHaveText('1');
       await expect(page.getByTestId(`tail-pending-transition-${tailId}`)).toBeVisible();
 
-      // Open HUD Transitions popover -> CancelPendingTailTransition clears transition immediately
+      // Open HUD Transitions popover -> assert Cancel button is enabled (fails fast in 10s if disabled) -> click Cancel
       await page.getByTestId('hud-transitions-btn').click();
       await expect(page.getByTestId('hud-transitions-popover')).toBeVisible();
       await expect(page.getByTestId('hud-transitions-popover')).toContainText(tailId);
-      await page.getByTestId(`hud-cancel-transition-${tailId}`).click();
+      const cancelTransitionBtn = page.getByTestId(`hud-cancel-transition-${tailId}`);
+      await expect(cancelTransitionBtn).toBeEnabled({ timeout: 10_000 });
+      await cancelTransitionBtn.click();
       await expect(page.getByTestId('hud-transitions-btn')).toHaveCount(0, { timeout: 10_000 });
       await expect(page.getByTestId(`tail-pending-transition-${tailId}`)).toHaveCount(0);
 
-      // Re-stage RecallAircraftToBase, verify Simplified Chinese parity (`待切换`, `近7日`), then let landing execute it
+      // Re-stage RecallAircraftToBase while still paused, verify Simplified Chinese parity (`待切换`, `近7日`), then let landing execute it
+      await expect(page.getByTestId('hud-speed-controls')).toHaveAttribute('data-paused', 'true');
+      await expect(page.getByTestId(`recall-to-base-btn-${tailId}`)).toBeEnabled({
+        timeout: 10_000,
+      });
       await page.getByTestId(`recall-to-base-btn-${tailId}`).click();
       await expect(page.getByTestId('hud-transitions-count')).toHaveText('1');
 
