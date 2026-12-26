@@ -12,6 +12,7 @@ import {
   computeCabinReferenceFares,
   computeMaxExtraFlightMinutes,
   computeMaxRepeatsPerDay,
+  deriveTwoCharAirlineCodeFromName,
   floorDiv,
   floorMod,
   normalizeCabinFaresNumber,
@@ -155,11 +156,11 @@ export function expandSymmetricStopChain(
   return legs;
 }
 
-export function deriveAirlineFlightPrefix(airlineName: string): string {
-  const letters = airlineName.replace(/[^A-Za-z]/g, '').toUpperCase();
-  if (letters.length >= 2) return letters.slice(0, 2);
-  if (letters.length === 1) return `${letters}A`;
-  return 'AT';
+export function deriveAirlineFlightPrefix(
+  airlineName: string,
+  airlineCode?: string | null,
+): string {
+  return deriveTwoCharAirlineCodeFromName(airlineName, airlineCode);
 }
 
 export interface AllocatedFlightLineIdentifiers {
@@ -186,6 +187,7 @@ export function allocateFlightLineIdentifiers(params: {
   readonly repeatsPerDay?: number | undefined;
   readonly airportById: ReadonlyMap<string, PublicAirportView>;
   readonly airlineName?: string;
+  readonly airlineCode?: string | null;
 }): AllocatedFlightLineIdentifiers {
   const usedFlIds = new Set(params.existingFlightLines.map((fl) => String(fl.id)));
   const usedServiceIds = new Set(params.existingServices.map((svc) => String(svc.id)));
@@ -209,10 +211,10 @@ export function allocateFlightLineIdentifiers(params: {
     flightLineId = asFlightLineId(`FL_${String(flNumber).padStart(2, '0')}`);
   }
 
-  const airlineCode = deriveAirlineFlightPrefix(params.airlineName ?? 'AT');
+  const airlineCode = deriveAirlineFlightPrefix(params.airlineName ?? 'AT', params.airlineCode);
   const flightNumberPrefix =
     params.existingFlightNumberPrefix?.trim() || `${airlineCode}${String(flNumber * 100)}`;
-  const prefixMatch = /^([A-Za-z]+)(\d+)$/.exec(flightNumberPrefix);
+  const prefixMatch = /^([A-Za-z0-9]{2}|[A-Za-z]{3})(\d+)$/.exec(flightNumberPrefix);
   const codeHead = prefixMatch?.[1]?.toUpperCase() ?? airlineCode;
   const codeBaseNum = prefixMatch?.[2] ? Number(prefixMatch[2]) : flNumber * 100;
 

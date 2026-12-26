@@ -124,7 +124,8 @@ export interface SharedMemoryComputePoolOptions {
 }
 
 const DEFAULT_SLICE_TIMEOUT_MS = 300_000;
-const DEFAULT_INITIAL_VAR_SLAB_INTS = 262_144; // 1 MB per worker slice
+/** `ADR 0017 §2.3.1 #3`: Pre-size worker variable-length recapture slabs to 4 MB/worker (`1,048,576` Int32s). */
+export const DEFAULT_INITIAL_VAR_SLAB_INTS = 1_048_576; // 4 MB per worker slice
 
 /**
  * Hardware-aware default compute pool sizing (`ADR 0007` ceiling = `4` slices):
@@ -665,6 +666,60 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
 
     this.waitForBgWorkers(bgSlices);
 
+    // `ADR 0017 §2.3.1 #3`: If any worker slice exceeded its current `bgVarSlabs[s - 1]` capacity
+    // (`reportedLen < 0`), auto-grow that worker's `SharedArrayBuffer` slab and re-dispatch ONLY
+    // the overflowed worker slices in parallel so dense 200-AI waves never fall back to single-threaded
+    // coordinator execution!
+    const retrySlices: number[] = [];
+    for (let s = 1; s < actualSlices; s += 1) {
+      const slotOff = 4 + s * 4;
+      const reportedLen = this.metaI32[slotOff] ?? 0;
+      const hasBigIntOverflow = (this.metaI32[slotOff + 2] ?? 0) !== 0;
+      if (reportedLen < 0 && !hasBigIntOverflow) {
+        const curLen = this.bgVarSlabs[s - 1]?.length ?? DEFAULT_INITIAL_VAR_SLAB_INTS;
+        const needed = Math.max(-reportedLen * 2, curLen * 2);
+        this.bgVarSlabs[s - 1] = new Int32Array(
+          new SharedArrayBuffer(needed * Int32Array.BYTES_PER_ELEMENT),
+        );
+        retrySlices.push(s);
+      }
+    }
+
+    if (retrySlices.length > 0) {
+      Atomics.store(this.metaI32, 0, 0);
+      Atomics.store(this.metaI32, 1, 0);
+      for (const s of retrySlices) {
+        const pStart = Math.floor((activeCount * s) / actualSlices);
+        const pEnd = Math.floor((activeCount * (s + 1)) / actualSlices);
+        const w = workers[s - 1];
+        const sharedVarSlab = this.bgVarSlabs[s - 1];
+        if (!w || !sharedVarSlab) continue;
+        const retryMsg: ComputePoolWorkerTaskMessage = {
+          kind: 'EvalRoundSlice',
+          expectedBgWorkers: retrySlices.length,
+          metaI32: this.metaI32,
+          metaSlotOffset: 4 + s * 4,
+          sharedVarSlab,
+          sliceIndex: s,
+          pStart,
+          pEnd,
+          poolShared: params.poolShared,
+          cohortsShared: params.cohortsShared,
+          round: params.round,
+          activePerm: params.activePerm,
+          spilled: params.spilled,
+          spilledOverflowEntries: params.spilledOverflowEntries,
+          fPrevArr: params.fPrevArr,
+          roundStartSeats: params.roundStartSeats,
+          logitParams: params.logitParams,
+          maxCandidates: params.maxCandidates,
+          outputs: params.outputs,
+        };
+        w.postMessage(retryMsg);
+      }
+      this.waitForBgWorkers(retrySlices.length);
+    }
+
     const results: RoundSliceEvaluationResult[] = [slice0Result];
     for (let s = 1; s < actualSlices; s += 1) {
       const slotOff = 4 + s * 4;
@@ -675,8 +730,10 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
 
       if (reportedLen < 0 || hasOverflow || !sharedSlab) {
         if (reportedLen < 0) {
-          const needed = Math.max(-reportedLen * 2, (sharedSlab?.length ?? 65_536) * 2);
-          sharedSlab = new Int32Array(new SharedArrayBuffer(needed * Int32Array.BYTES_PER_ELEMENT));
+          const needed = Math.max(-reportedLen * 2, (sharedSlab?.length ?? DEFAULT_INITIAL_VAR_SLAB_INTS) * 2);
+          sharedSlab = new Int32Array(
+            new SharedArrayBuffer(needed * Int32Array.BYTES_PER_ELEMENT),
+          );
           this.bgVarSlabs[s - 1] = sharedSlab;
         }
         const pStart = Math.floor((activeCount * s) / actualSlices);
@@ -714,6 +771,10 @@ export class SharedMemoryComputePool implements ParallelEpochExecutor {
     }
 
     return results;
+  }
+
+  public getWorkerVarSlabLengths(): readonly number[] {
+    return this.bgVarSlabs.map((slab) => slab.length);
   }
 
   public async close(): Promise<void> {

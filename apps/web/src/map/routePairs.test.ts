@@ -12,6 +12,8 @@ import {
   buildUniformDashedPolylines,
   orderPickedRoutePairCandidates,
   partitionMapRoutePairs,
+  resolveRivalHighlightHex,
+  resolveRivalHighlightRgb,
   type MapAirportView,
   type PickedRoutePairCandidate,
 } from './index.js';
@@ -568,5 +570,33 @@ describe('P0-4 Geographic Route-Pair Partitioning, Caching & Chooser Ordering', 
       { projection: 'globe', zoom, dashPx: 8, gapPx: 6 },
     );
     expect(longGlobeDashes.length).toBeGreaterThan(shortGlobeDashes.length * 2);
+  });
+
+  it('SCALE-1: generates 200 distinct accessible golden-angle rival highlight colors and honors brandColorHex overrides', () => {
+    const rivalOrder = Array.from({ length: 200 }, (_, i) => `AIRLINE_AI_${String(i + 1)}`);
+    const hexSet = new Set<string>();
+
+    for (let i = 0; i < rivalOrder.length; i += 1) {
+      const id = rivalOrder[i] ?? '';
+      const rgb = resolveRivalHighlightRgb(id, rivalOrder);
+      const hex = resolveRivalHighlightHex(id, rivalOrder);
+      expect(hex).toMatch(/^#[0-9A-F]{6}$/);
+      hexSet.add(hex);
+
+      // Verify readable brightness on Graphite Dark (#141414) background
+      const perceivedLuma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+      expect(perceivedLuma).toBeGreaterThan(75);
+      expect(perceivedLuma).toBeLessThan(235);
+    }
+
+    // All 200 golden-angle colors across 3 lightness bands must be distinct
+    expect(hexSet.size).toBe(200);
+
+    // Explicit carrier brandColorHex overrides fallback index
+    const brandMap = new Map<string, string>([['AIRLINE_AI_7', '#4ECDC4']]);
+    expect(resolveRivalHighlightRgb('AIRLINE_AI_7', rivalOrder, brandMap)).toEqual([78, 205, 196]);
+    expect(resolveRivalHighlightHex('AIRLINE_AI_7', rivalOrder, { AIRLINE_AI_7: '#FF6B6B' })).toBe(
+      '#FF6B6B',
+    );
   });
 });

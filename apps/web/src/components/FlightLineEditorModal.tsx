@@ -633,6 +633,7 @@ export function FlightLineEditorModal({
         repeatsPerDay: draftRepeatsCount,
         airportById,
         airlineName: world.player.name,
+        airlineCode: world.player.code ?? null,
       }),
     [
       airportById,
@@ -646,6 +647,7 @@ export function FlightLineEditorModal({
       flightNumberPrefix,
       legFlightNumbers,
       stopAirportIds,
+      world.player.code,
       world.player.name,
     ],
   );

@@ -3,6 +3,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import {
   CABIN_CLASS4_ORDER,
   CompletedWeekReplaySnapshotSchema,
+  DEFAULT_API_AI_RIVAL_COUNT,
   MINUTES_PER_WEEK,
   asAirlineId,
   asAirportId,
@@ -12,7 +13,11 @@ import {
   asWorldId,
   cabinFaresBigIntToStringRecord,
   compareCodepoint,
+  computeFleetCommonalityMetrics,
+  computeGoldenAngleBrandHex,
+  computeSeedHueOffsetMicrodeg,
   createSeededRng,
+  deriveTwoCharAirlineCodeFromName,
   getAircraftConfiguredSeats,
   hasRealAircraftPhysics,
   resolveAircraftCabinConfig,
@@ -22,6 +27,7 @@ import {
   resolveWorldClockMode,
   type AdvanceWorldRequest,
   type AdvanceWorldResponse,
+  type AircraftTypeId,
   type AirlineId,
   type AirportId,
   type AirportSummaryResponse,
@@ -110,6 +116,7 @@ import {
   countActivePartnershipsForAirline,
   forecastCommandBatch,
   formatEventCursor,
+  generateProceduralRivalIdentities,
   getAirlineOperatingBaseIds,
   getEffectiveAirlinePolicy,
   getEffectivePremiumnessReputationBps,
@@ -118,12 +125,13 @@ import {
   isPartnershipActiveAt,
   materializeAircraftOccurrences,
   resolveTailOperationalState,
+  selectGlobalRivalHubsAndCapital,
   serializeCanonicalWorldState,
   sha256Bytes,
-  validateAirportAircraftCompatibility,
   validateWorldStateInvariants,
   type AirlineState,
   type CatalogIndex,
+  type InitialAirlineSeed,
   type WorldState,
 } from '@airline-tycoon/simulation';
 import {
@@ -525,6 +533,10 @@ export class WorldService {
   private readonly catalogIndexCache = new Map<string, PreparedCatalogCacheEntry>();
   private readonly catalogSha256ByKey = new Map<string, string>();
   private readonly catalogPrepareInFlight = new Map<string, Promise<PreparedCatalogCacheEntry>>();
+  private readonly persistedCatalogById = new Map<
+    CatalogId,
+    { readonly bundle: CatalogBundle; readonly contentHash: string }
+  >();
   private prewarmTimer: ReturnType<typeof setImmediate> | null = null;
   private prewarmPromise: Promise<void> | null = null;
   private readonly verifiedReadCache = new Map<WorldId, VerifiedWorldReadCacheEntry>();
@@ -1053,10 +1065,33 @@ export class WorldService {
     let dbPersistMs = 0;
 
     if (requestedCatalogId) {
+      const memoized = this.persistedCatalogById.get(requestedCatalogId);
+      if (memoized) {
+        this.coordinator.registerCatalogBundle(memoized.bundle);
+        const idx = await this.getOrCreateCatalogIndexWithPerf(
+          memoized.bundle,
+          memoized.contentHash,
+        );
+        return {
+          bundle: memoized.bundle,
+          catalogIndex: idx.catalogIndex,
+          perf: {
+            catalogLoadAndZodMs,
+            catalogIndexBuildMs: idx.catalogIndexBuildMs,
+            odPoolSpawnMs: idx.odPoolSpawnMs,
+            odMatrixComputeMs: idx.odMatrixComputeMs,
+            dbReadAndParseMs: 0,
+            dbPersistMs: 0,
+            cacheHit: idx.cacheHit,
+            diskCacheHit: idx.diskCacheHit,
+          },
+        };
+      }
       const tRead = nowMs();
       const existing = await this.persistence.worlds.getCatalogBundle(requestedCatalogId);
       dbReadAndParseMs += nowMs() - tRead;
       if (existing) {
+        this.persistedCatalogById.set(requestedCatalogId, existing);
         this.coordinator.registerCatalogBundle(existing.bundle);
         const idx = await this.getOrCreateCatalogIndexWithPerf(
           existing.bundle,
@@ -1083,6 +1118,7 @@ export class WorldService {
         const tUpsert = nowMs();
         await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
         dbPersistMs += nowMs() - tUpsert;
+        this.persistedCatalogById.set(def.bundle.catalogId, def);
         const idx = await this.getOrCreateCatalogIndexWithPerf(def.bundle, def.contentHash);
         return {
           bundle: def.bundle,
@@ -1109,13 +1145,16 @@ export class WorldService {
 
     const def = this.getDefaultCatalogWithPerf();
     catalogLoadAndZodMs += def.catalogLoadAndZodMs;
-    const tRead = nowMs();
-    const existing = await this.persistence.worlds.getCatalogBundle(def.bundle.catalogId);
-    dbReadAndParseMs += nowMs() - tRead;
-    if (!existing) {
-      const tUpsert = nowMs();
-      await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
-      dbPersistMs += nowMs() - tUpsert;
+    if (!this.persistedCatalogById.has(def.bundle.catalogId)) {
+      const tRead = nowMs();
+      const existing = await this.persistence.worlds.getCatalogBundle(def.bundle.catalogId);
+      dbReadAndParseMs += nowMs() - tRead;
+      if (!existing) {
+        const tUpsert = nowMs();
+        await this.persistence.worlds.upsertCatalog(def.bundle, def.contentHash);
+        dbPersistMs += nowMs() - tUpsert;
+      }
+      this.persistedCatalogById.set(def.bundle.catalogId, existing ?? def);
     }
     this.coordinator.registerCatalogBundle(def.bundle);
     const idx = await this.getOrCreateCatalogIndexWithPerf(def.bundle, def.contentHash);
@@ -1320,6 +1359,7 @@ export class WorldService {
       readonly autosaveEnabled: boolean;
       readonly lastManualSaveVersion: number | null;
     },
+    options?: { readonly freshCreatedWorld?: boolean },
   ): Promise<WorldSummaryResponse> {
     const playerAirline = this.findPlayerAirline(state);
 
@@ -1359,18 +1399,47 @@ export class WorldService {
           (await this.resolveCatalogForWorldRecord(state.catalogId)))
       : null;
 
+    // Single O(|fleet|) pass grouping active aircraft types by owner airline so `GET /worlds/:id`
+    // and `POST /worlds` build 200+ rival commonality summaries without 200x full-fleet scans!
+    const activeTypesByAirline =
+      isV1Positioning && summaryCatalog
+        ? (() => {
+            const map = new Map<
+              string,
+              {
+                readonly id: AircraftTypeId;
+                readonly maintenanceFamily?: string | undefined;
+                readonly cockpitGroup?: string | undefined;
+              }[]
+            >();
+            for (const acId of Object.keys(state.fleet).sort(compareCodepoint)) {
+              const ac = state.fleet[acId];
+              if (!ac || ac.lifecycle === 'sold') continue;
+              let list = map.get(ac.ownerAirlineId);
+              if (!list) {
+                list = [];
+                map.set(ac.ownerAirlineId, list);
+              }
+              list.push(summaryCatalog.aircraftTypes.get(ac.typeId) ?? { id: ac.typeId });
+            }
+            return map;
+          })()
+        : null;
+
     const rivals: PublicRivalSummary[] = Object.values(state.airlines)
       .filter((a) => !a.isHuman)
       .sort((a, b) => compareCodepoint(a.id, b.id))
       .map((r) => {
         const rivalPolicy = isV1Positioning ? getEffectiveAirlinePolicy(r) : undefined;
         const rivalCommonality =
-          isV1Positioning && summaryCatalog
-            ? computeAirlineFleetCommonality(state, r.id, summaryCatalog)
+          activeTypesByAirline !== null
+            ? computeFleetCommonalityMetrics(activeTypesByAirline.get(r.id) ?? [])
             : undefined;
         return {
           id: r.id,
           name: r.name,
+          ...(r.code !== undefined ? { code: r.code } : {}),
+          ...(r.brandColorHex !== undefined ? { brandColorHex: r.brandColorHex } : {}),
           homeAirportId: r.homeAirportId,
           operatingBaseIds: [...getAirlineOperatingBaseIds(r)],
           status: r.status,
@@ -1452,11 +1521,16 @@ export class WorldService {
       });
     }
 
-    const persistedBatches = await this.persistence.worlds.listCommandBatches(worldId, 25);
-    const pendingBatches = await this.persistence.worlds.listPendingCommandBatches(
-      worldId,
-      worldRecord.currentVersion,
-    );
+    const isFreshCreated = options?.freshCreatedWorld === true;
+    const persistedBatches = isFreshCreated
+      ? []
+      : await this.persistence.worlds.listCommandBatches(worldId, 25);
+    const pendingBatches = isFreshCreated
+      ? []
+      : await this.persistence.worlds.listPendingCommandBatches(
+          worldId,
+          worldRecord.currentVersion,
+        );
     const pendingBaseChanges: PendingBaseChangeView[] = [];
     for (const batch of pendingBatches) {
       for (const env of batch.commands) {
@@ -1470,7 +1544,9 @@ export class WorldService {
         }
       }
     }
-    const persistedSaves = await this.persistence.worlds.listWorldSavesByWorld(worldId);
+    const persistedSaves = isFreshCreated
+      ? []
+      : await this.persistence.worlds.listWorldSavesByWorld(worldId);
     const latestSaveRecord = persistedSaves[0] ?? null;
 
     const baseEstablishmentCostCents =
@@ -1522,6 +1598,7 @@ export class WorldService {
         ...(state.settings.allowAiBaseExpansion !== undefined
           ? { allowAiBaseExpansion: state.settings.allowAiBaseExpansion }
           : {}),
+        ...(state.settings.aiCount !== undefined ? { aiCount: state.settings.aiCount } : {}),
         clockMode,
         carrierPositioningMode,
       },
@@ -1529,6 +1606,10 @@ export class WorldService {
       player: {
         id: playerAirline.id,
         name: playerAirline.name,
+        ...(playerAirline.code !== undefined ? { code: playerAirline.code } : {}),
+        ...(playerAirline.brandColorHex !== undefined
+          ? { brandColorHex: playerAirline.brandColorHex }
+          : {}),
         homeAirportId: playerAirline.homeAirportId,
         operatingBaseIds: [...getAirlineOperatingBaseIds(playerAirline)],
         status: playerAirline.status,
@@ -1540,9 +1621,12 @@ export class WorldService {
         activePartnerCount: countActivePartnershipsForAirline(state, playerAirline.id, simMin),
         ...(isV1Positioning
           ? (() => {
-              const ownCommonality = summaryCatalog
-                ? computeAirlineFleetCommonality(state, playerAirline.id, summaryCatalog)
-                : undefined;
+              const ownCommonality =
+                activeTypesByAirline !== null
+                  ? computeFleetCommonalityMetrics(activeTypesByAirline.get(playerAirline.id) ?? [])
+                  : summaryCatalog
+                    ? computeAirlineFleetCommonality(state, playerAirline.id, summaryCatalog)
+                    : undefined;
               return {
                 policy: getEffectiveAirlinePolicy(playerAirline),
                 lastPolicyChangeMinute:
@@ -1636,66 +1720,141 @@ export class WorldService {
     const resolvedClockMode = request.clockMode ?? 'realtime';
     const resolvedCarrierPositioningMode =
       request.carrierPositioningMode ?? (resolvedClockMode === 'realtime' ? 'v1' : 'legacy');
-
-    // Deterministically select 5 distinct operational rival hub airports (no AI routes until M3).
-    const baseHubCandidates = catalogIndex.sortedAirports.filter(
-      (a) =>
-        a.id !== homeAirport.id &&
-        a.runwayCount > 0 &&
-        a.movementsPerHour > 0 &&
-        a.longestRunwayMeters >= 2_800 &&
-        a.populationCatchment > 0,
-    );
-    const hubCandidates =
-      resolvedCarrierPositioningMode === 'v1'
-        ? (() => {
-            const certifiedFeasible = baseHubCandidates.filter((a) => {
-              for (const acType of catalogIndex.aircraftTypes.values()) {
-                if (acType.inProduction === false) continue;
-                if (BigInt(acType.purchasePriceCents) > startingCashCents) continue;
-                if (validateAirportAircraftCompatibility(a, acType) !== null) continue;
-                return true;
-              }
-              return false;
-            });
-            return certifiedFeasible.length >= RIVAL_AI_SEEDS.length
-              ? certifiedFeasible
-              : baseHubCandidates;
-          })()
-        : baseHubCandidates;
-    const fallbackCandidates = catalogIndex.sortedAirports.filter(
-      (a) => a.id !== homeAirport.id && a.runwayCount > 0 && a.movementsPerHour > 0,
-    );
-    const pool = hubCandidates.length >= RIVAL_AI_SEEDS.length ? hubCandidates : fallbackCandidates;
-    if (pool.length < RIVAL_AI_SEEDS.length) {
-      throw new ApiHttpError({
-        statusCode: 422,
-        code: 'INVALID_INPUT',
-        message: `Catalog "${bundle.catalogId}" has fewer than ${String(RIVAL_AI_SEEDS.length + 1)} operational airports`,
-        details: { catalogId: bundle.catalogId },
-      });
-    }
-
-    const rng = createSeededRng(`${request.seed}:rival-homes`);
-    const shuffledHomes = rng.shuffle(pool);
+    const resolvedAiCount = request.aiCount ?? DEFAULT_API_AI_RIVAL_COUNT;
+    const playerAirlineName = request.airlineName ?? `${request.name} Airways`;
     const worldId = asWorldId(`w-${randomUUID().slice(0, 12)}`);
 
-    const airlines = [
-      {
-        id: PLAYER_AIRLINE_ID,
-        name: request.airlineName ?? `${request.name} Airways`,
-        isHuman: true,
-        homeAirportId: homeAirport.id,
-        startingCashCents,
-      },
-      ...RIVAL_AI_SEEDS.map((rival, idx) => ({
-        id: rival.id,
-        name: rival.name,
-        isHuman: false,
-        homeAirportId: (shuffledHomes[idx] ?? homeAirport).id,
-        startingCashCents,
-      })),
-    ];
+    let airlines: InitialAirlineSeed[];
+
+    if (resolvedCarrierPositioningMode === 'v1') {
+      const playerCode = deriveTwoCharAirlineCodeFromName(playerAirlineName);
+      const playerBrandColorHex = computeGoldenAngleBrandHex(
+        0,
+        computeSeedHueOffsetMicrodeg(request.seed),
+      );
+      const placements = selectGlobalRivalHubsAndCapital({
+        seed: request.seed,
+        aiCount: resolvedAiCount,
+        playerHomeAirportId: homeAirport.id,
+        baseStartingCashCents: startingCashCents,
+        catalog: catalogIndex,
+        rulesVersion: RULES_VERSION,
+      });
+      if (placements.length < resolvedAiCount) {
+        throw new ApiHttpError({
+          statusCode: 422,
+          code: 'INVALID_INPUT',
+          message: `Catalog "${bundle.catalogId}" lacks feasible operational airports to place ${String(resolvedAiCount)} AI rivals`,
+          details: { catalogId: bundle.catalogId, requestedAiCount: resolvedAiCount },
+        });
+      }
+      const rivalIdentities = generateProceduralRivalIdentities({
+        seed: request.seed,
+        placements,
+        playerAirlineName,
+        playerAirlineCode: playerCode,
+      });
+      airlines = [
+        {
+          id: PLAYER_AIRLINE_ID,
+          name: playerAirlineName,
+          code: playerCode,
+          brandColorHex: playerBrandColorHex,
+          isHuman: true,
+          homeAirportId: homeAirport.id,
+          startingCashCents,
+        },
+        ...rivalIdentities.map((rival) => ({
+          id: rival.id,
+          name: rival.name,
+          code: rival.code,
+          brandColorHex: rival.brandColorHex,
+          isHuman: false,
+          homeAirportId: rival.homeAirportId,
+          startingCashCents: rival.startingCashCents,
+        })),
+      ];
+    } else if (request.aiCount === undefined) {
+      // Exact untouched legacy 5-rival (`RIVAL_AI_SEEDS`) uniform `>= 2,800 m` shuffle branch
+      const baseHubCandidates = catalogIndex.sortedAirports.filter(
+        (a) =>
+          a.id !== homeAirport.id &&
+          a.runwayCount > 0 &&
+          a.movementsPerHour > 0 &&
+          a.longestRunwayMeters >= 2_800 &&
+          a.populationCatchment > 0,
+      );
+      const fallbackCandidates = catalogIndex.sortedAirports.filter(
+        (a) => a.id !== homeAirport.id && a.runwayCount > 0 && a.movementsPerHour > 0,
+      );
+      const pool =
+        baseHubCandidates.length >= RIVAL_AI_SEEDS.length ? baseHubCandidates : fallbackCandidates;
+      if (pool.length < RIVAL_AI_SEEDS.length) {
+        throw new ApiHttpError({
+          statusCode: 422,
+          code: 'INVALID_INPUT',
+          message: `Catalog "${bundle.catalogId}" has fewer than ${String(RIVAL_AI_SEEDS.length + 1)} operational airports`,
+          details: { catalogId: bundle.catalogId },
+        });
+      }
+      const rng = createSeededRng(`${request.seed}:rival-homes`);
+      const shuffledHomes = rng.shuffle(pool);
+      airlines = [
+        {
+          id: PLAYER_AIRLINE_ID,
+          name: playerAirlineName,
+          isHuman: true,
+          homeAirportId: homeAirport.id,
+          startingCashCents,
+        },
+        ...RIVAL_AI_SEEDS.map((rival, idx) => ({
+          id: rival.id,
+          name: rival.name,
+          isHuman: false,
+          homeAirportId: (shuffledHomes[idx] ?? homeAirport).id,
+          startingCashCents,
+        })),
+      ];
+    } else {
+      // Explicit `aiCount` (`0..200`) requested under `'legacy'` positioning mode
+      const placements = selectGlobalRivalHubsAndCapital({
+        seed: request.seed,
+        aiCount: resolvedAiCount,
+        playerHomeAirportId: homeAirport.id,
+        baseStartingCashCents: startingCashCents,
+        catalog: catalogIndex,
+        rulesVersion: RULES_VERSION,
+      });
+      if (placements.length < resolvedAiCount) {
+        throw new ApiHttpError({
+          statusCode: 422,
+          code: 'INVALID_INPUT',
+          message: `Catalog "${bundle.catalogId}" lacks feasible operational airports to place ${String(resolvedAiCount)} AI rivals`,
+          details: { catalogId: bundle.catalogId, requestedAiCount: resolvedAiCount },
+        });
+      }
+      const rivalIdentities = generateProceduralRivalIdentities({
+        seed: request.seed,
+        placements,
+        playerAirlineName,
+      });
+      airlines = [
+        {
+          id: PLAYER_AIRLINE_ID,
+          name: playerAirlineName,
+          isHuman: true,
+          homeAirportId: homeAirport.id,
+          startingCashCents,
+        },
+        ...rivalIdentities.map((rival, idx) => ({
+          id: rival.id,
+          name: idx < RIVAL_AI_SEEDS.length ? (RIVAL_AI_SEEDS[idx]?.name ?? rival.name) : rival.name,
+          isHuman: false,
+          homeAirportId: rival.homeAirportId,
+          startingCashCents,
+        })),
+      ];
+    }
 
     const created = await createPersistedWorld({
       repo: this.persistence.worlds,
@@ -1713,6 +1872,7 @@ export class WorldService {
         pruneCompletedBookings: request.pruneCompletedBookings ?? true,
         coalesceEpochManifests: request.coalesceEpochManifests ?? true,
         allowAiBaseExpansion: request.allowAiBaseExpansion ?? true,
+        ...(request.aiCount !== undefined ? { aiCount: resolvedAiCount } : {}),
         clockMode: resolvedClockMode,
         carrierPositioningMode: resolvedCarrierPositioningMode,
         airlines,
@@ -1746,7 +1906,9 @@ export class WorldService {
     });
     await this.realtimeController.pauseAndFlushOtherWorlds(worldId);
 
-    const summary = await this.buildWorldSummaryResponse(worldId, created.state, created.world);
+    const summary = await this.buildWorldSummaryResponse(worldId, created.state, created.world, {
+      freshCreatedWorld: true,
+    });
 
     emitPerfLog({
       logger: this.logger,
@@ -1767,6 +1929,7 @@ export class WorldService {
         worldId,
         catalogId: bundle.catalogId,
         airportCount: bundle.airports.length,
+        aiCount: resolvedAiCount,
         cacheHit: catPerf.cacheHit,
         ...(catPerf.diskCacheHit !== undefined ? { diskCacheHit: catPerf.diskCacheHit } : {}),
       },

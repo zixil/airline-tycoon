@@ -50,17 +50,20 @@ import {
   computeRolling7dServiceTraffic,
   computeTotalEquityCents,
   deserializeWorldStateFromJson,
+  firstRollingLegIndexAtOrAfter,
   formatEventCursor,
   getAirlineOperatingBaseIds,
   isPartnershipActiveAt,
   resolveTailOperationalState,
   type AirlineState,
   type CatalogIndex,
+  type ScheduledLegState,
   type WorldState,
 } from '@airline-tycoon/simulation';
 import type { ShadowVault } from '../persistence/shadowVault.js';
 import type { FencedWorldAdvanceCoordinator, TurnCommittedHookContext } from '../workers/coordinator.js';
 import type { WorkerRealtimeCheckpointPayload } from '../workers/protocol.js';
+import { applyWorkerRealtimeStatePatch } from '../workers/realtimeStatePatch.js';
 import { emitPerfLog, nowMs } from '../telemetry/perf.js';
 
 export const REALTIME_BATCH_INTERVAL_MS = 100;
@@ -116,7 +119,7 @@ interface RealtimeWorldSession {
   unflushedWeeklyReports: Map<string, PersistedWeeklyReportRecord>;
   latestInMemoryWeekReplay: CompletedWeekReplaySnapshot | null;
   prevTailStatesById: Map<AircraftId, RealtimeTailStateView>;
-  prevAirborneIds: Set<OccurrenceId>;
+  activeFlightsById: Map<OccurrenceId, RealtimeFlightOccurrenceView>;
   timer: NodeJS.Timeout | null;
   tickScheduledOrInFlight: boolean;
   readonly subscribers: Set<ActiveSseSubscriber>;
@@ -467,6 +470,85 @@ function resolveOccurrenceAircraftTypeId(
   return fallback ?? asAircraftTypeId('AT_UNKNOWN');
 }
 
+function projectAirborneFlightOccurrence(params: {
+  readonly occ: ScheduledLegState;
+  readonly state: WorldState;
+  readonly catalog: CatalogIndex;
+  readonly playerAirlineId: AirlineId;
+  readonly activePartnerIds: ReadonlySet<AirlineId>;
+  readonly ownFlightNumberByService: ReadonlyMap<string, string>;
+  readonly simMinute: number;
+}): RealtimeFlightOccurrenceView | null {
+  const {
+    occ,
+    state,
+    catalog,
+    playerAirlineId,
+    activePartnerIds,
+    ownFlightNumberByService,
+    simMinute,
+  } = params;
+  const depMin = Number(occ.departureMinute);
+  const arrMin = Number(occ.arrivalMinute);
+  if (!(depMin <= simMinute && simMinute < arrMin)) {
+    return null;
+  }
+  const isOwn = occ.operatingAirlineId === playerAirlineId;
+  if (!isOwn && occ.isFerry === true) {
+    // Strictly hide non-own positioning ferry flights so rival `isFerry` never leaks.
+    return null;
+  }
+  const relationship = isOwn
+    ? 'own'
+    : activePartnerIds.has(occ.operatingAirlineId)
+      ? 'partner'
+      : 'rival';
+  const airlineName = state.airlines[occ.operatingAirlineId]?.name ?? occ.operatingAirlineId;
+  const aircraftTypeId = resolveOccurrenceAircraftTypeId(state, catalog, occ.aircraftId);
+
+  if (isOwn) {
+    const flightNumber = ownFlightNumberByService.get(occ.serviceId);
+    const lfBps =
+      occ.capacity > 0
+        ? Math.min(10_000, Math.round((occ.reservedSeats * 10_000) / occ.capacity))
+        : null;
+    return {
+      occurrenceId: occ.id,
+      airlineId: occ.operatingAirlineId,
+      airlineName,
+      relationship: 'own',
+      serviceId: occ.serviceId,
+      ...(flightNumber !== undefined ? { flightNumber } : {}),
+      originId: occ.originId,
+      destinationId: occ.destinationId,
+      aircraftTypeId,
+      departureMinute: depMin,
+      arrivalMinute: arrMin,
+      capacity: occ.capacity,
+      status: 'airborne',
+      aircraftId: occ.aircraftId,
+      isFerry: Boolean(occ.isFerry),
+      boardedPassengers: occ.reservedSeats,
+      loadFactorBps: lfBps,
+    };
+  }
+
+  return {
+    occurrenceId: occ.id,
+    airlineId: occ.operatingAirlineId,
+    airlineName,
+    relationship,
+    serviceId: occ.serviceId,
+    originId: occ.originId,
+    destinationId: occ.destinationId,
+    aircraftTypeId,
+    departureMinute: depMin,
+    arrivalMinute: arrMin,
+    capacity: occ.capacity,
+    status: 'airborne',
+  };
+}
+
 /**
  * Projects currently airborne flights (`departureMinute <= simMinute < arrivalMinute`) across
  * `own | partner | rival` carriers with strict `ADR 0015 §2.2` / `ADR 0012 §2.4` actor isolation:
@@ -486,66 +568,17 @@ export function buildRealtimeActiveFlights(params: {
 
   const flights: RealtimeFlightOccurrenceView[] = [];
   for (const occ of Object.values(state.occurrences)) {
-    const depMin = Number(occ.departureMinute);
-    const arrMin = Number(occ.arrivalMinute);
-    if (!(depMin <= simMinute && simMinute < arrMin)) {
-      continue;
-    }
-
-    const isOwn = occ.operatingAirlineId === playerAirline.id;
-    if (!isOwn && occ.isFerry === true) {
-      // Strictly hide non-own positioning ferry flights so rival `isFerry` never leaks.
-      continue;
-    }
-
-    const relationship = isOwn
-      ? 'own'
-      : activePartnerIds.has(occ.operatingAirlineId)
-        ? 'partner'
-        : 'rival';
-    const airlineName = state.airlines[occ.operatingAirlineId]?.name ?? occ.operatingAirlineId;
-    const aircraftTypeId = resolveOccurrenceAircraftTypeId(state, catalog, occ.aircraftId);
-
-    if (isOwn) {
-      const flightNumber = ownFlightNumberByService.get(occ.serviceId);
-      const lfBps =
-        occ.capacity > 0
-          ? Math.min(10_000, Math.round((occ.reservedSeats * 10_000) / occ.capacity))
-          : null;
-      flights.push({
-        occurrenceId: occ.id,
-        airlineId: occ.operatingAirlineId,
-        airlineName,
-        relationship: 'own',
-        serviceId: occ.serviceId,
-        ...(flightNumber !== undefined ? { flightNumber } : {}),
-        originId: occ.originId,
-        destinationId: occ.destinationId,
-        aircraftTypeId,
-        departureMinute: depMin,
-        arrivalMinute: arrMin,
-        capacity: occ.capacity,
-        status: 'airborne',
-        aircraftId: occ.aircraftId,
-        isFerry: Boolean(occ.isFerry),
-        boardedPassengers: occ.reservedSeats,
-        loadFactorBps: lfBps,
-      });
-    } else {
-      flights.push({
-        occurrenceId: occ.id,
-        airlineId: occ.operatingAirlineId,
-        airlineName,
-        relationship,
-        serviceId: occ.serviceId,
-        originId: occ.originId,
-        destinationId: occ.destinationId,
-        aircraftTypeId,
-        departureMinute: depMin,
-        arrivalMinute: arrMin,
-        capacity: occ.capacity,
-        status: 'airborne',
-      });
+    const projected = projectAirborneFlightOccurrence({
+      occ,
+      state,
+      catalog,
+      playerAirlineId: playerAirline.id,
+      activePartnerIds,
+      ownFlightNumberByService,
+      simMinute,
+    });
+    if (projected) {
+      flights.push(projected);
     }
   }
 
@@ -587,10 +620,16 @@ function buildRealtimeLandedFlights(params: {
   const settledRecords = postState.rollingSettledLegs ?? [];
   const landedFlights: RealtimeFlightOccurrenceView[] = [];
   const seenOccIds = new Set<OccurrenceId>();
+  const startIdx = firstRollingLegIndexAtOrAfter(settledRecords, prevSimMinute + 1);
 
-  for (const rec of settledRecords) {
+  for (let i = startIdx; i < settledRecords.length; i += 1) {
+    const rec = settledRecords[i];
+    if (!rec) continue;
     const arrMin = Number(rec.arrivalMinute);
-    if (!(arrMin > prevSimMinute && arrMin <= postSimMinute)) {
+    if (arrMin > postSimMinute) {
+      break;
+    }
+    if (arrMin <= prevSimMinute) {
       continue;
     }
     if (seenOccIds.has(rec.occurrenceId)) {
@@ -603,10 +642,12 @@ function buildRealtimeLandedFlights(params: {
     seenOccIds.add(rec.occurrenceId);
 
     const occ = postState.occurrences[rec.occurrenceId] ?? preState.occurrences[rec.occurrenceId];
-    const aircraftTypeId = occ
-      ? resolveOccurrenceAircraftTypeId(postState, catalog, occ.aircraftId)
-      : ([...catalog.aircraftTypes.keys()].sort(compareCodepoint)[0] ??
-          asAircraftTypeId('AT_UNKNOWN'));
+    const aircraftTypeId =
+      rec.aircraftTypeId ??
+      (occ
+        ? resolveOccurrenceAircraftTypeId(postState, catalog, occ.aircraftId)
+        : ([...catalog.aircraftTypes.keys()].sort(compareCodepoint)[0] ??
+            asAircraftTypeId('AT_UNKNOWN')));
     const airlineName = postState.airlines[rec.airlineId]?.name ?? rec.airlineId;
     const relationship = isOwn
       ? 'own'
@@ -634,7 +675,7 @@ function buildRealtimeLandedFlights(params: {
         arrivalMinute: arrMin,
         capacity: rec.offeredSeats,
         status: 'landed',
-        ...(occ ? { aircraftId: occ.aircraftId } : {}),
+        ...(occ ? { aircraftId: occ.aircraftId } : rec.aircraftId ? { aircraftId: rec.aircraftId } : {}),
         isFerry: Boolean(rec.isFerry),
         boardedPassengers: rec.boardedPassengers,
         loadFactorBps: lfBps,
@@ -942,7 +983,7 @@ export class RealtimeClockController {
       unflushedWeeklyReports: new Map<string, PersistedWeeklyReportRecord>(),
       latestInMemoryWeekReplay: null,
       prevTailStatesById: new Map(initialTailStates.map((t) => [t.aircraftId, t])),
-      prevAirborneIds: new Set(initialActiveFlights.map((f) => f.occurrenceId)),
+      activeFlightsById: new Map(initialActiveFlights.map((f) => [f.occurrenceId, f])),
       timer: null,
       tickScheduledOrInFlight: false,
       subscribers: new Set<ActiveSseSubscriber>(),
@@ -1151,13 +1192,14 @@ export class RealtimeClockController {
     }
 
     session.accumSimMinutes -= ticksToRun * 5;
-    await this.executeTickBatchLocked(session, ticksToRun, periodicFlushDue);
+    await this.executeTickBatchLocked(session, ticksToRun, periodicFlushDue, periodicFlushDue);
   }
 
   private async executeTickBatchLocked(
     session: RealtimeWorldSession,
     ticksToRun: number,
     emitCheckpoint: boolean,
+    deferCheckpointOnHeavyWave = false,
   ): Promise<void> {
     const batchStart = nowMs();
     const preState = session.liveState;
@@ -1172,6 +1214,7 @@ export class RealtimeClockController {
       expectedLiveVersion: session.liveVersion,
       tickCount: ticksToRun,
       emitCheckpoint,
+      ...(deferCheckpointOnHeavyWave ? { deferCheckpointOnHeavyWave: true } : {}),
     });
 
     if (advanced.kind !== 'RealtimeTicksAdvanced') {
@@ -1185,11 +1228,7 @@ export class RealtimeClockController {
 
     const workerTickMs = nowMs() - workerStart;
     const deserStart = nowMs();
-    const nextState = deserializeWorldStateFromJson(advanced.liveStateJson);
-    const syncedState: WorldState =
-      nextState.currentVersion === advanced.liveVersion
-        ? nextState
-        : { ...nextState, currentVersion: advanced.liveVersion };
+    const syncedState: WorldState = applyWorkerRealtimeStatePatch(preState, advanced.statePatch);
 
     session.liveState = syncedState;
     session.liveVersion = advanced.liveVersion;
@@ -1255,30 +1294,105 @@ export class RealtimeClockController {
         tailStatesChanged.push(ts);
       }
     }
-    const hadRemovedTail = [...session.prevTailStatesById.keys()].some(
-      (id) => !nextTailMap.has(id),
-    );
+    const removedTailIds: AircraftId[] = [];
+    for (const prevId of session.prevTailStatesById.keys()) {
+      if (!nextTailMap.has(prevId)) {
+        removedTailIds.push(prevId);
+      }
+    }
+    const hadRemovedTail = removedTailIds.length > 0;
     session.prevTailStatesById = nextTailMap;
 
-    const activeFlights = buildRealtimeActiveFlights({
-      state: syncedState,
-      catalog: session.catalog,
-      playerAirline,
-    });
-    const departedFlights = activeFlights.filter(
-      (flt) => !session.prevAirborneIds.has(flt.occurrenceId),
-    );
+    const postSimMinute = Number(syncedState.clock.simMinute);
     const marketIntel = this.marketIntelPolicy(syncedState, playerAirline.id);
-    const { landedOccurrenceIds, landedFlights } = buildRealtimeLandedFlights({
+    const { landedOccurrenceIds: settledLandedIds, landedFlights } = buildRealtimeLandedFlights({
       preState,
       postState: syncedState,
       catalog: session.catalog,
       prevSimMinute,
-      postSimMinute: Number(syncedState.clock.simMinute),
+      postSimMinute,
       playerAirline,
       allowRivalHistoricalTraffic: marketIntel.rivalHistoricalRouteTraffic,
     });
-    session.prevAirborneIds = new Set(activeFlights.map((f) => f.occurrenceId));
+
+    const requiresFullAirborneReconcile =
+      advanced.crossedWeekClose ||
+      advanced.stoppedByBankruptcy ||
+      advanced.statePatch.occurrences !== undefined ||
+      advanced.statePatch.partnerships !== undefined ||
+      advanced.batchEvents.some(
+        (ev) =>
+          ev.type === 'demand_refresh' ||
+          ev.type === 'ai_planning' ||
+          ev.type === 'tail_transition' ||
+          ev.type === 'service_discontinuation',
+      );
+
+    const departedFlights: RealtimeFlightOccurrenceView[] = [];
+    const removedAirborneIds = new Set<OccurrenceId>(settledLandedIds);
+
+    if (requiresFullAirborneReconcile) {
+      const rebuilt = buildRealtimeActiveFlights({
+        state: syncedState,
+        catalog: session.catalog,
+        playerAirline,
+      });
+      const nextAirborneMap = new Map<OccurrenceId, RealtimeFlightOccurrenceView>();
+      for (const flt of rebuilt) {
+        nextAirborneMap.set(flt.occurrenceId, flt);
+        if (!session.activeFlightsById.has(flt.occurrenceId)) {
+          departedFlights.push(flt);
+        }
+      }
+      for (const prevOccId of session.activeFlightsById.keys()) {
+        if (!nextAirborneMap.has(prevOccId)) {
+          removedAirborneIds.add(prevOccId);
+        }
+      }
+      session.activeFlightsById = nextAirborneMap;
+    } else {
+      for (const [occId, flt] of session.activeFlightsById) {
+        if (flt.arrivalMinute <= postSimMinute || removedAirborneIds.has(occId)) {
+          session.activeFlightsById.delete(occId);
+          removedAirborneIds.add(occId);
+        }
+      }
+      const upsertedFleet = advanced.statePatch.fleet?.upserted;
+      if (upsertedFleet) {
+        const activePartnerIds = buildActivePartnerIds(syncedState, playerAirline.id);
+        const ownFlightNumberByService = buildOwnServiceFlightNumberMap(playerAirline);
+        for (const ac of Object.values(upsertedFleet)) {
+          const inFlightId = ac.inFlightOccurrenceId;
+          if (!inFlightId || session.activeFlightsById.has(inFlightId)) {
+            continue;
+          }
+          const occ = syncedState.occurrences[inFlightId];
+          if (!occ) continue;
+          const projected = projectAirborneFlightOccurrence({
+            occ,
+            state: syncedState,
+            catalog: session.catalog,
+            playerAirlineId: playerAirline.id,
+            activePartnerIds,
+            ownFlightNumberByService,
+            simMinute: postSimMinute,
+          });
+          if (projected) {
+            session.activeFlightsById.set(projected.occurrenceId, projected);
+            departedFlights.push(projected);
+          }
+        }
+        if (departedFlights.length > 1) {
+          departedFlights.sort((a, b) =>
+            a.departureMinute !== b.departureMinute
+              ? a.departureMinute - b.departureMinute
+              : compareCodepoint(a.occurrenceId, b.occurrenceId),
+          );
+        }
+      }
+    }
+
+    const landedOccurrenceIds = [...removedAirborneIds];
 
     const scopeSet = new Set<RealtimeInvalidatedScope>();
     if (
@@ -1296,19 +1410,25 @@ export class RealtimeClockController {
       scopeSet.add('world');
       scopeSet.add('finance');
     }
+    // `ADR 0017 §2.3.3 #3`: Routine flight landings update Rolling 7d `'routes'` metrics,
+    // NOT geographic `'routePairs'` topology!
     if (landedFlights.length > 0 || advanced.crossedWeekClose) {
       scopeSet.add('routes');
+    }
+    if (advanced.crossedWeekClose) {
       scopeSet.add('routePairs');
     }
     for (const ev of advanced.batchEvents) {
       if (ev.type === 'demand_refresh') {
         scopeSet.add('world');
         scopeSet.add('routes');
-        scopeSet.add('routePairs');
         scopeSet.add('fleet');
         scopeSet.add('rivals');
       } else if (ev.type === 'ai_planning') {
         scopeSet.add('rivals');
+        scopeSet.add('routes');
+        scopeSet.add('routePairs');
+      } else if (ev.type === 'service_discontinuation' || ev.type === 'revision_activation') {
         scopeSet.add('routes');
         scopeSet.add('routePairs');
       } else if (ev.type === 'tail_transition') {
@@ -1344,14 +1464,13 @@ export class RealtimeClockController {
         kind: 'tick',
         worldId: session.worldId,
         stateVersion: session.liveVersion,
-        simMinute: Number(syncedState.clock.simMinute),
+        simMinute: postSimMinute,
         paused: session.paused,
         speed: session.speed,
         ticksAdvanced: advanced.ticksAdvanced,
         playerHud,
-        tailStates,
         tailStatesChanged,
-        activeFlights,
+        ...(hadRemovedTail ? { removedTailIds } : {}),
         departedFlights,
         landedOccurrenceIds,
         landedFlights,
@@ -1656,7 +1775,7 @@ export class RealtimeClockController {
         playerAirline,
       });
       session.prevTailStatesById = new Map(tailStates.map((t) => [t.aircraftId, t]));
-      session.prevAirborneIds = new Set(activeFlights.map((f) => f.occurrenceId));
+      session.activeFlightsById = new Map(activeFlights.map((f) => [f.occurrenceId, f]));
 
       const hasPartnershipOrPolicyCmd = params.batch.commands.some(
         (c) =>
@@ -1742,11 +1861,11 @@ export class RealtimeClockController {
         speed: session.speed,
         playerHud: buildRealtimePlayerHudMetrics(session.liveState, playerAirline),
         tailStates: buildRealtimeTailStates(session.liveState, playerAirline),
-        activeFlights: buildRealtimeActiveFlights({
-          state: session.liveState,
-          catalog: session.catalog,
-          playerAirline,
-        }),
+        activeFlights: [...session.activeFlightsById.values()].sort((a, b) =>
+          a.departureMinute !== b.departureMinute
+            ? a.departureMinute - b.departureMinute
+            : compareCodepoint(a.occurrenceId, b.occurrenceId),
+        ),
       };
 
       params.callbacks.writeFrame('snapshot', JSON.stringify(snapshotEvent));
@@ -1878,7 +1997,7 @@ export class RealtimeClockController {
         unflushedWeeklyReports: new Map(),
         latestInMemoryWeekReplay: null,
         prevTailStatesById: new Map(tailStates.map((t) => [t.aircraftId, t])),
-        prevAirborneIds: new Set(activeFlights.map((f) => f.occurrenceId)),
+        activeFlightsById: new Map(activeFlights.map((f) => [f.occurrenceId, f])),
         timer: null,
         tickScheduledOrInFlight: false,
         subscribers: new Set(retainedSubscribers.filter((s) => !s.closed)),

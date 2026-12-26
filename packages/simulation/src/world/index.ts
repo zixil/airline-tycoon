@@ -1,9 +1,12 @@
 import {
+  AIRLINE_DESIGNATOR_CODE_REGEX,
   CARRIER_POSITIONING_MODES,
   DEFAULT_AIRLINE_POLICY,
   DEFAULT_PREMIUMNESS_REPUTATION_BPS,
   DEFAULT_SATISFACTION_REPUTATION_BPS,
   DEFAULT_STAFF_PROFICIENCY_BPS,
+  MAX_AI_RIVAL_COUNT,
+  MIN_AI_RIVAL_COUNT,
   WORLD_CLOCK_MODES,
   asSimMinute,
   compareCodepoint,
@@ -107,6 +110,11 @@ export interface WorldSettings {
    */
   readonly allowAiBaseExpansion?: boolean;
   /**
+   * Optional configured AI rival count (`0..200`, `ADR 0017 §2.1`).
+   * Omitted from canonical JSON when `undefined` so historical replay hashes stay bit-identical.
+   */
+  readonly aiCount?: number;
+  /**
    * Optional clock & maintenance regime (`ADR 0015`): `'realtime'` for live single-player worlds
    * (Continuous Line Maintenance without a `>= 420m` weekly base maintenance gap), or `'weekly'`
    * for legacy turn-based saves and golden replay fixtures. Omitted from canonical JSON when
@@ -156,6 +164,10 @@ export interface AirlineDisruptionRecord {
 export interface AirlineState {
   readonly id: AirlineId;
   readonly name: string;
+  /** Optional 2-character `[A-Z0-9]{2}` IATA-style designator (`ADR 0017 §2.1.2`); omitted in `'legacy'`. */
+  readonly code?: string;
+  /** Optional perceptual `#RRGGBB` brand/highlight color (`ADR 0017 §2.1.2`); omitted in `'legacy'`. */
+  readonly brandColorHex?: string;
   readonly isHuman: boolean;
   readonly homeAirportId: AirportId;
   readonly operatingBaseIds: readonly AirportId[];
@@ -442,6 +454,7 @@ export interface RollingSettledLegRecord {
   readonly offeredSeatsByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
   readonly boardedPassengersByCabin?: Partial<Readonly<Record<CabinClass4, number>>>;
   readonly legRevenueCentsByCabin?: Partial<Readonly<Record<CabinClass4, bigint>>>;
+  readonly aircraftId?: AircraftId;
   readonly aircraftTypeId?: AircraftTypeId;
   readonly cabinConfig?: AircraftCabinConfig;
   readonly turnaroundSlackMinutes?: number;
@@ -516,6 +529,8 @@ export function extractWorldStateHeader(state: WorldState): WorldStateHeader {
 export interface InitialAirlineSeed {
   readonly id: AirlineId;
   readonly name: string;
+  readonly code?: string;
+  readonly brandColorHex?: string;
   readonly isHuman: boolean;
   readonly homeAirportId: AirportId;
   readonly operatingBaseIds?: readonly AirportId[];
@@ -536,6 +551,7 @@ export interface CreateInitialWorldStateInput {
   readonly baseEstablishmentCostCents?: bigint;
   readonly extraBaseWeeklyOverheadCents?: bigint;
   readonly allowAiBaseExpansion?: boolean;
+  readonly aiCount?: number;
   readonly clockMode?: WorldClockMode;
   readonly carrierPositioningMode?: CarrierPositioningMode;
   readonly airlines: readonly InitialAirlineSeed[];
@@ -578,6 +594,16 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       `carrierPositioningMode must be "legacy" | "v1", received ${JSON.stringify(rawCarrierMode)}`,
     );
   }
+  if (
+    input.aiCount !== undefined &&
+    (!Number.isInteger(input.aiCount) ||
+      input.aiCount < MIN_AI_RIVAL_COUNT ||
+      input.aiCount > MAX_AI_RIVAL_COUNT)
+  ) {
+    throw new RangeError(
+      `aiCount must be an integer in [${String(MIN_AI_RIVAL_COUNT)}, ${String(MAX_AI_RIVAL_COUNT)}], received ${String(input.aiCount)}`,
+    );
+  }
   const isV1Positioning = rawCarrierMode === 'v1';
 
   const rng = createSeededRng(input.seed);
@@ -606,9 +632,31 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
       amountCents: startingCash,
       settlementId,
     });
+    let normalizedCode: string | undefined;
+    if (isV1Positioning && seedAirline.code !== undefined) {
+      const cleanCode = seedAirline.code.trim().toUpperCase();
+      if (!AIRLINE_DESIGNATOR_CODE_REGEX.test(cleanCode)) {
+        throw new RangeError(
+          `Initial airline "${seedAirline.id}" code "${seedAirline.code}" must match /^[A-Z0-9]{2}$/`,
+        );
+      }
+      normalizedCode = cleanCode;
+    }
+    let normalizedBrandHex: string | undefined;
+    if (isV1Positioning && seedAirline.brandColorHex !== undefined) {
+      const cleanHex = seedAirline.brandColorHex.trim().toUpperCase();
+      if (!/^#[0-9A-F]{6}$/.test(cleanHex)) {
+        throw new RangeError(
+          `Initial airline "${seedAirline.id}" brandColorHex "${seedAirline.brandColorHex}" must match /^#[0-9A-Fa-f]{6}$/`,
+        );
+      }
+      normalizedBrandHex = cleanHex;
+    }
     airlines[seedAirline.id] = {
       id: seedAirline.id,
       name: seedAirline.name,
+      ...(normalizedCode !== undefined ? { code: normalizedCode } : {}),
+      ...(normalizedBrandHex !== undefined ? { brandColorHex: normalizedBrandHex } : {}),
       isHuman: seedAirline.isHuman,
       homeAirportId: seedAirline.homeAirportId,
       operatingBaseIds,
@@ -660,6 +708,7 @@ export function createInitialWorldState(input: CreateInitialWorldStateInput): In
         ? { extraBaseWeeklyOverheadCents: input.extraBaseWeeklyOverheadCents }
         : {}),
       ...(input.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+      ...(input.aiCount !== undefined ? { aiCount: input.aiCount } : {}),
       ...(input.clockMode === 'realtime' ? { clockMode: 'realtime' as const } : {}),
       ...(isV1Positioning ? { carrierPositioningMode: 'v1' as const } : {}),
     },
@@ -684,3 +733,4 @@ export * from './canonical.js';
 export * from './serde.js';
 export * from './invariants.js';
 export * from './publicProjection.js';
+export * from './rivalGenerator.js';

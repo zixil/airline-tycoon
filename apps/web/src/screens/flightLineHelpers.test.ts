@@ -37,6 +37,7 @@ import {
   computeFlightLineDailyWaves,
   computeFlightLineTimings,
   computeGreedyAssignAllFitDays,
+  deriveAirlineFlightPrefix,
   deriveApexSafeThroughCandidates,
   evaluateTailForFlightLine,
   expandSymmetricStopChain,
@@ -1779,5 +1780,228 @@ describe('P1-1.6 Flight Line helpers, Ghost Overlay, and ADR 0013 Plan Compiler'
     const rtCmds = realtimeDel.trailingBatch?.commands ?? [];
     expect(rtCmds.some((c) => c.command.kind === 'DeleteFlightLine')).toBe(true);
     expect(rtCmds.filter((c) => c.command.kind === 'CancelService')).toHaveLength(10);
+  });
+
+  it('SCALE-1: parses and allocates 2-char alphanumeric and 3-letter flight prefixes (U2100, 9W101, 6E204, UAL100) without splitting digit designators', async () => {
+    const { QueryClient } = await import('@tanstack/react-query');
+    const { invalidateRealtimeWorldScopes, queryKeys } = await import('../api/queries.js');
+    const { useRealtimeStore } = await import('../state/useRealtimeStore.js');
+
+    expect(deriveAirlineFlightPrefix('U2 Easy Sky')).toBe('U2');
+    expect(deriveAirlineFlightPrefix('9W Jet Wings')).toBe('9W');
+    expect(deriveAirlineFlightPrefix('6E Indigo Horizon')).toBe('6E');
+    expect(deriveAirlineFlightPrefix('Pacific Star Airways')).toBe('PA');
+    expect(deriveAirlineFlightPrefix('Pacific Star Airways', 'B6')).toBe('B6');
+
+    const mkExistingLine = (
+      id: string,
+      prefix: string,
+      legNums: readonly string[],
+    ): FlightLineView => ({
+      id: asFlightLineId(id),
+      airlineId: AIRLINE_ID,
+      flightNumberPrefix: prefix,
+      legFlightNumbers: [...legNums],
+      baseId: PEK.id,
+      stopAirportIds: [PEK.id, SHA.id],
+      aircraftTypeId: NB_TYPE.id,
+      timeReference: 'base_local',
+      departureMinute: 480,
+      legDwellMinutes: [45, 45],
+      activeWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      legServiceIds: [asServiceId(`SVC_${id}_1`), asServiceId(`SVC_${id}_2`)],
+      throughDraftFares: [],
+    });
+
+    const existing = [mkExistingLine('FL_01', 'U2100', ['U2101', 'U2102'])];
+
+    // 1. Parsing explicit alphanumeric flightNumberPrefix ("U2100", "9W101", "6E204", "UAL100")
+    const parsedU2 = allocateFlightLineIdentifiers({
+      existingFlightLines: existing,
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'Easy Sky',
+      airlineCode: 'U2',
+      existingFlightNumberPrefix: 'U2100',
+    });
+    expect(parsedU2.flightNumberPrefix).toBe('U2100');
+    expect(parsedU2.legFlightNumbers).toEqual(['U2101', 'U2102']);
+
+    const parsed9W = allocateFlightLineIdentifiers({
+      existingFlightLines: existing,
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: '9W Jet Wings',
+      airlineCode: '9W',
+      existingFlightNumberPrefix: '9W101',
+    });
+    expect(parsed9W.flightNumberPrefix).toBe('9W101');
+    expect(parsed9W.legFlightNumbers).toEqual(['9W102', '9W103']);
+
+    const parsed6E = allocateFlightLineIdentifiers({
+      existingFlightLines: existing,
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: '6E Indigo',
+      airlineCode: '6E',
+      existingFlightNumberPrefix: '6E204',
+    });
+    expect(parsed6E.flightNumberPrefix).toBe('6E204');
+    expect(parsed6E.legFlightNumbers).toEqual(['6E205', '6E206']);
+
+    const parsedUAL = allocateFlightLineIdentifiers({
+      existingFlightLines: existing,
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: 'United',
+      existingFlightNumberPrefix: 'UAL100',
+    });
+    expect(parsedUAL.flightNumberPrefix).toBe('UAL100');
+    expect(parsedUAL.legFlightNumbers).toEqual(['UAL101', 'UAL102']);
+
+    // 2. Auto-allocating next line FL_02 with 2-char alphanumeric carrier code ("9W" -> "9W200" -> "9W201", "9W202")
+    const next9W = allocateFlightLineIdentifiers({
+      existingFlightLines: existing,
+      existingServices: [],
+      stopAirportIds: [PEK.id, SHA.id],
+      airportById: AIRPORT_BY_ID,
+      airlineName: '9W Jet Wings',
+      airlineCode: '9W',
+    });
+    expect(next9W.flightLineId).toBe('FL_02');
+    expect(next9W.flightNumberPrefix).toBe('9W200');
+    expect(next9W.legFlightNumbers).toEqual(['9W201', '9W202']);
+
+    // Verify delta SSE `useRealtimeStore.applyTickEvent` reconstruction (omitting full activeFlights/tailStates)
+    const store = useRealtimeStore.getState();
+    store.clearWorld();
+    const hud = {
+      cashCents: '5000000000',
+      equityCents: '10000000000',
+      rolling7dProfitCents: '12000000',
+      fleetCount: 1,
+      activeServiceCount: 2,
+      operatingBaseIds: [PEK.id],
+      pendingTransitionCount: 0,
+      pausedForBankruptcy: false,
+    };
+    const tail1 = {
+      aircraftId: asAircraftId('AC_0001'),
+      typeId: NB_TYPE.id,
+      operationalState: 'idle_at_base' as const,
+      currentAirportId: PEK.id,
+      maintenanceBaseId: PEK.id,
+      groundOccupancyUntilMinute: 0,
+      inFlightOccurrenceId: null,
+      pendingTransition: null,
+    };
+    const flt1 = {
+      occurrenceId: 'occ_1' as never,
+      airlineId: AIRLINE_ID,
+      airlineName: 'Player Air',
+      relationship: 'own' as const,
+      serviceId: asServiceId('SVC_1'),
+      flightNumber: 'U2100',
+      originId: PEK.id,
+      destinationId: SHA.id,
+      aircraftTypeId: NB_TYPE.id,
+      departureMinute: 100,
+      arrivalMinute: 220,
+      capacity: 180,
+      status: 'airborne' as const,
+      aircraftId: asAircraftId('AC_0001'),
+      isFerry: false,
+      boardedPassengers: 150,
+      loadFactorBps: 8333,
+    };
+    store.applySnapshotEvent({
+      kind: 'snapshot',
+      worldId: WORLD_ID,
+      stateVersion: 1,
+      simMinute: 105,
+      paused: false,
+      speed: 4,
+      playerHud: hud,
+      tailStates: [tail1],
+      activeFlights: [flt1],
+    });
+
+    const refFlightsBefore = useRealtimeStore.getState().activeFlights;
+    const refTailsBefore = useRealtimeStore.getState().tailStates;
+
+    // Empty delta tick preserves exact array references (0 allocations)
+    useRealtimeStore.getState().applyTickEvent({
+      kind: 'tick',
+      worldId: WORLD_ID,
+      stateVersion: 2,
+      simMinute: 110,
+      paused: false,
+      speed: 4,
+      ticksAdvanced: 1,
+      playerHud: hud,
+      tailStatesChanged: [],
+      departedFlights: [],
+      landedOccurrenceIds: [],
+      landedFlights: [],
+      invalidatedScopes: [],
+      alerts: [],
+    });
+    expect(useRealtimeStore.getState().activeFlights).toBe(refFlightsBefore);
+    expect(useRealtimeStore.getState().tailStates).toBe(refTailsBefore);
+
+    // Delta tick with 1 departure + 1 landing updates activeFlights & tailStates incrementally
+    const flt2 = {
+      ...flt1,
+      occurrenceId: 'occ_2' as never,
+      originId: SHA.id,
+      destinationId: PEK.id,
+      departureMinute: 265,
+      arrivalMinute: 385,
+    };
+    const tail1Airborne = {
+      ...tail1,
+      operationalState: 'in_flight' as const,
+      currentAirportId: SHA.id,
+      inFlightOccurrenceId: 'occ_2' as never,
+    };
+    useRealtimeStore.getState().applyTickEvent({
+      kind: 'tick',
+      worldId: WORLD_ID,
+      stateVersion: 3,
+      simMinute: 270,
+      paused: false,
+      speed: 4,
+      ticksAdvanced: 1,
+      playerHud: hud,
+      tailStatesChanged: [tail1Airborne],
+      departedFlights: [flt2],
+      landedOccurrenceIds: ['occ_1' as never],
+      landedFlights: [],
+      invalidatedScopes: ['routes'],
+      alerts: [],
+    });
+    expect(useRealtimeStore.getState().activeFlights.map((f) => f.occurrenceId)).toEqual(['occ_2']);
+    expect(useRealtimeStore.getState().tailStates[0]?.operationalState).toBe('in_flight');
+
+    // Verify `invalidateRealtimeWorldScopes` de-storming: `'routes'` invalidates routes & routePairDetail, NOT routePairs!
+    const qc = new QueryClient();
+    qc.setQueryData(queryKeys.routePairs(WORLD_ID, 3, 0), { pairs: [] });
+    qc.setQueryData(queryKeys.routePairDetail(WORLD_ID, 3, 0, PEK.id, SHA.id), { detail: true });
+    qc.setQueryData(queryKeys.routes(WORLD_ID, 3, 'all'), { items: [] });
+
+    invalidateRealtimeWorldScopes(qc, WORLD_ID, ['routes']);
+    expect(qc.getQueryState(queryKeys.routePairs(WORLD_ID, 3, 0))?.isInvalidated).toBe(false);
+    expect(
+      qc.getQueryState(queryKeys.routePairDetail(WORLD_ID, 3, 0, PEK.id, SHA.id))?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(queryKeys.routes(WORLD_ID, 3, 'all'))?.isInvalidated).toBe(true);
+
+    invalidateRealtimeWorldScopes(qc, WORLD_ID, ['routePairs']);
+    expect(qc.getQueryState(queryKeys.routePairs(WORLD_ID, 3, 0))?.isInvalidated).toBe(true);
+    store.clearWorld();
   });
 });

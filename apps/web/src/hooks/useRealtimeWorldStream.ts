@@ -13,8 +13,13 @@ import { getWorldStreamUrl } from '../api/client.js';
 import { invalidateRealtimeWorldScopes, queryKeys } from '../api/queries.js';
 import { useRealtimeStore } from '../state/useRealtimeStore.js';
 
-/** Minimum interval (`ms`) between scoped TanStack Query invalidation flushes while unpaused at high speeds. */
+/** Minimum interval (`ms`) between own/topology TanStack Query invalidation flushes while unpaused. */
 const UNPAUSED_SCOPE_INVALIDATION_THROTTLE_MS = 1_000;
+/**
+ * `ADR 0017 §2.3.3 #3`: Background market-wide rival/route invalidation coalescing interval (`>= 2,500 ms`)
+ * so `200`-AI `32×` worlds never storm `/routes` or `/worlds/:id` (`rivals`) while unpaused.
+ */
+export const UNPAUSED_RIVAL_SCOPE_INVALIDATION_THROTTLE_MS = 2_500;
 
 export interface UseRealtimeWorldStreamOptions {
   readonly world: WorldSummaryResponse | null;
@@ -78,25 +83,72 @@ export function useRealtimeWorldStream({
       speed: meta?.speed ?? 1,
     });
 
-    const pendingScopes = new Set<RealtimeInvalidatedScope>();
-    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastFlushPerfMs = 0;
+    const pendingFastScopes = new Set<RealtimeInvalidatedScope>();
+    const pendingBackgroundScopes = new Set<RealtimeInvalidatedScope>();
+    let fastThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+    let backgroundThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastFastFlushPerfMs = 0;
+    let lastBackgroundFlushPerfMs = 0;
     let hasReceivedFirstSnapshot = false;
     let disposed = false;
 
-    const flushPendingScopes = () => {
-      if (throttleTimer !== null) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
+    const readNow = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+    const flushFastScopes = () => {
+      if (fastThrottleTimer !== null) {
+        clearTimeout(fastThrottleTimer);
+        fastThrottleTimer = null;
       }
-      if (disposed || pendingScopes.size === 0) {
-        pendingScopes.clear();
+      if (disposed || pendingFastScopes.size === 0) {
+        pendingFastScopes.clear();
         return;
       }
-      const scopes = [...pendingScopes];
-      pendingScopes.clear();
-      lastFlushPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const scopes = [...pendingFastScopes];
+      pendingFastScopes.clear();
+      lastFastFlushPerfMs = readNow();
       invalidateRealtimeWorldScopes(qc, worldId, scopes);
+    };
+
+    const flushBackgroundScopes = () => {
+      if (backgroundThrottleTimer !== null) {
+        clearTimeout(backgroundThrottleTimer);
+        backgroundThrottleTimer = null;
+      }
+      if (disposed || pendingBackgroundScopes.size === 0) {
+        pendingBackgroundScopes.clear();
+        return;
+      }
+      const scopes = [...pendingBackgroundScopes];
+      pendingBackgroundScopes.clear();
+      lastBackgroundFlushPerfMs = readNow();
+      invalidateRealtimeWorldScopes(qc, worldId, scopes);
+    };
+
+    const flushPendingScopes = () => {
+      if (fastThrottleTimer !== null) {
+        clearTimeout(fastThrottleTimer);
+        fastThrottleTimer = null;
+      }
+      if (backgroundThrottleTimer !== null) {
+        clearTimeout(backgroundThrottleTimer);
+        backgroundThrottleTimer = null;
+      }
+      if (disposed) {
+        pendingFastScopes.clear();
+        pendingBackgroundScopes.clear();
+        return;
+      }
+      const combined = new Set<RealtimeInvalidatedScope>([
+        ...pendingFastScopes,
+        ...pendingBackgroundScopes,
+      ]);
+      pendingFastScopes.clear();
+      pendingBackgroundScopes.clear();
+      if (combined.size === 0) return;
+      const now = readNow();
+      lastFastFlushPerfMs = now;
+      lastBackgroundFlushPerfMs = now;
+      invalidateRealtimeWorldScopes(qc, worldId, [...combined]);
     };
 
     const scheduleScopeInvalidations = (
@@ -104,27 +156,53 @@ export function useRealtimeWorldStream({
       immediate: boolean,
     ) => {
       for (const s of scopes) {
-        pendingScopes.add(s);
+        if (s === 'routes' || s === 'rivals') {
+          pendingBackgroundScopes.add(s);
+        } else {
+          pendingFastScopes.add(s);
+        }
       }
-      if (pendingScopes.size === 0) return;
+      if (pendingFastScopes.size === 0 && pendingBackgroundScopes.size === 0) return;
 
       if (immediate) {
         flushPendingScopes();
         return;
       }
 
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const elapsed = now - lastFlushPerfMs;
-      if (elapsed >= UNPAUSED_SCOPE_INVALIDATION_THROTTLE_MS && throttleTimer === null) {
-        flushPendingScopes();
-        return;
+      const now = readNow();
+      if (pendingFastScopes.size > 0) {
+        const elapsedFast = now - lastFastFlushPerfMs;
+        if (elapsedFast >= UNPAUSED_SCOPE_INVALIDATION_THROTTLE_MS && fastThrottleTimer === null) {
+          flushFastScopes();
+        } else if (fastThrottleTimer === null) {
+          const waitMs = Math.max(
+            50,
+            UNPAUSED_SCOPE_INVALIDATION_THROTTLE_MS - Math.max(0, elapsedFast),
+          );
+          fastThrottleTimer = setTimeout(() => {
+            fastThrottleTimer = null;
+            flushFastScopes();
+          }, waitMs);
+        }
       }
-      if (throttleTimer === null) {
-        const waitMs = Math.max(50, UNPAUSED_SCOPE_INVALIDATION_THROTTLE_MS - Math.max(0, elapsed));
-        throttleTimer = setTimeout(() => {
-          throttleTimer = null;
-          flushPendingScopes();
-        }, waitMs);
+
+      if (pendingBackgroundScopes.size > 0) {
+        const elapsedBg = now - lastBackgroundFlushPerfMs;
+        if (
+          elapsedBg >= UNPAUSED_RIVAL_SCOPE_INVALIDATION_THROTTLE_MS &&
+          backgroundThrottleTimer === null
+        ) {
+          flushBackgroundScopes();
+        } else if (backgroundThrottleTimer === null) {
+          const waitMs = Math.max(
+            100,
+            UNPAUSED_RIVAL_SCOPE_INVALIDATION_THROTTLE_MS - Math.max(0, elapsedBg),
+          );
+          backgroundThrottleTimer = setTimeout(() => {
+            backgroundThrottleTimer = null;
+            flushBackgroundScopes();
+          }, waitMs);
+        }
       }
     };
 
@@ -257,11 +335,16 @@ export function useRealtimeWorldStream({
 
     return () => {
       disposed = true;
-      if (throttleTimer !== null) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
+      if (fastThrottleTimer !== null) {
+        clearTimeout(fastThrottleTimer);
+        fastThrottleTimer = null;
       }
-      pendingScopes.clear();
+      if (backgroundThrottleTimer !== null) {
+        clearTimeout(backgroundThrottleTimer);
+        backgroundThrottleTimer = null;
+      }
+      pendingFastScopes.clear();
+      pendingBackgroundScopes.clear();
       es.removeEventListener('open', onOpen);
       es.removeEventListener('error', onError);
       es.removeEventListener('snapshot', onSnapshot as EventListener);

@@ -168,6 +168,10 @@ function getOrBuildPublicProjectionBase(
     basePublicAirlines[airlineId] = {
       id: airline.id,
       name: airline.name,
+      ...(isV1 && airline.code !== undefined ? { code: airline.code } : {}),
+      ...(isV1 && airline.brandColorHex !== undefined
+        ? { brandColorHex: airline.brandColorHex }
+        : {}),
       isHuman: airline.isHuman,
       homeAirportId: airline.homeAirportId,
       operatingBaseIds: [...getAirlineOperatingBaseIds(airline)],
@@ -728,6 +732,7 @@ export function projectWorldStateForActor(params: {
           };
           Reflect.deleteProperty(redacted, 'ancillaryRevenueCents');
           Reflect.deleteProperty(redacted, 'legRevenueCentsByCabin');
+          Reflect.deleteProperty(redacted, 'aircraftId');
           return redacted;
         })
       : undefined;

@@ -1,7 +1,9 @@
 import {
   buildGeographicPairKey,
   compareCodepoint,
+  computeGoldenAngleBrandRgb,
   normalizeGeographicPair,
+  parseBrandHexToRgb,
   type AirlineId,
   type AirportId,
   type RoutePairIndexItem,
@@ -48,38 +50,58 @@ const OWN_UNASSIGNED_RGB: readonly [number, number, number] = [122, 130, 142]; /
 const PARTNER_RGB: readonly [number, number, number] = [96, 182, 160]; // Jade #60B6A0
 const ORDINARY_RIVAL_RGB: readonly [number, number, number] = [168, 174, 184];
 
-export const RIVAL_HIGHLIGHT_PALETTE_RGB: readonly (readonly [number, number, number])[] = [
-  [224, 108, 117], // Coral
-  [107, 168, 229], // Sky
-  [181, 137, 214], // Orchid
-  [229, 154, 84], // Tangerine
-  [133, 148, 228], // Periwinkle
-  [217, 122, 158], // Rose
-];
+export const RIVAL_HIGHLIGHT_PALETTE_RGB: readonly (readonly [number, number, number])[] =
+  Array.from({ length: 240 }, (_, idx) => computeGoldenAngleBrandRgb(idx + 1));
+
+function isReadonlyStringMap(
+  val: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+): val is ReadonlyMap<string, string> {
+  return val instanceof Map;
+}
 
 export function resolveRivalHighlightRgb(
   airlineId: string,
   rivalOrder?: readonly string[],
+  brandColorHexById?: ReadonlyMap<string, string> | Readonly<Record<string, string>> | string | null,
 ): readonly [number, number, number] {
+  if (typeof brandColorHexById === 'string') {
+    const parsed = parseBrandHexToRgb(brandColorHexById);
+    if (parsed) return parsed;
+  } else if (brandColorHexById) {
+    const hex: string | undefined = isReadonlyStringMap(brandColorHexById)
+      ? brandColorHexById.get(airlineId)
+      : brandColorHexById[airlineId];
+    const parsed = parseBrandHexToRgb(hex);
+    if (parsed) return parsed;
+  }
+
   if (rivalOrder && rivalOrder.length > 0) {
     const idx = rivalOrder.indexOf(airlineId);
     if (idx >= 0) {
-      return RIVAL_HIGHLIGHT_PALETTE_RGB[idx % RIVAL_HIGHLIGHT_PALETTE_RGB.length] ?? [107, 168, 229];
+      return computeGoldenAngleBrandRgb(idx + 1);
+    }
+  }
+  const numMatch = /(\d+)$/.exec(airlineId);
+  if (numMatch?.[1]) {
+    const n = Number.parseInt(numMatch[1], 10);
+    if (Number.isSafeInteger(n) && n >= 1) {
+      return computeGoldenAngleBrandRgb(n);
     }
   }
   let hash = 0;
   for (let i = 0; i < airlineId.length; i += 1) {
     hash = (hash * 31 + airlineId.charCodeAt(i)) >>> 0;
   }
-  return RIVAL_HIGHLIGHT_PALETTE_RGB[hash % RIVAL_HIGHLIGHT_PALETTE_RGB.length] ?? [107, 168, 229];
+  return computeGoldenAngleBrandRgb((hash % 1_024) + 1);
 }
 
 export function resolveRivalHighlightHex(
   airlineId: string,
   rivalOrder?: readonly string[],
+  brandColorHexById?: ReadonlyMap<string, string> | Readonly<Record<string, string>> | string | null,
 ): string {
-  const [r, g, b] = resolveRivalHighlightRgb(airlineId, rivalOrder);
-  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+  const [r, g, b] = resolveRivalHighlightRgb(airlineId, rivalOrder, brandColorHexById);
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`.toUpperCase();
 }
 
 export function clampRivalOpacity(value: number): number {
@@ -119,6 +141,7 @@ export interface PartitionMapRoutePairsInput {
   readonly hoveredPairKey?: string | null;
   readonly draftPreviewPairs?: readonly (readonly [AirportId, AirportId])[];
   readonly rivalOrder?: readonly AirlineId[];
+  readonly rivalBrandColorsById?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -143,6 +166,7 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
     hoveredPairKey = null,
     draftPreviewPairs = [],
     rivalOrder,
+    rivalBrandColorsById,
   } = input;
 
   const [accR, accG, accB] = parseMapHexToRgb(accentColorHex);
@@ -312,7 +336,11 @@ export function partitionMapRoutePairs(input: PartitionMapRoutePairsInput): Part
       baseStyle = 'solid';
       basePickable = true;
     } else if (preferences.showRival && matchingHighlightedRivals.length > 0) {
-      const [rr, rg, rb] = resolveRivalHighlightRgb(matchingHighlightedRivals[0] ?? '', rivalOrder);
+      const [rr, rg, rb] = resolveRivalHighlightRgb(
+        matchingHighlightedRivals[0] ?? '',
+        rivalOrder,
+        rivalBrandColorsById,
+      );
       baseRel = 'rival_highlighted';
       baseColor = [rr, rg, rb, 230]; // 90%
       baseWidth = 1.8;

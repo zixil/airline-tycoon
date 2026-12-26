@@ -4,6 +4,7 @@ import {
   normalizeCabinFaresBigInt,
   normalizeCabinFaresNumber,
   resolveCarrierPositioningMode,
+  type AircraftCabinConfig,
   type CabinClass4,
   type PendingTailTransition,
   type RotationTemplate,
@@ -375,6 +376,10 @@ function canonicalizeAirline(airline: AirlineState, isV1: boolean): Record<strin
   return {
     id: airline.id,
     name: airline.name,
+    ...(isV1 && airline.code !== undefined ? { code: airline.code } : {}),
+    ...(isV1 && airline.brandColorHex !== undefined
+      ? { brandColorHex: airline.brandColorHex.toUpperCase() }
+      : {}),
     isHuman: airline.isHuman,
     homeAirportId: airline.homeAirportId,
     ...(isDefaultSingleBase ? {} : { operatingBaseIds: [...bases].sort(compareCodepoint) }),
@@ -415,6 +420,7 @@ function canonicalizeWorldSettings(settings: WorldSettings): Record<string, unkn
       ? { extraBaseWeeklyOverheadCents: settings.extraBaseWeeklyOverheadCents }
       : {}),
     ...(settings.allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+    ...(settings.aiCount !== undefined ? { aiCount: settings.aiCount } : {}),
     ...(settings.clockMode === 'realtime' ? { clockMode: 'realtime' } : {}),
     ...(settings.carrierPositioningMode === 'v1' ? { carrierPositioningMode: 'v1' } : {}),
   };
@@ -497,11 +503,122 @@ function compareRollingSettledLegs(a: RollingSettledLegRecord, b: RollingSettled
 }
 
 /**
+ * Encodes `rollingSettledLegs` for `'realtime'` `'v1'` checkpoints as a string-table- and
+ * cabinConfig-table-indexed columnar tuple payload (`ADR 0017 §2.3.2`), shrinking `50,000`
+ * settled legs by ~5–7x while remaining 100% lossless and deterministic.
+ */
+function encodeCompactRollingSettledLegs(
+  legs: readonly RollingSettledLegRecord[],
+): Record<string, unknown> {
+  const sorted = [...legs].sort(compareRollingSettledLegs);
+  const strings: string[] = [];
+  const stringIdxByVal = new Map<string, number>();
+  const internString = (val: string): number => {
+    const existing = stringIdxByVal.get(val);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const idx = strings.length;
+    strings.push(val);
+    stringIdxByVal.set(val, idx);
+    return idx;
+  };
+
+  const cabinConfigs: AircraftCabinConfig[] = [];
+  const cabinIdxByJson = new Map<string, number>();
+  const internCabinConfig = (cfg: AircraftCabinConfig | undefined): number => {
+    if (cfg === undefined) return -1;
+    const key = canonicalJsonStringify(cfg);
+    const existing = cabinIdxByJson.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const idx = cabinConfigs.length;
+    cabinConfigs.push(cfg);
+    cabinIdxByJson.set(key, idx);
+    return idx;
+  };
+
+  const encodeCabinNumbersTuple = (
+    rec: Partial<Readonly<Record<CabinClass4, number>>> | undefined,
+  ): readonly [number, number, number, number] | 0 => {
+    if (!rec) return 0;
+    const e = rec.economy !== undefined && rec.economy > 0 ? rec.economy : 0;
+    const pe = rec.premiumEconomy !== undefined && rec.premiumEconomy > 0 ? rec.premiumEconomy : 0;
+    const b = rec.business !== undefined && rec.business > 0 ? rec.business : 0;
+    const f = rec.first !== undefined && rec.first > 0 ? rec.first : 0;
+    return e > 0 || pe > 0 || b > 0 || f > 0 ? [e, pe, b, f] : 0;
+  };
+
+  const encodeCabinBigIntsTuple = (
+    rec: Partial<Readonly<Record<CabinClass4, bigint>>> | undefined,
+  ): readonly [bigint, bigint, bigint, bigint] | 0 => {
+    if (!rec) return 0;
+    const e = rec.economy !== undefined && rec.economy > 0n ? rec.economy : 0n;
+    const pe =
+      rec.premiumEconomy !== undefined && rec.premiumEconomy > 0n ? rec.premiumEconomy : 0n;
+    const b = rec.business !== undefined && rec.business > 0n ? rec.business : 0n;
+    const f = rec.first !== undefined && rec.first > 0n ? rec.first : 0n;
+    return e > 0n || pe > 0n || b > 0n || f > 0n ? [e, pe, b, f] : 0;
+  };
+
+  const rows: unknown[] = new Array<unknown>(sorted.length);
+  for (let i = 0; i < sorted.length; i += 1) {
+    const rec = sorted[i];
+    if (!rec) continue;
+    const svcIdx = internString(rec.serviceId);
+    const airIdx = internString(rec.airlineId);
+    const origIdx = internString(rec.originId);
+    const destIdx = internString(rec.destinationId);
+    const acTypeIdx = rec.aircraftTypeId !== undefined ? internString(rec.aircraftTypeId) : -1;
+    const acIdIdx = rec.aircraftId !== undefined ? internString(rec.aircraftId) : -1;
+    const cabinCfgIdx = internCabinConfig(rec.cabinConfig);
+    const anc =
+      rec.ancillaryRevenueCents !== undefined && rec.ancillaryRevenueCents > 0n
+        ? rec.ancillaryRevenueCents
+        : 0n;
+    const slack = rec.turnaroundSlackMinutes !== undefined ? rec.turnaroundSlackMinutes : -1;
+    const ferryFlag = rec.isFerry === true ? 1 : 0;
+
+    rows[i] = [
+      rec.occurrenceId,
+      svcIdx,
+      airIdx,
+      origIdx,
+      destIdx,
+      rec.departureMinute,
+      rec.arrivalMinute,
+      rec.offeredSeats,
+      rec.boardedPassengers,
+      rec.legRevenueCents,
+      anc,
+      rec.legOperatingCostCents,
+      ferryFlag,
+      acTypeIdx,
+      cabinCfgIdx,
+      slack,
+      encodeCabinNumbersTuple(rec.offeredSeatsByCabin),
+      encodeCabinNumbersTuple(rec.boardedPassengersByCabin),
+      encodeCabinBigIntsTuple(rec.legRevenueCentsByCabin),
+      acIdIdx,
+    ];
+  }
+
+  return {
+    v: 1,
+    strings,
+    ...(cabinConfigs.length > 0 ? { cabinConfigs } : {}),
+    rows,
+  };
+}
+
+/**
  * Strips non-authoritative operational metadata and normalizes all maps and entity arrays
  * into canonical deterministic ordering for hashing and checkpoint serialization.
  */
 export function canonicalizeWorldState(state: WorldState): Record<string, unknown> {
   const isV1 = resolveCarrierPositioningMode(state.settings) === 'v1';
+  const useCompactRolling = state.settings.clockMode === 'realtime' && isV1;
   const rollingLegs =
     state.rollingSettledLegs !== undefined && state.rollingSettledLegs.length > 0
       ? state.rollingSettledLegs
@@ -539,11 +656,13 @@ export function canonicalizeWorldState(state: WorldState): Record<string, unknow
       ? { weekAccumulator: canonicalizeWeekAccumulator(state.weekAccumulator, isV1) }
       : {}),
     ...(rollingLegs !== undefined
-      ? {
-          rollingSettledLegs: [...rollingLegs]
-            .sort(compareRollingSettledLegs)
-            .map((leg) => canonicalizeRollingSettledLeg(leg, isV1)),
-        }
+      ? useCompactRolling
+        ? { compactRollingSettledLegs: encodeCompactRollingSettledLegs(rollingLegs) }
+        : {
+            rollingSettledLegs: [...rollingLegs]
+              .sort(compareRollingSettledLegs)
+              .map((leg) => canonicalizeRollingSettledLeg(leg, isV1)),
+          }
       : {}),
     ...(state.pausedForBankruptcy !== undefined
       ? { pausedForBankruptcy: state.pausedForBankruptcy }

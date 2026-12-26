@@ -28,6 +28,7 @@ import {
 } from '@airline-tycoon/shared';
 import { computeReferenceFareCents } from '../demand/cost.js';
 import type { CatalogIndex } from '../network/catalog.js';
+import { getRolling7dCommercialLegsByAirline } from './rollingMetrics.js';
 import {
   getEffectiveAirlinePolicy,
   getEffectivePremiumnessReputationBps,
@@ -1134,20 +1135,7 @@ export function stepAllAirlinesBrandAndProficiency(params: {
   }
 
   const asOfNum = Math.max(0, Math.trunc(Number(asOfMinute)));
-  const windowStartNum = asOfNum - MINUTES_PER_WEEK;
-
-  const legsByAirline = new Map<string, RollingSettledLegRecord[]>();
-  for (const rec of state.rollingSettledLegs ?? []) {
-    if (rec.isFerry === true) continue;
-    const arr = Number(rec.arrivalMinute);
-    if (arr < windowStartNum || arr >= asOfNum) continue;
-    let list = legsByAirline.get(rec.airlineId);
-    if (!list) {
-      list = [];
-      legsByAirline.set(rec.airlineId, list);
-    }
-    list.push(rec);
-  }
+  const legsByAirline = getRolling7dCommercialLegsByAirline(state, asOfNum);
 
   const nextAirlines: Record<string, AirlineState> = { ...state.airlines };
   for (const airlineId of Object.keys(state.airlines).sort(compareCodepoint)) {

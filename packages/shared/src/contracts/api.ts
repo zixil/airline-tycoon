@@ -61,13 +61,20 @@ export const AircraftLifecycleSchema = z.enum(['active', 'retiring', 'sold']);
 // POST /api/v1/worlds, GET /api/v1/worlds, GET /api/v1/worlds/:id
 // ---------------------------------------------------------------------------
 
+export const AirlineDesignatorCodeSchema = z.string().regex(/^[A-Z0-9]{2}$/);
+export const AirlineBrandColorHexSchema = z.string().regex(/^#[0-9A-Fa-f]{6}$/);
+export const MIN_AI_RIVAL_COUNT = 0;
+export const MAX_AI_RIVAL_COUNT = 200;
+export const DEFAULT_API_AI_RIVAL_COUNT = 5;
+
 export const CreateWorldRequestSchema = z.object({
   seed: z.string().trim().min(1).max(128),
   name: z.string().trim().min(1).max(120),
   airlineName: z.string().trim().min(1).max(120).optional(),
   homeAirportId: AirportIdSchema,
   difficulty: DifficultySchema.default('normal'),
-  maxPartnersPerAirline: z.number().int().min(0).max(5).default(3),
+  aiCount: z.number().int().min(MIN_AI_RIVAL_COUNT).max(MAX_AI_RIVAL_COUNT).optional(),
+  maxPartnersPerAirline: z.number().int().min(0).max(10).default(3),
   startingCashCents: DecimalBigIntStringSchema.optional(),
   catalogId: CatalogIdSchema.optional(),
   pruneCompletedBookings: z.boolean().optional(),
@@ -105,6 +112,8 @@ export type FleetCommonalitySummary = z.infer<typeof FleetCommonalitySummarySche
 export const PlayerAirlineSummarySchema = z.object({
   id: AirlineIdSchema,
   name: z.string().min(1),
+  code: AirlineDesignatorCodeSchema.optional(),
+  brandColorHex: AirlineBrandColorHexSchema.optional(),
   homeAirportId: AirportIdSchema,
   operatingBaseIds: z.array(AirportIdSchema),
   status: AirlineStatusSchema,
@@ -130,6 +139,8 @@ export type PlayerAirlineSummary = z.infer<typeof PlayerAirlineSummarySchema>;
 export const PublicRivalSummarySchema = z.object({
   id: AirlineIdSchema,
   name: z.string().min(1),
+  code: AirlineDesignatorCodeSchema.optional(),
+  brandColorHex: AirlineBrandColorHexSchema.optional(),
   homeAirportId: AirportIdSchema,
   operatingBaseIds: z.array(AirportIdSchema),
   status: AirlineStatusSchema,
@@ -271,6 +282,7 @@ export const WorldSummaryResponseSchema = z.object({
     pruneCompletedBookings: z.boolean().optional(),
     coalesceEpochManifests: z.boolean().optional(),
     allowAiBaseExpansion: z.boolean().optional(),
+    aiCount: z.number().int().min(MIN_AI_RIVAL_COUNT).max(MAX_AI_RIVAL_COUNT).optional(),
     clockMode: WorldClockModeSchema.optional(),
     carrierPositioningMode: CarrierPositioningModeSchema.optional(),
   }),
@@ -1475,9 +1487,12 @@ export const RealtimeStreamTickEventSchema = z.object({
   speed: RealtimeSpeedMultiplierSchema,
   ticksAdvanced: z.number().int().min(1),
   playerHud: RealtimePlayerHudMetricsSchema,
-  tailStates: z.array(RealtimeTailStateViewSchema),
+  /** Omitted on delta-encoded 10 Hz `tick` frames (`ADR 0017 §2.3.3`); full baseline sent on `snapshot`/`mutation`. */
+  tailStates: z.array(RealtimeTailStateViewSchema).optional(),
   tailStatesChanged: z.array(RealtimeTailStateViewSchema),
-  activeFlights: z.array(RealtimeFlightOccurrenceViewSchema),
+  removedTailIds: z.array(AircraftIdSchema).optional(),
+  /** Omitted on delta-encoded 10 Hz `tick` frames (`ADR 0017 §2.3.3`); full baseline sent on `snapshot`/`mutation`. */
+  activeFlights: z.array(RealtimeFlightOccurrenceViewSchema).optional(),
   departedFlights: z.array(RealtimeFlightOccurrenceViewSchema),
   landedOccurrenceIds: z.array(OccurrenceIdSchema),
   landedFlights: z.array(RealtimeFlightOccurrenceViewSchema),

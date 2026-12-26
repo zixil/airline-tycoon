@@ -220,6 +220,16 @@ export function WorldMapScreen({
     () => (world ? world.rivals.map((r) => r.id) : []),
     [world],
   );
+  const rivalBrandColorsById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!world) return map;
+    for (const r of world.rivals) {
+      if (r.brandColorHex) {
+        map.set(r.id, r.brandColorHex);
+      }
+    }
+    return map;
+  }, [world]);
 
   const mapAirports: readonly MapAirportView[] = useMemo(() => {
     return rawAirports.map((ap) => ({
@@ -375,8 +385,17 @@ export function WorldMapScreen({
       layerPrefs: mapLayerPrefs,
       accentColorHex: activeAccentHex,
       rivalOrder,
+      rivalBrandColorsById,
     });
-  }, [activeAccentHex, airportById, mapLayerPrefs, replayAvailable, replayData, rivalOrder]);
+  }, [
+    activeAccentHex,
+    airportById,
+    mapLayerPrefs,
+    replayAvailable,
+    replayData,
+    rivalBrandColorsById,
+    rivalOrder,
+  ]);
 
   const activeMapSimMinute = replayAvailable
     ? replayWeekStartMinute + replayOffsetMinute
@@ -431,8 +450,9 @@ export function WorldMapScreen({
       layerPrefs: mapLayerPrefs,
       accentColorHex: activeAccentHex,
       rivalOrder,
+      rivalBrandColorsById,
     });
-  }, [activeAccentHex, airportById, mapLayerPrefs, realtimeWorldId, rivalOrder]);
+  }, [activeAccentHex, airportById, mapLayerPrefs, realtimeWorldId, rivalBrandColorsById, rivalOrder]);
 
   // Sync converted `MapFlightView[]` whenever SSE `activeFlights` or layer/airport inputs change,
   // and push stationary updates immediately when paused so newly staged/loaded aircraft stay crisp.
@@ -571,6 +591,7 @@ export function WorldMapScreen({
       hoveredPairKey: hoveredRoutePairKey,
       draftPreviewPairs,
       rivalOrder,
+      rivalBrandColorsById,
     });
   }, [
     activeAccentHex,
@@ -578,6 +599,7 @@ export function WorldMapScreen({
     draftPreviewPairs,
     hoveredRoutePairKey,
     mapLayerPrefs,
+    rivalBrandColorsById,
     rivalOrder,
     routePairModalTarget?.pairKey,
     routePairsQuery.data?.pairs,

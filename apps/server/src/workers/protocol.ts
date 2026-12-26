@@ -15,6 +15,7 @@ import type {
 } from '@airline-tycoon/shared';
 import type { EventPriorityCode, SimulationProfileStage } from '@airline-tycoon/simulation';
 import type { RivalAiPerfEntry } from '../telemetry/perf.js';
+import type { WorkerRealtimeStatePatch } from './realtimeStatePatch.js';
 
 export interface WorkerHydratePerf {
   readonly catalogIndexBuildMs: number;
@@ -199,6 +200,13 @@ export type HostToWorkerMessage =
       readonly expectedLiveVersion: number;
       readonly tickCount: number;
       readonly emitCheckpoint: boolean;
+      /**
+       * `ADR 0017 §2.3.3 #2`: When true (periodic 5,000 ms wall-clock flush), defer checkpoint
+       * serialization to the next lightweight +100 ms operational batch if this batch executed
+       * a heavy `demand_refresh` wave or `ai_planning` event (unless `crossedWeekClose` or
+       * `stoppedByBankruptcy` mandates an immediate safety flush).
+       */
+      readonly deferCheckpointOnHeavyWave?: boolean;
     }
   | {
       readonly kind: 'ApplyRealtimeCommands';
@@ -332,7 +340,9 @@ export type WorkerToHostMessage =
       readonly eventsProcessed: number;
       readonly stoppedByBankruptcy: boolean;
       readonly crossedWeekClose: boolean;
-      readonly liveStateJson: Record<string, unknown>;
+      readonly statePatch: WorkerRealtimeStatePatch;
+      readonly liveStateJson?: Record<string, unknown>;
+      readonly checkpointDeferred?: boolean;
       readonly batchEvents: readonly ComputedEventDelta[];
       readonly batchLedgerEntries: readonly (SerializedLedgerEntry & { readonly version: number })[];
       readonly batchWeeklyReports: readonly ComputedWeeklyReportDelta[];

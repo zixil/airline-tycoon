@@ -888,10 +888,10 @@ describe('RT-3 Authoritative Real-Time Server Clock, Actor-Isolated SSE & Coales
             (e): e is Extract<RealtimeStreamEvent, { kind: 'tick' }> => e.kind === 'tick',
           );
           const sawOwnAirborne = tickEvents.some((t) =>
-            t.activeFlights.some((f) => f.relationship === 'own'),
+            (t.activeFlights ?? t.departedFlights).some((f) => f.relationship === 'own'),
           );
           const sawRivalAirborne = tickEvents.some((t) =>
-            t.activeFlights.some((f) => f.relationship === 'rival'),
+            (t.activeFlights ?? t.departedFlights).some((f) => f.relationship === 'rival'),
           );
           const sawRivalLandedWithTraffic = tickEvents.some((t) =>
             t.landedFlights.some(
@@ -921,32 +921,38 @@ describe('RT-3 Authoritative Real-Time Server Clock, Actor-Isolated SSE & Coales
           payload: { paused: true },
         });
 
-        // Verify strict actor isolation across EVERY received SSE frame!
+        // Verify strict actor isolation across EVERY received SSE frame (both full snapshot/mutation & delta tick frames)!
         for (const ev of receivedEvents) {
-          if ('tailStates' in ev) {
-            for (const ts of ev.tailStates) {
+          const tailsToCheck = [
+            ...('tailStates' in ev && ev.tailStates ? ev.tailStates : []),
+            ...('tailStatesChanged' in ev ? ev.tailStatesChanged : []),
+          ];
+          if (tailsToCheck.length > 0) {
+            for (const ts of tailsToCheck) {
               // Player only bought 1 tail; rival tails & rival pendingTransitions are never exposed
               expect(ts.aircraftId).not.toEqual('');
             }
-            expect(ev.tailStates.length).toBeLessThanOrEqual(1);
+            expect(tailsToCheck.length).toBeLessThanOrEqual(1);
           }
-          if ('activeFlights' in ev) {
-            for (const flt of ev.activeFlights) {
-              const raw = flt as unknown as Record<string, unknown>;
-              expect('reservedSeats' in raw).toBe(false);
-              expect('legRevenueCents' in raw).toBe(false);
-              expect('legOperatingCostCents' in raw).toBe(false);
-              if (flt.relationship === 'own') {
-                expect(flt.aircraftId).toBeTruthy();
-                expect(typeof flt.isFerry).toBe('boolean');
-                expect(typeof flt.boardedPassengers).toBe('number');
-              } else {
-                expect(flt.aircraftId).toBeUndefined();
-                expect(flt.isFerry).toBeUndefined();
-                // Forward/in-flight non-own loads must ALWAYS be redacted (DOT T-100 rule)
-                expect(flt.boardedPassengers).toBeUndefined();
-                expect(flt.loadFactorBps).toBeUndefined();
-              }
+          const flightsToCheck = [
+            ...('activeFlights' in ev && ev.activeFlights ? ev.activeFlights : []),
+            ...('departedFlights' in ev ? ev.departedFlights : []),
+          ];
+          for (const flt of flightsToCheck) {
+            const raw = flt as unknown as Record<string, unknown>;
+            expect('reservedSeats' in raw).toBe(false);
+            expect('legRevenueCents' in raw).toBe(false);
+            expect('legOperatingCostCents' in raw).toBe(false);
+            if (flt.relationship === 'own') {
+              expect(flt.aircraftId).toBeTruthy();
+              expect(typeof flt.isFerry).toBe('boolean');
+              expect(typeof flt.boardedPassengers).toBe('number');
+            } else {
+              expect(flt.aircraftId).toBeUndefined();
+              expect(flt.isFerry).toBeUndefined();
+              // Forward/in-flight non-own loads must ALWAYS be redacted (DOT T-100 rule)
+              expect(flt.boardedPassengers).toBeUndefined();
+              expect(flt.loadFactorBps).toBeUndefined();
             }
           }
         }

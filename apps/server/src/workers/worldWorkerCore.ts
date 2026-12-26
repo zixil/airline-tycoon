@@ -24,7 +24,6 @@ import {
   registerPrebuiltStaticCatalogOdDemandTable,
   resolveTailOperationalState,
   serializeCanonicalWorldState,
-  serializeWorldStateToJson,
   sha256Bytes,
   type CatalogIndex,
   type CommandBatchStepOutcome,
@@ -32,6 +31,7 @@ import {
   type WeekServiceTrafficReport,
   type WorldState,
 } from '@airline-tycoon/simulation';
+import { computeWorkerRealtimeStatePatch } from './realtimeStatePatch.js';
 import type {
   CommittedWorldProjection,
   ComputedBatchOutcomeDelta,
@@ -901,16 +901,18 @@ export class WorldComputeWorkerEngine {
         const slot = resolved.slot;
 
         try {
+          const preBatchVersion = slot.liveVersion;
+          const preBatchState: WorldState = {
+            ...slot.state,
+            currentVersion: preBatchVersion,
+          };
           const stageProfiler = new WorkerStageProfiler();
           this.activeAiProfiler = stageProfiler;
           const tAdvance = nowMs();
           let step;
           try {
             step = advanceRealtimeTicks({
-              state: {
-                ...slot.state,
-                currentVersion: slot.liveVersion,
-              },
+              state: preBatchState,
               catalog: slot.catalog,
               tickCount: msg.tickCount,
               ...(this.computePool ? { parallelExecutor: this.computePool } : {}),
@@ -974,25 +976,43 @@ export class WorldComputeWorkerEngine {
             slot.dirty.crossedWeekClose = true;
           }
 
+          const ranHeavyWaveOrAi = step.executedEvents.some(
+            (ev) => ev.kind === 'demand_refresh' || ev.kind === 'ai_planning',
+          );
+          const mandatorySafetyCheckpoint = crossedWeekClose || step.stoppedByBankruptcy;
+          const checkpointDeferred =
+            msg.emitCheckpoint &&
+            Boolean(msg.deferCheckpointOnHeavyWave) &&
+            ranHeavyWaveOrAi &&
+            !mandatorySafetyCheckpoint &&
+            slot.liveVersion > slot.durableVersion;
+
           const shouldEmitCheckpoint =
-            (msg.emitCheckpoint || crossedWeekClose || step.stoppedByBankruptcy) &&
+            (msg.emitCheckpoint || mandatorySafetyCheckpoint) &&
+            !checkpointDeferred &&
             slot.liveVersion > slot.durableVersion;
 
           let checkpoint: WorkerRealtimeCheckpointPayload | undefined;
           let checkpointSerializeMs = 0;
           let stateHashMs = 0;
-          let liveStateJson: Record<string, unknown>;
+          let liveStateJson: Record<string, unknown> | undefined;
+
+          const tPatch = nowMs();
+          const statePatch = computeWorkerRealtimeStatePatch(
+            preBatchState,
+            nextState,
+            preBatchVersion,
+          );
+          const patchBuildMs = nowMs() - tPatch;
 
           if (shouldEmitCheckpoint) {
             const sealed = this.sealRealtimeCheckpoint(slot);
             checkpoint = sealed.checkpoint;
-            checkpointSerializeMs = sealed.serializeMs;
+            checkpointSerializeMs = sealed.serializeMs + patchBuildMs;
             stateHashMs = sealed.stateHashMs;
             liveStateJson = sealed.checkpoint.stateJson;
           } else {
-            const tSer = nowMs();
-            liveStateJson = serializeWorldStateToJson(nextState);
-            checkpointSerializeMs = nowMs() - tSer;
+            checkpointSerializeMs = patchBuildMs;
           }
 
           let activeRouteCount = 0;
@@ -1015,7 +1035,9 @@ export class WorldComputeWorkerEngine {
             eventsProcessed: step.eventsProcessed,
             stoppedByBankruptcy: step.stoppedByBankruptcy,
             crossedWeekClose,
-            liveStateJson,
+            statePatch,
+            ...(liveStateJson ? { liveStateJson } : {}),
+            ...(checkpointDeferred ? { checkpointDeferred: true } : {}),
             batchEvents,
             batchLedgerEntries,
             batchWeeklyReports,

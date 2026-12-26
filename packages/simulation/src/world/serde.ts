@@ -1,4 +1,5 @@
 import {
+  AIRLINE_DESIGNATOR_CODE_REGEX,
   AircraftCabinConfigSchema,
   AirlinePolicyStateSchema,
   CABIN_CLASS4_ORDER,
@@ -7,6 +8,8 @@ import {
   DEFAULT_SATISFACTION_REPUTATION_BPS,
   DEFAULT_STAFF_PROFICIENCY_BPS,
   FlightLineTemplateSchema,
+  MAX_AI_RIVAL_COUNT,
+  MIN_AI_RIVAL_COUNT,
   PendingTailTransitionSchema,
   RngStateSnapshotSchema,
   ScheduleRevisionSchema,
@@ -448,6 +451,15 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     settingsObj.allowAiBaseExpansion === undefined
       ? undefined
       : asBool(settingsObj.allowAiBaseExpansion, 'WorldState.settings.allowAiBaseExpansion');
+  const aiCount =
+    settingsObj.aiCount === undefined
+      ? undefined
+      : asSafeInt(settingsObj.aiCount, 'WorldState.settings.aiCount', MIN_AI_RIVAL_COUNT);
+  if (aiCount !== undefined && aiCount > MAX_AI_RIVAL_COUNT) {
+    throw new RangeError(
+      `WorldState.settings.aiCount cannot exceed ${String(MAX_AI_RIVAL_COUNT)}, received ${String(aiCount)}`,
+    );
+  }
   const rawClockMode = settingsObj.clockMode;
   let clockMode: WorldClockMode | undefined;
   if (rawClockMode !== undefined) {
@@ -487,6 +499,7 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
     ...(baseEstablishmentCostCents !== undefined ? { baseEstablishmentCostCents } : {}),
     ...(extraBaseWeeklyOverheadCents !== undefined ? { extraBaseWeeklyOverheadCents } : {}),
     ...(allowAiBaseExpansion === true ? { allowAiBaseExpansion: true } : {}),
+    ...(aiCount !== undefined ? { aiCount } : {}),
     ...(clockMode === 'realtime' ? { clockMode: 'realtime' as const } : {}),
     ...(isV1Positioning ? { carrierPositioningMode: 'v1' as const } : {}),
   };
@@ -626,7 +639,29 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
           recentDisruptions = parsedDisruptions;
         }
       }
+      let parsedCode: string | undefined;
+      if (obj.code !== undefined) {
+        const rawCode = asNonEmptyStr(obj.code, `airlines.${key}.code`).trim().toUpperCase();
+        if (!AIRLINE_DESIGNATOR_CODE_REGEX.test(rawCode)) {
+          throw new RangeError(`airlines.${key}.code "${rawCode}" must match /^[A-Z0-9]{2}$/`);
+        }
+        parsedCode = rawCode;
+      }
+      let parsedBrandHex: string | undefined;
+      if (obj.brandColorHex !== undefined) {
+        const rawHex = asNonEmptyStr(obj.brandColorHex, `airlines.${key}.brandColorHex`)
+          .trim()
+          .toUpperCase();
+        if (!/^#[0-9A-F]{6}$/.test(rawHex)) {
+          throw new RangeError(
+            `airlines.${key}.brandColorHex "${rawHex}" must match /^#[0-9A-Fa-f]{6}$/`,
+          );
+        }
+        parsedBrandHex = rawHex;
+      }
       v1AirlineFields = {
+        ...(parsedCode !== undefined ? { code: parsedCode } : {}),
+        ...(parsedBrandHex !== undefined ? { brandColorHex: parsedBrandHex } : {}),
         policy,
         ...(lastPolicyChangeMinute !== undefined ? { lastPolicyChangeMinute } : {}),
         staffProficiencyBps,
@@ -1062,7 +1097,165 @@ export function deserializeWorldStateFromJson(raw: unknown): WorldState {
   }
 
   let rollingSettledLegs: RollingSettledLegRecord[] | undefined;
-  if (root.rollingSettledLegs !== undefined) {
+  if (root.compactRollingSettledLegs !== undefined) {
+    const compactObj = asObj(
+      root.compactRollingSettledLegs,
+      'WorldState.compactRollingSettledLegs',
+    );
+    const fmtVersion = asSafeInt(compactObj.v, 'WorldState.compactRollingSettledLegs.v', 1);
+    if (fmtVersion !== 1) {
+      throw new RangeError(
+        `Unsupported compactRollingSettledLegs format version ${String(fmtVersion)}`,
+      );
+    }
+    if (!Array.isArray(compactObj.strings) || !Array.isArray(compactObj.rows)) {
+      throw new TypeError('WorldState.compactRollingSettledLegs strings and rows must be arrays');
+    }
+    const stringTable = compactObj.strings.map((s, idx) =>
+      asNonEmptyStr(s, `WorldState.compactRollingSettledLegs.strings[${String(idx)}]`),
+    );
+    const cabinConfigsTable =
+      compactObj.cabinConfigs === undefined
+        ? []
+        : Array.isArray(compactObj.cabinConfigs)
+          ? compactObj.cabinConfigs.map((cfg) => AircraftCabinConfigSchema.parse(cfg))
+          : (() => {
+              throw new TypeError(
+                'WorldState.compactRollingSettledLegs.cabinConfigs must be an array',
+              );
+            })();
+    const lookupStr = (idxVal: unknown, label: string): string => {
+      const idx = asSafeInt(idxVal, label, 0);
+      const val = stringTable[idx];
+      if (val === undefined) {
+        throw new RangeError(`${label} index ${String(idx)} out of bounds`);
+      }
+      return val;
+    };
+    const decodeCabinNumbersTuple = (
+      rawTuple: unknown,
+      label: string,
+    ): Partial<Record<CabinClass4, number>> | undefined => {
+      if (rawTuple === 0) return undefined;
+      if (!Array.isArray(rawTuple) || rawTuple.length !== 4) {
+        throw new TypeError(`${label} must be 0 or a 4-element number tuple`);
+      }
+      const out: Partial<Record<CabinClass4, number>> = {};
+      let hasAny = false;
+      for (let c = 0; c < 4; c += 1) {
+        const cls = CABIN_CLASS4_ORDER[c];
+        const v = asSafeInt(rawTuple[c], `${label}[${String(c)}]`, 0);
+        if (cls && v > 0) {
+          out[cls] = v;
+          hasAny = true;
+        }
+      }
+      return hasAny ? out : undefined;
+    };
+    const decodeCabinBigIntsTuple = (
+      rawTuple: unknown,
+      label: string,
+    ): Partial<Record<CabinClass4, bigint>> | undefined => {
+      if (rawTuple === 0) return undefined;
+      if (!Array.isArray(rawTuple) || rawTuple.length !== 4) {
+        throw new TypeError(`${label} must be 0 or a 4-element bigint string tuple`);
+      }
+      const out: Partial<Record<CabinClass4, bigint>> = {};
+      let hasAny = false;
+      for (let c = 0; c < 4; c += 1) {
+        const cls = CABIN_CLASS4_ORDER[c];
+        const v = asDecimalBigInt(rawTuple[c], `${label}[${String(c)}]`);
+        if (v < 0n) {
+          throw new RangeError(`${label}[${String(c)}] must be nonnegative`);
+        }
+        if (cls && v > 0n) {
+          out[cls] = v;
+          hasAny = true;
+        }
+      }
+      return hasAny ? out : undefined;
+    };
+
+    rollingSettledLegs = compactObj.rows.map((rowRaw, idx) => {
+      const rowLabel = `WorldState.compactRollingSettledLegs.rows[${String(idx)}]`;
+      if (!Array.isArray(rowRaw) || (rowRaw.length !== 19 && rowRaw.length !== 20)) {
+        throw new TypeError(`${rowLabel} must be a 19- or 20-element tuple`);
+      }
+      const occurrenceId = asOccurrenceId(asNonEmptyStr(rowRaw[0], `${rowLabel}[0]`));
+      const serviceId = asServiceId(lookupStr(rowRaw[1], `${rowLabel}[1]`));
+      const airlineId = asAirlineId(lookupStr(rowRaw[2], `${rowLabel}[2]`));
+      const originId = asAirportId(lookupStr(rowRaw[3], `${rowLabel}[3]`));
+      const destinationId = asAirportId(lookupStr(rowRaw[4], `${rowLabel}[4]`));
+      const departureMinute = asSimMin(rowRaw[5], `${rowLabel}[5]`);
+      const arrivalMinute = asSimMin(rowRaw[6], `${rowLabel}[6]`);
+      const offeredSeats = asSafeInt(rowRaw[7], `${rowLabel}[7]`, 0);
+      const boardedPassengers = asSafeInt(rowRaw[8], `${rowLabel}[8]`, 0);
+      const legRevenueCents = asDecimalBigInt(rowRaw[9], `${rowLabel}[9]`);
+      const ancCents = asDecimalBigInt(rowRaw[10], `${rowLabel}[10]`);
+      if (ancCents < 0n) {
+        throw new RangeError(`${rowLabel}[10] ancillaryRevenueCents must be nonnegative`);
+      }
+      const legOperatingCostCents = asDecimalBigInt(rowRaw[11], `${rowLabel}[11]`);
+      const ferryFlag = asSafeInt(rowRaw[12], `${rowLabel}[12]`, 0);
+      if (ferryFlag !== 0 && ferryFlag !== 1) {
+        throw new RangeError(`${rowLabel}[12] ferryFlag must be 0 or 1`);
+      }
+      const acTypeIdx = asSafeInt(rowRaw[13], `${rowLabel}[13]`, -1);
+      const cabinCfgIdx = asSafeInt(rowRaw[14], `${rowLabel}[14]`, -1);
+      const slackMinutes = asSafeInt(rowRaw[15], `${rowLabel}[15]`, -1);
+      const offeredSeatsByCabin = decodeCabinNumbersTuple(rowRaw[16], `${rowLabel}[16]`);
+      const boardedPassengersByCabin = decodeCabinNumbersTuple(rowRaw[17], `${rowLabel}[17]`);
+      const legRevenueCentsByCabin = decodeCabinBigIntsTuple(rowRaw[18], `${rowLabel}[18]`);
+      const acIdIdx = rowRaw.length >= 20 ? asSafeInt(rowRaw[19], `${rowLabel}[19]`, -1) : -1;
+
+      const aircraftTypeId =
+        isV1Positioning && acTypeIdx >= 0
+          ? asAircraftTypeId(lookupStr(acTypeIdx, `${rowLabel}[13]`))
+          : undefined;
+      const aircraftId =
+        isV1Positioning && acIdIdx >= 0
+          ? asAircraftId(lookupStr(acIdIdx, `${rowLabel}[19]`))
+          : undefined;
+      const cabinConfig =
+        isV1Positioning && cabinCfgIdx >= 0
+          ? (() => {
+              const cfg = cabinConfigsTable[cabinCfgIdx];
+              if (!cfg) {
+                throw new RangeError(
+                  `${rowLabel}[14] cabinConfig index ${String(cabinCfgIdx)} out of bounds`,
+                );
+              }
+              return cfg;
+            })()
+          : undefined;
+
+      return {
+        occurrenceId,
+        serviceId,
+        airlineId,
+        originId,
+        destinationId,
+        departureMinute,
+        arrivalMinute,
+        offeredSeats,
+        boardedPassengers,
+        legRevenueCents,
+        ...(ancCents > 0n ? { ancillaryRevenueCents: ancCents } : {}),
+        legOperatingCostCents,
+        ...(offeredSeatsByCabin !== undefined ? { offeredSeatsByCabin } : {}),
+        ...(boardedPassengersByCabin !== undefined ? { boardedPassengersByCabin } : {}),
+        ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
+        ...(aircraftId !== undefined ? { aircraftId } : {}),
+        ...(aircraftTypeId !== undefined ? { aircraftTypeId } : {}),
+        ...(cabinConfig !== undefined ? { cabinConfig } : {}),
+        ...(isV1Positioning && slackMinutes >= 0 ? { turnaroundSlackMinutes: slackMinutes } : {}),
+        ...(ferryFlag === 1 ? { isFerry: true } : {}),
+      };
+    });
+    if (rollingSettledLegs.length === 0) {
+      rollingSettledLegs = undefined;
+    }
+  } else if (root.rollingSettledLegs !== undefined) {
     if (!Array.isArray(root.rollingSettledLegs)) {
       throw new TypeError('WorldState.rollingSettledLegs must be an array');
     }

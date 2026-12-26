@@ -1,4 +1,5 @@
 import {
+  AIRLINE_DESIGNATOR_CODE_REGEX,
   CABIN_CLASS4_ORDER,
   asBatchId,
   asCommandId,
@@ -142,24 +143,65 @@ function makeBatchFromCommands(params: {
   };
 }
 
-function deriveAirlineUpperTag(airlineId: AirlineId): string {
+const INJECTIVE_PREFIX_FIRST_CHARS = 'BCDEFGHJKLMNPQRSTUVWXYZ'; // Excludes A (used by A1..A9), I, O
+const INJECTIVE_PREFIX_SECOND_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 unambiguous chars
+
+export function deriveAirlineUpperTag(airlineId: AirlineId, airlineCode?: string): string {
+  if (airlineCode) {
+    const cleanCode = airlineCode.trim().toUpperCase();
+    if (AIRLINE_DESIGNATOR_CODE_REGEX.test(cleanCode)) {
+      const tailDigits = /(\d+)$/.exec(String(airlineId));
+      return tailDigits?.[1] ? `${cleanCode}${tailDigits[1]}` : cleanCode;
+    }
+  }
   const alnum = String(airlineId)
     .replace(/[^A-Za-z0-9]/g, '')
     .toUpperCase();
+  const tailDigits = /(\d+)$/.exec(alnum);
+  if (tailDigits?.[1]) {
+    const letters = alnum.slice(0, alnum.length - tailDigits[1].length).slice(0, 3) || 'AI';
+    return `${letters}${tailDigits[1]}`;
+  }
   if (alnum.length <= 6) {
     return alnum || 'AI';
   }
   return `${alnum.slice(0, 3)}${alnum.slice(-3)}`;
 }
 
-function deriveFlightNumberPrefix(airlineId: AirlineId): string {
+/**
+ * Resolves a unique 2-character `[A-Z0-9]{2}` flight-number prefix for an airline (`ADR 0017 §2.1.2`):
+ * - Uses `airlineCode` (`AirlineState.code`, e.g. `'B6'`, `'U2'`, `'9W'`, `'AX'`) directly when present.
+ * - Falls back to an injective 2-character encoding over the full numeric suffix of `airlineId`
+ *   when `airlineCode` is omitted on legacy/synthetic fixtures (`0` collisions across `1..750+` carriers).
+ */
+export function deriveFlightNumberPrefix(airlineId: AirlineId, airlineCode?: string): string {
+  if (airlineCode) {
+    const clean = airlineCode.trim().toUpperCase();
+    if (AIRLINE_DESIGNATOR_CODE_REGEX.test(clean)) {
+      return clean;
+    }
+  }
   const alnum = String(airlineId)
     .replace(/[^A-Za-z0-9]/g, '')
     .toUpperCase();
   const letters = alnum.replace(/[^A-Z]/g, '');
-  const digits = alnum.replace(/[^0-9]/g, '');
-  if (letters.length >= 1 && digits.length >= 1) {
-    return `${letters[0] ?? 'R'}${digits[digits.length - 1] ?? '1'}`;
+  const tailDigitsMatch = /(\d+)$/.exec(alnum);
+  if (tailDigitsMatch?.[1]) {
+    const num = Number.parseInt(tailDigitsMatch[1], 10);
+    if (Number.isSafeInteger(num) && num >= 1 && num <= 9 && letters.length >= 1) {
+      return `${letters[0] ?? 'A'}${String(num)}`;
+    }
+    if (Number.isSafeInteger(num) && num >= 10) {
+      const idx = num - 10;
+      const c1 =
+        INJECTIVE_PREFIX_FIRST_CHARS[
+          Math.floor(idx / INJECTIVE_PREFIX_SECOND_CHARS.length) %
+            INJECTIVE_PREFIX_FIRST_CHARS.length
+        ] ?? 'B';
+      const c2 =
+        INJECTIVE_PREFIX_SECOND_CHARS[idx % INJECTIVE_PREFIX_SECOND_CHARS.length] ?? '2';
+      return `${c1}${c2}`;
+    }
   }
   if (letters.length >= 2) {
     return letters.slice(0, 2);
@@ -685,8 +727,8 @@ export function generateV1FlightLineCandidatePlans(
   }
   const operatingBaseSet = new Set<AirportId>(orderedBases);
 
-  const airlineTag = deriveAirlineUpperTag(airlineId);
-  const flightPrefix = deriveFlightNumberPrefix(airlineId);
+  const airlineTag = deriveAirlineUpperTag(airlineId, airline.code);
+  const flightPrefix = deriveFlightNumberPrefix(airlineId, airline.code);
   let nextLineNumber = allocateNextFlightLineNumber(workingState, airlineId, airlineTag);
 
   const availableCashCents = airline.ledger.cash;

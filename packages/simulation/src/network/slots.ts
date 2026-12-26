@@ -315,6 +315,174 @@ function getOrBuildBaselineSlotIndex(
   return built;
 }
 
+/**
+ * Incrementally carries a `WeakMap`-cached `CachedBaselineSlotIndex` forward from `baselineState`
+ * to `nextState` across `touchedAircraftIds` (`O(|touchedAircraftIds|)` instead of `O(|fleet|)`),
+ * keeping consecutive `applyCommandBatch` / `applyRealtimeCommandBatch` slot validations `O(1)`
+ * across 200-airline worlds.
+ */
+export function advanceBaselineSlotIndexCache(params: {
+  readonly baselineState: WorldState;
+  readonly nextState: WorldState;
+  readonly catalog: CatalogIndex;
+  readonly nextBoundaryMinute: SimMinute;
+  readonly touchedAircraftIds: ReadonlySet<AircraftId>;
+  readonly touchedAirportIds: ReadonlySet<AirportId>;
+}): void {
+  const {
+    baselineState,
+    nextState,
+    catalog,
+    nextBoundaryMinute,
+    touchedAircraftIds,
+    touchedAirportIds,
+  } = params;
+  if (touchedAircraftIds.size === 0) {
+    const existingMap = baselineSlotIndexCache.get(baselineState);
+    if (existingMap) {
+      baselineSlotIndexCache.set(nextState, existingMap);
+    }
+    return;
+  }
+
+  const cacheKey = `${catalog.cacheKey}|${String(nextBoundaryMinute)}`;
+  const prev = baselineSlotIndexCache.get(baselineState)?.get(cacheKey);
+  if (!prev) {
+    return;
+  }
+
+  const horizonStart = Math.max(0, Number(nextBoundaryMinute) - SLOT_WINDOW_60_MINUTES);
+  const nextDurations = prev.sortedDurationsDesc.filter(
+    (d) => !touchedAircraftIds.has(d.aircraftId),
+  );
+  const nextAnchors = prev.anchorEntries.filter((a) => !touchedAircraftIds.has(a.aircraftId));
+  const nextAircraftByAirport = new Map<AirportId, readonly AircraftId[]>(
+    prev.aircraftIdsByAirport,
+  );
+  const mutableAirportSets = new Map<AirportId, Set<AircraftId>>();
+
+  const ensureMutSet = (aptId: AirportId): Set<AircraftId> => {
+    let s = mutableAirportSets.get(aptId);
+    if (!s) {
+      s = new Set<AircraftId>(nextAircraftByAirport.get(aptId) ?? []);
+      for (const tId of touchedAircraftIds) {
+        s.delete(tId);
+      }
+      mutableAirportSets.set(aptId, s);
+    }
+    return s;
+  };
+
+  for (const aptId of touchedAirportIds) {
+    ensureMutSet(aptId);
+  }
+
+  for (const acId of touchedAircraftIds) {
+    const ac = nextState.fleet[acId];
+    if (!ac || ac.lifecycle === 'sold') continue;
+
+    ensureMutSet(ac.maintenanceBaseId).add(acId);
+    ensureMutSet(ac.currentAirportId).add(acId);
+
+    const dur = computeSingleAircraftMaxRotationDuration(nextState, acId, catalog);
+    if (dur > 0) {
+      nextDurations.push({ aircraftId: acId, duration: dur });
+    }
+
+    if (ac.retirementEffectiveMinute !== null) {
+      nextAnchors.push({
+        aircraftId: acId,
+        minute: ac.retirementEffectiveMinute,
+        addToAnchors: true,
+      });
+    }
+
+    const revisions = getOrderedAircraftRevisions(nextState.schedules[acId]);
+    for (const rev of revisions) {
+      if (
+        rev.effectiveFromMinute >= nextBoundaryMinute ||
+        rev.effectiveFromMinute > Number(nextBoundaryMinute)
+      ) {
+        nextAnchors.push({
+          aircraftId: acId,
+          minute: rev.effectiveFromMinute,
+          addToAnchors: rev.effectiveFromMinute >= nextBoundaryMinute,
+        });
+      }
+      for (const rot of rev.rotations) {
+        for (const leg of rot.legs) {
+          const svc = nextState.services[leg.serviceId];
+          if (svc) {
+            ensureMutSet(svc.originId).add(acId);
+            ensureMutSet(svc.destinationId).add(acId);
+          }
+        }
+      }
+    }
+
+    for (const occ of getOccurrencesForAircraft(nextState.occurrences, acId)) {
+      ensureMutSet(occ.originId).add(acId);
+      ensureMutSet(occ.destinationId).add(acId);
+      if ((occ.frozen || occ.reservedSeats > 0) && occ.arrivalMinute >= horizonStart) {
+        nextAnchors.push({
+          aircraftId: acId,
+          minute: occ.arrivalMinute,
+          addToAnchors: true,
+        });
+      }
+    }
+  }
+
+  nextDurations.sort((a, b) =>
+    b.duration !== a.duration
+      ? b.duration - a.duration
+      : compareCodepoint(a.aircraftId, b.aircraftId),
+  );
+
+  for (const [aptId, set] of mutableAirportSets) {
+    if (set.size === 0) {
+      nextAircraftByAirport.delete(aptId);
+    } else {
+      nextAircraftByAirport.set(aptId, [...set].sort(compareCodepoint));
+    }
+  }
+
+  const nextRingLegs = new Map<AircraftId, readonly RingLegMovementPair[]>(
+    prev.ringLegsByAircraft,
+  );
+  for (const acId of touchedAircraftIds) {
+    nextRingLegs.delete(acId);
+  }
+
+  const nextIntervalMap = new Map<string, Map<AircraftId, readonly ScheduledLegState[]>>();
+  if (nextState.occurrences === baselineState.occurrences) {
+    for (const [intKey, byAc] of prev.intervalOccurrencesByKey) {
+      const cloned = new Map<AircraftId, readonly ScheduledLegState[]>(byAc);
+      for (const acId of touchedAircraftIds) {
+        cloned.delete(acId);
+      }
+      nextIntervalMap.set(intKey, cloned);
+    }
+  }
+
+  const nextByKey = new Map<string, CachedBaselineSlotIndex>();
+  nextByKey.set(cacheKey, {
+    sortedDurationsDesc: nextDurations,
+    anchorEntries: nextAnchors,
+    aircraftIdsByAirport: nextAircraftByAirport,
+    intervalOccurrencesByKey: nextIntervalMap,
+    ringLegsByAircraft: nextRingLegs,
+  });
+  baselineSlotIndexCache.set(nextState, nextByKey);
+}
+
+export function rebindBaselineSlotIndexCache(fromState: WorldState, toState: WorldState): void {
+  const existing = baselineSlotIndexCache.get(fromState);
+  if (existing) {
+    baselineSlotIndexCache.set(toState, existing);
+  }
+}
+
 function computeSingleAircraftRingLegs(
   state: WorldState,
   aircraftId: AircraftId,

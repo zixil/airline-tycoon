@@ -12,6 +12,7 @@ import {
   activateDueScheduleRevisions,
   applyCommandBatch,
   applyRealtimeCommandBatch,
+  resolveCarrierPositioningMode,
   resolveWorldClockMode,
   type AiPlanningHook,
   type AiPlanningHookOutput,
@@ -28,6 +29,7 @@ import {
   type AiPersonalityId,
 } from './personalities.js';
 import { planRivalAirlineWeek } from './planner.js';
+import { seedInitialRivalNetworksV1Analytical } from './day0AnalyticalSeeder.js';
 import { buildAiPlanningSnapshot } from './snapshot.js';
 
 export interface AiRivalPlanSummary {
@@ -185,6 +187,9 @@ export interface SeedInitialRivalNetworksResult {
 export function seedInitialRivalNetworks(
   params: SeedInitialRivalNetworksParams,
 ): SeedInitialRivalNetworksResult {
+  if (resolveCarrierPositioningMode(params.state.settings) === 'v1') {
+    return seedInitialRivalNetworksV1Analytical(params);
+  }
   const { state, catalog } = params;
   const difficulty: Difficulty = params.difficulty ?? state.settings.difficulty ?? 'normal';
   const maxStarter = Math.max(0, Math.min(3, params.maxStarterBatchesPerRival ?? 1));

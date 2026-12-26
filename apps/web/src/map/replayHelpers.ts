@@ -62,8 +62,10 @@ export function buildReplayMapFlights(params: {
   readonly layerPrefs: MapRouteLayerPreferences;
   readonly accentColorHex: string;
   readonly rivalOrder?: readonly AirlineId[];
+  readonly rivalBrandColorsById?: ReadonlyMap<string, string>;
 }): readonly MapFlightView[] {
-  const { flights, airportById, layerPrefs, accentColorHex, rivalOrder } = params;
+  const { flights, airportById, layerPrefs, accentColorHex, rivalOrder, rivalBrandColorsById } =
+    params;
   if (flights.length === 0) {
     return [];
   }
@@ -88,7 +90,11 @@ export function buildReplayMapFlights(params: {
     } else if (flt.relationship === 'partner') {
       colorRgba = PARTNER_FLIGHT_RGBA;
     } else if (highlightedRivals.has(flt.operatingAirlineId)) {
-      const [rr, rg, rb] = resolveRivalHighlightRgb(flt.operatingAirlineId, rivalOrder);
+      const [rr, rg, rb] = resolveRivalHighlightRgb(
+        flt.operatingAirlineId,
+        rivalOrder,
+        rivalBrandColorsById,
+      );
       colorRgba = [rr, rg, rb, 245];
     } else {
       colorRgba = ORDINARY_RIVAL_FLIGHT_RGBA;
@@ -123,8 +129,10 @@ export function buildRealtimeMapFlights(params: {
   readonly layerPrefs: MapRouteLayerPreferences;
   readonly accentColorHex: string;
   readonly rivalOrder?: readonly AirlineId[];
+  readonly rivalBrandColorsById?: ReadonlyMap<string, string>;
 }): readonly MapFlightView[] {
-  const { flights, airportById, layerPrefs, accentColorHex, rivalOrder } = params;
+  const { flights, airportById, layerPrefs, accentColorHex, rivalOrder, rivalBrandColorsById } =
+    params;
   if (flights.length === 0) {
     return [];
   }
@@ -153,7 +161,11 @@ export function buildRealtimeMapFlights(params: {
     } else if (flt.relationship === 'partner') {
       colorRgba = PARTNER_FLIGHT_RGBA;
     } else if (highlightedRivals.has(flt.airlineId)) {
-      const [rr, rg, rb] = resolveRivalHighlightRgb(flt.airlineId, rivalOrder);
+      const [rr, rg, rb] = resolveRivalHighlightRgb(
+        flt.airlineId,
+        rivalOrder,
+        rivalBrandColorsById,
+      );
       colorRgba = [rr, rg, rb, 245];
     } else {
       colorRgba = ORDINARY_RIVAL_FLIGHT_RGBA;

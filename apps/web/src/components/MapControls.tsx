@@ -561,7 +561,11 @@ export function MapControls({
                       <div className="mt-1.5 flex max-h-32 flex-col gap-1 overflow-y-auto">
                         {rivals.map((rival) => {
                           const highlighted = layerPrefs.highlightedRivalIds.includes(rival.id);
-                          const hex = resolveRivalHighlightHex(rival.id, rivalOrder);
+                          const hex = resolveRivalHighlightHex(
+                            rival.id,
+                            rivalOrder,
+                            rival.brandColorHex ?? null,
+                          );
                           return (
                             <label
                               key={rival.id}

@@ -8,6 +8,7 @@ import {
   resolveCabinClass4ComfortBps,
   resolveCarrierPositioningMode,
   resolveEffectiveCabinClass4Capacities,
+  resolveWorldClockMode,
   simMinuteToLocalParts,
   type AircraftId,
   type AirlineId,
@@ -88,6 +89,18 @@ function getThroughServicesByFirstLeg(
 }
 
 export const MAX_CANDIDATES_PER_COHORT = 20;
+
+/**
+ * `ADR 0017 §2.3.1` real-time (`clockMode === 'realtime'`) 1-stop connecting pruning bounds:
+ * - Preserves 100% of Nonstop (`stops === 0`) and marketed `ThroughService` offers unpruned.
+ * - Caps per-hub outbound fan-out per `(destAirportIdx, cabinClass, 180m_window)` to `4`.
+ * - Caps retained 1-stop connecting offers per `(odCell, cabinClass)` to `8` protected and `4` self-transfer.
+ */
+export const REALTIME_MAX_HUB_OUTBOUND_PER_BUCKET = 4;
+export const REALTIME_MAX_PROTECTED_CONNECTING_PER_OD_CABIN = 8;
+export const REALTIME_MAX_SELF_CONNECTING_PER_OD_CABIN = 4;
+const QUICK_TIME_COST_CENTS_PER_MINUTE = 120n;
+const QUICK_PARTNER_TIER_PENALTY_CENTS = 1_500n;
 
 export const DEFAULT_MIN_PROTECTED_TRANSFER_MINUTES = 45;
 export const DEFAULT_MAX_PROTECTED_TRANSFER_MINUTES = 360;
@@ -580,6 +593,7 @@ export function buildEpochItineraryPool(params: {
   const { state, catalog, bookingEpochMinute, maxDepartureSearchMinute, onlyOdKeys, cacheKey } =
     params;
   const allowTransfers = params.allowTransfers ?? true;
+  const isRealtimeClock = resolveWorldClockMode(state.settings) === 'realtime';
   const A = catalog.airportCount;
   const sortedAirports = catalog.sortedAirports;
 
@@ -1317,18 +1331,65 @@ export function buildEpochItineraryPool(params: {
       number,
       { readonly units: readonly FlightUnit[]; readonly depMinutes: readonly number[] }
     >();
+    const cabinCodeOf = (cls: CabinClass4 | undefined): number =>
+      cls === 'premiumEconomy' ? 1 : cls === 'business' ? 2 : cls === 'first' ? 3 : 0;
+    const unitQuickCost = (u: FlightUnit): bigint =>
+      u.unitFareCents +
+      QUICK_TIME_COST_CENTS_PER_MINUTE *
+        BigInt(Math.max(0, Number(u.arrivalMinute) - Number(u.departureMinute)));
+
     for (const [hubIdx, outUnits] of rawOutboundByHubIdx.entries()) {
       if (!inboundByHubIdx.has(hubIdx)) {
         continue;
       }
-      outUnits.sort((a, b) =>
+      let effectiveOutUnits: FlightUnit[] = outUnits;
+      if (isRealtimeClock && outUnits.length > REALTIME_MAX_HUB_OUTBOUND_PER_BUCKET) {
+        const byBucket = new Map<number, FlightUnit[]>();
+        let anyBucketOverCap = false;
+        for (let i = 0; i < outUnits.length; i += 1) {
+          const u = outUnits[i];
+          if (!u) continue;
+          const win180 = Math.floor(Number(u.departureMinute) / 180);
+          const bucketKey = (win180 * 4 + cabinCodeOf(u.cabinClass)) * A + u.destinationIndex;
+          let bList = byBucket.get(bucketKey);
+          if (!bList) {
+            bList = [];
+            byBucket.set(bucketKey, bList);
+          }
+          bList.push(u);
+          if (bList.length > REALTIME_MAX_HUB_OUTBOUND_PER_BUCKET) {
+            anyBucketOverCap = true;
+          }
+        }
+        if (anyBucketOverCap) {
+          const prunedOut: FlightUnit[] = [];
+          for (const bList of byBucket.values()) {
+            if (bList.length <= REALTIME_MAX_HUB_OUTBOUND_PER_BUCKET) {
+              prunedOut.push(...bList);
+            } else {
+              bList.sort((a, b) => {
+                const ca = unitQuickCost(a);
+                const cb = unitQuickCost(b);
+                if (ca !== cb) return ca < cb ? -1 : 1;
+                return compareCodepoint(a.unitKey, b.unitKey);
+              });
+              for (let k = 0; k < REALTIME_MAX_HUB_OUTBOUND_PER_BUCKET; k += 1) {
+                const kept = bList[k];
+                if (kept) prunedOut.push(kept);
+              }
+            }
+          }
+          effectiveOutUnits = prunedOut;
+        }
+      }
+      effectiveOutUnits.sort((a, b) =>
         a.departureMinute !== b.departureMinute
           ? Number(a.departureMinute) - Number(b.departureMinute)
           : compareCodepoint(a.unitKey, b.unitKey),
       );
       outboundIndexByHubIdx.set(hubIdx, {
-        units: outUnits,
-        depMinutes: outUnits.map((u) => Number(u.departureMinute)),
+        units: effectiveOutUnits,
+        depMinutes: effectiveOutUnits.map((u) => Number(u.departureMinute)),
       });
     }
 
@@ -1723,9 +1784,110 @@ export function buildEpochItineraryPool(params: {
   const byOdCell = new Map<number, readonly CandidateItineraryOffer[]>();
   const reachableCells: number[] = [];
 
+  const isPureThroughOffer = (offer: MutableCandidateItineraryOffer): boolean =>
+    offer.connectionKinds.length > 0 && offer.connectionKinds.every((ck) => ck === 'through');
+
+  const offerQuickConnectingCost = (offer: MutableCandidateItineraryOffer): bigint =>
+    offer.totalFareCents +
+    QUICK_TIME_COST_CENTS_PER_MINUTE * BigInt(Math.max(0, offer.elapsedMinutes)) +
+    ((offer.tierRank ?? 1) === 2 ? QUICK_PARTNER_TIER_PENALTY_CENTS : 0n);
+
   for (const odCell of sortedOdCells) {
-    const offers = groupedByOdCell.get(odCell);
+    let offers = groupedByOdCell.get(odCell);
     if (!offers || offers.length === 0) continue;
+
+    // `ADR 0017 §2.3.1`: In `clockMode === 'realtime'`, cap 1-stop connecting offers per
+    // `(odCell, cabinClass)` to `K_conn_protected = 8` and `K_conn_self = 4`, while preserving
+    // 100% of Nonstop (`stops === 0`) and marketed `ThroughService` offers unpruned.
+    if (
+      isRealtimeClock &&
+      offers.length > REALTIME_MAX_SELF_CONNECTING_PER_OD_CABIN
+    ) {
+      let connectingCount = 0;
+      for (let i = 0; i < offers.length; i += 1) {
+        const off = offers[i];
+        if (off && off.stops >= 1 && !isPureThroughOffer(off)) {
+          connectingCount += 1;
+        }
+      }
+      if (connectingCount > REALTIME_MAX_SELF_CONNECTING_PER_OD_CABIN) {
+        const retained: MutableCandidateItineraryOffer[] = [];
+        const protectedByCabin: [
+          MutableCandidateItineraryOffer[],
+          MutableCandidateItineraryOffer[],
+          MutableCandidateItineraryOffer[],
+          MutableCandidateItineraryOffer[],
+        ] = [[], [], [], []];
+        const selfByCabin: [
+          MutableCandidateItineraryOffer[],
+          MutableCandidateItineraryOffer[],
+          MutableCandidateItineraryOffer[],
+          MutableCandidateItineraryOffer[],
+        ] = [[], [], [], []];
+
+        for (let i = 0; i < offers.length; i += 1) {
+          const off = offers[i];
+          if (!off) continue;
+          if (off.stops === 0 || isPureThroughOffer(off)) {
+            retained.push(off);
+            continue;
+          }
+          const cIdx =
+            off.cabinClass === 'premiumEconomy'
+              ? 1
+              : off.cabinClass === 'business'
+                ? 2
+                : off.cabinClass === 'first'
+                  ? 3
+                  : 0;
+          if (off.selfTransfers === 0) {
+            protectedByCabin[cIdx].push(off);
+          } else {
+            selfByCabin[cIdx].push(off);
+          }
+        }
+
+        const compareQuickOffer = (
+          a: MutableCandidateItineraryOffer,
+          b: MutableCandidateItineraryOffer,
+        ): number => {
+          const ca = offerQuickConnectingCost(a);
+          const cb = offerQuickConnectingCost(b);
+          if (ca !== cb) return ca < cb ? -1 : 1;
+          return compareCodepoint(a.id, b.id);
+        };
+
+        for (let cIdx = 0; cIdx < 4; cIdx += 1) {
+          const protList = protectedByCabin[cIdx];
+          if (protList && protList.length > 0) {
+            if (protList.length <= REALTIME_MAX_PROTECTED_CONNECTING_PER_OD_CABIN) {
+              retained.push(...protList);
+            } else {
+              protList.sort(compareQuickOffer);
+              for (let k = 0; k < REALTIME_MAX_PROTECTED_CONNECTING_PER_OD_CABIN; k += 1) {
+                const kept = protList[k];
+                if (kept) retained.push(kept);
+              }
+            }
+          }
+          const selfList = selfByCabin[cIdx];
+          if (selfList && selfList.length > 0) {
+            if (selfList.length <= REALTIME_MAX_SELF_CONNECTING_PER_OD_CABIN) {
+              retained.push(...selfList);
+            } else {
+              selfList.sort(compareQuickOffer);
+              for (let k = 0; k < REALTIME_MAX_SELF_CONNECTING_PER_OD_CABIN; k += 1) {
+                const kept = selfList[k];
+                if (kept) retained.push(kept);
+              }
+            }
+          }
+        }
+
+        offers = retained;
+      }
+    }
+
     const oIdx = Math.floor(odCell / A);
     const dIdx = odCell - oIdx * A;
     const origin = sortedAirports[oIdx];
@@ -1791,6 +1953,20 @@ export function buildEpochItineraryPool(params: {
 
 const MAX_CACHED_EPOCH_POOLS = 1;
 const epochItineraryPoolCache = new Map<string, EpochItineraryPool>();
+
+interface RealtimeCachedEpochPoolMeta {
+  readonly catalogCacheKey: string;
+  readonly rulesVersion: string;
+  readonly bookingEpochMinute: SimMinute;
+  readonly maxDepartureSearchMinute: number;
+  readonly allowTransfers: boolean;
+  readonly scopePart: string;
+  readonly stateRef: WeakRef<WorldState>;
+  readonly pool: EpochItineraryPool;
+  fullGraphKey: string | null;
+}
+
+let lastRealtimeCachedPool: RealtimeCachedEpochPoolMeta | null = null;
 
 function computeEpochPoolGraphCacheKey(params: {
   readonly state: WorldState;
@@ -1930,6 +2106,90 @@ export function getOrBuildCachedEpochItineraryPool(params: {
   readonly onlyOdKeys?: ReadonlySet<string>;
 }): { readonly pool: EpochItineraryPool; readonly cacheHit: boolean } {
   const allowTransfers = params.allowTransfers ?? true;
+
+  // `ADR 0017 §2.3.1 #2`: Fast-check `(rulesVersion, bookingEpochMinute, maxDepartureSearchMinute)`
+  // before calling `computeEpochPoolGraphCacheKey`. When `bookingEpochMinute` advances across `360m`
+  // real-time waves, a single-slot cache hit is impossible—skip sorting/hashing 30,000+ occurrences!
+  if (resolveWorldClockMode(params.state.settings) === 'realtime') {
+    const scopePart = params.onlyOdKeys
+      ? [...params.onlyOdKeys].sort(compareCodepoint).join(',')
+      : '*';
+    const prev = lastRealtimeCachedPool;
+    if (
+      prev !== null &&
+      prev.catalogCacheKey === params.catalog.cacheKey &&
+      prev.rulesVersion === params.state.rulesVersion &&
+      prev.bookingEpochMinute === params.bookingEpochMinute &&
+      prev.maxDepartureSearchMinute === params.maxDepartureSearchMinute &&
+      prev.allowTransfers === allowTransfers &&
+      prev.scopePart === scopePart
+    ) {
+      const prevState = prev.stateRef.deref();
+      if (prevState === params.state) {
+        return { pool: prev.pool, cacheHit: true };
+      }
+      const candidateKey = computeEpochPoolGraphCacheKey({
+        state: params.state,
+        catalog: params.catalog,
+        bookingEpochMinute: params.bookingEpochMinute,
+        maxDepartureSearchMinute: params.maxDepartureSearchMinute,
+        allowTransfers,
+        ...(params.onlyOdKeys ? { onlyOdKeys: params.onlyOdKeys } : {}),
+      });
+      if (prev.fullGraphKey === null && prevState !== undefined) {
+        prev.fullGraphKey = computeEpochPoolGraphCacheKey({
+          state: prevState,
+          catalog: params.catalog,
+          bookingEpochMinute: prev.bookingEpochMinute,
+          maxDepartureSearchMinute: prev.maxDepartureSearchMinute,
+          allowTransfers: prev.allowTransfers,
+          ...(params.onlyOdKeys ? { onlyOdKeys: params.onlyOdKeys } : {}),
+        });
+      }
+      if (prev.fullGraphKey !== null && prev.fullGraphKey === candidateKey) {
+        return { pool: prev.pool, cacheHit: true };
+      }
+      lastRealtimeCachedPool = null;
+      epochItineraryPoolCache.clear();
+      const built = buildEpochItineraryPool({
+        ...params,
+        cacheKey: candidateKey,
+      });
+      lastRealtimeCachedPool = {
+        catalogCacheKey: params.catalog.cacheKey,
+        rulesVersion: params.state.rulesVersion,
+        bookingEpochMinute: params.bookingEpochMinute,
+        maxDepartureSearchMinute: params.maxDepartureSearchMinute,
+        allowTransfers,
+        scopePart,
+        stateRef: new WeakRef(params.state),
+        pool: built,
+        fullGraphKey: candidateKey,
+      };
+      return { pool: built, cacheHit: false };
+    }
+
+    lastRealtimeCachedPool = null;
+    epochItineraryPoolCache.clear();
+    const fastWaveKey = `pool:${params.catalog.catalogId}:rt:ep${String(params.bookingEpochMinute)}`;
+    const built = buildEpochItineraryPool({
+      ...params,
+      cacheKey: fastWaveKey,
+    });
+    lastRealtimeCachedPool = {
+      catalogCacheKey: params.catalog.cacheKey,
+      rulesVersion: params.state.rulesVersion,
+      bookingEpochMinute: params.bookingEpochMinute,
+      maxDepartureSearchMinute: params.maxDepartureSearchMinute,
+      allowTransfers,
+      scopePart,
+      stateRef: new WeakRef(params.state),
+      pool: built,
+      fullGraphKey: null,
+    };
+    return { pool: built, cacheHit: false };
+  }
+
   const cacheKey = computeEpochPoolGraphCacheKey({
     state: params.state,
     catalog: params.catalog,
@@ -1948,6 +2208,7 @@ export function getOrBuildCachedEpochItineraryPool(params: {
   if (epochItineraryPoolCache.size >= MAX_CACHED_EPOCH_POOLS) {
     epochItineraryPoolCache.clear();
   }
+  lastRealtimeCachedPool = null;
 
   const built = buildEpochItineraryPool({
     ...params,
@@ -1960,6 +2221,7 @@ export function getOrBuildCachedEpochItineraryPool(params: {
 
 export function clearEpochItineraryPoolCacheForTesting(): void {
   epochItineraryPoolCache.clear();
+  lastRealtimeCachedPool = null;
 }
 
 /**

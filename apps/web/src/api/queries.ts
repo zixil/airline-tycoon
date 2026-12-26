@@ -277,7 +277,10 @@ export function invalidateRealtimeWorldScopes(
       if (k3 === 'routes' || k3 === 'airportSummary') {
         return scopeSet.has('routes') || scopeSet.has('rivals');
       }
-      if (k3 === 'routePairs' || k3 === 'routePairDetail') {
+      if (k3 === 'routePairs') {
+        return scopeSet.has('routePairs') || scopeSet.has('world');
+      }
+      if (k3 === 'routePairDetail') {
         return scopeSet.has('routePairs') || scopeSet.has('routes') || scopeSet.has('rivals');
       }
       if (k3 === 'lastWeekReplay') {

@@ -84,6 +84,7 @@ import {
   computeLegAncillaryRevenueCents,
   stepAllAirlinesBrandAndProficiency,
 } from './brandReputation.js';
+import { sliceAndAppendRollingSettledLegs } from './rollingMetrics.js';
 import {
   DEFAULT_ECONOMIC_CONFIG,
   buildWeekReport,
@@ -893,6 +894,7 @@ function handleArrivalEvent(params: {
       ...(legRevenueCentsByCabin !== undefined ? { legRevenueCentsByCabin } : {}),
       ...(isV1Positioning
         ? {
+            aircraftId: aircraft.id,
             aircraftTypeId: aircraft.typeId,
             ...(aircraft.cabinConfig !== undefined ? { cabinConfig: aircraft.cabinConfig } : {}),
             ...(turnaroundSlackMinutes !== undefined ? { turnaroundSlackMinutes } : {}),
@@ -1504,6 +1506,80 @@ function extractWeekServiceTrafficReport(params: {
     }
   }
 
+  // `ADR 0017 §2.3.2`: When `360m`-cadence pruning is active in real-time mode, settled occurrences
+  // from earlier in `weekIndex` were already pruned from `state.occurrences` while their full settled
+  // metrics remain in `state.rollingSettledLegs`. Include any pruned settled legs belonging to `weekIndex`!
+  if (state.rollingSettledLegs && state.rollingSettledLegs.length > 0) {
+    for (const rec of state.rollingSettledLegs) {
+      if (state.occurrences[rec.occurrenceId] !== undefined) {
+        continue;
+      }
+      const recWeekIdx = resolveAccountingWeekIndex(
+        rec.arrivalMinute,
+        EVENT_PRIORITY.ARRIVALS_AND_GROUND_OCCUPANCY,
+      );
+      if (recWeekIdx !== weekIndex) {
+        continue;
+      }
+      let airlineMap = byAirlineService.get(rec.airlineId);
+      if (!airlineMap) {
+        airlineMap = new Map<string, MutableServiceAgg>();
+        byAirlineService.set(rec.airlineId, airlineMap);
+      }
+      let agg = airlineMap.get(rec.serviceId);
+      if (!agg) {
+        agg = {
+          serviceId: rec.serviceId,
+          airlineId: rec.airlineId,
+          originId: rec.originId,
+          destinationId: rec.destinationId,
+          departures: 0,
+          offeredSeats: 0n,
+          boardedPassengers: 0n,
+          legRevenueCents: 0n,
+          ticketRevenueCents: 0n,
+          ancillaryRevenueCents: 0n,
+          legOperatingCostCents: 0n,
+          offeredSeatsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+          boardedPassengersByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+          legRevenueCentsByCabin: { economy: 0n, premiumEconomy: 0n, business: 0n, first: 0n },
+        };
+        airlineMap.set(rec.serviceId, agg);
+      }
+      const anc = rec.ancillaryRevenueCents ?? 0n;
+      const tkt = rec.legRevenueCents > anc ? rec.legRevenueCents - anc : 0n;
+      agg.departures += 1;
+      agg.offeredSeats += BigInt(rec.offeredSeats);
+      agg.boardedPassengers += BigInt(rec.boardedPassengers);
+      agg.ticketRevenueCents += tkt;
+      agg.ancillaryRevenueCents += anc;
+      agg.legRevenueCents += rec.legRevenueCents;
+      agg.legOperatingCostCents += rec.legOperatingCostCents;
+      if (rec.isFerry !== true && rec.offeredSeats > 0) {
+        for (const cls of CABIN_CLASS4_ORDER) {
+          const off = rec.offeredSeatsByCabin?.[cls];
+          if (off !== undefined && off > 0) {
+            agg.offeredSeatsByCabin[cls] += BigInt(off);
+          } else if (rec.offeredSeatsByCabin === undefined && cls === 'economy') {
+            agg.offeredSeatsByCabin.economy += BigInt(rec.offeredSeats);
+          }
+          const brd = rec.boardedPassengersByCabin?.[cls];
+          if (brd !== undefined && brd > 0) {
+            agg.boardedPassengersByCabin[cls] += BigInt(brd);
+          } else if (rec.boardedPassengersByCabin === undefined && cls === 'economy') {
+            agg.boardedPassengersByCabin.economy += BigInt(rec.boardedPassengers);
+          }
+          const rev = rec.legRevenueCentsByCabin?.[cls];
+          if (rev !== undefined && rev > 0n) {
+            agg.legRevenueCentsByCabin[cls] += rev;
+          } else if (rec.legRevenueCentsByCabin === undefined && cls === 'economy') {
+            agg.legRevenueCentsByCabin.economy += tkt;
+          }
+        }
+      }
+    }
+  }
+
   const byAirline: Record<string, readonly ServiceWeeklyTrafficSummary[]> = {};
   for (const airlineId of Object.keys(state.airlines).sort(compareCodepoint)) {
     const airlineMap = byAirlineService.get(airlineId);
@@ -1611,6 +1687,60 @@ function extractCompletedWeekReplaySnapshot(params: {
       boardedPassengers: occ.reservedSeats,
       loadFactorBps,
     });
+  }
+
+  if (state.rollingSettledLegs && state.rollingSettledLegs.length > 0) {
+    let fallbackFleetByAirline: Map<string, AircraftState> | undefined;
+    for (const rec of state.rollingSettledLegs) {
+      if (state.occurrences[rec.occurrenceId] !== undefined) continue;
+      const depMin = Number(rec.departureMinute);
+      const arrMin = Number(rec.arrivalMinute);
+      if (depMin >= endMin || arrMin <= startMin) continue;
+      let acId = rec.aircraftId;
+      let acTypeId = rec.aircraftTypeId;
+      if (acId === undefined || acTypeId === undefined) {
+        if (!fallbackFleetByAirline) {
+          fallbackFleetByAirline = new Map<string, AircraftState>();
+          for (const ac of Object.values(state.fleet)) {
+            if (!fallbackFleetByAirline.has(ac.ownerAirlineId)) {
+              fallbackFleetByAirline.set(ac.ownerAirlineId, ac);
+            }
+          }
+        }
+        const fb = (acId ? state.fleet[acId] : undefined) ?? fallbackFleetByAirline.get(rec.airlineId);
+        if (!fb) continue;
+        acId = acId ?? fb.id;
+        acTypeId = acTypeId ?? fb.typeId;
+      }
+      const loadFactorBps =
+        rec.offeredSeats <= 0
+          ? null
+          : Number(
+              divRoundHalfAwayFromZero(
+                BigInt(rec.boardedPassengers) * 10_000n,
+                BigInt(rec.offeredSeats),
+              ),
+            );
+      flights.push({
+        occurrenceId: rec.occurrenceId,
+        serviceId: rec.serviceId,
+        operatingAirlineId: rec.airlineId,
+        originId: rec.originId,
+        destinationId: rec.destinationId,
+        departureMinute: depMin,
+        arrivalMinute: arrMin,
+        aircraftTypeId: acTypeId,
+        aircraftId: acId,
+        capacity: rec.offeredSeats,
+        boardedPassengers: rec.boardedPassengers,
+        loadFactorBps,
+      });
+    }
+    flights.sort((a, b) =>
+      a.departureMinute !== b.departureMinute
+        ? a.departureMinute - b.departureMinute
+        : compareCodepoint(a.occurrenceId, b.occurrenceId),
+    );
   }
 
   return {
@@ -2182,25 +2312,47 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
   };
 
   const isV1Positioning = resolveCarrierPositioningMode(workingState.settings) === 'v1';
-  const workingRollingSettledLegs: RollingSettledLegRecord[] | undefined =
-    isRealtimeWorld || isV1Positioning
-      ? [...(workingState.rollingSettledLegs ?? [])]
-      : undefined;
+  const trackRollingSettled = isRealtimeWorld || isV1Positioning;
+  let baseRollingSettledLegs: readonly RollingSettledLegRecord[] | undefined = trackRollingSettled
+    ? workingState.rollingSettledLegs
+    : undefined;
+  const appendedRollingSettledLegs: RollingSettledLegRecord[] | undefined = trackRollingSettled
+    ? []
+    : undefined;
+
+  const commitRollingSettledLegs = (
+    cutoffMinute: number,
+  ): readonly RollingSettledLegRecord[] | undefined => {
+    if (!trackRollingSettled || appendedRollingSettledLegs === undefined) {
+      return undefined;
+    }
+    const nextRolling = sliceAndAppendRollingSettledLegs({
+      baseLegs: baseRollingSettledLegs,
+      appendedLegs: appendedRollingSettledLegs,
+      cutoffMinute,
+    });
+    baseRollingSettledLegs = nextRolling;
+    appendedRollingSettledLegs.length = 0;
+    return nextRolling;
+  };
 
   const flushWorkingFlightState = (): void => {
     if (!flightStateDirty) {
       return;
     }
+    const nextRolling = trackRollingSettled
+      ? commitRollingSettledLegs(Number(workingState.clock.simMinute) - MINUTES_PER_WEEK)
+      : undefined;
+    const restWorking = { ...workingState };
+    Reflect.deleteProperty(restWorking, 'rollingSettledLegs');
     workingState = {
-      ...workingState,
+      ...restWorking,
       airlines: { ...workingAirlines },
       fleet: { ...workingFleet },
       ...(workingAccumulator !== undefined
         ? { weekAccumulator: freezeMutableWeeklyAccumulator(workingAccumulator) }
         : {}),
-      ...(workingRollingSettledLegs !== undefined && workingRollingSettledLegs.length > 0
-        ? { rollingSettledLegs: [...workingRollingSettledLegs] }
-        : {}),
+      ...(nextRolling !== undefined ? { rollingSettledLegs: nextRolling } : {}),
     };
     flightStateDirty = false;
   };
@@ -2322,7 +2474,9 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           bookingsByOccurrence,
           workingSettledIds,
           workingSettledSet,
-          ...(workingRollingSettledLegs ? { workingRollingSettledLegs } : {}),
+          ...(appendedRollingSettledLegs
+            ? { workingRollingSettledLegs: appendedRollingSettledLegs }
+            : {}),
           pushEvent,
         });
         flightStateDirty = true;
@@ -2438,22 +2592,13 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
           pushEvent,
         });
         workingState = res.state;
-        if (workingRollingSettledLegs) {
-          const cutoff = Number(ev.simMinute) - MINUTES_PER_WEEK;
-          let writeIdx = 0;
-          for (let i = 0; i < workingRollingSettledLegs.length; i += 1) {
-            const item = workingRollingSettledLegs[i];
-            if (item && Number(item.arrivalMinute) >= cutoff) {
-              workingRollingSettledLegs[writeIdx] = item;
-              writeIdx += 1;
-            }
-          }
-          workingRollingSettledLegs.length = writeIdx;
+        if (trackRollingSettled) {
+          const nextRolling = commitRollingSettledLegs(Number(ev.simMinute) - MINUTES_PER_WEEK);
           const restClosed = { ...workingState };
           Reflect.deleteProperty(restClosed, 'rollingSettledLegs');
           workingState =
-            workingRollingSettledLegs.length > 0
-              ? { ...restClosed, rollingSettledLegs: [...workingRollingSettledLegs] }
+            nextRolling !== undefined
+              ? { ...restClosed, rollingSettledLegs: nextRolling }
               : restClosed;
         }
         reloadWorkingFlightState();
@@ -2757,6 +2902,37 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         }
 
         if (realtimeCadence && epochDurationMinutes === BOOKING_WAVE_MINUTES) {
+          const shouldPruneOnWave =
+            Number(bookingEpochMinute) > 0 &&
+            (pruneCompletedBookings ?? workingState.settings.pruneCompletedBookings ?? true);
+          if (shouldPruneOnWave) {
+            const stopPruneTimer = profiler?.startStage('bookingPruning');
+            const pruneRes = pruneSettledCompletedBookingsAndOccurrences(
+              {
+                ...workingState,
+                bookings: workingBookings,
+                settledIds: workingSettledIds,
+              },
+              Number(bookingEpochMinute),
+            );
+            if (pruneRes.prunedBookingsCount > 0 || pruneRes.prunedOccurrencesCount > 0) {
+              workingState = pruneRes.state;
+              reloadWorkingFlightState();
+              workingBookings = { ...workingState.bookings };
+              bookingsByOccurrence.clear();
+              indexBookings(Object.values(workingBookings));
+              workingSettledIds.length = 0;
+              workingSettledSet.clear();
+              for (const sid of workingState.settledIds) {
+                workingSettledIds.push(sid);
+                workingSettledSet.add(sid);
+              }
+              profiler?.recordCounter?.('prunedBookings', pruneRes.prunedBookingsCount);
+              profiler?.recordCounter?.('prunedOccurrences', pruneRes.prunedOccurrencesCount);
+            }
+            stopPruneTimer?.();
+          }
+
           const nextWaveMin = asSimMinute(Number(bookingEpochMinute) + BOOKING_WAVE_MINUTES);
           pushEvent(
             'demand_refresh',
@@ -2806,14 +2982,9 @@ export function advanceTo(params: AdvanceToParams): AdvanceToResult {
         }
       : workingState.clock;
 
-  let prunedRollingLegs: readonly RollingSettledLegRecord[] | undefined;
-  if (workingRollingSettledLegs !== undefined) {
-    const cutoff = Number(finalClock.simMinute) - MINUTES_PER_WEEK;
-    const filtered = workingRollingSettledLegs.filter((rec) => Number(rec.arrivalMinute) >= cutoff);
-    if (filtered.length > 0) {
-      prunedRollingLegs = filtered;
-    }
-  }
+  const prunedRollingLegs: readonly RollingSettledLegRecord[] | undefined = trackRollingSettled
+    ? commitRollingSettledLegs(Number(finalClock.simMinute) - MINUTES_PER_WEEK)
+    : undefined;
   const workingWithoutRolling = { ...workingState };
   Reflect.deleteProperty(workingWithoutRolling, 'rollingSettledLegs');
 

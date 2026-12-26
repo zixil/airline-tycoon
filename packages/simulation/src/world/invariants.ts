@@ -1,8 +1,11 @@
 import {
+  AIRLINE_DESIGNATOR_CODE_REGEX,
   AirlinePolicyStateSchema,
   CABIN_CLASS4_ORDER,
   CARRIER_POSITIONING_MODES,
+  MAX_AI_RIVAL_COUNT,
   MINUTES_PER_WEEK,
+  MIN_AI_RIVAL_COUNT,
   WORLD_CLOCK_MODES,
   asSimMinute,
   compareCodepoint,
@@ -522,6 +525,18 @@ export function validateWorldStateInvariants(params: {
         `Airline "${airline.id}" has invalid negative non-cash account balance`,
       );
     }
+    if (airline.code !== undefined && !AIRLINE_DESIGNATOR_CODE_REGEX.test(airline.code)) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Airline "${airline.id}" has invalid 2-char designator code "${airline.code}"`,
+      );
+    }
+    if (airline.brandColorHex !== undefined && !/^#[0-9A-Fa-f]{6}$/.test(airline.brandColorHex)) {
+      return fail(
+        'LIFECYCLE_INTEGRITY',
+        `Airline "${airline.id}" has invalid brandColorHex "${airline.brandColorHex}"`,
+      );
+    }
     if (airline.policy !== undefined && !AirlinePolicyStateSchema.safeParse(airline.policy).success) {
       return fail(
         'LIFECYCLE_INTEGRITY',
@@ -870,6 +885,17 @@ export function validateWorldStateInvariants(params: {
     return fail(
       'LIFECYCLE_INTEGRITY',
       `WorldState.settings.extraBaseWeeklyOverheadCents must be nonnegative`,
+    );
+  }
+  if (
+    state.settings.aiCount !== undefined &&
+    (!Number.isSafeInteger(state.settings.aiCount) ||
+      state.settings.aiCount < MIN_AI_RIVAL_COUNT ||
+      state.settings.aiCount > MAX_AI_RIVAL_COUNT)
+  ) {
+    return fail(
+      'LIFECYCLE_INTEGRITY',
+      `WorldState.settings.aiCount (${String(state.settings.aiCount)}) must be an integer in [${String(MIN_AI_RIVAL_COUNT)}, ${String(MAX_AI_RIVAL_COUNT)}]`,
     );
   }
   if (

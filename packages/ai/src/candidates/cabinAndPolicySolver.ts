@@ -29,6 +29,7 @@ import {
   type AircraftTypeFixture,
   type AirlineId,
   type AirlinePolicyState,
+  type AirportFixture,
   type AirportId,
   type CabinClass4,
   type CabinFaresCents,
@@ -250,6 +251,305 @@ export function computeExistingFleetCostBase(params: {
  * - Quantifies short/medium/long-haul demand shares, destination income/tourism profile,
  *   and top underserved `2`-stop and `3`-stop symmetric corridors.
  */
+interface PrecomputedBaseNeighbor {
+  readonly airportId: AirportId;
+  readonly dIdx: number;
+  readonly distanceMeters: number;
+  readonly outPot: bigint;
+  readonly backPot: bigint;
+  readonly biPot: bigint;
+  readonly refFareCents: bigint;
+  readonly destinationIncomeBps: number;
+  readonly destinationTourismBps: number;
+  readonly isHighPlateau: boolean;
+  readonly haulBucket: 'short' | 'medium' | 'long';
+}
+
+interface PrecomputedBaseStaticRow {
+  readonly totalBiPotential: bigint;
+  readonly shortDemand: bigint;
+  readonly mediumDemand: bigint;
+  readonly longDemand: bigint;
+  readonly weightedDistNum: bigint;
+  readonly weightedIncomeNum: bigint;
+  readonly weightedTourismNum: bigint;
+  readonly shortlistedNeighbors: readonly PrecomputedBaseNeighbor[];
+}
+
+const MAX_CACHED_CATALOG_BASE_ROW_KEYS = 8;
+const baseStaticRowCacheByKey = new Map<string, Map<number, PrecomputedBaseStaticRow>>();
+
+function getOrBuildPrecomputedBaseStaticRow(
+  catalog: CatalogIndex,
+  rulesVersion: string,
+  baseIdx: number,
+): PrecomputedBaseStaticRow {
+  const combinedKey = `${catalog.cacheKey}::${rulesVersion}`;
+  let byBase = baseStaticRowCacheByKey.get(combinedKey);
+  const hit = byBase?.get(baseIdx);
+  if (hit) {
+    return hit;
+  }
+
+  const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
+  const weeklyMatrix = staticDemand.weeklyDemandMatrix;
+  const distMatrix = catalog.distanceMatrix;
+  const A = catalog.airportCount;
+  const sortedAirports = catalog.sortedAirports;
+  const rowBase = baseIdx * A;
+
+  let totalBiPotential = 0n;
+  let shortDemand = 0n;
+  let mediumDemand = 0n;
+  let longDemand = 0n;
+  let weightedDistNum = 0n;
+  let weightedIncomeNum = 0n;
+  let weightedTourismNum = 0n;
+
+  const makeNeighbor = (
+    apt: AirportFixture,
+    dIdx: number,
+    distMeters: number,
+    outPot: bigint,
+    backPot: bigint,
+    biPot: bigint,
+    refFareCents: bigint,
+    haulBucket: 'short' | 'medium' | 'long',
+  ): PrecomputedBaseNeighbor => ({
+    airportId: apt.id,
+    dIdx,
+    distanceMeters: distMeters,
+    outPot,
+    backPot,
+    biPot,
+    refFareCents,
+    destinationIncomeBps: apt.incomeIndexBps,
+    destinationTourismBps: apt.tourismIndexBps,
+    isHighPlateau: isHighPlateauAirport(apt),
+    haulBucket,
+  });
+
+  let shortlistedNeighbors: readonly PrecomputedBaseNeighbor[];
+
+  if (A <= 250) {
+    // Keep 100% of operational neighbors on MVP-100 / M0 so small-catalog behavior stays bit-identical.
+    const allNeighbors: PrecomputedBaseNeighbor[] = [];
+    for (let dIdx = 0; dIdx < A; dIdx += 1) {
+      if (dIdx === baseIdx) continue;
+      const apt = sortedAirports[dIdx];
+      if (
+        !apt ||
+        apt.runwayCount <= 0 ||
+        apt.movementsPerHour <= 0 ||
+        apt.movementsPer15Minutes <= 0
+      ) {
+        continue;
+      }
+      const rawOut = weeklyMatrix[rowBase + dIdx] ?? 0;
+      const rawBack = weeklyMatrix[dIdx * A + baseIdx] ?? 0;
+      if (rawOut === 0 && rawBack === 0) continue;
+      const outPot =
+        rawOut >= 0 ? BigInt(rawOut) : staticDemand.getPairDemandByIndex(baseIdx, dIdx);
+      const backPot =
+        rawBack >= 0 ? BigInt(rawBack) : staticDemand.getPairDemandByIndex(dIdx, baseIdx);
+      const biPot = outPot + backPot;
+      if (biPot <= 0n) continue;
+
+      const cachedDist = distMatrix[rowBase + dIdx] ?? -1;
+      const distMeters =
+        cachedDist >= 0 ? cachedDist : Number(catalog.getPairDistanceByIndex(baseIdx, dIdx));
+      const haulBucket: 'short' | 'medium' | 'long' =
+        distMeters <= 1_600_000 ? 'short' : distMeters <= 4_200_000 ? 'medium' : 'long';
+
+      totalBiPotential += biPot;
+      if (haulBucket === 'short') shortDemand += biPot;
+      else if (haulBucket === 'medium') mediumDemand += biPot;
+      else longDemand += biPot;
+
+      weightedDistNum += biPot * BigInt(distMeters);
+      weightedIncomeNum += biPot * BigInt(apt.incomeIndexBps);
+      weightedTourismNum += biPot * BigInt(apt.tourismIndexBps);
+
+      allNeighbors.push(
+        makeNeighbor(
+          apt,
+          dIdx,
+          distMeters,
+          outPot,
+          backPot,
+          biPot,
+          computeReferenceFareCents(distMeters as never),
+          haulBucket,
+        ),
+      );
+    }
+    shortlistedNeighbors = allNeighbors;
+  } else {
+    // Large catalog (3,436 real IATA airports): scan flat typed buffers using exact safe-integer arithmetic
+    // without BigInt/object heap churn on 3,435 non-shortlisted pairs, then materialize `PrecomputedBaseNeighbor`
+    // objects only for the top 128 by demand + top 128 by revenue potential.
+    const candDIdx = new Int32Array(A);
+    const candDist = new Int32Array(A);
+    const candRefFareNum = new Int32Array(A);
+    const candBiNum = new Float64Array(A);
+    const candRevNum = new Float64Array(A);
+    let M = 0;
+
+    let totalBiSafe = 0;
+    let shortSafe = 0;
+    let mediumSafe = 0;
+    let longSafe = 0;
+    let incomeSafe = 0;
+    let tourismSafe = 0;
+
+    for (let dIdx = 0; dIdx < A; dIdx += 1) {
+      if (dIdx === baseIdx) continue;
+      const apt = sortedAirports[dIdx];
+      if (
+        !apt ||
+        apt.runwayCount <= 0 ||
+        apt.movementsPerHour <= 0 ||
+        apt.movementsPer15Minutes <= 0
+      ) {
+        continue;
+      }
+      const rawOut = weeklyMatrix[rowBase + dIdx] ?? 0;
+      const rawBack = weeklyMatrix[dIdx * A + baseIdx] ?? 0;
+      if (rawOut === 0 && rawBack === 0) continue;
+
+      const outNum =
+        rawOut >= 0 ? rawOut : Number(staticDemand.getPairDemandByIndex(baseIdx, dIdx));
+      const backNum =
+        rawBack >= 0 ? rawBack : Number(staticDemand.getPairDemandByIndex(dIdx, baseIdx));
+      const biNum = outNum + backNum;
+      if (biNum <= 0) continue;
+
+      const cachedDist = distMatrix[rowBase + dIdx] ?? -1;
+      const distMeters =
+        cachedDist >= 0 ? cachedDist : Number(catalog.getPairDistanceByIndex(baseIdx, dIdx));
+      const haulBucket: 'short' | 'medium' | 'long' =
+        distMeters <= 1_600_000 ? 'short' : distMeters <= 4_200_000 ? 'medium' : 'long';
+
+      totalBiSafe += biNum;
+      if (haulBucket === 'short') shortSafe += biNum;
+      else if (haulBucket === 'medium') mediumSafe += biNum;
+      else longSafe += biNum;
+
+      weightedDistNum += BigInt(biNum) * BigInt(distMeters);
+      incomeSafe += biNum * apt.incomeIndexBps;
+      tourismSafe += biNum * apt.tourismIndexBps;
+
+      // Exact integer match to `computeReferenceFareCents`: 5000 + divRoundHalfAwayFromZero(12 * distMeters, 1000)
+      const refFare = 5_000 + Math.floor((12 * distMeters + 500) / 1_000);
+      candDIdx[M] = dIdx;
+      candDist[M] = distMeters;
+      candRefFareNum[M] = refFare;
+      candBiNum[M] = biNum;
+      candRevNum[M] = biNum * refFare;
+      M += 1;
+    }
+
+    totalBiPotential = BigInt(totalBiSafe);
+    shortDemand = BigInt(shortSafe);
+    mediumDemand = BigInt(mediumSafe);
+    longDemand = BigInt(longSafe);
+    weightedIncomeNum = BigInt(incomeSafe);
+    weightedTourismNum = BigInt(tourismSafe);
+
+    const selectedIndices: number[] = [];
+    if (M <= 240) {
+      for (let i = 0; i < M; i += 1) {
+        selectedIndices.push(i);
+      }
+    } else {
+      const idxByDemand = Array.from({ length: M }, (_, i) => i);
+      idxByDemand.sort((ia, ib) => {
+        const diff = (candBiNum[ib] ?? 0) - (candBiNum[ia] ?? 0);
+        if (diff !== 0) return diff > 0 ? 1 : -1;
+        const aptA = sortedAirports[candDIdx[ia] ?? 0];
+        const aptB = sortedAirports[candDIdx[ib] ?? 0];
+        return compareCodepoint(aptA?.id ?? '', aptB?.id ?? '');
+      });
+      const idxByRev = Array.from({ length: M }, (_, i) => i);
+      idxByRev.sort((ia, ib) => {
+        const diff = (candRevNum[ib] ?? 0) - (candRevNum[ia] ?? 0);
+        if (diff !== 0) return diff > 0 ? 1 : -1;
+        const aptA = sortedAirports[candDIdx[ia] ?? 0];
+        const aptB = sortedAirports[candDIdx[ib] ?? 0];
+        return compareCodepoint(aptA?.id ?? '', aptB?.id ?? '');
+      });
+
+      const chosen = new Uint8Array(M);
+      for (let i = 0; i < Math.min(128, M); i += 1) {
+        const k = idxByDemand[i] ?? 0;
+        if (chosen[k] === 0) {
+          chosen[k] = 1;
+          selectedIndices.push(k);
+        }
+      }
+      for (let i = 0; i < Math.min(128, M); i += 1) {
+        const k = idxByRev[i] ?? 0;
+        if (chosen[k] === 0) {
+          chosen[k] = 1;
+          selectedIndices.push(k);
+        }
+      }
+    }
+
+    const materialized: PrecomputedBaseNeighbor[] = [];
+    for (const k of selectedIndices) {
+      const dIdx = candDIdx[k] ?? 0;
+      const apt = sortedAirports[dIdx];
+      if (!apt) continue;
+      const distMeters = candDist[k] ?? 0;
+      const rawOut = weeklyMatrix[rowBase + dIdx] ?? 0;
+      const rawBack = weeklyMatrix[dIdx * A + baseIdx] ?? 0;
+      const outPot =
+        rawOut >= 0 ? BigInt(rawOut) : staticDemand.getPairDemandByIndex(baseIdx, dIdx);
+      const backPot =
+        rawBack >= 0 ? BigInt(rawBack) : staticDemand.getPairDemandByIndex(dIdx, baseIdx);
+      const haulBucket: 'short' | 'medium' | 'long' =
+        distMeters <= 1_600_000 ? 'short' : distMeters <= 4_200_000 ? 'medium' : 'long';
+      materialized.push(
+        makeNeighbor(
+          apt,
+          dIdx,
+          distMeters,
+          outPot,
+          backPot,
+          outPot + backPot,
+          BigInt(candRefFareNum[k] ?? 5_000),
+          haulBucket,
+        ),
+      );
+    }
+    shortlistedNeighbors = materialized;
+  }
+
+  const built: PrecomputedBaseStaticRow = {
+    totalBiPotential,
+    shortDemand,
+    mediumDemand,
+    longDemand,
+    weightedDistNum,
+    weightedIncomeNum,
+    weightedTourismNum,
+    shortlistedNeighbors,
+  };
+  if (!byBase) {
+    if (baseStaticRowCacheByKey.size >= MAX_CACHED_CATALOG_BASE_ROW_KEYS) {
+      const oldest = baseStaticRowCacheByKey.keys().next().value;
+      if (oldest !== undefined) {
+        baseStaticRowCacheByKey.delete(oldest);
+      }
+    }
+    byBase = new Map<number, PrecomputedBaseStaticRow>();
+    baseStaticRowCacheByKey.set(combinedKey, byBase);
+  }
+  byBase.set(baseIdx, built);
+  return built;
+}
+
 export function analyzeBaseMarketProfile(params: {
   readonly baseId: AirportId;
   readonly catalog: CatalogIndex;
@@ -266,69 +566,76 @@ export function analyzeBaseMarketProfile(params: {
     return null;
   }
 
-  const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
-  const A = catalog.airportCount;
-  const sortedAirports = catalog.sortedAirports;
+  const preRow = getOrBuildPrecomputedBaseStaticRow(catalog, rulesVersion, baseIdx);
+  let totalBiPotential = preRow.totalBiPotential;
+  let shortDemand = preRow.shortDemand;
+  let mediumDemand = preRow.mediumDemand;
+  let longDemand = preRow.longDemand;
+  let weightedDistNum = preRow.weightedDistNum;
+  let weightedIncomeNum = preRow.weightedIncomeNum;
+  let weightedTourismNum = preRow.weightedTourismNum;
 
-  let totalBiPotential = 0n;
-  let shortDemand = 0n;
-  let mediumDemand = 0n;
-  let longDemand = 0n;
-  let weightedDistNum = 0n;
-  let weightedIncomeNum = 0n;
-  let weightedTourismNum = 0n;
+  if (excludedAirportIds && excludedAirportIds.size > 0) {
+    const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
+    for (const exId of excludedAirportIds) {
+      if (exId === baseId) continue;
+      const exApt = catalog.airports.get(exId);
+      const exIdx = catalog.airportIndexById.get(exId);
+      if (
+        !exApt ||
+        exIdx === undefined ||
+        exApt.runwayCount <= 0 ||
+        exApt.movementsPerHour <= 0 ||
+        exApt.movementsPer15Minutes <= 0
+      ) {
+        continue;
+      }
+      const biEx =
+        staticDemand.getPairDemandByIndex(baseIdx, exIdx) +
+        staticDemand.getPairDemandByIndex(exIdx, baseIdx);
+      if (biEx <= 0n) continue;
+      const dEx = Number(catalog.getPairDistanceByIndex(baseIdx, exIdx));
+      totalBiPotential -= biEx;
+      if (dEx <= 1_600_000) shortDemand -= biEx;
+      else if (dEx <= 4_200_000) mediumDemand -= biEx;
+      else longDemand -= biEx;
+      weightedDistNum -= biEx * BigInt(dEx);
+      weightedIncomeNum -= biEx * BigInt(exApt.incomeIndexBps);
+      weightedTourismNum -= biEx * BigInt(exApt.tourismIndexBps);
+    }
+  }
 
-  const candidates: RankedCorridorDestination[] = [];
+  interface ScoredNeighbor extends RankedCorridorDestination {
+    readonly revenueScore: bigint;
+  }
+  const candidates: ScoredNeighbor[] = [];
+  const hasPublicSeats = publicSeatsByOd.size > 0;
 
-  for (let dIdx = 0; dIdx < A; dIdx += 1) {
-    if (dIdx === baseIdx) continue;
-    const apt = sortedAirports[dIdx];
-    if (
-      !apt ||
-      apt.runwayCount <= 0 ||
-      apt.movementsPerHour <= 0 ||
-      apt.movementsPer15Minutes <= 0 ||
-      excludedAirportIds?.has(apt.id)
-    ) {
+  for (let i = 0; i < preRow.shortlistedNeighbors.length; i += 1) {
+    const nb = preRow.shortlistedNeighbors[i];
+    if (!nb || excludedAirportIds?.has(nb.airportId)) {
       continue;
     }
-
-    const outPot = staticDemand.getPairDemandByIndex(baseIdx, dIdx);
-    const backPot = staticDemand.getPairDemandByIndex(dIdx, baseIdx);
-    const biPot = outPot + backPot;
-    if (biPot <= 0n) continue;
-
-    const distMeters = Number(catalog.getPairDistanceByIndex(baseIdx, dIdx));
-    const haulBucket: 'short' | 'medium' | 'long' =
-      distMeters <= 1_600_000 ? 'short' : distMeters <= 4_200_000 ? 'medium' : 'long';
-
-    totalBiPotential += biPot;
-    if (haulBucket === 'short') shortDemand += biPot;
-    else if (haulBucket === 'medium') mediumDemand += biPot;
-    else longDemand += biPot;
-
-    weightedDistNum += biPot * BigInt(distMeters);
-    weightedIncomeNum += biPot * BigInt(apt.incomeIndexBps);
-    weightedTourismNum += biPot * BigInt(apt.tourismIndexBps);
-
-    const outSeats = publicSeatsByOd.get(`${baseId}:${apt.id}`) ?? 0n;
-    const backSeats = publicSeatsByOd.get(`${apt.id}:${baseId}`) ?? 0n;
-    const unservedOut = outPot > outSeats ? outPot - outSeats : 0n;
-    const unservedBack = backPot > backSeats ? backPot - backSeats : 0n;
-    const underserved = unservedOut + unservedBack;
-    if (underserved <= 0n && publicSeatsByOd.size === 0) {
-      continue;
-    }
+    const underserved = hasPublicSeats
+      ? (() => {
+          const outSeats = publicSeatsByOd.get(`${baseId}:${nb.airportId}`) ?? 0n;
+          const backSeats = publicSeatsByOd.get(`${nb.airportId}:${baseId}`) ?? 0n;
+          const uOut = nb.outPot > outSeats ? nb.outPot - outSeats : 0n;
+          const uBack = nb.backPot > backSeats ? nb.backPot - backSeats : 0n;
+          return uOut + uBack;
+        })()
+      : nb.biPot;
 
     candidates.push({
-      airportId: apt.id,
-      distanceMeters: distMeters,
-      biDirectionalPotentialDemand: biPot,
+      airportId: nb.airportId,
+      distanceMeters: nb.distanceMeters,
+      biDirectionalPotentialDemand: nb.biPot,
       underservedDemand: underserved,
-      destinationIncomeBps: apt.incomeIndexBps,
-      destinationTourismBps: apt.tourismIndexBps,
-      isHighPlateau: isHighPlateauAirport(apt),
-      haulBucket,
+      destinationIncomeBps: nb.destinationIncomeBps,
+      destinationTourismBps: nb.destinationTourismBps,
+      isHighPlateau: nb.isHighPlateau,
+      haulBucket: nb.haulBucket,
+      revenueScore: underserved * nb.refFareCents,
     });
   }
 
@@ -348,14 +655,12 @@ export function analyzeBaseMarketProfile(params: {
   // passenger yields 4-10x the fare of 1 short-haul passenger!).
   const revenueWeightedPool = [...candidates]
     .sort((a, b) => {
-      const valA = a.underservedDemand * computeReferenceFareCents(a.distanceMeters as never);
-      const valB = b.underservedDemand * computeReferenceFareCents(b.distanceMeters as never);
-      if (valA !== valB) return valA > valB ? -1 : 1;
+      if (a.revenueScore !== b.revenueScore) return a.revenueScore > b.revenueScore ? -1 : 1;
       return compareCodepoint(a.airportId, b.airportId);
     })
     .slice(0, params.maxDestinations);
 
-  const selectedMap = new Map<AirportId, RankedCorridorDestination>();
+  const selectedMap = new Map<AirportId, ScoredNeighbor>();
   const half = Math.max(2, Math.ceil(params.maxDestinations / 2));
   for (const item of revenueWeightedPool.slice(0, half)) {
     selectedMap.set(item.airportId, item);
@@ -373,84 +678,99 @@ export function analyzeBaseMarketProfile(params: {
     }
   }
 
-  const rankedDestinations = [...selectedMap.values()].sort((a, b) => {
-    const valA = a.underservedDemand * computeReferenceFareCents(a.distanceMeters as never);
-    const valB = b.underservedDemand * computeReferenceFareCents(b.distanceMeters as never);
-    if (valA !== valB) return valA > valB ? -1 : 1;
-    return compareCodepoint(a.airportId, b.airportId);
-  });
+  const rankedDestinations: RankedCorridorDestination[] = [...selectedMap.values()]
+    .sort((a, b) => {
+      if (a.revenueScore !== b.revenueScore) return a.revenueScore > b.revenueScore ? -1 : 1;
+      return compareCodepoint(a.airportId, b.airportId);
+    })
+    .map((item) => ({
+      airportId: item.airportId,
+      distanceMeters: item.distanceMeters,
+      biDirectionalPotentialDemand: item.biDirectionalPotentialDemand,
+      underservedDemand: item.underservedDemand,
+      destinationIncomeBps: item.destinationIncomeBps,
+      destinationTourismBps: item.destinationTourismBps,
+      isHighPlateau: item.isHighPlateau,
+      haulBucket: item.haulBucket,
+    }));
 
   // Build selective 3-stop symmetric through-line candidates `[Base, Mid, End]` (`Base -> Mid -> End -> Mid -> Base`)
-  const threeStopPool = candidates.slice(0, Math.min(candidates.length, Math.max(10, params.maxDestinations * 2)));
   const threeStops: RankedThreeStopCorridor[] = [];
+  if (params.maxThreeStopCorridors > 0) {
+    const staticDemand = getStaticCatalogOdDemandTable(catalog, rulesVersion);
+    const threeStopPool = candidates.slice(
+      0,
+      Math.min(candidates.length, Math.max(10, params.maxDestinations * 2)),
+    );
 
-  for (let i = 0; i < threeStopPool.length; i += 1) {
-    const mid = threeStopPool[i];
-    if (!mid) continue;
-    for (let j = 0; j < threeStopPool.length; j += 1) {
-      if (i === j) continue;
-      const end = threeStopPool[j];
-      if (!end) continue;
-      // Mid should lie closer to Base than End so Base -> Mid -> End progresses outward geographically.
-      if (mid.distanceMeters >= end.distanceMeters) continue;
+    for (let i = 0; i < threeStopPool.length; i += 1) {
+      const mid = threeStopPool[i];
+      if (!mid) continue;
+      for (let j = 0; j < threeStopPool.length; j += 1) {
+        if (i === j) continue;
+        const end = threeStopPool[j];
+        if (!end) continue;
+        // Mid should lie closer to Base than End so Base -> Mid -> End progresses outward geographically.
+        if (mid.distanceMeters >= end.distanceMeters) continue;
 
-      const dBaseMid = mid.distanceMeters;
-      const dMidEnd = Number(catalog.getPairDistanceMeters(mid.airportId, end.airportId));
-      const dBaseEnd = end.distanceMeters;
-      if (dBaseEnd <= 0 || dMidEnd <= 0) continue;
+        const dBaseMid = mid.distanceMeters;
+        const dMidEnd = Number(catalog.getPairDistanceMeters(mid.airportId, end.airportId));
+        const dBaseEnd = end.distanceMeters;
+        if (dBaseEnd <= 0 || dMidEnd <= 0) continue;
 
-      // Enforce <= 1.45x practical detour (well within authoritative <= 2.5x MAX_THROUGH_DETOUR) so intermediate stops don't waste fuel.
-      if (
-        BigInt(dBaseMid + dMidEnd) * 100n > BigInt(dBaseEnd) * 145n ||
-        BigInt(dBaseMid + dMidEnd) * MAX_THROUGH_DETOUR_DENOMINATOR >
-          BigInt(dBaseEnd) * MAX_THROUGH_DETOUR_NUMERATOR
-      ) {
-        continue;
+        // Enforce <= 1.45x practical detour (well within authoritative <= 2.5x MAX_THROUGH_DETOUR) so intermediate stops don't waste fuel.
+        if (
+          BigInt(dBaseMid + dMidEnd) * 100n > BigInt(dBaseEnd) * 145n ||
+          BigInt(dBaseMid + dMidEnd) * MAX_THROUGH_DETOUR_DENOMINATOR >
+            BigInt(dBaseEnd) * MAX_THROUGH_DETOUR_NUMERATOR
+        ) {
+          continue;
+        }
+
+        const midIdx = catalog.airportIndexById.get(mid.airportId);
+        const endIdx = catalog.airportIndexById.get(end.airportId);
+        if (midIdx === undefined || endIdx === undefined) continue;
+
+        const midEndPot =
+          staticDemand.getPairDemandByIndex(midIdx, endIdx) +
+          staticDemand.getPairDemandByIndex(endIdx, midIdx);
+        if (midEndPot <= 0n) continue;
+        const midEndSeats =
+          (publicSeatsByOd.get(`${mid.airportId}:${end.airportId}`) ?? 0n) +
+          (publicSeatsByOd.get(`${end.airportId}:${mid.airportId}`) ?? 0n);
+        const midEndUnderserved = midEndPot > midEndSeats ? midEndPot - midEndSeats : 0n;
+
+        const combinedUnderserved =
+          mid.underservedDemand +
+          midEndUnderserved +
+          divRoundHalfAwayFromZero(end.underservedDemand * 3n, 4n);
+
+        threeStops.push({
+          midAirportId: mid.airportId,
+          endAirportId: end.airportId,
+          distBaseMidMeters: dBaseMid,
+          distMidEndMeters: dMidEnd,
+          distBaseEndDirectMeters: dBaseEnd,
+          combinedUnderservedDemand: combinedUnderserved,
+          directEndUnderservedDemand: end.underservedDemand,
+          isHighPlateau:
+            isHighPlateauAirport(baseAirport) || mid.isHighPlateau || end.isHighPlateau,
+        });
       }
-
-      const midIdx = catalog.airportIndexById.get(mid.airportId);
-      const endIdx = catalog.airportIndexById.get(end.airportId);
-      if (midIdx === undefined || endIdx === undefined) continue;
-
-      const midEndPot =
-        staticDemand.getPairDemandByIndex(midIdx, endIdx) +
-        staticDemand.getPairDemandByIndex(endIdx, midIdx);
-      if (midEndPot <= 0n) continue;
-      const midEndSeats =
-        (publicSeatsByOd.get(`${mid.airportId}:${end.airportId}`) ?? 0n) +
-        (publicSeatsByOd.get(`${end.airportId}:${mid.airportId}`) ?? 0n);
-      const midEndUnderserved = midEndPot > midEndSeats ? midEndPot - midEndSeats : 0n;
-
-      const combinedUnderserved =
-        mid.underservedDemand +
-        midEndUnderserved +
-        divRoundHalfAwayFromZero(end.underservedDemand * 3n, 4n);
-
-      threeStops.push({
-        midAirportId: mid.airportId,
-        endAirportId: end.airportId,
-        distBaseMidMeters: dBaseMid,
-        distMidEndMeters: dMidEnd,
-        distBaseEndDirectMeters: dBaseEnd,
-        combinedUnderservedDemand: combinedUnderserved,
-        directEndUnderservedDemand: end.underservedDemand,
-        isHighPlateau:
-          isHighPlateauAirport(baseAirport) || mid.isHighPlateau || end.isHighPlateau,
-      });
     }
-  }
 
-  threeStops.sort((a, b) => {
-    const scoreA =
-      a.combinedUnderservedDemand *
-      computeReferenceFareCents(a.distBaseEndDirectMeters as never);
-    const scoreB =
-      b.combinedUnderservedDemand *
-      computeReferenceFareCents(b.distBaseEndDirectMeters as never);
-    if (scoreA !== scoreB) return scoreA > scoreB ? -1 : 1;
-    const cmpMid = compareCodepoint(a.midAirportId, b.midAirportId);
-    return cmpMid !== 0 ? cmpMid : compareCodepoint(a.endAirportId, b.endAirportId);
-  });
+    threeStops.sort((a, b) => {
+      const scoreA =
+        a.combinedUnderservedDemand *
+        computeReferenceFareCents(a.distBaseEndDirectMeters as never);
+      const scoreB =
+        b.combinedUnderservedDemand *
+        computeReferenceFareCents(b.distBaseEndDirectMeters as never);
+      if (scoreA !== scoreB) return scoreA > scoreB ? -1 : 1;
+      const cmpMid = compareCodepoint(a.midAirportId, b.midAirportId);
+      return cmpMid !== 0 ? cmpMid : compareCodepoint(a.endAirportId, b.endAirportId);
+    });
+  }
 
   const denom = totalBiPotential > 0n ? totalBiPotential : 1n;
 
@@ -1320,6 +1640,21 @@ export function rankCommonalityAwareAircraftForCorridor(params: {
     if (a && b) legPairs.push([a, b]);
   }
 
+  let maxLegDistanceMeters = 0;
+  for (const [origId, destId] of legPairs) {
+    const d = Number(catalog.getPairDistanceMeters(origId, destId));
+    if (d > maxLegDistanceMeters) {
+      maxLegDistanceMeters = d;
+    }
+  }
+
+  const stopAirports: AirportFixture[] = [];
+  for (const sId of stopAirportIds) {
+    const sApt = catalog.airports.get(sId);
+    if (!sApt) return [];
+    stopAirports.push(sApt);
+  }
+
   const cabinFaresByLeg = legPairs.map(([o, d]) =>
     computeInitialCabinFaresCents({
       catalog,
@@ -1337,18 +1672,28 @@ export function rankCommonalityAwareAircraftForCorridor(params: {
     requiresHighPlateau,
   });
 
+  const isUnbundledPolicy =
+    policy.economyLuggagePolicy === 'unbundled_bag_fees' &&
+    policy.economyMealPolicy === 'buy_on_board';
+
   const scored: ScoredAircraftForCorridor[] = [];
 
   for (const acType of candidateTypes) {
     const price = BigInt(acType.purchasePriceCents);
     if (price > maxPurchasePriceCents) continue;
 
-    // Hard High-Plateau & base airfield compatibility guard
+    // Fast integer max-range guard before Breguet/WAT/commonality checks
+    const maxNominalOrFuelRange: number = acType.maxFuelRangeMeters ?? acType.rangeMeters;
+    if (maxNominalOrFuelRange < maxLegDistanceMeters) continue;
+
+    // Hard High-Plateau & airfield compatibility guard across all stops
     let stopIncompatible = validateAirportAircraftCompatibility(baseAirport, acType) !== null;
     if (!stopIncompatible) {
-      for (const sId of stopAirportIds) {
-        const sApt = catalog.airports.get(sId);
-        if (!sApt || isAircraftHighPlateauUncertifiedForAirport(sApt, acType)) {
+      for (const sApt of stopAirports) {
+        if (
+          validateAirportAircraftCompatibility(sApt, acType) !== null ||
+          isAircraftHighPlateauUncertifiedForAirport(sApt, acType)
+        ) {
           stopIncompatible = true;
           break;
         }
@@ -1368,12 +1713,17 @@ export function rankCommonalityAwareAircraftForCorridor(params: {
     }
 
     let singleRunBlockSum = 0;
+    let maxLegBlockMinutes = 0;
     const legDwellMinutesPerRun: number[] = [];
     for (let i = 0; i < legPairs.length; i += 1) {
       const pair = legPairs[i];
       if (!pair) continue;
       const dist = catalog.getPairDistanceMeters(pair[0], pair[1]);
-      singleRunBlockSum += computeLegBlockMinutes(dist, acType.cruiseKmh);
+      const legBlock = computeLegBlockMinutes(dist, acType.cruiseKmh);
+      singleRunBlockSum += legBlock;
+      if (legBlock > maxLegBlockMinutes) {
+        maxLegBlockMinutes = legBlock;
+      }
       const isReturnToBase = i === legPairs.length - 1;
       legDwellMinutesPerRun.push(isReturnToBase ? baseDwell : interDwell);
     }
@@ -1400,7 +1750,50 @@ export function rankCommonalityAwareAircraftForCorridor(params: {
       maxPracticalRuns = Math.min(6, hardMax, practicalCap);
     }
 
-    // Quick feasibility check with default layout (or slimline if factory layout is MZFW-tight)
+    // Pre-validate physical leg feasibility ONCE per `(acType, legPairs)` outside `runCandidates`!
+    const realPhysics = hasRealAircraftPhysics(acType);
+    let prevalidatedPools: readonly (readonly CandidateCabinPreset[])[] | null = null;
+    if (realPhysics) {
+      const feasiblePresets = generateCandidateCabinPresets(acType).filter((preset) =>
+        isCabinConfigFeasibleForLegs({
+          catalog,
+          aircraftType: acType,
+          cabinConfig: preset.cabinConfig,
+          legPairs,
+        }),
+      );
+      if (feasiblePresets.length === 0) {
+        continue;
+      }
+      const coherentFeasible = feasiblePresets.filter((preset) => {
+        if (
+          maxLegBlockMinutes < 165 &&
+          (preset.kind === 'trunk_three_class_lie_flat' || preset.kind === 'flagship_four_class')
+        ) {
+          return false;
+        }
+        if (
+          isUnbundledPolicy &&
+          preset.kind !== 'high_density_slimline' &&
+          preset.kind !== 'all_standard_economy'
+        ) {
+          return false;
+        }
+        return true;
+      });
+      prevalidatedPools =
+        coherentFeasible.length > 0 ? [coherentFeasible] : [feasiblePresets];
+    } else if (
+      !isCabinConfigFeasibleForLegs({
+        catalog,
+        aircraftType: acType,
+        cabinConfig: undefined,
+        legPairs,
+      })
+    ) {
+      continue;
+    }
+
     const impact = evaluateMarginalAircraftCommonalityImpact(
       fleetCostBase.activeAircraftTypes,
       acType,
@@ -1433,50 +1826,56 @@ export function rankCommonalityAwareAircraftForCorridor(params: {
 
     for (const rCand of runCandidates) {
       const weeklyFreq = activeWeekdays.length * rCand;
-      const optCabin = hasRealAircraftPhysics(acType)
-        ? solveOptimalCabinConfigForCorridor({
-            catalog,
-            aircraftType: acType,
-            legPairs,
-            weeklyFrequenciesPerLeg: weeklyFreq,
-            underservedBiDemand,
-            policy,
-            premiumnessReputationBps: premBps,
-            satisfactionReputationBps: satBps,
-            maintMultiplierBps: impact.after.maintCommonalityMultiplierBps,
-            crewMultiplierBps: impact.after.crewCommonalityMultiplierBps,
-            cabinFaresByLeg,
-          })
-        : isCabinConfigFeasibleForLegs({
+      let optCabin: AircraftCabinConfig | undefined;
+      let routeSurplus: bigint | null = null;
+
+      if (realPhysics && prevalidatedPools !== null) {
+        for (const pool of prevalidatedPools) {
+          for (const preset of pool) {
+            const s = estimateCorridorCabinWeeklySurplusCents({
               catalog,
               aircraftType: acType,
-              cabinConfig: undefined,
+              cabinConfig: preset.cabinConfig,
               legPairs,
-            })
-          ? undefined
-          : null;
-
-      if (optCabin === null || (hasRealAircraftPhysics(acType) && optCabin === undefined)) {
-        continue;
+              weeklyFrequenciesPerLeg: weeklyFreq,
+              underservedBiDemand,
+              policy,
+              premiumnessReputationBps: premBps,
+              satisfactionReputationBps: satBps,
+              maintMultiplierBps: impact.after.maintCommonalityMultiplierBps,
+              crewMultiplierBps: impact.after.crewCommonalityMultiplierBps,
+              cabinFaresByLeg,
+            });
+            if (routeSurplus === null || s > routeSurplus) {
+              routeSurplus = s;
+              optCabin = preset.cabinConfig;
+            }
+          }
+          if (optCabin !== undefined) break;
+        }
+        if (optCabin === undefined || routeSurplus === null) {
+          continue;
+        }
+      } else {
+        optCabin = undefined;
+        routeSurplus = estimateCorridorCabinWeeklySurplusCents({
+          catalog,
+          aircraftType: acType,
+          cabinConfig: undefined,
+          legPairs,
+          weeklyFrequenciesPerLeg: weeklyFreq,
+          underservedBiDemand,
+          policy,
+          premiumnessReputationBps: premBps,
+          satisfactionReputationBps: satBps,
+          maintMultiplierBps: impact.after.maintCommonalityMultiplierBps,
+          crewMultiplierBps: impact.after.crewCommonalityMultiplierBps,
+          cabinFaresByLeg,
+        });
       }
 
-      const routeSurplus = estimateCorridorCabinWeeklySurplusCents({
-        catalog,
-        aircraftType: acType,
-        cabinConfig: optCabin,
-        legPairs,
-        weeklyFrequenciesPerLeg: weeklyFreq,
-        underservedBiDemand,
-        policy,
-        premiumnessReputationBps: premBps,
-        satisfactionReputationBps: satBps,
-        maintMultiplierBps: impact.after.maintCommonalityMultiplierBps,
-        crewMultiplierBps: impact.after.crewCommonalityMultiplierBps,
-        cabinFaresByLeg,
-      });
-
       const refitAmortizedCents =
-        optCabin && hasRealAircraftPhysics(acType) && shouldEmitCabinReconfiguration(acType, optCabin, undefined)
+        optCabin && realPhysics && shouldEmitCabinReconfiguration(acType, optCabin, undefined)
           ? divRoundHalfAwayFromZero(
               computeCabinRefitCostCents(getDefaultAircraftCabinConfig(acType), optCabin, acType),
               52n,

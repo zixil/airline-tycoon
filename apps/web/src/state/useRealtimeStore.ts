@@ -1,16 +1,18 @@
-import type {
-  AircraftId,
-  RealtimeFlightOccurrenceView,
-  RealtimePlayerHudMetrics,
-  RealtimeSpeedMultiplier,
-  RealtimeStreamAlert,
-  RealtimeStreamClockEvent,
-  RealtimeStreamMutationEvent,
-  RealtimeStreamSnapshotEvent,
-  RealtimeStreamTickEvent,
-  RealtimeTailStateView,
-  SetWorldClockResponse,
-  WorldId,
+import {
+  compareCodepoint,
+  type AircraftId,
+  type OccurrenceId,
+  type RealtimeFlightOccurrenceView,
+  type RealtimePlayerHudMetrics,
+  type RealtimeSpeedMultiplier,
+  type RealtimeStreamAlert,
+  type RealtimeStreamClockEvent,
+  type RealtimeStreamMutationEvent,
+  type RealtimeStreamSnapshotEvent,
+  type RealtimeStreamTickEvent,
+  type RealtimeTailStateView,
+  type SetWorldClockResponse,
+  type WorldId,
 } from '@airline-tycoon/shared';
 import { create } from 'zustand';
 
@@ -108,6 +110,153 @@ const EMPTY_OWN_FLIGHT_MAP: ReadonlyMap<AircraftId, RealtimeFlightOccurrenceView
 const EMPTY_TAILS: readonly RealtimeTailStateView[] = [];
 const EMPTY_FLIGHTS: readonly RealtimeFlightOccurrenceView[] = [];
 const EMPTY_ALERTS: readonly RealtimeStreamAlert[] = [];
+
+const activeFlightsMapCache = new WeakMap<
+  readonly RealtimeFlightOccurrenceView[],
+  ReadonlyMap<OccurrenceId, RealtimeFlightOccurrenceView>
+>();
+
+function getOrBuildActiveFlightsMap(
+  flights: readonly RealtimeFlightOccurrenceView[],
+): ReadonlyMap<OccurrenceId, RealtimeFlightOccurrenceView> {
+  const hit = activeFlightsMapCache.get(flights);
+  if (hit) {
+    return hit;
+  }
+  const built = new Map<OccurrenceId, RealtimeFlightOccurrenceView>();
+  for (const flt of flights) {
+    built.set(flt.occurrenceId, flt);
+  }
+  activeFlightsMapCache.set(flights, built);
+  return built;
+}
+
+function applyActiveFlightsDelta(params: {
+  readonly prevFlights: readonly RealtimeFlightOccurrenceView[];
+  readonly event: RealtimeStreamTickEvent;
+}): readonly RealtimeFlightOccurrenceView[] {
+  const { prevFlights, event } = params;
+  if (event.activeFlights !== undefined) {
+    return event.activeFlights;
+  }
+  const hasExpiredStraggler = prevFlights.some((f) => f.arrivalMinute <= event.simMinute);
+  if (
+    event.departedFlights.length === 0 &&
+    event.landedOccurrenceIds.length === 0 &&
+    !hasExpiredStraggler
+  ) {
+    return prevFlights;
+  }
+
+  const nextMap = new Map<OccurrenceId, RealtimeFlightOccurrenceView>(
+    getOrBuildActiveFlightsMap(prevFlights),
+  );
+  let mutated = false;
+
+  for (const landedId of event.landedOccurrenceIds) {
+    if (nextMap.delete(landedId)) {
+      mutated = true;
+    }
+  }
+  if (hasExpiredStraggler) {
+    for (const [occId, flt] of nextMap) {
+      if (flt.arrivalMinute <= event.simMinute) {
+        nextMap.delete(occId);
+        mutated = true;
+      }
+    }
+  }
+  for (const dep of event.departedFlights) {
+    if (dep.arrivalMinute > event.simMinute) {
+      nextMap.set(dep.occurrenceId, dep);
+      mutated = true;
+    }
+  }
+
+  if (!mutated) {
+    return prevFlights;
+  }
+  if (nextMap.size === 0) {
+    return EMPTY_FLIGHTS;
+  }
+  const nextList = [...nextMap.values()].sort((a, b) =>
+    a.departureMinute !== b.departureMinute
+      ? a.departureMinute - b.departureMinute
+      : compareCodepoint(a.occurrenceId, b.occurrenceId),
+  );
+  activeFlightsMapCache.set(nextList, nextMap);
+  return nextList;
+}
+
+function applyTailStatesDelta(params: {
+  readonly prevTails: readonly RealtimeTailStateView[];
+  readonly prevById: ReadonlyMap<AircraftId, RealtimeTailStateView>;
+  readonly prevPending: readonly RealtimeTailStateView[];
+  readonly event: RealtimeStreamTickEvent;
+}): {
+  readonly tailStates: readonly RealtimeTailStateView[];
+  readonly tailStateById: ReadonlyMap<AircraftId, RealtimeTailStateView>;
+  readonly pendingTransitions: readonly RealtimeTailStateView[];
+} {
+  const { prevTails, prevById, prevPending, event } = params;
+  if (event.tailStates !== undefined) {
+    if (areTailStatesEqual(prevTails, event.tailStates)) {
+      return {
+        tailStates: prevTails,
+        tailStateById: prevById,
+        pendingTransitions: prevPending,
+      };
+    }
+    const indexed = indexTailStates(event.tailStates);
+    return {
+      tailStates: event.tailStates,
+      tailStateById: indexed.tailStateById,
+      pendingTransitions: indexed.pendingTransitions,
+    };
+  }
+
+  const removedIds = event.removedTailIds;
+  if (event.tailStatesChanged.length === 0 && (!removedIds || removedIds.length === 0)) {
+    return {
+      tailStates: prevTails,
+      tailStateById: prevById,
+      pendingTransitions: prevPending,
+    };
+  }
+
+  const nextById = new Map<AircraftId, RealtimeTailStateView>(prevById);
+  if (removedIds) {
+    for (const rmId of removedIds) {
+      nextById.delete(rmId);
+    }
+  }
+  for (const changed of event.tailStatesChanged) {
+    nextById.set(changed.aircraftId, changed);
+  }
+
+  const nextTails =
+    nextById.size === 0
+      ? EMPTY_TAILS
+      : [...nextById.values()].sort((a, b) => compareCodepoint(a.aircraftId, b.aircraftId));
+  if (areTailStatesEqual(prevTails, nextTails)) {
+    return {
+      tailStates: prevTails,
+      tailStateById: prevById,
+      pendingTransitions: prevPending,
+    };
+  }
+  const pending: RealtimeTailStateView[] = [];
+  for (const t of nextTails) {
+    if (t.pendingTransition != null) {
+      pending.push(t);
+    }
+  }
+  return {
+    tailStates: nextTails,
+    tailStateById: nextById,
+    pendingTransitions: pending,
+  };
+}
 
 function arePlayerHudEqual(
   a: RealtimePlayerHudMetrics | null,
@@ -309,8 +458,20 @@ export const useRealtimeStore = create<RealtimeStoreState>((set) => ({
       if (prev.worldId === event.worldId && event.stateVersion < prev.stateVersion) {
         return prev;
       }
-      const sameTails = areTailStatesEqual(prev.tailStates, event.tailStates);
-      const indexed = sameTails ? null : indexTailStates(event.tailStates);
+      const nextTails = applyTailStatesDelta({
+        prevTails: prev.tailStates,
+        prevById: prev.tailStateById,
+        prevPending: prev.pendingTransitions,
+        event,
+      });
+      const nextActiveFlights = applyActiveFlightsDelta({
+        prevFlights: prev.activeFlights,
+        event,
+      });
+      const nextOwnInFlight =
+        nextActiveFlights === prev.activeFlights
+          ? prev.ownInFlightByTailId
+          : indexOwnInFlightByTailId(nextActiveFlights, prev.ownInFlightByTailId);
       const nextHud = arePlayerHudEqual(prev.playerHud, event.playerHud)
         ? prev.playerHud
         : event.playerHud;
@@ -324,11 +485,11 @@ export const useRealtimeStore = create<RealtimeStoreState>((set) => ({
         speed: event.speed,
         lastActiveSpeed: !event.paused ? event.speed : prev.lastActiveSpeed,
         playerHud: nextHud,
-        tailStates: sameTails ? prev.tailStates : event.tailStates,
-        tailStateById: indexed ? indexed.tailStateById : prev.tailStateById,
-        pendingTransitions: indexed ? indexed.pendingTransitions : prev.pendingTransitions,
-        activeFlights: event.activeFlights,
-        ownInFlightByTailId: indexOwnInFlightByTailId(event.activeFlights, prev.ownInFlightByTailId),
+        tailStates: nextTails.tailStates,
+        tailStateById: nextTails.tailStateById,
+        pendingTransitions: nextTails.pendingTransitions,
+        activeFlights: nextActiveFlights,
+        ownInFlightByTailId: nextOwnInFlight,
         alerts: event.alerts.length > 0 ? event.alerts : prev.alerts,
       };
     });

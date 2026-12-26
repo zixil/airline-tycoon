@@ -64,7 +64,11 @@ import {
   validateAllServiceDiscontinuations,
   validateThroughServiceHasMatchingSchedule,
 } from '../network/services.js';
-import { validateGlobalAirportSlots } from '../network/slots.js';
+import {
+  advanceBaselineSlotIndexCache,
+  rebindBaselineSlotIndexCache,
+  validateGlobalAirportSlots,
+} from '../network/slots.js';
 import {
   getAirlineOperatingBaseIds,
   getEffectiveAirlinePolicy,
@@ -4915,7 +4919,12 @@ export function applyCommandBatch(params: {
   }
 
   // 2. Validate effective-dated service & through-service discontinuations across ALL revisions (including intermediate).
-  if (hasServiceCancellation || touchedAircraftIds.size > 0) {
+  if (
+    hasServiceCancellation ||
+    (touchedAircraftIds.size > 0 &&
+      (Object.values(workingState.services).some((s) => s.lifecycle !== 'active') ||
+        Object.values(workingState.throughServices).some((ts) => ts.lifecycle !== 'active')))
+  ) {
     const discCheck = validateAllServiceDiscontinuations({
       state: workingState,
       nextBoundaryMinute,
@@ -4944,8 +4953,10 @@ export function applyCommandBatch(params: {
 
   // 4. Global rolling 60/15-minute airport slot validation across all airlines, transitions, and steady-state rings.
   //    Only airports visited by `touchedAircraftIds` (before or after the batch) can have modified movement counts.
+  let touchedAirportsForSlotCache: Set<AirportId> | null = null;
   if (touchedAircraftIds.size > 0) {
     const touchedAirports = new Set<AirportId>();
+    touchedAirportsForSlotCache = touchedAirports;
     const collectAirportsForTouchedTails = (st: WorldState): void => {
       for (const acId of touchedAircraftIds) {
         const ac = st.fleet[acId];
@@ -4996,6 +5007,15 @@ export function applyCommandBatch(params: {
       catalog,
       nextBoundaryMinute,
     });
+  } else if (!hasServiceCancellation && touchedAirportsForSlotCache !== null) {
+    advanceBaselineSlotIndexCache({
+      baselineState: state,
+      nextState: workingState,
+      catalog,
+      nextBoundaryMinute,
+      touchedAircraftIds,
+      touchedAirportIds: touchedAirportsForSlotCache,
+    });
   }
 
   const resolvedAircraftRefs: Record<string, AircraftId> = {};
@@ -5026,18 +5046,37 @@ export function applyRealtimeCommandBatch(params: {
   readonly state: WorldState;
   readonly batch: CommandBatch;
   readonly catalog: CatalogIndex;
+  /**
+   * When `true` (used during batch Day-0 seeding across up to `200` rivals in `ADR 0017 §2.1.4`),
+   * validates 100% of schedule/envelope/slot invariants while deferring `72h` occurrence
+   * materialization to a single combined pass at the end of seeding.
+   */
+  readonly deferOccurrenceMaterialization?: boolean;
 }): BatchExecutionResult {
   const { state, batch, catalog } = params;
+  const deferMaterialization = params.deferOccurrenceMaterialization === true;
   const nowMinute = state.clock.simMinute;
   const res = applyCommandBatch({
     state,
     batch,
     catalog,
     nextBoundaryMinute: nowMinute,
-    materializeOccurrences: true,
+    materializeOccurrences: !deferMaterialization,
   });
   if (!res.ok) {
     return res;
+  }
+
+  if (deferMaterialization) {
+    const bumpedState: WorldState = {
+      ...res.state,
+      currentVersion: res.state.currentVersion + 1,
+    };
+    rebindBaselineSlotIndexCache(res.state, bumpedState);
+    return {
+      ...res,
+      state: bumpedState,
+    };
   }
 
   let postState = res.state;
